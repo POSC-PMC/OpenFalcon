@@ -581,15 +581,17 @@ void pointerEnter(void *data, struct wl_pointer *, uint32_t, struct wl_surface *
     win->onSurfaceInput(TouchPhase::Move, wl_fixed_to_double(sx), wl_fixed_to_double(sy));
 }
 void pointerLeave(void *, struct wl_pointer *, uint32_t, struct wl_surface *) {}
-void pointerMotion(void *data, struct wl_pointer *, uint32_t, wl_fixed_t sx, wl_fixed_t sy) {
+void pointerMotion(void *data, struct wl_pointer *, uint32_t time, wl_fixed_t sx, wl_fixed_t sy) {
     auto *win = static_cast<WlCairoWindow *>(data);
-    win->onSurfaceInput(TouchPhase::Move, wl_fixed_to_double(sx), wl_fixed_to_double(sy));
+    (void)time;
+    win->onSurfaceInput(TouchPhase::Move, wl_fixed_to_double(sx), wl_fixed_to_double(sy), -1);
 }
-void pointerButton(void *data, struct wl_pointer *, uint32_t, uint32_t, uint32_t button, uint32_t state) {
+void pointerButton(void *data, struct wl_pointer *, uint32_t, uint32_t time, uint32_t button, uint32_t state) {
     if (button != BTN_LEFT) return;
     auto *win = static_cast<WlCairoWindow *>(data);
+    (void)time;
     win->onSurfaceInput(state == WL_POINTER_BUTTON_STATE_PRESSED ? TouchPhase::Down : TouchPhase::Up,
-                        -9999.0, -9999.0);
+                        -9999.0, -9999.0, -1);
 }
 void pointerAxis(void *, struct wl_pointer *, uint32_t, uint32_t, wl_fixed_t) {}
 void pointerFrame(void *, struct wl_pointer *) {}
@@ -614,10 +616,34 @@ struct TouchTracker {
     int32_t activeId = -1;
     double lastX = 0.0;
     double lastY = 0.0;
+    uint32_t baseWlTime = 0;
+    int64_t baseMonoMs = 0;
+    int64_t lastEventMs = 0;
+    bool hasTimeAnchor = false;
     bool downPending = false;
     bool motionPending = false;
     int32_t downIds[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
     int downCount = 0;
+
+    int64_t anchorDownTime(uint32_t wlTime) {
+        baseWlTime = wlTime;
+        baseMonoMs = std::max<int64_t>(1, monotonicMs());
+        lastEventMs = baseMonoMs;
+        hasTimeAnchor = true;
+        return lastEventMs;
+    }
+
+    int64_t mapWlTime(uint32_t wlTime) {
+        if (!hasTimeAnchor) {
+            return anchorDownTime(wlTime);
+        }
+        uint32_t delta = wlTime - baseWlTime;
+        if (delta < 0x80000000u) {
+            int64_t mapped = baseMonoMs + static_cast<int64_t>(delta);
+            if (mapped > lastEventMs) lastEventMs = mapped;
+        }
+        return lastEventMs;
+    }
 
     void addDown(int32_t id) {
         for (int i = 0; i < downCount; ++i) {
@@ -637,6 +663,7 @@ struct TouchTracker {
 
     void clear() {
         activeId = -1;
+        hasTimeAnchor = false;
         downPending = false;
         motionPending = false;
         downCount = 0;
@@ -644,7 +671,7 @@ struct TouchTracker {
 };
 static TouchTracker g_touch;
 
-void touchDown(void *data, struct wl_touch *, uint32_t, uint32_t, struct wl_surface *,
+void touchDown(void *data, struct wl_touch *, uint32_t, uint32_t time, struct wl_surface *,
                int32_t id, wl_fixed_t x, wl_fixed_t y) {
     (void)data;
     g_touch.addDown(id);
@@ -652,31 +679,36 @@ void touchDown(void *data, struct wl_touch *, uint32_t, uint32_t, struct wl_surf
     g_touch.activeId = id;
     g_touch.lastX = wl_fixed_to_double(x);
     g_touch.lastY = wl_fixed_to_double(y);
+    g_touch.anchorDownTime(time);
     g_touch.downPending = true;
     g_touch.motionPending = false;
 }
 
-void touchUp(void *data, struct wl_touch *, uint32_t, uint32_t, int32_t id) {
+void touchUp(void *data, struct wl_touch *, uint32_t, uint32_t time, int32_t id) {
     g_touch.removeDown(id);
     if (id != g_touch.activeId) return;
     bool needDown = g_touch.downPending;
     double lx = g_touch.lastX;
     double ly = g_touch.lastY;
+    int64_t downMs = g_touch.baseMonoMs;
+    int64_t upMs = g_touch.mapWlTime(time);
     g_touch.activeId = -1;
+    g_touch.hasTimeAnchor = false;
     g_touch.downPending = false;
     g_touch.motionPending = false;
     auto *win = static_cast<WlCairoWindow *>(data);
     if (needDown) {
-        win->onSurfaceInput(TouchPhase::Down, lx, ly);
+        win->onSurfaceInput(TouchPhase::Down, lx, ly, downMs);
     }
-    win->onSurfaceInput(TouchPhase::Up, lx, ly);
+    win->onSurfaceInput(TouchPhase::Up, lx, ly, upMs);
 }
 
-void touchMotion(void *data, struct wl_touch *, uint32_t, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+void touchMotion(void *data, struct wl_touch *, uint32_t time, int32_t id, wl_fixed_t x, wl_fixed_t y) {
     (void)data;
     if (id != g_touch.activeId) return;
     g_touch.lastX = wl_fixed_to_double(x);
     g_touch.lastY = wl_fixed_to_double(y);
+    g_touch.mapWlTime(time);
     if (!g_touch.downPending) {
         g_touch.motionPending = true;
     }
@@ -688,10 +720,10 @@ void touchFrame(void *data, struct wl_touch *) {
     if (g_touch.downPending) {
         g_touch.downPending = false;
         g_touch.motionPending = false;
-        win->onSurfaceInput(TouchPhase::Down, g_touch.lastX, g_touch.lastY);
+        win->onSurfaceInput(TouchPhase::Down, g_touch.lastX, g_touch.lastY, g_touch.lastEventMs);
     } else if (g_touch.motionPending) {
         g_touch.motionPending = false;
-        win->onSurfaceInput(TouchPhase::Move, g_touch.lastX, g_touch.lastY);
+        win->onSurfaceInput(TouchPhase::Move, g_touch.lastX, g_touch.lastY, g_touch.lastEventMs);
     }
 }
 
@@ -699,9 +731,10 @@ void touchCancel(void *data, struct wl_touch *) {
     bool hadDeliveredDown = (g_touch.activeId != -1 && !g_touch.downPending);
     double lx = g_touch.lastX;
     double ly = g_touch.lastY;
+    int64_t evMs = g_touch.lastEventMs;
     g_touch.clear();
     if (hadDeliveredDown) {
-        static_cast<WlCairoWindow *>(data)->onSurfaceInput(TouchPhase::Cancel, lx, ly);
+        static_cast<WlCairoWindow *>(data)->onSurfaceInput(TouchPhase::Cancel, lx, ly, evMs);
     }
 }
 void touchShape(void *, struct wl_touch *, int32_t, wl_fixed_t, wl_fixed_t) {}
@@ -772,7 +805,7 @@ void WlCairoWindow::onSeatCapabilities(uint32_t caps) {
     }
 }
 
-void WlCairoWindow::onSurfaceInput(TouchPhase phase, double sx, double sy) {
+void WlCairoWindow::onSurfaceInput(TouchPhase phase, double sx, double sy, int64_t eventTimeMs) {
     if (sx > -9000.0) {
         mPointerX = sx;
         mPointerY = sy;
@@ -794,12 +827,13 @@ void WlCairoWindow::onSurfaceInput(TouchPhase phase, double sx, double sy) {
     }
     float lx = rawX;
     float ly = rawY - static_cast<float>(mStripMode ? mOffsetY : 0);
-    injectLogicalTouch(phase, lx, ly);
+    injectLogicalTouch(phase, lx, ly, eventTimeMs);
 }
 
-void WlCairoWindow::injectLogicalTouch(TouchPhase phase, float lx, float ly) {
+void WlCairoWindow::injectLogicalTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeMs) {
     lx = std::clamp(lx, 0.0f, static_cast<float>(mLogicalW - 1));
     ly = std::clamp(ly, 0.0f, static_cast<float>(mLogicalH - 1));
+    int64_t resolvedMs = (eventTimeMs > 0) ? eventTimeMs : monotonicMs();
 
     if (mPreTouchCb && !mPreTouchCb(phase)) {
         return;
@@ -814,7 +848,7 @@ void WlCairoWindow::injectLogicalTouch(TouchPhase phase, float lx, float ly) {
         return;
     }
     if (mTouchCb) {
-        mTouchCb(phase, lx, ly);
+        mTouchCb(phase, lx, ly, resolvedMs);
     }
 }
 
@@ -2031,34 +2065,60 @@ void WlCairoWindow::paintImeOverlay(cairo_t *cr) {
 }
 
 bool WlCairoWindow::handleImeTouch(TouchPhase phase, float lx, float ly) {
+    auto findNearestKey = [&](float px, float py, float gapTolerance) -> std::string {
+        std::string bestAct;
+        float bestDistSq = gapTolerance * gapTolerance;
+        for (const auto &k : mIme.keys) {
+            if (px >= k.x && px <= k.x + k.w && py >= k.y && py <= k.y + k.h) {
+                return k.action;
+            }
+            float cx = std::clamp(px, k.x, k.x + k.w);
+            float cy = std::clamp(py, k.y, k.y + k.h);
+            float d2 = (px - cx) * (px - cx) + (py - cy) * (py - cy);
+            if (d2 <= bestDistSq) {
+                bestDistSq = d2;
+                bestAct = k.action;
+            }
+        }
+        return bestAct;
+    };
+
     if (phase == TouchPhase::Cancel) {
         mIme.pressedAction.clear();
         mDirty = true;
         return true;
     }
     if (phase == TouchPhase::Down) {
-        mIme.pressedAction.clear();
-        for (const auto &k : mIme.keys) {
-            if (lx >= k.x && lx <= k.x + k.w && ly >= k.y && ly <= k.y + k.h) {
-                mIme.pressedAction = k.action;
+        mIme.downX = lx;
+        mIme.downY = ly;
+        mIme.pressedAction = findNearestKey(lx, ly, 7.0f);
+        if (!mIme.pressedAction.empty()) {
+            mDirty = true;
+        }
+        return true;
+    }
+    if (phase == TouchPhase::Move) {
+        // Keep initial key locked during small thumb roll; allow slide-to-correct if moved > 18px
+        if (std::hypot(lx - mIme.downX, ly - mIme.downY) > 18.0f) {
+            std::string hoverAct = findNearestKey(lx, ly, 5.0f);
+            if (hoverAct != mIme.pressedAction) {
+                mIme.pressedAction = hoverAct;
                 mDirty = true;
-                break;
             }
         }
         return true;
     }
     if (phase == TouchPhase::Up) {
         std::string act;
-        for (const auto &k : mIme.keys) {
-            if (lx >= k.x && lx <= k.x + k.w && ly >= k.y && ly <= k.y + k.h) {
-                act = k.action;
-                break;
-            }
+        if (std::hypot(lx - mIme.downX, ly - mIme.downY) <= 18.0f && !mIme.pressedAction.empty()) {
+            act = mIme.pressedAction;
+        } else {
+            act = findNearestKey(lx, ly, 6.0f);
+            if (act != mIme.pressedAction) act.clear();
         }
-        bool matched = (!act.empty() && act == mIme.pressedAction);
         mIme.pressedAction.clear();
         mDirty = true;
-        if (!matched) return true;
+        if (act.empty()) return true;
 
         if (act == "__CANCEL__") {
             if (mIme.voiceRecording && mImeVoiceCb) {
@@ -2226,13 +2286,22 @@ bool WlCairoWindow::handlePowerMenuTouch(TouchPhase phase, float lx, float ly) {
         rebuildPowerMenuButtons();
     }
 
-    auto hitAction = [&]() -> std::string {
+    auto hitAction = [&](float margin) -> std::string {
+        std::string best;
+        float bestD2 = margin * margin;
         for (const auto &b : mPowerMenu.buttons) {
             if (lx >= b.x && lx <= b.x + b.w && ly >= b.y && ly <= b.y + b.h) {
                 return b.action;
             }
+            float cx = std::clamp(lx, b.x, b.x + b.w);
+            float cy = std::clamp(ly, b.y, b.y + b.h);
+            float d2 = (lx - cx) * (lx - cx) + (ly - cy) * (ly - cy);
+            if (d2 <= bestD2) {
+                bestD2 = d2;
+                best = b.action;
+            }
         }
-        return {};
+        return best;
     };
 
     if (phase == TouchPhase::Cancel) {
@@ -2241,17 +2310,35 @@ bool WlCairoWindow::handlePowerMenuTouch(TouchPhase phase, float lx, float ly) {
         return true;
     }
     if (phase == TouchPhase::Down) {
-        mPowerMenu.pressedAction = hitAction();
+        mPowerMenu.downX = lx;
+        mPowerMenu.downY = ly;
+        mPowerMenu.pressedAction = hitAction(8.0f);
         mDirty = true;
         return true;
     }
+    if (phase == TouchPhase::Move) {
+        if (std::hypot(lx - mPowerMenu.downX, ly - mPowerMenu.downY) > 20.0f) {
+            std::string cur = hitAction(6.0f);
+            if (cur != mPowerMenu.pressedAction) {
+                mPowerMenu.pressedAction = cur;
+                mDirty = true;
+            }
+        }
+        return true;
+    }
     if (phase == TouchPhase::Up) {
-        std::string action = hitAction();
-        bool matched = !action.empty() &&
-                       (mPowerMenu.pressedAction.empty() || mPowerMenu.pressedAction == action);
+        std::string action;
+        if (std::hypot(lx - mPowerMenu.downX, ly - mPowerMenu.downY) <= 20.0f && !mPowerMenu.pressedAction.empty()) {
+            action = mPowerMenu.pressedAction;
+        } else {
+            action = hitAction(8.0f);
+            if (!mPowerMenu.pressedAction.empty() && action != mPowerMenu.pressedAction) {
+                action.clear();
+            }
+        }
         mPowerMenu.pressedAction.clear();
         mDirty = true;
-        if (matched) {
+        if (!action.empty()) {
             auto cb = mPowerMenu.cb;
             closePowerMenu();
             if (cb) {

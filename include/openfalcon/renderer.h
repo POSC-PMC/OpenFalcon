@@ -69,7 +69,7 @@ public:
         int naturalH = 0;
     };
 
-    using TouchCallback = std::function<void(TouchPhase phase, float lx, float ly)>;
+    using TouchCallback = std::function<void(TouchPhase phase, float lx, float ly, int64_t eventTimeMs)>;
     using PreTouchCallback = std::function<bool(TouchPhase phase)>;
     using ImeFinishCallback = std::function<void(const std::string &uuid, const std::string &text, bool confirmed)>;
     using ImeVoiceCallback = std::function<void(bool cancelOnly)>;
@@ -153,8 +153,8 @@ public:
     // Public Wayland listener hooks
     void onGlobal(uint32_t name, const char *interface, uint32_t version);
     void onSeatCapabilities(uint32_t caps);
-    void onSurfaceInput(TouchPhase phase, double sx, double sy);
-    void injectLogicalTouch(TouchPhase phase, float lx, float ly);
+    void onSurfaceInput(TouchPhase phase, double sx, double sy, int64_t eventTimeMs = -1);
+    void injectLogicalTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeMs = -1);
 
     struct xdg_wm_base *wmBase() const { return mWmBase; }
     bool configured() const { return mConfigured; }
@@ -268,6 +268,8 @@ private:
         int maxLen = -1;
         int page = 0; // 0 = lower, 1 = upper, 2 = num/sym
         uint64_t openSeq = 0;
+        float downX = 0.0f;
+        float downY = 0.0f;
         std::string pressedAction;
         ImeFinishCallback cb;
         std::vector<KeyRect> keys;
@@ -276,6 +278,8 @@ private:
     struct PowerMenuState {
         bool active = false;
         uint64_t openSeq = 0;
+        float downX = 0.0f;
+        float downY = 0.0f;
         std::string pressedAction;
         PowerActionCallback cb;
         std::vector<KeyRect> buttons;

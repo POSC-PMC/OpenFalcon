@@ -338,9 +338,15 @@ public:
         });
 #endif
 
-        mWindow.setTouchCallback([this](openfalcon::TouchPhase phase, float lx, float ly) {
-            if (auto *dom = activeDom()) {
-                dom->onTouch(phase, lx, ly);
+        mWindow.setTouchCallback([this](openfalcon::TouchPhase phase, float lx, float ly, int64_t eventTimeMs) {
+            auto *dom = activeDom();
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+            if (handleStockEdgeGesture(phase, lx, ly, eventTimeMs, dom)) {
+                return;
+            }
+#endif
+            if (dom) {
+                dom->onTouch(phase, lx, ly, eventTimeMs);
             }
         });
 
@@ -447,6 +453,96 @@ public:
         }
         wakeMainLooper();
     }
+
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+    bool handleStockEdgeGesture(openfalcon::TouchPhase phase, float lx, float ly,
+                                int64_t eventTimeMs, openfalcon::DomBridge *dom) {
+        if (phase == openfalcon::TouchPhase::Down) {
+            mEdgeGesture = {};
+            mEdgeGesture.downX = mEdgeGesture.lastX = lx;
+            mEdgeGesture.downY = mEdgeGesture.lastY = ly;
+            mEdgeGesture.downMs = eventTimeMs;
+
+            const float vw = static_cast<float>(mWindow.logicalWidth());
+            const float vh = static_cast<float>(mWindow.logicalHeight());
+            const float xCornerMargin = std::max(44.0f, vw * 0.05f);
+
+            if (mCurrentAppId == "8080222501178405" && ly >= vh - 30.0f &&
+                lx >= xCornerMargin && lx <= vw - xCornerMargin) {
+                mEdgeGesture.kind = EdgeGestureKind::BottomClosePanel;
+            } else if (mCurrentAppId != "8080222501178405" && ly <= 18.0f &&
+                       lx >= xCornerMargin && lx <= vw - xCornerMargin) {
+                mEdgeGesture.kind = EdgeGestureKind::TopOpenPanel;
+            } else if (lx <= 22.0f && mCurrentAppId != mHomeAppId &&
+                       mCurrentAppId != "8080222501178405" &&
+                       (!dom || !dom->canHorizontalScrollRightAt(lx, ly))) {
+                mEdgeGesture.kind = EdgeGestureKind::LeftSwipeBack;
+            }
+            return false; // Never block TouchPhase::Down so edge buttons remain 1-tap clickable
+        }
+
+        if (phase == openfalcon::TouchPhase::Cancel || phase == openfalcon::TouchPhase::Up) {
+            bool wasConsumed = mEdgeGesture.consumed;
+            mEdgeGesture = {};
+            return wasConsumed;
+        }
+
+        if (mEdgeGesture.consumed) {
+            return true;
+        }
+        if (mEdgeGesture.kind == EdgeGestureKind::None) {
+            return false;
+        }
+        if (eventTimeMs - mEdgeGesture.downMs > 1200 || (dom && dom->isDraggingSeekbar())) {
+            mEdgeGesture.kind = EdgeGestureKind::None;
+            return false;
+        }
+
+        const float dx = lx - mEdgeGesture.downX;
+        const float dy = ly - mEdgeGesture.downY;
+        const float adx = std::fabs(dx);
+        const float ady = std::fabs(dy);
+
+        if (mEdgeGesture.kind == EdgeGestureKind::LeftSwipeBack) {
+            if (lx < mEdgeGesture.lastX - 3.5f || (ady > 18.0f && ady > adx)) {
+                mEdgeGesture.kind = EdgeGestureKind::None;
+                return false;
+            }
+            if (dx >= 40.0f && dx > ady * 1.7f && (!dom || !dom->isDraggingHorizontalScroller())) {
+                mEdgeGesture.consumed = true;
+                if (dom) dom->onTouch(openfalcon::TouchPhase::Cancel, lx, ly, eventTimeMs);
+                requestHardwareBackFromPlugin();
+                return true;
+            }
+        } else if (mEdgeGesture.kind == EdgeGestureKind::TopOpenPanel) {
+            if (ly < mEdgeGesture.lastY - 3.5f || (adx > 18.0f && adx > ady)) {
+                mEdgeGesture.kind = EdgeGestureKind::None;
+                return false;
+            }
+            if (dy >= 32.0f && dy > adx * 1.6f) {
+                mEdgeGesture.consumed = true;
+                if (dom) dom->onTouch(openfalcon::TouchPhase::Cancel, lx, ly, eventTimeMs);
+                requestLaunchFromPlugin("8080222501178405", "index");
+                return true;
+            }
+        } else if (mEdgeGesture.kind == EdgeGestureKind::BottomClosePanel) {
+            if (ly > mEdgeGesture.lastY + 3.5f || (adx > 20.0f && adx > ady)) {
+                mEdgeGesture.kind = EdgeGestureKind::None;
+                return false;
+            }
+            if (-dy >= 26.0f && -dy > adx * 1.4f) {
+                mEdgeGesture.consumed = true;
+                if (dom) dom->onTouch(openfalcon::TouchPhase::Cancel, lx, ly, eventTimeMs);
+                requestHardwareBackFromPlugin();
+                return true;
+            }
+        }
+
+        mEdgeGesture.lastX = lx;
+        mEdgeGesture.lastY = ly;
+        return false;
+    }
+#endif
 
     void shutdown() {
         g_activeHost = nullptr;
@@ -2282,6 +2378,24 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     bool mPendingBackKey = false;
     std::vector<std::pair<std::string, bool>> mPendingCloseApps;
     std::vector<std::pair<std::string, std::string>> mPendingAidEvents;
+
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+    enum class EdgeGestureKind : uint8_t {
+        None = 0,
+        LeftSwipeBack = 1,
+        TopOpenPanel = 2,
+        BottomClosePanel = 3
+    };
+    struct EdgeGestureState {
+        EdgeGestureKind kind = EdgeGestureKind::None;
+        bool consumed = false;
+        float downX = 0.0f;
+        float downY = 0.0f;
+        float lastX = 0.0f;
+        float lastY = 0.0f;
+        int64_t downMs = 0;
+    } mEdgeGesture;
+#endif
 };
 
 } // namespace

@@ -13,6 +13,7 @@ This document consolidates verified reverse-engineering and symbol analysis find
     - Effective full Wayland surface: `960x480` with active strip centered at `yOffset = 107` (`107 + 266 + 107 = 480`).
 - **Touchscreen Input Device**:
   - Kernel input node: `TPYD_sec_touchscreen` (`5-0020/input0`, `/dev/input/event5`, symlink `/dev/input/by-path/platform-fe5e0000.i2c-event`).
+  - `EV_ABS` ranges: `ABS_MT_POSITION_X [0..480]`, `ABS_MT_POSITION_Y [0..960]`, `ABS_MT_SLOT [0..1]`, `INPUT_PROP_DIRECT`, with **`fuzz = 0` and `res = 0`** (neither kernel `defuzz` nor `libinput` default resolution-based hysteresis filters raw ADC jitter or capacitive lift-off jumps; OpenFalcon compensates in `include/openfalcon/touch_filter.h`).
   - Note: `/usr/lib/libydhal_devices.so` logs `there are 8 input devices / device TPYD_sec_touchscreen has evt type 3` when HAL device probing is triggered (e.g., via `YBrightnessModule::keepScreenOn()`).
 - **Fonts & Locale**:
   - P5 `/usr/share/fonts/youdao/` ships `Noto Sans SC` (`NotoSansSC-Regular.otf`, `NotoSansSC-Bold.otf`), `OPPOSans`, `STXihei_CP.ttf`, plus Latin-only fonts (`Poppins`, `Nunito Sans`), and does **not** ship `WenQuanYi Micro Hei`.
@@ -37,7 +38,11 @@ All addresses below are relative to the P5 stock `/usr/lib/libfalcon.so` (`7,606
 
 ### 2.2 Window & Global Gesture Routing
 - `greenui::WindowManager::dispatchTouchEvent(greenui::MotionEvent)` (`0x2d2cc0`):
-  - Passes event through `greenui::GlobalGestureHelper::dispatchTouchEvent` (`0x2d41e0`), which runs detectors such as `LeftSwipeBackGesture` (`0x2d4830`), `TopSettingPanelGesture::onHandle` (`0x344720`), and `BottomSettingPanelGesture::onHandle` (`0x345400`).
+  - Passes event through `greenui::GlobalGestureHelper::dispatchTouchEvent` (`0x2d41e0`), which runs detectors:
+    - `LeftSwipeBackGesture(30.0f, 20.0f)` (`0x2d4830` / `0x2d4b20`): starts at `x <= max(30, W/100)`, triggers `WindowManager::handleBackPress()` when rightward `dx >= 20` and `dx >= |dy|` within `2000ms`.
+    - `TopSettingPanelGesture` (`0x344720` / `0x344e40`, subclass of `TopSwipeGesture(20.0f, 5.0f)` at `0x5392e0`): starts at `y <= 20` and `x in [max(40, W/20), W - max(40, W/20)]`, calls `SettingPanel::pullToShow` to show `top_panel` (`8080222501178405`).
+    - `BottomSettingPanelGesture` (`0x345400` / `0x344e80`, subclass of `BottomSwipeGesture(20.0f, 5.0f)` at `0x538ab0`): starts at `y >= H - 20` and `x in [max(40, H/20), W - max(40, H/20)]`, calls `SettingPanel::pullToHide` when `top_panel` is active.
+    - *(OpenFalcon implements non-blocking equivalents in `main.cpp` that never swallow `TouchPhase::Down`, keeping edge buttons 1-tap clickable while delivering `TouchPhase::Cancel` on confirmed edge swipes.)*
   - If a global gesture intercepts during `ACTION_UP`, action is converted to `ACTION_CANCEL` (`4`) before forwarding to the focused window.
 - `greenui::NWindow::dispatchTouchEvent(greenui::MotionEvent&)` (`0x507320`):
   - Only dispatches `MOVE`/`UP`/`CANCEL` if an initial `DOWN` (`action == 1`) was accepted (`*(this + 29) = 1`). Clears gate on `UP` (`2`) or `CANCEL` (`4`).

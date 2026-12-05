@@ -4,6 +4,7 @@
 #include "jquick/jquick_abi.h"
 #include "openfalcon/dom_node.h"
 #include "openfalcon/renderer.h"
+#include "openfalcon/touch_filter.h"
 
 #include <functional>
 #include <map>
@@ -44,8 +45,12 @@ public:
     int createNode(const std::string &tag);
     void destroyAllNodes();
 
-    // Input dispatch from WlCairoWindow
-    void onTouch(TouchPhase phase, float lx, float ly);
+    // Input dispatch from WlCairoWindow (eventTimeMs <= 0 falls back to monotonic clock)
+    void onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeMs = -1);
+    bool isDraggingHorizontalScroller() const { return mDragging && mScrollNodeId > 0 && mScrollAxisHorizontal; }
+    bool isDraggingVerticalScroller() const { return mDragging && mScrollNodeId > 0 && !mScrollAxisHorizontal; }
+    bool isDraggingSeekbar() const { return mSeekbarNodeId > 0; }
+    bool canHorizontalScrollRightAt(float lx, float ly);
 
     // Frame-driven scroll/snap fling animations and long-press timer
     int64_t tickAnimations(int64_t nowMs);
@@ -113,11 +118,9 @@ private:
 
     DomNode *hitTest(DomNode *node, float px, float py, float offsetX, float offsetY);
     DomNode *hitTestInteractive(DomNode *node, float px, float py, float offsetX, float offsetY);
+    DomNode *hitTestTouchAdjusted(float px, float py, DomNode *&outRawHit);
     DomNode *findScrollableAncestor(DomNode *node);
     void emitDomEvent(int nodeId, const char *type, float x, float y, bool bubble, JSValue extraObj = JS_UNDEFINED);
-    void resetVelocity();
-    void addVelocitySample(float x, float y, int64_t nowMs);
-    void computeVelocity(float &outVx, float &outVy) const;
 
     WlCairoWindow *mWindow = nullptr;
     JSContext *mCtx = nullptr;
@@ -161,24 +164,22 @@ private:
     float mDownY = 0.0f;
     float mLastX = 0.0f;
     float mLastY = 0.0f;
+    float mLastRawX = 0.0f;
+    float mLastRawY = 0.0f;
     int64_t mDownTimeMs = 0;
     int64_t mLastSeekbarEmitMs = 0;
     double mLastSeekbarVal = -1e9;
     int mDownNodeId = 0;
+    int mRawDownNodeId = 0;
     int mScrollNodeId = 0;
     float mScrollStartOffset = 0.0f;
     int mPendingScrollNodeId = 0;
     float mPendingScrollLx = 0.0f;
     float mPendingScrollLy = 0.0f;
 
-    struct VelocitySample {
-        float x = 0.0f;
-        float y = 0.0f;
-        int64_t tMs = 0;
-    };
-    VelocitySample mVelSamples[20]{};
-    size_t mVelHead = 0;
-    size_t mVelCount = 0;
+    WearableTouchConditioner mTouchCond;
+    ImpulseVelocityTracker2D mVelTracker;
+    SplineOverScroller1D mFlingScroller;
 
     struct ScrollAnimState {
         bool active = false;
