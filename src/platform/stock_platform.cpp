@@ -6,7 +6,6 @@
 
 #include <cstdio>
 #include <cstdlib>
-#include <ctime>
 #include <dlfcn.h>
 #include <fstream>
 #include <sys/stat.h>
@@ -29,8 +28,6 @@ bool fileExists(const char *path) {
 #if defined(OF_PLATFORM_YOUDAO_STOCK)
 WlCairoWindow *g_stockWin = nullptr;
 StockPlatformAdapter::NavigateBackFn g_stockBackFn;
-void *(*g_getBrightnessInst)() = nullptr;
-void (*g_keepScreenOn)(void *) = nullptr;
 #endif
 
 } // namespace
@@ -137,23 +134,11 @@ bool StockPlatformAdapter::init(WlCairoWindow *window, NavigateBackFn onBackKey)
         return false;
     });
 
-    if (window) {
-        window->setPreTouchCallback([](TouchPhase phase) -> bool {
-            if (phase == TouchPhase::Down && g_getBrightnessInst && g_keepScreenOn) {
-                struct timespec ts{};
-                clock_gettime(CLOCK_MONOTONIC, &ts);
-                int64_t nowMs = static_cast<int64_t>(ts.tv_sec) * 1000LL + ts.tv_nsec / 1000000LL;
-                static int64_t sLastKeepOnMs = 0;
-                if (sLastKeepOnMs == 0 || nowMs - sLastKeepOnMs >= 3000) {
-                    sLastKeepOnMs = nowMs;
-                    if (void *inst = g_getBrightnessInst()) {
-                        g_keepScreenOn(inst);
-                    }
-                }
-            }
-            return true;
-        });
-    }
+    // Note: Do NOT call YBrightnessModule::keepScreenOn() on physical TouchPhase::Down!
+    // Stock Linux `input-event-daemon` already monitors /dev/input/event5 directly to reset
+    // the screen-off idle timer. Calling YBrightnessModule::keepScreenOn() invokes yd_hal_tap(),
+    // which opens /dev/input/event5 and injects synthetic (1025, 1025) + ABS_MT_TRACKING_ID=-1
+    // events mid-press (~54-113ms later), corrupting active single-click touches.
 
     JQuick::clearCModuleLoaders();
     bool loadedAny = false;
@@ -183,12 +168,7 @@ bool StockPlatformAdapter::init(WlCairoWindow *window, NavigateBackFn onBackKey)
         (void)system("/usr/bin/hal-screen on >/dev/null 2>&1");
     }
     using SingletonFn = void *(*)();
-    using KeepOnFn = void (*)(void *);
     if (exportHandle) {
-        g_getBrightnessInst = reinterpret_cast<SingletonFn>(
-            dlsym(exportHandle, "_ZN11YDALBASEAPI10YSingletonIN7YDALAPI17YBrightnessModuleEE8instanceEv"));
-        g_keepScreenOn = reinterpret_cast<KeepOnFn>(
-            dlsym(exportHandle, "_ZN7YDALAPI17YBrightnessModule12keepScreenOnEv"));
         if (auto getBtnInst = reinterpret_cast<SingletonFn>(
                 dlsym(exportHandle, "_ZN11YDALBASEAPI10YSingletonIN7YDALAPI18YButtonEventModuleEE8instanceEv"))) {
             (void)getBtnInst();
@@ -204,8 +184,6 @@ void StockPlatformAdapter::shutdown() {
     }
     JQuick::registerScreenFlippedCallback(nullptr);
     JQuick::registerInjectKeyEventFunc(nullptr);
-    g_getBrightnessInst = nullptr;
-    g_keepScreenOn = nullptr;
     g_stockBackFn = nullptr;
     g_stockWin = nullptr;
 }

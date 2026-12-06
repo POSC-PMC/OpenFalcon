@@ -882,6 +882,7 @@ public:
                     fgDom = activeDom();
                 }
 
+                now = monotonicNowMs();
                 if (!screenOff && mWindow.isDirty() && fgDom && mWindow.canPresentFrame(now)) {
                     fgDom->ensureLayout();
                     mWindow.renderAndPresent(fgDom->activeRoot());
@@ -892,6 +893,7 @@ public:
             }
             mWindow.flush();
 
+            now = monotonicNowMs();
             int timeoutMs = -1;
             auto mergeTimeout = [&](int64_t t) {
                 if (t < 0) return;

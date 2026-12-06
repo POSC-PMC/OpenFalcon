@@ -140,7 +140,7 @@ All addresses below are relative to the P5 stock `/usr/lib/libfalcon.so` (`7,606
   `_ZN11YDALBASEAPI10YSingletonIN7YDALAPI17YBrightnessModuleEE8instanceEv`
 - `YDALAPI::YBrightnessModule::keepScreenOn()`:
   `_ZN7YDALAPI17YBrightnessModule12keepScreenOnEv`
-  (Calls into `libydhal_devices.so` input probing; throttle calls to avoid excessive `/dev/input` scans on every touch event.)
+  - **CRITICAL WARNING**: `keepScreenOn()` calls `YBrightnessAdapterPrivate::keepScreenOn` (`libyddal_adapter.so` `0x4b184`) -> `sub_A274` (`libydhal_devices.so` `0xa274`) -> `yd_hal_tap` (`0xa070`), which opens `/dev/input/event5` (`TPYD_sec_touchscreen`) and injects synthetic `(1024,1024)`/`(1025,1025)` + `ABS_MT_TRACKING_ID=-1` MT-B packets (~54–113ms synchronous latency) to poke `input-event-daemon` during touchless JS video/audio playback. **NEVER** call `keepScreenOn()` on physical `TouchPhase::Down` (`input-event-daemon` already monitors `/dev/input/event5`), and filter out off-panel `yd_hal_tap` sentinels in `WlCairoWindow`.
 - `YDALBASEAPI::YSingleton<YDALAPI::YButtonEventModule>::instance()`:
   `_ZN11YDALBASEAPI10YSingletonIN7YDALAPI18YButtonEventModuleEE8instanceEv`
 

@@ -671,14 +671,26 @@ struct TouchTracker {
 };
 static TouchTracker g_touch;
 
+bool isSyntheticKeepAwakePoint(const WlCairoWindow *win, double sx, double sy) {
+    if (!win) return false;
+    const double maxW = static_cast<double>(win->surfaceWidth());
+    const double maxH = static_cast<double>(win->surfaceHeight());
+    // Stock HAL yd_hal_tap() injects off-panel (1024,1024)/(1025,1025) evdev coordinates
+    // to poke input-event-daemon; ignore them so they never corrupt real finger tracking.
+    return sx < -64.0 || sy < -64.0 || sx > maxW + 64.0 || sy > maxH + 64.0;
+}
+
 void touchDown(void *data, struct wl_touch *, uint32_t, uint32_t time, struct wl_surface *,
                int32_t id, wl_fixed_t x, wl_fixed_t y) {
-    (void)data;
+    auto *win = static_cast<WlCairoWindow *>(data);
+    double sx = wl_fixed_to_double(x);
+    double sy = wl_fixed_to_double(y);
+    if (isSyntheticKeepAwakePoint(win, sx, sy)) return;
     g_touch.addDown(id);
     if (g_touch.activeId != -1 && g_touch.activeId != id) return;
     g_touch.activeId = id;
-    g_touch.lastX = wl_fixed_to_double(x);
-    g_touch.lastY = wl_fixed_to_double(y);
+    g_touch.lastX = sx;
+    g_touch.lastY = sy;
     g_touch.anchorDownTime(time);
     g_touch.downPending = true;
     g_touch.motionPending = false;
@@ -704,10 +716,13 @@ void touchUp(void *data, struct wl_touch *, uint32_t, uint32_t time, int32_t id)
 }
 
 void touchMotion(void *data, struct wl_touch *, uint32_t time, int32_t id, wl_fixed_t x, wl_fixed_t y) {
-    (void)data;
+    auto *win = static_cast<WlCairoWindow *>(data);
     if (id != g_touch.activeId) return;
-    g_touch.lastX = wl_fixed_to_double(x);
-    g_touch.lastY = wl_fixed_to_double(y);
+    double sx = wl_fixed_to_double(x);
+    double sy = wl_fixed_to_double(y);
+    if (isSyntheticKeepAwakePoint(win, sx, sy)) return;
+    g_touch.lastX = sx;
+    g_touch.lastY = sy;
     g_touch.mapWlTime(time);
     if (!g_touch.downPending) {
         g_touch.motionPending = true;
@@ -795,6 +810,16 @@ void WlCairoWindow::onGlobal(uint32_t name, const char *interface, uint32_t vers
 }
 
 void WlCairoWindow::onSeatCapabilities(uint32_t caps) {
+    if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && g_touch.activeId != -1) {
+        bool hadDeliveredDown = !g_touch.downPending;
+        double lx = g_touch.lastX;
+        double ly = g_touch.lastY;
+        int64_t evMs = g_touch.lastEventMs;
+        g_touch.clear();
+        if (hadDeliveredDown) {
+            onSurfaceInput(TouchPhase::Cancel, lx, ly, evMs);
+        }
+    }
     if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !mTouch) {
         mTouch = wl_seat_get_touch(mSeat);
         wl_touch_add_listener(mTouch, &kTouchListener, this);

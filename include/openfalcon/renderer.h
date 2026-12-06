@@ -101,6 +101,8 @@ public:
     cairo_t *getMeasureContext() const { return mMeasureCr; }
     int logicalWidth() const { return mLogicalW; }
     int logicalHeight() const { return mLogicalH; }
+    int surfaceWidth() const { return mBufW; }
+    int surfaceHeight() const { return mBufH; }
 
     void markDirty() { mDirty = true; }
     bool isDirty() const { return mDirty; }

@@ -2125,6 +2125,15 @@ static bool computeNodeScreenRect(DomNode *node, float &outX, float &outY, float
     return true;
 }
 
+static bool isNodeAttachedToActiveRoot(const DomNode *node, const DomNode *activeRoot) {
+    if (!node || !activeRoot) return false;
+    for (const DomNode *cur = node; cur; cur = cur->parent) {
+        if (cur->style.displayNone) return false;
+        if (cur == activeRoot) return true;
+    }
+    return false;
+}
+
 static int findClickTargetIdInChain(DomNode *hit) {
     for (DomNode *cur = hit; cur; cur = cur->parent) {
         if (cur->hasEventClick || cur->tag == "input" || cur->tag == "textarea" || cur->tag == "modal") {
@@ -2452,7 +2461,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
         mLastRawY = ly;
 
         if (firstMove && !mDragging && mSeekbarNodeId == 0 &&
-            (nowMs - mDownTimeMs) <= 45 && std::hypot(lx - mDownX, ly - mDownY) > 120.0f) {
+            (nowMs - mDownTimeMs) <= 45 && std::hypot(lx - mDownX, ly - mDownY) > 95.0f) {
             // Re-anchor touch-down if the controller emitted a stale slot position just before the real coordinate
             if (mDownNodeId > 0 && mDownHasTouchListener && !mTouchCancelledToChild) {
                 emitDomEvent(mDownNodeId, "touchcancel", lx, ly, true);
@@ -2859,27 +2868,40 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                 }
             }
             bool inBounds = true;
+            DomNode *liveClickNode = nullptr;
             if (mClickTargetId > 0) {
-                float rx = 0, ry = 0, rw = 0, rh = 0;
                 if (DomNode *ct = getNode(mClickTargetId);
-                    ct && computeNodeScreenRect(ct, rx, ry, rw, rh) && rw > 0.5f && rh > 0.5f) {
-                    const float kOutSlop = 20.0f;
-                    if (ux < rx - kOutSlop || ux > rx + rw + kOutSlop ||
-                        uy < ry - kOutSlop || uy > ry + rh + kOutSlop) {
-                        inBounds = false;
+                    ct && isNodeAttachedToActiveRoot(ct, mActiveRoot) &&
+                    (ct->hasEventClick || ct->tag == "input" || ct->tag == "textarea" || ct->tag == "modal")) {
+                    liveClickNode = ct;
+                    float rx = 0, ry = 0, rw = 0, rh = 0;
+                    if (computeNodeScreenRect(ct, rx, ry, rw, rh) && rw > 0.5f && rh > 0.5f) {
+                        const float kOutSlop = 20.0f;
+                        if (ux < rx - kOutSlop || ux > rx + rw + kOutSlop ||
+                            uy < ry - kOutSlop || uy > ry + rh + kOutSlop) {
+                            inBounds = false;
+                        }
                     }
                 }
             }
             if (inBounds) {
                 int clickTarget = 0;
-                if (mClickTargetId > 0 && getNode(mClickTargetId)) {
-                    clickTarget = mClickTargetId;
-                } else if (mDownNodeId > 0 && getNode(mDownNodeId)) {
-                    clickTarget = mDownNodeId;
+                if (liveClickNode) {
+                    clickTarget = liveClickNode->id;
                 } else {
                     DomNode *rawUp = nullptr;
                     DomNode *upHit = hitTestTouchAdjusted(ux, uy, rawUp);
-                    clickTarget = upHit ? upHit->id : 0;
+                    int upClickId = findClickTargetIdInChain(upHit);
+                    if (upClickId > 0) {
+                        clickTarget = upClickId;
+                    } else if (mDownNodeId > 0) {
+                        if (DomNode *dn = getNode(mDownNodeId); dn && isNodeAttachedToActiveRoot(dn, mActiveRoot)) {
+                            clickTarget = dn->id;
+                        }
+                    }
+                    if (clickTarget == 0 && upHit) {
+                        clickTarget = upHit->id;
+                    }
                 }
                 if (clickTarget > 0) {
                     emitDomEvent(clickTarget, "click", ux, uy, true);
