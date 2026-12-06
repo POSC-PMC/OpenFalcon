@@ -614,7 +614,7 @@ bool EdgeGestureRecognizer::onTouch(const RuntimePlatformProfile &profile,
         if (!panelId.empty() && currentAppId == panelId && ly >= vh - 30.0f &&
             lx >= xCornerMargin && lx <= vw - xCornerMargin) {
             mKind = Kind::BottomClosePanel;
-        } else if (!panelId.empty() && currentAppId != panelId && ly <= 18.0f &&
+        } else if (!panelId.empty() && currentAppId != panelId && ly <= 26.0f &&
                    lx >= xCornerMargin && lx <= vw - xCornerMargin) {
             mKind = Kind::TopOpenPanel;
         } else if (lx <= 22.0f && currentAppId != homeAppId &&
@@ -660,7 +660,7 @@ bool EdgeGestureRecognizer::onTouch(const RuntimePlatformProfile &profile,
             mKind = Kind::None;
             return false;
         }
-        if (dy >= 32.0f && dy > adx * 1.6f && !panelId.empty()) {
+        if (dy >= 20.0f && dy > adx * 1.4f && !panelId.empty()) {
             mConsumed = true;
             if (dom) dom->onTouch(TouchPhase::Cancel, lx, ly, eventTimeMs);
             if (hostCbs.launchApp) hostCbs.launchApp(panelId, "index");

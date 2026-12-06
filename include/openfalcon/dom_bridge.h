@@ -33,6 +33,14 @@ public:
 
     void setForeground(bool fg);
     bool isForeground() const { return mIsForeground; }
+    void setHasActiveServices(bool v) { mHasActiveServices = v; }
+    bool hasActiveServices() const { return mHasActiveServices; }
+    void markPendingNav() { mHasPendingNavFlags = true; }
+    bool consumePendingNavFlag() {
+        if (!mHasPendingNavFlags) return false;
+        mHasPendingNavFlags = false;
+        return true;
+    }
     void markWindowDirty();
 
     void setCModuleLoaders(std::map<std::string, JQuickCModuleLoaderFn> loaders);
@@ -130,6 +138,8 @@ private:
     WlCairoWindow *mWindow = nullptr;
     JSContext *mCtx = nullptr;
     bool mIsForeground = true;
+    bool mHasActiveServices = false;
+    bool mHasPendingNavFlags = false;
     std::string mAppId;
     std::string mWorkspaceDir;
     std::string mDataDir;

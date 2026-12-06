@@ -574,6 +574,23 @@ bool Looper::hasTasksOrMessages(Handler *owner, Task *task, int what, void *obj,
     return found;
 }
 
+int64_t Looper::peekNextDelayMs() {
+    if (mWakeEventFd >= 0) {
+        uint64_t val = 0;
+        while (read(mWakeEventFd, &val, sizeof(val)) > 0) {}
+    }
+    int64_t wait_ms = -1;
+    const int64_t now = jquick_get_current_time();
+    jquick_mutex_lock(mQueueMutex);
+    auto *q = static_cast<LooperQueueImpl *>(mInternalQueue);
+    if (q && !q->tasks.empty()) {
+        int64_t rem = q->tasks.front().due_ms - now;
+        wait_ms = rem > 0 ? rem : 0;
+    }
+    jquick_mutex_unlock(mQueueMutex);
+    return wait_ms;
+}
+
 int64_t Looper::drainDueTasks() {
     if (mWakeEventFd >= 0) {
         uint64_t val = 0;

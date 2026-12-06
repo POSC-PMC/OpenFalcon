@@ -1085,6 +1085,7 @@ void WlCairoWindow::shutdown() {
     if (mRegistry) { wl_registry_destroy(mRegistry); mRegistry = nullptr; }
     if (mDisplay) { wl_display_disconnect(mDisplay); mDisplay = nullptr; }
 #endif
+    clearScaledSprites();
     mConfigured = false;
 }
 
@@ -1232,16 +1233,26 @@ int64_t WlCairoWindow::checkTimers(int64_t nowMs) {
     return -1;
 }
 
+void WlCairoWindow::clearScaledSprites() {
+    for (auto &kv : mScaledSprites) {
+        if (kv.second.surface) cairo_surface_destroy(kv.second.surface);
+    }
+    mScaledSprites.clear();
+    mScaledSpriteBytes = 0;
+}
+
 void WlCairoWindow::trimImageCache() {
 #if defined(OF_DISPLAY_WAYLAND)
     if (mGlRenderer) {
         mGlRenderer->clearCaches();
     }
 #endif
+    clearScaledSprites();
     for (auto &kv : mImageCache) {
         if (kv.second.surface) cairo_surface_destroy(kv.second.surface);
     }
     mImageCache.clear();
+    mFailedLocalImages.clear();
     mImageCacheBytes = 0;
     mPendingImageEvents.clear();
     std::vector<CompletedImageDecode> staleDecodes;
@@ -1500,11 +1511,20 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
         }
         return nullptr;
     } else {
-        loaded = loadImageFileAuto(resolvedLocalPath, &origW, &origH);
-        if (!loaded) {
+        const int64_t nowMs = monotonicMs();
+        auto fit = mFailedLocalImages.find(cacheKey);
+        if (fit != mFailedLocalImages.end() && (nowMs - fit->second) < 2000) {
             notifyError();
             return nullptr;
         }
+        loaded = loadImageFileAuto(resolvedLocalPath, &origW, &origH);
+        if (!loaded) {
+            if (mFailedLocalImages.size() > 512) mFailedLocalImages.clear();
+            mFailedLocalImages[cacheKey] = nowMs;
+            notifyError();
+            return nullptr;
+        }
+        mFailedLocalImages.erase(cacheKey);
     }
 
     if (loaded) {
@@ -1512,6 +1532,102 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
         notifyLoad(loaded, origW, origH);
     }
     return loaded;
+}
+
+cairo_surface_t *WlCairoWindow::resolveScaledSprite(const std::string &src,
+                                                    cairo_surface_t *baseSurf,
+                                                    int targetW,
+                                                    int targetH,
+                                                    float radius,
+                                                    const std::string &resizeMode) {
+    if (!baseSurf || targetW <= 0 || targetH <= 0) return nullptr;
+    const int iw = cairo_image_surface_get_width(baseSurf);
+    const int ih = cairo_image_surface_get_height(baseSurf);
+    if (iw <= 0 || ih <= 0) return nullptr;
+
+    const int radHalfPx = static_cast<int>(std::lround(std::max(0.0f, radius) * 2.0f));
+    if (iw == targetW && ih == targetH && radHalfPx == 0) {
+        return baseSurf;
+    }
+    const size_t maxPixels = static_cast<size_t>(std::max(1, mLogicalW)) *
+                             static_cast<size_t>(std::max(1, mLogicalH));
+    if (static_cast<size_t>(targetW) * static_cast<size_t>(targetH) > maxPixels) {
+        return nullptr;
+    }
+
+    char dimBuf[96];
+    snprintf(dimBuf, sizeof(dimBuf), "|%dx%d|%d|%s|%p",
+             targetW, targetH, radHalfPx, resizeMode.c_str(), static_cast<const void *>(baseSurf));
+    std::string spKey = src + dimBuf;
+
+    auto it = mScaledSprites.find(spKey);
+    if (it != mScaledSprites.end()) {
+        it->second.lastUse = ++mImageUseSeq;
+        return it->second.surface;
+    }
+
+    cairo_surface_t *baked = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, targetW, targetH);
+    if (!baked || cairo_surface_status(baked) != CAIRO_STATUS_SUCCESS) {
+        if (baked) cairo_surface_destroy(baked);
+        return nullptr;
+    }
+
+    cairo_t *bcr = cairo_create(baked);
+    if (radHalfPx > 0) {
+        roundedRectPath(bcr, 0.0, 0.0, targetW, targetH, radius);
+        cairo_clip(bcr);
+    }
+
+    double sx = static_cast<double>(targetW) / static_cast<double>(iw);
+    double sy = static_cast<double>(targetH) / static_cast<double>(ih);
+    double dx = 0.0, dy = 0.0;
+    if (resizeMode == "cover" || resizeMode == "aspectFill") {
+        double sc = std::max(sx, sy);
+        dx = (targetW - iw * sc) * 0.5;
+        dy = (targetH - ih * sc) * 0.5;
+        sx = sy = sc;
+    } else if (resizeMode != "stretch" && resizeMode != "scaleToFill" && resizeMode != "bg") {
+        double sc = std::min(sx, sy);
+        dx = (targetW - iw * sc) * 0.5;
+        dy = (targetH - ih * sc) * 0.5;
+        sx = sy = sc;
+    }
+
+    cairo_translate(bcr, dx, dy);
+    cairo_scale(bcr, sx, sy);
+    cairo_set_source_surface(bcr, baseSurf, 0.0, 0.0);
+    cairo_pattern_set_filter(cairo_get_source(bcr), CAIRO_FILTER_BILINEAR);
+    cairo_paint(bcr);
+    cairo_destroy(bcr);
+    cairo_surface_flush(baked);
+
+    const size_t surfBytes = static_cast<size_t>(cairo_image_surface_get_stride(baked)) *
+                             static_cast<size_t>(targetH);
+    constexpr size_t kMaxSpriteBytes = 20ULL * 1024ULL * 1024ULL;
+    if (mScaledSprites.size() >= 96 || mScaledSpriteBytes + surfBytes > kMaxSpriteBytes) {
+        std::vector<std::pair<uint64_t, std::string>> byAge;
+        byAge.reserve(mScaledSprites.size());
+        for (const auto &kv : mScaledSprites) {
+            byAge.emplace_back(kv.second.lastUse, kv.first);
+        }
+        std::sort(byAge.begin(), byAge.end());
+        for (const auto &ageKv : byAge) {
+            if (mScaledSprites.size() < 72 && mScaledSpriteBytes + surfBytes <= kMaxSpriteBytes) {
+                break;
+            }
+            auto vit = mScaledSprites.find(ageKv.second);
+            if (vit != mScaledSprites.end()) {
+                mScaledSpriteBytes = (mScaledSpriteBytes >= vit->second.byteSize)
+                                         ? (mScaledSpriteBytes - vit->second.byteSize)
+                                         : 0;
+                if (vit->second.surface) cairo_surface_destroy(vit->second.surface);
+                mScaledSprites.erase(vit);
+            }
+        }
+    }
+    mScaledSprites.emplace(std::move(spKey), CachedImageEntry{baked, targetW, targetH, surfBytes, ++mImageUseSeq});
+    mScaledSpriteBytes += surfBytes;
+    return baked;
 }
 
 void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
@@ -1563,7 +1679,7 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
         cairo_rectangle(cr, 0.0, 0.0, mLogicalW, mLogicalH);
         cairo_clip(cr);
     }
-    cairo_translate(cr, box.x, box.y);
+    cairo_translate(cr, std::round(box.x), std::round(box.y));
     if (useGroup) cairo_push_group(cr);
 
     // Background
@@ -1578,23 +1694,39 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
             int iw = cairo_image_surface_get_width(bgImg);
             int ih = cairo_image_surface_get_height(bgImg);
             if (iw > 0 && ih > 0) {
-                cairo_save(cr);
-                roundedRectPath(cr, 0, 0, box.w, box.h, st.borderRadius);
-                cairo_clip(cr);
-                cairo_scale(cr, box.w / static_cast<double>(iw), box.h / static_cast<double>(ih));
-                cairo_set_source_surface(cr, bgImg, 0, 0);
-                cairo_paint(cr);
-                cairo_restore(cr);
+                const int tw = std::max(1, static_cast<int>(std::lround(box.w)));
+                const int th = std::max(1, static_cast<int>(std::lround(box.h)));
+                cairo_surface_t *sp = resolveScaledSprite(st.backgroundImage, bgImg, tw, th, st.borderRadius, "bg");
+                if (sp) {
+                    cairo_save(cr);
+                    cairo_set_source_surface(cr, sp, 0.0, 0.0);
+                    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
+                    cairo_paint(cr);
+                    cairo_restore(cr);
+                } else {
+                    cairo_save(cr);
+                    roundedRectPath(cr, 0, 0, box.w, box.h, st.borderRadius);
+                    cairo_clip(cr);
+                    cairo_scale(cr, box.w / static_cast<double>(iw), box.h / static_cast<double>(ih));
+                    cairo_set_source_surface(cr, bgImg, 0, 0);
+                    cairo_paint(cr);
+                    cairo_restore(cr);
+                }
             }
         }
     }
 
     // Clip when overflow:hidden, scrollable, or rounded corners with children
+    const bool leafImageTag = isImageTag(node->tag) && node->children.empty();
     bool doClip = !zeroBox && (st.overflowHidden || node->isScrollable() ||
-                  (st.borderRadius > 0.5f && (!node->children.empty() || isImageTag(node->tag))));
+                  (st.borderRadius > 0.5f && !node->children.empty()));
     if (doClip) {
         cairo_save(cr);
-        roundedRectPath(cr, 0, 0, box.w, box.h, st.borderRadius);
+        if (st.borderRadius <= 0.5f) {
+            cairo_rectangle(cr, 0.0, 0.0, std::round(box.w), std::round(box.h));
+        } else {
+            roundedRectPath(cr, 0, 0, box.w, box.h, st.borderRadius);
+        }
         cairo_clip(cr);
     }
 
@@ -1610,26 +1742,42 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
             if (iw > 0 && ih > 0) {
                 std::string resize = node->attrs.count("resize") ? node->attrs.at("resize")
                                    : (node->attrs.count("mode") ? node->attrs.at("mode") : "contain");
-                double sx = box.w / static_cast<double>(iw);
-                double sy = box.h / static_cast<double>(ih);
-                double dx = 0.0, dy = 0.0;
-                if (resize == "cover" || resize == "aspectFill") {
-                    double sc = std::max(sx, sy);
-                    dx = (box.w - iw * sc) * 0.5;
-                    dy = (box.h - ih * sc) * 0.5;
-                    sx = sy = sc;
-                } else if (resize != "stretch" && resize != "scaleToFill") {
-                    double sc = std::min(sx, sy);
-                    dx = (box.w - iw * sc) * 0.5;
-                    dy = (box.h - ih * sc) * 0.5;
-                    sx = sy = sc;
+                const int tw = std::max(1, static_cast<int>(std::lround(box.w)));
+                const int th = std::max(1, static_cast<int>(std::lround(box.h)));
+                const float bakeRadius = (leafImageTag && !doClip) ? st.borderRadius : 0.0f;
+                cairo_surface_t *sp = resolveScaledSprite(src, img, tw, th, bakeRadius, resize);
+                if (sp) {
+                    cairo_save(cr);
+                    cairo_set_source_surface(cr, sp, 0.0, 0.0);
+                    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
+                    cairo_paint(cr);
+                    cairo_restore(cr);
+                } else {
+                    double sx = box.w / static_cast<double>(iw);
+                    double sy = box.h / static_cast<double>(ih);
+                    double dx = 0.0, dy = 0.0;
+                    if (resize == "cover" || resize == "aspectFill") {
+                        double sc = std::max(sx, sy);
+                        dx = (box.w - iw * sc) * 0.5;
+                        dy = (box.h - ih * sc) * 0.5;
+                        sx = sy = sc;
+                    } else if (resize != "stretch" && resize != "scaleToFill") {
+                        double sc = std::min(sx, sy);
+                        dx = (box.w - iw * sc) * 0.5;
+                        dy = (box.h - ih * sc) * 0.5;
+                        sx = sy = sc;
+                    }
+                    cairo_save(cr);
+                    if (bakeRadius > 0.5f) {
+                        roundedRectPath(cr, 0, 0, box.w, box.h, bakeRadius);
+                        cairo_clip(cr);
+                    }
+                    cairo_translate(cr, dx, dy);
+                    cairo_scale(cr, sx, sy);
+                    cairo_set_source_surface(cr, img, 0, 0);
+                    cairo_paint(cr);
+                    cairo_restore(cr);
                 }
-                cairo_save(cr);
-                cairo_translate(cr, dx, dy);
-                cairo_scale(cr, sx, sy);
-                cairo_set_source_surface(cr, img, 0, 0);
-                cairo_paint(cr);
-                cairo_restore(cr);
             }
         }
     } else if (node->tag == "canvas" && node->canvasSurface) {
@@ -1891,7 +2039,7 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
     if (node->tag != "text" && node->tag != "richtext") {
         cairo_save(cr);
         if (node->isScrollable()) {
-            cairo_translate(cr, -node->scrollX, -node->scrollY);
+            cairo_translate(cr, std::round(-node->scrollX), std::round(-node->scrollY));
         }
         bool hasNonZeroZ = false;
         for (DomNode *ch : node->children) {

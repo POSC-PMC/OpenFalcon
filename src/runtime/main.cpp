@@ -331,14 +331,24 @@ public:
             })) {
             fprintf(stderr, "[OpenFalcon] Warning: could not bind debug socket %s\n", resolvedSockPath.c_str());
         }
+        if (const char *extraSock = getenv("OPENFALCON_EXTRA_SOCKET")) {
+            if (extraSock[0] && resolvedSockPath != extraSock) {
+                if (!mExtraControlServer.start(extraSock, [this](const std::string &m, const std::string &p, const std::string &b) {
+                        return handleControlCommand(m, p, b);
+                    })) {
+                    fprintf(stderr, "[OpenFalcon] Warning: could not bind extra debug socket %s\n", extraSock);
+                }
+            }
+        }
 
         // Ensure main thread has a valid Looper before any native JSAPI plugin initializes
         JQuick::Looper::prepareMainLooper();
 
-        // Bootstrap temporary parser runtime to initialize package registry
+        // Bootstrap temporary parser runtime to initialize & warm package registry cache once
         JSRuntime *tmpRt = JS_NewRuntime();
         JSContext *tmpCtx = JS_NewContext(tmpRt);
         mPkgMgr.ensureDirectoriesAndRegistry(tmpCtx);
+        (void)mPkgMgr.listInstalledApps(tmpCtx, true);
         if (mProfile.quirks.resolveHomeAliasFromRegistry) {
             std::string resolvedHome = mPkgMgr.resolveAppIdAlias(tmpCtx, "HOME");
             if (!resolvedHome.empty() && resolvedHome != "HOME") {
@@ -444,8 +454,22 @@ public:
             for (const auto &svc : mProfile.bootServices) {
                 enqueueStartService(svc);
             }
+            if (!mProfile.topPanelAppId.empty() && mProfile.topPanelAppId != mCurrentAppId) {
+                mTopPanelPrewarmPending = true;
+                mTopPanelPrewarmDueMs = monotonicNowMs() + 1200;
+            }
         }
         return homeOk;
+    }
+
+    bool findAppFast(const std::string &idOrAlias, openfalcon::MiniAppInfo &outInfo) {
+        if (idOrAlias.empty()) return false;
+        if (mPkgMgr.findApp(nullptr, idOrAlias, outInfo)) {
+            return true;
+        }
+        TempJsParser parser;
+        if (!parser.ctx) return false;
+        return mPkgMgr.findApp(parser.ctx, idOrAlias, outInfo);
     }
 
     std::string resolveAppDataDir(const std::string &appId) {
@@ -454,21 +478,21 @@ public:
             if (!live->dataDir.empty()) return live->dataDir;
             return openfalcon::resolveAppDataDirectory(appId, live->workspaceDir);
         }
-        TempJsParser parser;
-        if (parser.ctx) {
-            openfalcon::MiniAppInfo info;
-            if (mPkgMgr.findApp(parser.ctx, appId, info) && !info.pkgDir.empty()) {
-                return openfalcon::resolveAppDataDirectory(info.appid, info.pkgDir);
-            }
+        openfalcon::MiniAppInfo info;
+        if (findAppFast(appId, info) && !info.pkgDir.empty()) {
+            return openfalcon::resolveAppDataDirectory(info.appid, info.pkgDir);
         }
         return openfalcon::resolveAppDataDirectory(appId);
     }
 
     std::string resolveAppAlias(const std::string &idOrAlias) {
         if (idOrAlias.empty() || idOrAlias == mHomeAppId) return idOrAlias;
-        TempJsParser parser;
-        if (!parser.ctx) return idOrAlias;
-        return mPkgMgr.resolveAppIdAlias(parser.ctx, idOrAlias);
+        if (findLiveSession(idOrAlias) != nullptr) return idOrAlias;
+        openfalcon::MiniAppInfo info;
+        if (findAppFast(idOrAlias, info) && !info.appid.empty()) {
+            return info.appid;
+        }
+        return idOrAlias;
     }
 
     void enqueueStartService(const std::string &serviceKey) {
@@ -546,6 +570,7 @@ public:
         JQuick::registerExchangeAppidFunc(nullptr);
         JQuick::setTopApp("");
         JQuick::Looper::setMainLooper(JQuick::sp<JQuick::Looper>());
+        mExtraControlServer.stop();
         mControlServer.stop();
         if (mSession) {
             destroySession(std::move(mSession));
@@ -681,9 +706,6 @@ public:
                     mLastNativePluginAppId = mCurrentAppId;
                 }
 
-                JQuick::notifyAppLifecycle(JQuick::LifecycleOnShow, mCurrentAppId);
-                mSession->domBridge->dispatchLifecycleAppShow(true);
-
                 if (mCtx) {
                     std::string navCall;
                     if (appId == mHomeAppId && basePage == "index") {
@@ -725,10 +747,23 @@ public:
                     }
                     JSValue nr = JS_Eval(mCtx, navCall.c_str(), navCall.size(), "<resume_nav>", JS_EVAL_TYPE_GLOBAL);
                     JS_FreeValue(mCtx, nr);
+                    drainForegroundJobs();
                 }
 
+                // Present Frame 0 of already-mounted resident apps (e.g. TOP_PANEL / HOME)
+                // immediately before synchronous onShow hardware UBUS queries run.
+                const bool screenOffNow = mBackend && mBackend->isScreenOff();
+                if (!screenOffNow && mSession->domBridge->activeRoot() &&
+                    mWindow.canPresentFrame(monotonicNowMs())) {
+                    mSession->domBridge->ensureLayout();
+                    mWindow.renderAndPresent(mSession->domBridge->activeRoot());
+                    mSession->domBridge->flushPostRenderEvents();
+                }
+
+                JQuick::notifyAppLifecycle(JQuick::LifecycleOnShow, mCurrentAppId);
+                mSession->domBridge->dispatchLifecycleAppShow(true);
+
                 drainAllLoopersAndJobs();
-                mWindow.markDirty();
                 fprintf(stderr, "[OpenFalcon] Resumed resident '%s' (bg_count=%zu)\n",
                         appId.c_str(), mBackgroundSessions.size());
                 return true;
@@ -739,13 +774,8 @@ public:
         if (appId == "openpen-home" && !mHomeAppDir.empty()) {
             workspaceDir = mHomeAppDir;
         } else {
-            JSRuntime *tmpRt = JS_NewRuntime();
-            JSContext *tmpCtx = JS_NewContext(tmpRt);
             openfalcon::MiniAppInfo info;
-            bool found = mPkgMgr.findApp(tmpCtx, appId, info);
-            JS_FreeContext(tmpCtx);
-            JS_FreeRuntime(tmpRt);
-            if (!found || info.pkgDir.empty()) {
+            if (!findAppFast(appId, info) || info.pkgDir.empty()) {
                 fprintf(stderr, "[OpenFalcon] App not found: %s\n", appId.c_str());
                 mWindow.showToast("未找到应用: " + appId);
                 return false;
@@ -886,23 +916,25 @@ public:
             openfalcon::DomBridge *fgDom = activeDom();
             int64_t nextAnimMs = (!screenOff && fgDom) ? fgDom->tickAnimations(now) : -1;
             if (!screenOff && fgDom) {
-                drainJobs();
+                drainForegroundJobs();
                 checkPendingNavigation();
                 fgDom = activeDom();
             }
 
+            now = monotonicNowMs();
             if (!screenOff && fgDom &&
-                (fgDom->hasPendingPreRenderEvents() || mWindow.isDirty())) {
+                (fgDom->hasPendingPreRenderEvents() || mWindow.isDirty()) &&
+                mWindow.canPresentFrame(now)) {
                 if (fgDom->hasPendingPreRenderEvents()) {
                     fgDom->flushPreRenderEvents(false);
-                    drainJobs();
+                    drainForegroundJobs();
                     checkPendingNavigation();
                     fgDom = activeDom();
                 }
                 if (fgDom) {
                     fgDom->ensureLayout();
                     fgDom->flushPostRenderEvents();
-                    drainJobs();
+                    drainForegroundJobs();
                     checkPendingNavigation();
                     fgDom = activeDom();
                 }
@@ -912,11 +944,33 @@ public:
                     fgDom->ensureLayout();
                     mWindow.renderAndPresent(fgDom->activeRoot());
                     fgDom->flushPostRenderEvents();
-                    drainJobs();
+                    drainForegroundJobs();
                     checkPendingNavigation();
                 }
             }
             mWindow.flush();
+
+            if (mTopPanelPrewarmPending) {
+                now = monotonicNowMs();
+                if (now >= mTopPanelPrewarmDueMs) {
+                    bool servicesIdle = false;
+                    {
+                        std::lock_guard<std::mutex> lk(mControlMutex);
+                        servicesIdle = mPendingServices.empty() && mPendingServiceCommands.empty();
+                    }
+                    fgDom = activeDom();
+                    const bool userBusy = fgDom && (fgDom->isDraggingHorizontalScroller() ||
+                                                    fgDom->isDraggingVerticalScroller() ||
+                                                    fgDom->isDraggingSeekbar() ||
+                                                    fgDom->hasActiveAnimation());
+                    if (!servicesIdle || userBusy) {
+                        mTopPanelPrewarmDueMs = now + 350;
+                    } else {
+                        mTopPanelPrewarmPending = false;
+                        prewarmResidentApp(mProfile.topPanelAppId);
+                    }
+                }
+            }
 
             now = monotonicNowMs();
             int timeoutMs = -1;
@@ -930,6 +984,9 @@ public:
             mergeTimeout(nextToastMs);
             mergeTimeout(nextPowerMs);
             mergeTimeout(nextReapMs);
+            if (mTopPanelPrewarmPending) {
+                mergeTimeout(std::max<int64_t>(0, mTopPanelPrewarmDueMs - now));
+            }
             fgDom = activeDom();
             if (!screenOff &&
                 (mWindow.isDirty() || (fgDom && fgDom->hasPendingPreRenderEvents()))) {
@@ -1212,13 +1269,8 @@ private:
         if (appId == "openpen-home" && !mHomeAppDir.empty()) {
             workspaceDir = mHomeAppDir;
         } else {
-            JSRuntime *tmpRt = JS_NewRuntime();
-            JSContext *tmpCtx = JS_NewContext(tmpRt);
             openfalcon::MiniAppInfo info;
-            bool found = mPkgMgr.findApp(tmpCtx, appId, info);
-            JS_FreeContext(tmpCtx);
-            JS_FreeRuntime(tmpRt);
-            if (!found || info.pkgDir.empty()) return nullptr;
+            if (!findAppFast(appId, info) || info.pkgDir.empty()) return nullptr;
             appId = info.appid;
             workspaceDir = info.pkgDir;
         }
@@ -1252,6 +1304,7 @@ private:
         sess->lastActiveMs = monotonicNowMs();
         sess->hasActiveServices = true;
         sess->domBridge = std::make_unique<openfalcon::DomBridge>(&mWindow);
+        sess->domBridge->setHasActiveServices(true);
 
         sess->rt = JS_NewRuntime();
         JS_SetMaxStackSize(sess->rt, mProfile.memory.jsStackLimitBytes);
@@ -1314,12 +1367,104 @@ private:
         return rawPtr;
     }
 
+    void prewarmResidentApp(const std::string &rawAppId) {
+        std::string appId = resolveAppAlias(rawAppId);
+        if (appId.empty() || hasLiveSession(appId)) return;
+
+        openfalcon::MiniAppInfo info;
+        if (!findAppFast(appId, info) || info.pkgDir.empty()) return;
+        appId = info.appid;
+        if (hasLiveSession(appId)) return;
+
+        auto savedLoaders = JQuick::snapshotCModuleLoaders();
+        std::string savedTopApp = JQuick::getTopApp();
+        JQuick::sp<JQuick::Looper> savedMainLooper = JQuick::Looper::getMainLooper();
+
+        auto sess = std::make_unique<JsSession>();
+        sess->appId = appId;
+        sess->workspaceDir = info.pkgDir;
+        sess->dataDir = openfalcon::resolveAppDataDirectory(appId, info.pkgDir);
+        sess->lastActiveMs = monotonicNowMs();
+        sess->domBridge = std::make_unique<openfalcon::DomBridge>(&mWindow);
+
+        sess->rt = JS_NewRuntime();
+        JS_SetMaxStackSize(sess->rt, mProfile.memory.jsStackLimitBytes);
+        JS_SetMemoryLimit(sess->rt, mProfile.memory.jsHeapLimitBytes);
+        sess->rtOpaque.mainLooper = JQuick::sp<JQuick::Looper>(new JQuick::Looper());
+        sess->rtOpaque.mainHandlerSp = JQuick::sp<JQuick::Handler>(new JQuick::Handler(sess->rtOpaque.mainLooper));
+        sess->rtOpaque.mainHandler = sess->rtOpaque.mainHandlerSp.get();
+        JS_SetRuntimeOpaque(sess->rt, &sess->rtOpaque);
+        JS_SetModuleLoaderFunc(sess->rt, moduleNormalize, moduleLoader, this);
+
+        sess->ctx = JS_NewContext(sess->rt);
+        sess->ctxOpaque.appid = appId;
+        sess->ctxOpaque.workspace = info.pkgDir;
+        sess->ctxOpaque.dataDir = sess->dataDir;
+        JS_SetContextOpaque(sess->ctx, &sess->ctxOpaque);
+
+        JQuick::setTopApp(appId);
+        JQuick::Looper::setMainLooper(sess->rtOpaque.mainLooper);
+        JQuick::clearCModuleLoaders();
+        falcon::setJSModuleContext(appId);
+        if (mBackend) {
+            mBackend->registerSessionJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
+        } else {
+            openfalcon::registerCoreSystemJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
+        }
+        sess->hasNativeJsapi = loadAppNativeLibraries(info.pkgDir + "/libs");
+        sess->domBridge->setCModuleLoaders(JQuick::snapshotCModuleLoaders());
+
+        JQuick::notifyAppLifecycle(JQuick::LifecycleOnCreate, appId);
+        JQuick::notifyAppLifecycle(JQuick::LifecycleOnLaunch, appId);
+
+        sess->domBridge->attachContext(sess->ctx, mVueRuntimeJs, appId, info.pkgDir, sess->dataDir,
+                                       /*foreground=*/false);
+        openfalcon::registerServiceRuntimeGlobals(sess->ctx);
+
+        bool bootExc = false;
+        const char *bootCall = "__of_boot_app('index');";
+        JSValue r = JS_Eval(sess->ctx, bootCall, strlen(bootCall), "<prewarm>", JS_EVAL_TYPE_GLOBAL);
+        if (JS_IsException(r)) {
+            bootExc = true;
+            JSValue exc = JS_GetException(sess->ctx);
+            const char *es = JS_ToCString(sess->ctx, exc);
+            fprintf(stderr, "[OpenFalcon] Prewarm exception (%s): %s\n", appId.c_str(), es ? es : "?");
+            if (es) JS_FreeCString(sess->ctx, es);
+            JS_FreeValue(sess->ctx, exc);
+        }
+        JS_FreeValue(sess->ctx, r);
+        drainRuntimeJobs(sess->rt);
+        if (sess->rtOpaque.mainLooper.get()) {
+            (void)sess->rtOpaque.mainLooper->drainDueTasks();
+            drainRuntimeJobs(sess->rt);
+        }
+        if (sess->domBridge->activeRoot()) {
+            sess->domBridge->ensureLayout();
+        }
+        sess->domBridge->dispatchLifecycleAppShow(false);
+        JQuick::notifyAppLifecycle(JQuick::LifecycleOnHide, appId);
+        drainRuntimeJobs(sess->rt);
+
+        JQuick::restoreCModuleLoaders(savedLoaders);
+        JQuick::setTopApp(savedTopApp);
+        if (!savedTopApp.empty()) falcon::setJSModuleContext(savedTopApp);
+        JQuick::Looper::setMainLooper(savedMainLooper);
+
+        if (bootExc || !sess->domBridge->activeRoot()) {
+            destroySession(std::move(sess));
+            return;
+        }
+        mBackgroundSessions.push_back(std::move(sess));
+        fprintf(stderr, "[OpenFalcon] Prewarmed resident panel '%s' in background\n", appId.c_str());
+    }
+
     void startAppServiceByKey(const std::string &serviceKey) {
         std::string appId, svcName;
         if (!parseServiceKey(serviceKey, appId, svcName)) return;
         JsSession *sess = ensureBackgroundAppSessionForService(appId, svcName);
         if (!sess || !sess->ctx) return;
         sess->hasActiveServices = true;
+        if (sess->domBridge) sess->domBridge->setHasActiveServices(true);
         sess->activeServices.insert(serviceKey);
         withSessionLooperScope(sess, [&]() {
             if (!sess->appId.empty()) falcon::setJSModuleContext(sess->appId);
@@ -1563,25 +1708,33 @@ private:
         while (JS_ExecutePendingJob(rt, &ctx1) > 0) {}
     }
 
-    void drainJobs() {
+    void drainForegroundJobs() {
         if (mSession && mSession->rt) {
-            withSessionLooperScope(mSession.get(), [&]() {
-                drainRuntimeJobs(mSession->rt);
-            });
-        } else {
+            if (JS_IsJobPending(mSession->rt)) {
+                withSessionLooperScope(mSession.get(), [&]() {
+                    drainRuntimeJobs(mSession->rt);
+                });
+            }
+        } else if (mRt && JS_IsJobPending(mRt)) {
             drainRuntimeJobs(mRt);
         }
+    }
+
+    void drainJobs() {
+        drainForegroundJobs();
+        if (mBackgroundSessions.empty()) return;
         std::vector<JsSession *> bgList;
-        bgList.reserve(mBackgroundSessions.size());
         for (const auto &bg : mBackgroundSessions) {
-            if (bg && bg->rt) bgList.push_back(bg.get());
+            if (bg && bg->rt && JS_IsJobPending(bg->rt)) {
+                bgList.push_back(bg.get());
+            }
         }
         for (JsSession *bg : bgList) {
             bool stillPresent = false;
             for (const auto &cur : mBackgroundSessions) {
                 if (cur.get() == bg) { stillPresent = true; break; }
             }
-            if (!stillPresent || !bg->rt) continue;
+            if (!stillPresent || !bg->rt || !JS_IsJobPending(bg->rt)) continue;
             withSessionLooperScope(bg, [&]() {
                 drainRuntimeJobs(bg->rt);
             });
@@ -1596,19 +1749,31 @@ private:
         };
 
         if (mSession && mSession->rtOpaque.mainLooper.get()) {
-            withSessionLooperScope(mSession.get(), [&]() {
-                merge(mSession->rtOpaque.mainLooper->drainDueTasks());
-                drainRuntimeJobs(mSession->rt);
-            });
+            int64_t peek = mSession->rtOpaque.mainLooper->peekNextDelayMs();
+            bool hasJob = mSession->rt && JS_IsJobPending(mSession->rt);
+            if (peek == 0 || hasJob) {
+                withSessionLooperScope(mSession.get(), [&]() {
+                    merge(mSession->rtOpaque.mainLooper->drainDueTasks());
+                    drainRuntimeJobs(mSession->rt);
+                });
+            } else {
+                merge(peek);
+            }
         }
 
-        // Snapshot raw pointers in case a task manipulates sessions
-        std::vector<JsSession *> bgList;
-        bgList.reserve(mBackgroundSessions.size());
+        // Snapshot raw pointers only for background sessions that actually have due tasks or pending jobs
+        std::vector<JsSession *> dueBgList;
         for (const auto &bg : mBackgroundSessions) {
-            if (bg) bgList.push_back(bg.get());
+            if (!bg) continue;
+            int64_t peek = bg->rtOpaque.mainLooper.get() ? bg->rtOpaque.mainLooper->peekNextDelayMs() : -1;
+            bool hasJob = bg->rt && JS_IsJobPending(bg->rt);
+            if (peek == 0 || hasJob) {
+                dueBgList.push_back(bg.get());
+            } else {
+                merge(peek);
+            }
         }
-        for (JsSession *bg : bgList) {
+        for (JsSession *bg : dueBgList) {
             bool stillPresent = false;
             for (const auto &cur : mBackgroundSessions) {
                 if (cur.get() == bg) { stillPresent = true; break; }
@@ -1814,7 +1979,7 @@ private:
         outLaunchPage.clear();
         outWantClose = false;
         outWantExit = false;
-        if (!s || !s->ctx) return;
+        if (!s || !s->ctx || !s->domBridge || !s->domBridge->consumePendingNavFlag()) return;
         JSContext *ctx = s->ctx;
         JSValue global = JS_GetGlobalObject(ctx);
 
@@ -2912,6 +3077,7 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     openfalcon::WlCairoWindow mWindow;
     openfalcon::PackageManager mPkgMgr;
     openfalcon::ControlSocketServer mControlServer;
+    openfalcon::ControlSocketServer mExtraControlServer;
     std::unique_ptr<openfalcon::IPlatformBackend> mBackend;
 
     std::string mVueRuntimeJs;
@@ -2927,6 +3093,8 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     std::string mCurrentWorkspace;
     std::string mLastNativePluginAppId;
     std::vector<std::string> mAppBackStack;
+    bool mTopPanelPrewarmPending = false;
+    int64_t mTopPanelPrewarmDueMs = 0;
 
     std::mutex mControlMutex;
     JQuick::sp<JQuick::Looper> mActiveLooper;

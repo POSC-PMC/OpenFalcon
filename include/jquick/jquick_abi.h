@@ -263,6 +263,7 @@ public:
     bool enqueueIfRunning(Task *task, int64_t due_ms, int what, Handler *owner = nullptr, void *obj = nullptr);
     void removeTasks(Handler *owner, Task *task, int what, bool matchTask, bool matchWhat);
     bool hasTasksOrMessages(Handler *owner, Task *task, int what, void *obj, bool matchTask, bool matchWhat);
+    int64_t peekNextDelayMs(); // lock-light check: 0 if due now, >0 if future, -1 if empty
     int64_t drainDueTasks(); // executes due tasks and returns ms until next timer (-1 if empty)
     void clearPendingTasks();
     void stop();

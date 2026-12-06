@@ -192,6 +192,13 @@ private:
     bool handlePowerMenuTouch(TouchPhase phase, float lx, float ly);
 
     cairo_surface_t *resolveImageSurface(const std::string &src, DomNode *ownerNode);
+    cairo_surface_t *resolveScaledSprite(const std::string &src,
+                                         cairo_surface_t *baseSurf,
+                                         int targetW,
+                                         int targetH,
+                                         float radius,
+                                         const std::string &resizeMode);
+    void clearScaledSprites();
     void drainCompletedImageDecodes();
     void insertImageCacheEntry(const std::string &src, cairo_surface_t *surf, int origW, int origH);
 
@@ -260,6 +267,9 @@ private:
     uint64_t mImageUseSeq = 0;
     size_t mImageCacheBytes = 0;
     std::unordered_map<std::string, CachedImageEntry> mImageCache;
+    std::unordered_map<std::string, int64_t> mFailedLocalImages;
+    size_t mScaledSpriteBytes = 0;
+    std::unordered_map<std::string, CachedImageEntry> mScaledSprites;
     std::mutex mDownloadMutex;
     uint64_t mCacheEpoch = 1;
     std::atomic<bool> mHasCompletedDecodes{false};

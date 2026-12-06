@@ -2343,6 +2343,9 @@ JSValue js_am_startApp(JSContext *ctx, JSValueConst, int argc, JSValueConst *arg
     JS_SetPropertyStr(ctx, req, "page", JS_NewString(ctx, page.c_str()));
     JS_SetPropertyStr(ctx, global, "__of_pending_launch", req);
     JS_FreeValue(ctx, global);
+    if (DomBridge *bridge = DomBridge::fromContext(ctx)) {
+        bridge->markPendingNav();
+    }
     return JS_TRUE;
 }
 

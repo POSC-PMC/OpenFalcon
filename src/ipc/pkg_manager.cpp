@@ -248,6 +248,47 @@ std::string resolvePreferredIcon(JSContext *ctx, JSValueConst propsObj,
 PackageManager::PackageManager() = default;
 PackageManager::~PackageManager() = default;
 
+void PackageManager::invalidateCache() {
+    std::lock_guard<std::recursive_mutex> lk(mMutex);
+    mCacheValid = false;
+}
+
+std::string PackageManager::computeRegistryFingerprint() const {
+    std::string fp;
+    fp.reserve(256);
+    auto appendStat = [&](const std::string &p) {
+        if (p.empty()) return;
+        struct stat st{};
+        if (stat(p.c_str(), &st) == 0) {
+            char buf[96];
+            snprintf(buf, sizeof(buf), ":%lld:%ld:%lld;",
+                     static_cast<long long>(st.st_mtime),
+                     static_cast<long>(st.st_mtim.tv_nsec),
+                     static_cast<long long>(st.st_size));
+            fp += p;
+            fp += buf;
+        } else {
+            fp += p;
+            fp += ":missing;";
+        }
+    };
+    const auto &prof = activeDeviceProfile();
+    fp += prof.platformId;
+    fp.push_back('|');
+    if (!prof.storage.packageRegistryFiles.empty()) {
+        for (const auto &path : prof.storage.packageRegistryFiles) {
+            appendStat(path);
+        }
+    } else {
+        appendStat(kSysPackagesJson);
+        appendStat(kUserPackagesJson);
+    }
+    if (!mReadOnlyStockMode) {
+        appendStat(kUserPkgRoot);
+    }
+    return fp;
+}
+
 bool PackageManager::extractZipArchive(const std::string &zipPath, const std::string &destDir, std::string &outErr) {
     FILE *fp = fopen(zipPath.c_str(), "rb");
     if (!fp) {
@@ -527,6 +568,17 @@ void PackageManager::ensureDirectoriesAndRegistry(JSContext *parseCtx) {
 
 std::vector<MiniAppInfo> PackageManager::listInstalledApps(JSContext *parseCtx, bool includeHidden) {
     std::lock_guard<std::recursive_mutex> lk(mMutex);
+    std::string preFp = computeRegistryFingerprint();
+    if (mCacheValid && preFp == mCacheFingerprint) {
+        if (includeHidden) return mCachedAllApps;
+        std::vector<MiniAppInfo> visible;
+        visible.reserve(mCachedAllApps.size());
+        for (const auto &a : mCachedAllApps) {
+            if (a.showOnDesktop) visible.push_back(a);
+        }
+        return visible;
+    }
+
     ensureDirectoriesAndRegistry(parseCtx);
     std::vector<MiniAppInfo> result;
     if (!parseCtx) return result;
@@ -617,11 +669,16 @@ std::vector<MiniAppInfo> PackageManager::listInstalledApps(JSContext *parseCtx, 
         scanRegistry(kUserPackagesJson, false);
     }
 
+    mCachedAllApps.clear();
+    mCachedAllApps.reserve(byId.size());
     for (const auto &kv : byId) {
+        mCachedAllApps.push_back(kv.second);
         if (includeHidden || kv.second.showOnDesktop) {
             result.push_back(kv.second);
         }
     }
+    mCacheFingerprint = computeRegistryFingerprint();
+    mCacheValid = true;
     return result;
 }
 
@@ -695,6 +752,7 @@ bool PackageManager::findApp(JSContext *parseCtx, const std::string &appId, Mini
                 std::string unpackDest = tmpBase + "/openfalcon-preset/" + targetId;
                 std::string err;
                 if (extractZipArchive(amrPath, unpackDest, err) && readManifestFile(parseCtx, unpackDest, outInfo)) {
+                    mCacheValid = false;
                     fprintf(stderr, "[OpenFalcon/Pkg] Unpacked preset archive %s -> %s\n",
                             amrPath.c_str(), unpackDest.c_str());
                     return true;
@@ -816,6 +874,7 @@ bool PackageManager::installAmr(JSContext *parseCtx, const std::string &amrPath,
     JS_FreeValue(parseCtx, outJson);
     JS_FreeValue(parseCtx, arr);
     JS_FreeValue(parseCtx, root);
+    mCacheValid = false;
     sync();
     return true;
 }
@@ -863,6 +922,7 @@ bool PackageManager::uninstallApp(JSContext *parseCtx, const std::string &appId,
             JS_FreeValue(parseCtx, root);
         }
     }
+    mCacheValid = false;
     sync();
     return true;
 }

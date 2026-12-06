@@ -101,6 +101,17 @@ public:
         if (bridge->consumeCancelledTimer(mTimerId)) {
             return;
         }
+        if (mRepeat && !bridge->isForeground() && !bridge->hasActiveServices()) {
+            // Pause repeating UI timers while suspended in background so idle resident apps
+            // never steal main-thread CPU mid-interaction; keep timer queued to resume on foreground.
+            auto looper = JQuick::getJSLooper(JS_GetRuntime(mCtx));
+            if (looper.get()) {
+                const int64_t parkedDelayMs = std::max<int64_t>(mIntervalMs, 1000);
+                looper->enqueueAt(new JsTimerTask(mCtx, mTimerId, mIntervalMs, true),
+                                  jquick_get_current_time() + parkedDelayMs, mTimerId);
+            }
+            return;
+        }
         JSValue global = JS_GetGlobalObject(mCtx);
         JSValue fn = JS_GetPropertyStr(mCtx, global, "__of_fire_timer");
         if (JS_IsFunction(mCtx, fn)) {
@@ -907,6 +918,7 @@ JSValue js_of_launch_app(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
         JS_SetPropertyStr(ctx, req, "page", JS_NewString(ctx, pg.c_str()));
         JS_SetPropertyStr(ctx, global, "__of_pending_launch", req);
         JS_FreeValue(ctx, global);
+        bridge->markPendingNav();
         ok = true;
     }
     if (appId) JS_FreeCString(ctx, appId);
@@ -918,6 +930,9 @@ JSValue js_of_exit_app(JSContext *ctx, JSValueConst, int, JSValueConst *) {
     JSValue global = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, global, "__of_pending_exit", JS_TRUE);
     JS_FreeValue(ctx, global);
+    if (DomBridge *bridge = DomBridge::fromContext(ctx)) {
+        bridge->markPendingNav();
+    }
     return JS_UNDEFINED;
 }
 
@@ -937,6 +952,9 @@ JSValue js_of_close_app(JSContext *ctx, JSValueConst, int argc, JSValueConst *ar
     JSValue global = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, global, "__of_pending_close", JS_TRUE);
     JS_FreeValue(ctx, global);
+    if (DomBridge *bridge = DomBridge::fromContext(ctx)) {
+        bridge->markPendingNav();
+    }
     return JS_UNDEFINED;
 }
 
@@ -1208,6 +1226,7 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     mWorkspaceDir = workspaceDir;
     mDataDir = dataDir;
     mIsForeground = foreground;
+    mHasPendingNavFlags = false;
     mDesignViewportWidth = mWindow ? static_cast<float>(mWindow->logicalWidth())
                                    : static_cast<float>(prof.screenWidth);
     mSeekbarNodeId = 0;

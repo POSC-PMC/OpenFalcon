@@ -554,51 +554,69 @@ int64_t KmsDisplayBackend::nextFrameWaitMs(int64_t nowMs) const {
     if (!mFlipPending) return 0;
     int64_t elapsed = nowMs - mFlipSubmitMs;
     if (elapsed >= 100) return 0;
-    return 17;
+    return std::clamp<int64_t>(17 - elapsed, 1, 17);
 }
 
 void KmsDisplayBackend::blitCanvasToTarget(uint8_t *dst, uint32_t dstPitch, int dstW, int dstH, int dstBpp) const {
-    if (!mCanvasSurface || !dst) return;
+    if (!mCanvasSurface || !dst || dstPitch == 0 || dstW <= 0 || dstH <= 0) return;
     const uint8_t *srcBase = cairo_image_surface_get_data(mCanvasSurface);
     const int srcW = cairo_image_surface_get_width(mCanvasSurface);
     const int srcH = cairo_image_surface_get_height(mCanvasSurface);
     const int srcStride = cairo_image_surface_get_stride(mCanvasSurface);
     if (!srcBase || srcW <= 0 || srcH <= 0) return;
 
+    constexpr int kTile = 16;
+    const size_t totalBytes = static_cast<size_t>(dstPitch) * static_cast<size_t>(dstH);
+
     if (dstBpp == 16) {
+        if (mRotateBuf.size() < totalBytes) {
+            mRotateBuf.assign(totalBytes, 0);
+        }
         const uint32_t dstStride16 = dstPitch >> 1;
-        uint16_t *dst16 = reinterpret_cast<uint16_t *>(dst);
+        uint16_t *stage16 = reinterpret_cast<uint16_t *>(mRotateBuf.data());
 
         if (mPanelRotation == 270) {
-            // (sx, sy) -> (dx = sy, dy = srcW - 1 - sx)
+            // (sx, sy) -> (dx = sy, dy = srcW - 1 - sx), tiled 16x16 in L1 cache
             if (dstW < srcH || dstH < srcW) return;
-            for (int sy = 0; sy < srcH; ++sy) {
-                const uint32_t *srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
-                uint16_t *dstCol = dst16 + sy;
-                uint32_t dstOffset = static_cast<uint32_t>(srcW - 1) * dstStride16;
-                for (int sx = 0; sx < srcW; ++sx) {
-                    dstCol[dstOffset] = argb8888ToRgb565(srcRow[sx]);
-                    dstOffset -= dstStride16;
+            for (int sy0 = 0; sy0 < srcH; sy0 += kTile) {
+                const int syEnd = std::min(sy0 + kTile, srcH);
+                for (int sx0 = 0; sx0 < srcW; sx0 += kTile) {
+                    const int sxEnd = std::min(sx0 + kTile, srcW);
+                    for (int sy = sy0; sy < syEnd; ++sy) {
+                        const uint32_t *__restrict srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
+                        uint16_t *__restrict dstCol = stage16 + sy;
+                        uint32_t dstOffset = static_cast<uint32_t>(srcW - 1 - sx0) * dstStride16;
+                        for (int sx = sx0; sx < sxEnd; ++sx) {
+                            dstCol[dstOffset] = argb8888ToRgb565(srcRow[sx]);
+                            dstOffset -= dstStride16;
+                        }
+                    }
                 }
             }
         } else if (mPanelRotation == 90) {
-            // (sx, sy) -> (dx = srcH - 1 - sy, dy = sx)
+            // (sx, sy) -> (dx = srcH - 1 - sy, dy = sx), tiled 16x16 in L1 cache
             if (dstW < srcH || dstH < srcW) return;
-            for (int sy = 0; sy < srcH; ++sy) {
-                const uint32_t *srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
-                uint16_t *dstCol = dst16 + (srcH - 1 - sy);
-                uint32_t dstOffset = 0;
-                for (int sx = 0; sx < srcW; ++sx) {
-                    dstCol[dstOffset] = argb8888ToRgb565(srcRow[sx]);
-                    dstOffset += dstStride16;
+            for (int sy0 = 0; sy0 < srcH; sy0 += kTile) {
+                const int syEnd = std::min(sy0 + kTile, srcH);
+                for (int sx0 = 0; sx0 < srcW; sx0 += kTile) {
+                    const int sxEnd = std::min(sx0 + kTile, srcW);
+                    for (int sy = sy0; sy < syEnd; ++sy) {
+                        const uint32_t *__restrict srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
+                        uint16_t *__restrict dstCol = stage16 + (srcH - 1 - sy);
+                        uint32_t dstOffset = static_cast<uint32_t>(sx0) * dstStride16;
+                        for (int sx = sx0; sx < sxEnd; ++sx) {
+                            dstCol[dstOffset] = argb8888ToRgb565(srcRow[sx]);
+                            dstOffset += dstStride16;
+                        }
+                    }
                 }
             }
         } else if (mPanelRotation == 180) {
             const int copyW = std::min(srcW, dstW);
             const int copyH = std::min(srcH, dstH);
             for (int sy = 0; sy < copyH; ++sy) {
-                const uint32_t *srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
-                uint16_t *dstRow = dst16 + static_cast<uint32_t>(srcH - 1 - sy) * dstStride16;
+                const uint32_t *__restrict srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
+                uint16_t *__restrict dstRow = stage16 + static_cast<uint32_t>(srcH - 1 - sy) * dstStride16;
                 for (int sx = 0; sx < copyW; ++sx) {
                     dstRow[srcW - 1 - sx] = argb8888ToRgb565(srcRow[sx]);
                 }
@@ -607,58 +625,79 @@ void KmsDisplayBackend::blitCanvasToTarget(uint8_t *dst, uint32_t dstPitch, int 
             const int copyW = std::min(srcW, dstW);
             const int copyH = std::min(srcH, dstH);
             for (int sy = 0; sy < copyH; ++sy) {
-                const uint32_t *srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
-                uint16_t *dstRow = dst16 + static_cast<uint32_t>(sy) * dstStride16;
+                const uint32_t *__restrict srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
+                uint16_t *__restrict dstRow = stage16 + static_cast<uint32_t>(sy) * dstStride16;
                 for (int sx = 0; sx < copyW; ++sx) {
                     dstRow[sx] = argb8888ToRgb565(srcRow[sx]);
                 }
             }
         }
+        memcpy(dst, mRotateBuf.data(), totalBytes);
     } else {
-        // 32-bpp XRGB8888
+        // 32-bpp XRGB8888: stage rotated pixels in cached RAM, then burst-memcpy to write-combine DRM BO
         const uint32_t dstStride32 = dstPitch >> 2;
-        uint32_t *dst32 = reinterpret_cast<uint32_t *>(dst);
+        if (mPanelRotation == 0) {
+            const int copyW = std::min(srcW, dstW);
+            const int copyH = std::min(srcH, dstH);
+            for (int sy = 0; sy < copyH; ++sy) {
+                const uint8_t *srcRow = srcBase + sy * srcStride;
+                uint8_t *dstRow = dst + static_cast<size_t>(sy) * dstPitch;
+                memcpy(dstRow, srcRow, static_cast<size_t>(copyW) * 4);
+            }
+            return;
+        }
+
+        if (mRotateBuf.size() < totalBytes) {
+            mRotateBuf.assign(totalBytes, 0);
+        }
+        uint32_t *stage32 = reinterpret_cast<uint32_t *>(mRotateBuf.data());
+
         if (mPanelRotation == 270) {
             if (dstW < srcH || dstH < srcW) return;
-            for (int sy = 0; sy < srcH; ++sy) {
-                const uint32_t *srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
-                uint32_t *dstCol = dst32 + sy;
-                uint32_t dstOffset = static_cast<uint32_t>(srcW - 1) * dstStride32;
-                for (int sx = 0; sx < srcW; ++sx) {
-                    dstCol[dstOffset] = srcRow[sx];
-                    dstOffset -= dstStride32;
+            for (int sy0 = 0; sy0 < srcH; sy0 += kTile) {
+                const int syEnd = std::min(sy0 + kTile, srcH);
+                for (int sx0 = 0; sx0 < srcW; sx0 += kTile) {
+                    const int sxEnd = std::min(sx0 + kTile, srcW);
+                    for (int sy = sy0; sy < syEnd; ++sy) {
+                        const uint32_t *__restrict srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
+                        uint32_t *__restrict dstCol = stage32 + sy;
+                        uint32_t dstOffset = static_cast<uint32_t>(srcW - 1 - sx0) * dstStride32;
+                        for (int sx = sx0; sx < sxEnd; ++sx) {
+                            dstCol[dstOffset] = srcRow[sx];
+                            dstOffset -= dstStride32;
+                        }
+                    }
                 }
             }
         } else if (mPanelRotation == 90) {
             if (dstW < srcH || dstH < srcW) return;
-            for (int sy = 0; sy < srcH; ++sy) {
-                const uint32_t *srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
-                uint32_t *dstCol = dst32 + (srcH - 1 - sy);
-                uint32_t dstOffset = 0;
-                for (int sx = 0; sx < srcW; ++sx) {
-                    dstCol[dstOffset] = srcRow[sx];
-                    dstOffset += dstStride32;
+            for (int sy0 = 0; sy0 < srcH; sy0 += kTile) {
+                const int syEnd = std::min(sy0 + kTile, srcH);
+                for (int sx0 = 0; sx0 < srcW; sx0 += kTile) {
+                    const int sxEnd = std::min(sx0 + kTile, srcW);
+                    for (int sy = sy0; sy < syEnd; ++sy) {
+                        const uint32_t *__restrict srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
+                        uint32_t *__restrict dstCol = stage32 + (srcH - 1 - sy);
+                        uint32_t dstOffset = static_cast<uint32_t>(sx0) * dstStride32;
+                        for (int sx = sx0; sx < sxEnd; ++sx) {
+                            dstCol[dstOffset] = srcRow[sx];
+                            dstOffset += dstStride32;
+                        }
+                    }
                 }
             }
         } else if (mPanelRotation == 180) {
             const int copyW = std::min(srcW, dstW);
             const int copyH = std::min(srcH, dstH);
             for (int sy = 0; sy < copyH; ++sy) {
-                const uint32_t *srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
-                uint32_t *dstRow = dst32 + static_cast<uint32_t>(srcH - 1 - sy) * dstStride32;
+                const uint32_t *__restrict srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
+                uint32_t *__restrict dstRow = stage32 + static_cast<uint32_t>(srcH - 1 - sy) * dstStride32;
                 for (int sx = 0; sx < copyW; ++sx) {
                     dstRow[srcW - 1 - sx] = srcRow[sx];
                 }
             }
-        } else {
-            const int copyW = std::min(srcW, dstW);
-            const int copyH = std::min(srcH, dstH);
-            for (int sy = 0; sy < copyH; ++sy) {
-                const uint32_t *srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
-                uint32_t *dstRow = dst32 + static_cast<uint32_t>(sy) * dstStride32;
-                memcpy(dstRow, srcRow, static_cast<size_t>(copyW) * 4);
-            }
         }
+        memcpy(dst, mRotateBuf.data(), totalBytes);
     }
 }
 

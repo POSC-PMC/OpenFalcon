@@ -34,6 +34,7 @@ public:
     bool isReadOnlyStockMode() const { return mReadOnlyStockMode; }
 
     void ensureDirectoriesAndRegistry(JSContext *parseCtx);
+    void invalidateCache();
     std::vector<MiniAppInfo> listInstalledApps(JSContext *parseCtx, bool includeHidden = false);
     bool findApp(JSContext *parseCtx, const std::string &appId, MiniAppInfo &outInfo);
     std::string resolveAppIdAlias(JSContext *parseCtx, const std::string &idOrAlias);
@@ -45,8 +46,12 @@ public:
 
 private:
     bool readManifestFile(JSContext *ctx, const std::string &pkgDir, MiniAppInfo &outInfo);
+    std::string computeRegistryFingerprint() const;
     mutable std::recursive_mutex mMutex;
     bool mReadOnlyStockMode = false;
+    bool mCacheValid = false;
+    std::string mCacheFingerprint;
+    std::vector<MiniAppInfo> mCachedAllApps;
 };
 
 class ControlSocketServer {

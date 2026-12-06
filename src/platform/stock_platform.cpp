@@ -38,10 +38,11 @@ class YoudaoStockBackend final : public IPlatformBackend {
 public:
     bool init(const RuntimePlatformProfile &profile,
               WlCairoWindow *window,
-              PackageManager * /*pkgMgr*/,
+              PackageManager *pkgMgr,
               const PlatformHostCallbacks &hostCbs) override {
         mProfile = profile;
         mWindow = window;
+        mPkgMgr = pkgMgr;
         mHostCbs = hostCbs;
         mDeferredSecondaryLibs.clear();
         mLoadedRealPaths.clear();
@@ -150,6 +151,7 @@ public:
         JQuick::registerInjectKeyEventFunc(nullptr);
         g_stockWin = nullptr;
         mWindow = nullptr;
+        mPkgMgr = nullptr;
         mSystemLoaders.clear();
         mDeferredSecondaryLibs.clear();
         mLoadedRealPaths.clear();
@@ -255,6 +257,7 @@ private:
 
         reloadFontManager();
         reloadStockPackageBridge();
+        if (mPkgMgr) mPkgMgr->invalidateCache();
         JQuick::setIsSecondaryStartUp(true);
         JQuick::setCustomEnvBool("secondary_section_initialed", true);
         if (mWindow) mWindow->markDirty();
@@ -320,6 +323,7 @@ private:
 
     RuntimePlatformProfile mProfile;
     WlCairoWindow *mWindow = nullptr;
+    PackageManager *mPkgMgr = nullptr;
     PlatformHostCallbacks mHostCbs;
     std::map<std::string, JQuickCModuleLoaderFn> mSystemLoaders;
     std::vector<std::string> mDeferredSecondaryLibs;

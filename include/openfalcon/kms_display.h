@@ -109,9 +109,10 @@ private:
     int mFbH = 0;
     int mFbBpp = 16;
 
-    // Persistent logical ARGB32 canvas
+    // Persistent logical ARGB32 canvas + cached staging buffer for write-combine burst memcpy
     cairo_surface_t *mCanvasSurface = nullptr;
     cairo_t *mCanvasCr = nullptr;
+    mutable std::vector<uint8_t> mRotateBuf;
 
     // Touch state (tslib + raw evdev fallback)
     struct tsdev *mTs = nullptr;
