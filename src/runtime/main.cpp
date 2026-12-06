@@ -403,8 +403,16 @@ public:
         JQuick::registerStartAppFunc(onJQuickStartApp);
         JQuick::registerStartAppServiceFunc([](const std::string &appid, const std::string &page,
                                                const std::map<std::string, std::string> & /*params*/) {
-            fprintf(stderr, "[OpenFalcon] Background service request (non-UI): appid=%s service=%s\n",
-                    appid.c_str(), page.c_str());
+            if (!g_activeHost || appid.empty()) return;
+            std::string resolvedId = g_activeHost->resolveAppAlias(appid);
+            std::string svcName = page.empty() ? "index" : page;
+            size_t sl = svcName.rfind('/');
+            if (sl != std::string::npos) svcName = svcName.substr(sl + 1);
+            size_t q = svcName.find('?');
+            if (q != std::string::npos) svcName = svcName.substr(0, q);
+            if (!resolvedId.empty() && !svcName.empty()) {
+                g_activeHost->enqueueStartService("falcon://" + resolvedId + "/" + svcName);
+            }
         });
         JQuick::registerCloseAppFunc([](const std::string &appid, bool force) {
             if (!g_activeHost || appid.empty()) return;
@@ -417,7 +425,11 @@ public:
         });
 #endif
 
-        return launchApp(mHomeAppId, "index");
+        bool homeOk = launchApp(mHomeAppId, "index");
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+        enqueueStartService("falcon://8080252464522508/lookup");
+#endif
+        return homeOk;
     }
 
     std::string resolveAppAlias(const std::string &idOrAlias) {
@@ -425,6 +437,45 @@ public:
         TempJsParser parser;
         if (!parser.ctx) return idOrAlias;
         return mPkgMgr.resolveAppIdAlias(parser.ctx, idOrAlias);
+    }
+
+    void enqueueStartService(const std::string &serviceKey) {
+        if (serviceKey.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            if (std::find(mPendingServices.begin(), mPendingServices.end(), serviceKey) == mPendingServices.end()) {
+                mPendingServices.push_back(serviceKey);
+            }
+        }
+        wakeMainLooper();
+    }
+
+    std::string normalizeServiceUrl(const std::string &rawUrl) {
+        if (rawUrl.empty()) return {};
+        std::string s = rawUrl;
+        if (s.rfind("falcon://", 0) == 0) s = s.substr(9);
+        while (!s.empty() && s[0] == '/') s.erase(0, 1);
+        size_t sl = s.find('/');
+        if (sl == std::string::npos) return {};
+        std::string appPart = s.substr(0, sl);
+        std::string svcPart = s.substr(sl + 1);
+        size_t q = svcPart.find('?');
+        if (q != std::string::npos) svcPart = svcPart.substr(0, q);
+        while (!svcPart.empty() && svcPart[0] == '/') svcPart.erase(0, 1);
+        if (appPart.empty() || svcPart.empty()) return {};
+        std::string resolvedApp = resolveAppAlias(appPart);
+        if (resolvedApp.empty()) return {};
+        return "falcon://" + resolvedApp + "/" + svcPart;
+    }
+
+    static bool parseServiceKey(const std::string &serviceKey, std::string &outAppId, std::string &outSvcName) {
+        if (serviceKey.rfind("falcon://", 0) != 0) return false;
+        std::string rest = serviceKey.substr(9);
+        size_t sl = rest.find('/');
+        if (sl == std::string::npos) return false;
+        outAppId = rest.substr(0, sl);
+        outSvcName = rest.substr(sl + 1);
+        return !outAppId.empty() && !outSvcName.empty();
     }
 
     void requestHardwareBackFromPlugin() {
@@ -697,13 +748,33 @@ public:
                     } else if (basePage != "index") {
                         navCall =
                             "(function(){ var ps = $falcon.getCurrentPages();"
-                            " var topP = ps.length ? ps[ps.length-1] : null;"
+                            " if (!ps.length) { $falcon.redirectTo('" + ep + "'); return; }"
+                            " var topP = ps[ps.length-1];"
                             " var top = topP ? topP.pageName : '';"
-                            " if (top !== '" + bp + "') $falcon.navTo('" + ep + "');"
+                            " if (top !== '" + bp + "') { $falcon.navTo('" + ep + "'); }"
+                            " else if ('" + ep + "'.indexOf('?') >= 0 && topP) {"
+                            "   var q = {}; '" + ep + "'.split('?')[1].split('&').forEach(function(kv){"
+                            "     if (!kv) return; var eq = kv.indexOf('=');"
+                            "     if (eq >= 0) q[decodeURIComponent(kv.slice(0,eq))] = decodeURIComponent(kv.slice(eq+1));"
+                            "   });"
+                            "   try { if (typeof topP.onNewOptions === 'function') topP.onNewOptions(q); } catch(_){}"
+                            "   try { if (topP.$vm && typeof topP.$vm.onNewOptions === 'function') topP.$vm.onNewOptions(q); } catch(_){}"
+                            " }"
                             "})();";
                     } else {
                         navCall =
-                            "(function(){ if (!$falcon.getCurrentPages().length) $falcon.redirectTo('" + ep + "'); })();";
+                            "(function(){ var ps = $falcon.getCurrentPages();"
+                            " if (!ps.length) { $falcon.redirectTo('" + ep + "'); return; }"
+                            " var topP = ps[ps.length-1];"
+                            " if (topP && topP.pageName === '" + bp + "' && '" + ep + "'.indexOf('?') >= 0) {"
+                            "   var q = {}; '" + ep + "'.split('?')[1].split('&').forEach(function(kv){"
+                            "     if (!kv) return; var eq = kv.indexOf('=');"
+                            "     if (eq >= 0) q[decodeURIComponent(kv.slice(0,eq))] = decodeURIComponent(kv.slice(eq+1));"
+                            "   });"
+                            "   try { if (typeof topP.onNewOptions === 'function') topP.onNewOptions(q); } catch(_){}"
+                            "   try { if (topP.$vm && typeof topP.$vm.onNewOptions === 'function') topP.$vm.onNewOptions(q); } catch(_){}"
+                            " }"
+                            "})();";
                     }
                     JSValue nr = JS_Eval(mCtx, navCall.c_str(), navCall.size(), "<resume_nav>", JS_EVAL_TYPE_GLOBAL);
                     JS_FreeValue(mCtx, nr);
@@ -806,6 +877,7 @@ public:
         JQuick::notifyAppLifecycle(JQuick::LifecycleOnShow, appId);
 
         mSession->domBridge->attachContext(mCtx, mVueRuntimeJs, appId, workspaceDir, dataDir);
+        openfalcon::registerServiceRuntimeGlobals(mCtx);
 
         // Boot app entry
         bool bootExc = false;
@@ -841,12 +913,14 @@ public:
             int64_t nextReapMs = reapRetiredSessions(false);
             drainAidEvents();
             drainJobs();
+            checkPendingServicesAndCommands();
             checkPendingNavigation();
 
             int64_t now = monotonicNowMs();
             int64_t nextLooperMs = drainAllLoopersAndJobs();
             drainAidEvents();
             drainJobs();
+            checkPendingServicesAndCommands();
             checkPendingNavigation();
 
             int64_t nextToastMs = mWindow.checkTimers(now);
@@ -996,6 +1070,8 @@ private:
         int64_t nextReapMs = 0;
         bool hasNativeJsapi = false;
         bool bootFailed = false;
+        bool hasActiveServices = false;
+        std::set<std::string> activeServices;
     };
 
     static bool isProcessAlsaPlaybackRunning() {
@@ -1069,7 +1145,231 @@ private:
         hooks.stopApp = [this](const std::string &targetAppId) {
             return stopAppById(targetAppId);
         };
+        hooks.normalizeServiceUrl = [this](const std::string &rawUrl) {
+            return normalizeServiceUrl(rawUrl);
+        };
+        hooks.requestStartService = [this](const std::string &serviceKey) {
+            enqueueStartService(serviceKey);
+        };
+        hooks.scheduleProxyConnected = [this](uint64_t proxyId) {
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                mPendingProxyConnects.push_back(proxyId);
+            }
+            wakeMainLooper();
+        };
+        hooks.dispatchServiceCommand = [this](const std::string &serviceKey, int32_t reqId,
+                                              const std::string &action, const std::string &paramsJson) {
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                mPendingServiceCommands.push_back({serviceKey, reqId, action, paramsJson});
+            }
+            wakeMainLooper();
+        };
+        hooks.notifyServiceLinkState = [this](const std::string &serviceKey, bool connected) {
+            std::string appId, svcName;
+            if (!parseServiceKey(serviceKey, appId, svcName)) return;
+            JsSession *sess = findLiveSession(appId);
+            if (!sess || !sess->ctx || sess->activeServices.count(serviceKey) == 0) return;
+            std::string js = "__of_dispatch_service_link('" + jsonEscapeStr(serviceKey) + "'," +
+                             (connected ? "true" : "false") + ");";
+            JSValue r = JS_Eval(sess->ctx, js.c_str(), js.size(), "<svc_link>", JS_EVAL_TYPE_GLOBAL);
+            JS_FreeValue(sess->ctx, r);
+            if (sess->rt) drainRuntimeJobs(sess->rt);
+        };
         return hooks;
+    }
+
+    JsSession *findLiveSession(const std::string &appId) const {
+        if (mSession && mSession->appId == appId) return mSession.get();
+        for (const auto &bg : mBackgroundSessions) {
+            if (bg && bg->appId == appId) return bg.get();
+        }
+        return nullptr;
+    }
+
+    JsSession *ensureBackgroundAppSessionForService(const std::string &rawAppId,
+                                                     const std::string &serviceName) {
+        std::string appId = resolveAppAlias(rawAppId);
+        if (JsSession *existing = findLiveSession(appId)) {
+            return existing;
+        }
+
+        std::string workspaceDir;
+        if (appId == "openpen-home" && !mHomeAppDir.empty()) {
+            workspaceDir = mHomeAppDir;
+        } else {
+            JSRuntime *tmpRt = JS_NewRuntime();
+            JSContext *tmpCtx = JS_NewContext(tmpRt);
+            openfalcon::MiniAppInfo info;
+            bool found = mPkgMgr.findApp(tmpCtx, appId, info);
+            JS_FreeContext(tmpCtx);
+            JS_FreeRuntime(tmpRt);
+            if (!found || info.pkgDir.empty()) return nullptr;
+            appId = info.appid;
+            workspaceDir = info.pkgDir;
+        }
+
+        struct stat st{};
+        std::string svcBin = workspaceDir + "/services/" + serviceName + ".js.bin";
+        std::string svcJs = workspaceDir + "/services/" + serviceName + ".js";
+        if (stat(svcBin.c_str(), &st) != 0 && stat(svcJs.c_str(), &st) != 0) {
+            static std::set<std::string> sWarnedMissing;
+            std::string mk = appId + "/" + serviceName;
+            if (sWarnedMissing.insert(mk).second) {
+                fprintf(stderr, "[OpenFalcon] Service script not found: %s/services/%s.js(.bin)\n",
+                        workspaceDir.c_str(), serviceName.c_str());
+            }
+            return nullptr;
+        }
+
+        if (JsSession *existingResolved = findLiveSession(appId)) {
+            return existingResolved;
+        }
+
+        // Preserve foreground context / looper / JQuick loader registry while instantiating headless session
+        auto savedLoaders = JQuick::snapshotCModuleLoaders();
+        std::string savedTopApp = JQuick::getTopApp();
+        JQuick::sp<JQuick::Looper> savedMainLooper = JQuick::Looper::getMainLooper();
+
+        auto sess = std::make_unique<JsSession>();
+        sess->appId = appId;
+        sess->workspaceDir = workspaceDir;
+        sess->dataDir = "/userdisk/miniapp/data/mini_app/data/" + appId;
+        sess->lastActiveMs = monotonicNowMs();
+        sess->hasActiveServices = true;
+        sess->domBridge = std::make_unique<openfalcon::DomBridge>(&mWindow);
+
+        sess->rt = JS_NewRuntime();
+        JS_SetMaxStackSize(sess->rt, 2 * 1024 * 1024);
+        JS_SetMemoryLimit(sess->rt, 96 * 1024 * 1024);
+        sess->rtOpaque.mainLooper = JQuick::sp<JQuick::Looper>(new JQuick::Looper());
+        sess->rtOpaque.mainHandlerSp = JQuick::sp<JQuick::Handler>(new JQuick::Handler(sess->rtOpaque.mainLooper));
+        sess->rtOpaque.mainHandler = sess->rtOpaque.mainHandlerSp.get();
+        JS_SetRuntimeOpaque(sess->rt, &sess->rtOpaque);
+        JS_SetModuleLoaderFunc(sess->rt, moduleNormalize, moduleLoader, this);
+
+        sess->ctx = JS_NewContext(sess->rt);
+        sess->ctxOpaque.appid = appId;
+        sess->ctxOpaque.workspace = workspaceDir;
+        sess->ctxOpaque.dataDir = sess->dataDir;
+        JS_SetContextOpaque(sess->ctx, &sess->ctxOpaque);
+
+        JQuick::setTopApp(appId);
+        JQuick::Looper::setMainLooper(sess->rtOpaque.mainLooper);
+        JQuick::clearCModuleLoaders();
+        falcon::setJSModuleContext(appId);
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+        openfalcon::registerCoreSystemJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
+        JQuick::restoreCModuleLoaders(mStockAdapter.systemModuleLoaders());
+#else
+        openfalcon::registerAllSystemJsapis(&mWindow, &mPkgMgr, mPowerMgr.get(), makeSessionHooks());
+#endif
+        sess->hasNativeJsapi = loadAppNativeLibraries(workspaceDir + "/libs");
+        if (sess->hasNativeJsapi) {
+            mLastNativePluginAppId = appId;
+        }
+        sess->domBridge->setCModuleLoaders(JQuick::snapshotCModuleLoaders());
+
+        JQuick::notifyAppLifecycle(JQuick::LifecycleOnCreate, appId);
+        JQuick::notifyAppLifecycle(JQuick::LifecycleOnLaunch, appId);
+
+        sess->domBridge->attachContext(sess->ctx, mVueRuntimeJs, appId, workspaceDir, sess->dataDir,
+                                       /*foreground=*/false);
+        openfalcon::registerServiceRuntimeGlobals(sess->ctx);
+
+        // Restore foreground JQuick globals before pumping looper/jobs
+        JQuick::restoreCModuleLoaders(savedLoaders);
+        JQuick::setTopApp(savedTopApp);
+        if (!savedTopApp.empty()) falcon::setJSModuleContext(savedTopApp);
+        JQuick::Looper::setMainLooper(savedMainLooper);
+
+        const char *bootOnly = "__of_boot_app_only('');";
+        JSValue r = JS_Eval(sess->ctx, bootOnly, strlen(bootOnly), "<boot_svc>", JS_EVAL_TYPE_GLOBAL);
+        if (JS_IsException(r)) {
+            JSValue exc = JS_GetException(sess->ctx);
+            const char *es = JS_ToCString(sess->ctx, exc);
+            fprintf(stderr, "[OpenFalcon] Service app boot error (%s): %s\n", appId.c_str(), es ? es : "?");
+            if (es) JS_FreeCString(sess->ctx, es);
+            JS_FreeValue(sess->ctx, exc);
+        }
+        JS_FreeValue(sess->ctx, r);
+        drainRuntimeJobs(sess->rt);
+
+        JsSession *rawPtr = sess.get();
+        mBackgroundSessions.push_back(std::move(sess));
+        fprintf(stderr, "[OpenFalcon] Started headless service session '%s'\n", appId.c_str());
+        return rawPtr;
+    }
+
+    void startAppServiceByKey(const std::string &serviceKey) {
+        std::string appId, svcName;
+        if (!parseServiceKey(serviceKey, appId, svcName)) return;
+        JsSession *sess = ensureBackgroundAppSessionForService(appId, svcName);
+        if (!sess || !sess->ctx) return;
+        sess->hasActiveServices = true;
+        sess->activeServices.insert(serviceKey);
+        std::string call = "__of_start_service('" + jsonEscapeStr(serviceKey) + "','" +
+                           jsonEscapeStr(svcName) + "',{});";
+        JSValue r = JS_Eval(sess->ctx, call.c_str(), call.size(), "<start_svc>", JS_EVAL_TYPE_GLOBAL);
+        if (JS_IsException(r)) {
+            JSValue exc = JS_GetException(sess->ctx);
+            const char *es = JS_ToCString(sess->ctx, exc);
+            fprintf(stderr, "[OpenFalcon] startService exception (%s): %s\n", serviceKey.c_str(), es ? es : "?");
+            if (es) JS_FreeCString(sess->ctx, es);
+            JS_FreeValue(sess->ctx, exc);
+        }
+        JS_FreeValue(sess->ctx, r);
+        drainRuntimeJobs(sess->rt);
+    }
+
+    void checkPendingServicesAndCommands() {
+        std::vector<std::string> pendingSvcs;
+        std::vector<uint64_t> pendingConns;
+        std::vector<PendingSvcCmd> pendingCmds;
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            if (!mPendingServices.empty()) pendingSvcs.swap(mPendingServices);
+            if (!mPendingProxyConnects.empty()) pendingConns.swap(mPendingProxyConnects);
+            if (!mPendingServiceCommands.empty()) pendingCmds.swap(mPendingServiceCommands);
+        }
+        for (const std::string &sk : pendingSvcs) {
+            startAppServiceByKey(sk);
+        }
+        for (uint64_t pid : pendingConns) {
+            openfalcon::notifyProxyConnectedById(pid);
+        }
+        if (!pendingConns.empty() || !pendingSvcs.empty()) {
+            drainAllLoopersAndJobs();
+        }
+        for (const auto &cmd : pendingCmds) {
+            std::string appId, svcName;
+            if (!parseServiceKey(cmd.serviceKey, appId, svcName)) continue;
+            JsSession *sess = findLiveSession(appId);
+            if (!sess || !sess->ctx || sess->activeServices.count(cmd.serviceKey) == 0) {
+                startAppServiceByKey(cmd.serviceKey);
+                sess = findLiveSession(appId);
+            }
+            if (!sess || !sess->ctx || sess->activeServices.count(cmd.serviceKey) == 0) {
+                openfalcon::deliverServiceCommandReply(cmd.reqId, 50, "");
+                continue;
+            }
+            std::string js = "__of_dispatch_service_command('" + jsonEscapeStr(cmd.serviceKey) + "'," +
+                             std::to_string(cmd.reqId) + ",'" + jsonEscapeStr(cmd.action) + "','" +
+                             jsonEscapeStr(cmd.paramsJson) + "');";
+            JSValue r = JS_Eval(sess->ctx, js.c_str(), js.size(), "<svc_cmd>", JS_EVAL_TYPE_GLOBAL);
+            if (JS_IsException(r)) {
+                JSValue exc = JS_GetException(sess->ctx);
+                const char *es = JS_ToCString(sess->ctx, exc);
+                fprintf(stderr, "[OpenFalcon] Service cmd exception (%s/%s): %s\n",
+                        cmd.serviceKey.c_str(), cmd.action.c_str(), es ? es : "?");
+                if (es) JS_FreeCString(sess->ctx, es);
+                JS_FreeValue(sess->ctx, exc);
+            }
+            JS_FreeValue(sess->ctx, r);
+            drainAllLoopersAndJobs();
+            mWindow.markDirty();
+        }
     }
 
     bool stopAppById(const std::string &targetAppId) {
@@ -1541,7 +1841,9 @@ private:
 
     void suspendCurrentSession() {
         if (!mSession) return;
-        if (!mSession->domBridge || !mSession->domBridge->activeRoot() || mSession->bootFailed) {
+        const bool keepServiceOnly = (!mSession->domBridge || !mSession->domBridge->activeRoot() || mSession->bootFailed)
+                                     && mSession->hasActiveServices;
+        if ((!mSession->domBridge || !mSession->domBridge->activeRoot() || mSession->bootFailed) && !keepServiceOnly) {
             fprintf(stderr, "[OpenFalcon] Not suspending broken/unmounted session '%s'\n",
                     mSession->appId.c_str());
             destroySession(std::move(mSession));
@@ -1555,12 +1857,12 @@ private:
             mPowerMgr->setDomBridge(nullptr);
         }
 #endif
-        if (mSession->domBridge) {
+        if (mSession->domBridge && !keepServiceOnly) {
             mSession->domBridge->setForeground(false);
             mSession->domBridge->dispatchLifecycleAppShow(false);
             mSession->domBridge->flushKvStoreNow();
         }
-        if (!mSession->appId.empty()) {
+        if (!mSession->appId.empty() && !keepServiceOnly) {
             JQuick::notifyAppLifecycle(JQuick::LifecycleOnHide, mSession->appId);
         }
         drainRuntimeJobs(mSession->rt);
@@ -1580,6 +1882,7 @@ private:
                 const auto &s = mBackgroundSessions[i];
                 if (!s) continue;
                 if (s->appId == mHomeAppId) continue;
+                if (s->hasActiveServices) continue;
                 if (isAppPlayingAudio(s->appId)) continue;
                 ++idleCount;
                 if (oldestIdleIdx == mBackgroundSessions.size()) {
@@ -1622,6 +1925,11 @@ private:
             s->rtOpaque.mainLooper->stop();
         }
         if (s->ctx) {
+            openfalcon::cleanupServiceProxiesForContext(s->ctx);
+            for (const std::string &sk : s->activeServices) {
+                openfalcon::unregisterServiceKey(sk);
+            }
+            s->activeServices.clear();
             if (mCtx == s->ctx) mCtx = nullptr;
             JS_FreeContext(s->ctx);
             s->ctx = nullptr;
@@ -2118,6 +2426,74 @@ private:
             return "{\"ret\":0,\"code\":0,\"success\":true}";
         }
 
+        if (uri == "/dumpDom") {
+            std::string resp;
+            bool ran = runOnMainThreadTimed([&]() {
+                openfalcon::DomBridge *fgDom = activeDom();
+                if (!fgDom || !fgDom->activeRoot()) {
+                    resp = "{\"ret\":0,\"code\":0,\"root\":null}";
+                    return;
+                }
+                fgDom->ensureLayout();
+                std::string out = "{\"ret\":0,\"code\":0,\"app\":\"" + jsonEscapeStr(mCurrentAppId) + "\",\"root\":";
+                int emitted = 0;
+                constexpr int kMaxNodes = 600;
+                auto dumpNode = [&](auto &self, openfalcon::DomNode *n) -> void {
+                    if (!n || emitted >= kMaxNodes) {
+                        out += "null";
+                        return;
+                    }
+                    ++emitted;
+                    const auto &l = n->layout;
+                    const auto &s = n->style;
+                    char buf[384];
+                    snprintf(buf, sizeof(buf),
+                             "{\"id\":%d,\"tag\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"w\":%.1f,\"h\":%.1f,"
+                             "\"cw\":%.1f,\"ch\":%.1f,\"sx\":%.1f,\"sy\":%.1f,\"fs\":%.1f,\"lh\":%.1f,"
+                             "\"dir\":\"%s\",\"none\":%s,\"ov\":%s,\"clk\":%s,\"iclk\":%s",
+                             n->id, jsonEscapeStr(n->tag).c_str(),
+                             l.x, l.y, l.w, l.h, l.contentW, l.contentH, n->scrollX, n->scrollY,
+                             s.fontSize, s.lineHeight,
+                             (s.flexDirection == openfalcon::FlexDir::Row) ? "row" : "col",
+                             s.displayNone ? "true" : "false",
+                             s.overflowHidden ? "true" : "false",
+                             n->hasEventClick ? "true" : "false",
+                             n->hasEventItemClick ? "true" : "false");
+                    out += buf;
+                    std::string txt = n->text;
+                    if (txt.empty() && n->attrs.count("value")) txt = n->attrs.at("value");
+                    if (!txt.empty()) {
+                        if (txt.size() > 80) txt.resize(80);
+                        out += ",\"txt\":\"" + jsonEscapeStr(txt) + "\"";
+                    }
+                    if (auto itSrc = n->attrs.find("src"); itSrc != n->attrs.end() && !itSrc->second.empty()) {
+                        out += ",\"src\":\"" + jsonEscapeStr(itSrc->second) + "\"";
+                    }
+                    if (auto itPr = n->attrs.find("pseudoRef"); itPr != n->attrs.end() && !itPr->second.empty()) {
+                        out += ",\"pseudoRef\":\"" + jsonEscapeStr(itPr->second) + "\"";
+                    }
+                    if (!n->children.empty() && emitted < kMaxNodes) {
+                        out += ",\"children\":[";
+                        for (size_t i = 0; i < n->children.size(); ++i) {
+                            if (i > 0) out += ",";
+                            if (emitted >= kMaxNodes) {
+                                out += "{\"truncated\":true}";
+                                break;
+                            }
+                            self(self, n->children[i]);
+                        }
+                        out += "]";
+                    }
+                    out += "}";
+                };
+                dumpNode(dumpNode, fgDom->activeRoot());
+                out += ",\"nodeCount\":" + std::to_string(emitted) + "}";
+                resp = std::move(out);
+            });
+            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            return resp;
+        }
+
         return "{\"ret\":-1,\"code\":-1,\"message\":\"unknown endpoint\"}";
     }
 
@@ -2144,8 +2520,8 @@ private:
         while (pos <= combined.size()) {
             size_t sl = combined.find('/', pos);
             std::string seg = (sl == std::string::npos) ? combined.substr(pos) : combined.substr(pos, sl - pos);
-            if (seg == ".." && !parts.empty()) {
-                parts.pop_back();
+            if (seg == "..") {
+                if (!parts.empty()) parts.pop_back();
             } else if (!seg.empty() && seg != ".") {
                 parts.push_back(seg);
             }
@@ -2380,6 +2756,15 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     bool mPendingBackKey = false;
     std::vector<std::pair<std::string, bool>> mPendingCloseApps;
     std::vector<std::pair<std::string, std::string>> mPendingAidEvents;
+    struct PendingSvcCmd {
+        std::string serviceKey;
+        int32_t reqId = 0;
+        std::string action;
+        std::string paramsJson;
+    };
+    std::vector<std::string> mPendingServices;
+    std::vector<uint64_t> mPendingProxyConnects;
+    std::vector<PendingSvcCmd> mPendingServiceCommands;
 
 #if defined(OF_PLATFORM_YOUDAO_STOCK)
     enum class EdgeGestureKind : uint8_t {

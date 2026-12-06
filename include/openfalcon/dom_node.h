@@ -44,6 +44,7 @@ enum class Justify : uint8_t { FlexStart = 0, Center, FlexEnd, SpaceBetween, Spa
 enum class Align : uint8_t { Auto = 0, Stretch, FlexStart, Center, FlexEnd };
 enum class PositionType : uint8_t { Relative = 0, Absolute = 1, Fixed = 2 };
 enum class TextAlign : uint8_t { Left = 0, Center = 1, Right = 2 };
+enum class TextDecoration : uint8_t { None = 0, Underline = 1, LineThrough = 2 };
 
 struct ColorRGBA {
     float r = 0.0f, g = 0.0f, b = 0.0f, a = 0.0f;
@@ -91,7 +92,14 @@ struct ComputedStyle {
 
     float fontSize = 24.0f;
     int fontWeight = 400;
+    bool fontItalic = false;
     TextAlign textAlign = TextAlign::Left;
+    TextDecoration textDecoration = TextDecoration::None;
+    bool hasExplicitFontSize = false;
+    bool hasExplicitFontWeight = false;
+    bool hasExplicitFontItalic = false;
+    bool hasExplicitTextDecoration = false;
+    bool textOverflowEllipsis = false;
     int maxLines = 0; // 0 = unlimited
     float lineHeight = 0.0f;
     float letterSpacing = 0.0f;
@@ -157,6 +165,7 @@ struct DomNode {
     float lastEmittedScrollX = -99999.0f;
     float lastEmittedScrollY = -99999.0f;
     bool hasEventClick = false;
+    bool hasEventItemClick = false;
     bool hasEventLongPress = false;
     bool hasEventScroll = false;
     bool hasEventScrollStart = false;
@@ -295,6 +304,12 @@ struct DomNode {
 };
 
 const char *defaultUiFontFamily();
+
+inline bool isImageTag(const std::string &tag) {
+    return tag == "image" || tag == "img" || tag == "image-frame";
+}
+
+std::string resolveNodeImageSrc(const DomNode *node);
 
 CssLength parseCssLength(const std::string &str);
 ColorRGBA parseCssColor(const std::string &str);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/dom_node.h"
+#include "openfalcon/richtext.h"
 
 #include <algorithm>
 #include <cctype>
@@ -146,9 +147,8 @@ TextMetrics measureTextBlock(const std::string &text, const ComputedStyle &st, f
             return w;
         }
         scratchSub.assign(src, start, len);
-        cairo_text_extents_t ext{};
-        cairo_text_extents(cr, scratchSub.c_str(), &ext);
-        return static_cast<float>(ext.x_advance > 0 ? ext.x_advance : ext.width);
+        return static_cast<float>(measureCairoTextWithFallback(
+            cr, scratchSub.c_str(), st.fontSize, st.fontWeight, st.fontItalic));
     };
 
     int totalLines = 0;
@@ -574,15 +574,49 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
         st.overflowHidden = (toLowerCopy(val) == "hidden");
     } else if (key == "fontSize") {
         float fs = parseCssLengthScaled(val, pxScale).resolve(0, vw, vh);
-        if (!std::isnan(fs) && fs > 1.0f) st.fontSize = fs;
+        if (!std::isnan(fs) && fs > 1.0f) {
+            st.fontSize = fs;
+            st.hasExplicitFontSize = true;
+        }
     } else if (key == "fontWeight") {
         std::string lv = toLowerCopy(val);
-        if (lv == "bold" || lv == "semibold") st.fontWeight = 700;
-        else if (lv == "normal" || lv == "regular") st.fontWeight = 400;
-        else {
+        if (lv == "bold" || lv == "semibold") {
+            st.fontWeight = 700;
+            st.hasExplicitFontWeight = true;
+        } else if (lv == "normal" || lv == "regular") {
+            st.fontWeight = 400;
+            st.hasExplicitFontWeight = true;
+        } else {
             int w = std::atoi(val.c_str());
-            if (w >= 100) st.fontWeight = w;
+            if (w >= 100) {
+                st.fontWeight = w;
+                st.hasExplicitFontWeight = true;
+            }
         }
+    } else if (key == "fontStyle") {
+        std::string lv = toLowerCopy(val);
+        if (lv == "italic" || lv == "oblique") {
+            st.fontItalic = true;
+            st.hasExplicitFontItalic = true;
+        } else if (lv == "normal") {
+            st.fontItalic = false;
+            st.hasExplicitFontItalic = true;
+        }
+    } else if (key == "textDecoration") {
+        std::string lv = toLowerCopy(val);
+        if (lv.find("underline") != std::string::npos) {
+            st.textDecoration = TextDecoration::Underline;
+            st.hasExplicitTextDecoration = true;
+        } else if (lv.find("line-through") != std::string::npos) {
+            st.textDecoration = TextDecoration::LineThrough;
+            st.hasExplicitTextDecoration = true;
+        } else if (lv == "none") {
+            st.textDecoration = TextDecoration::None;
+            st.hasExplicitTextDecoration = true;
+        }
+    } else if (key == "textOverflow") {
+        std::string lv = toLowerCopy(val);
+        st.textOverflowEllipsis = (lv == "ellipsis");
     } else if (key == "textAlign") {
         std::string lv = toLowerCopy(val);
         if (lv == "center") st.textAlign = TextAlign::Center;
@@ -591,8 +625,18 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
     } else if (key == "lines" || key == "maxLines" || key == "webkitLineClamp") {
         st.maxLines = std::max(0, std::atoi(val.c_str()));
     } else if (key == "lineHeight") {
-        CssLength lh = parseCssLengthScaled(val, pxScale);
-        if (lh.unit == UnitType::Px) st.lineHeight = lh.value;
+        std::string s = trimStr(val);
+        char *endp = nullptr;
+        float num = std::strtof(s.c_str(), &endp);
+        if (endp != s.c_str()) {
+            std::string unit = toLowerCopy(trimStr(std::string(endp)));
+            if (unit.empty() && num > 0.0f && num <= 4.0f) {
+                st.lineHeight = num;
+            } else {
+                CssLength lh = parseCssLengthScaled(val, pxScale);
+                if (lh.unit == UnitType::Px) st.lineHeight = lh.value;
+            }
+        }
     } else if (key == "letterSpacing") {
         float ls = parseCssLengthScaled(val, pxScale).resolve(0, vw, vh);
         if (!std::isnan(ls)) st.letterSpacing = ls;
@@ -682,12 +726,23 @@ void measureIntrinsic(DomNode *node, float availW, float vw, float vh, cairo_t *
         return;
     }
 
-    if (node->tag == "#text" || node->tag == "text" || node->tag == "richtext") {
+    if (node->tag == "#text" || node->tag == "text") {
         const std::string &txt = node->resolvedText();
         float maxTextW = !std::isnan(boundW) ? std::max(0.0f, boundW - padL - padR) : NAN;
         TextMetrics tm = measureTextBlock(txt, st, maxTextW, cr);
         float w = !std::isnan(explicitW) ? explicitW : (tm.width + padL + padR);
         float h = !std::isnan(explicitH) ? explicitH : (tm.height + padT + padB);
+        w = clampDim(w, st.minWidth, st.maxWidth, availW, vw, vh);
+        h = clampDim(h, st.minHeight, st.maxHeight, vh, vw, vh);
+        commitCache(w, h);
+        return;
+    }
+
+    if (node->tag == "richtext") {
+        float maxTextW = !std::isnan(boundW) ? std::max(0.0f, boundW - padL - padR) : NAN;
+        RichTextLayout rtl = computeRichTextLayout(node, maxTextW, vw, vh, 1.0f, cr);
+        float w = !std::isnan(explicitW) ? explicitW : (rtl.width + padL + padR);
+        float h = !std::isnan(explicitH) ? explicitH : (rtl.height + padT + padB);
         w = clampDim(w, st.minWidth, st.maxWidth, availW, vw, vh);
         h = clampDim(h, st.minHeight, st.maxHeight, vh, vw, vh);
         commitCache(w, h);
@@ -720,7 +775,7 @@ void measureIntrinsic(DomNode *node, float availW, float vw, float vh, cairo_t *
         return;
     }
 
-    if (node->tag == "image" || node->tag == "img") {
+    if (isImageTag(node->tag)) {
         auto itW = node->attrs.find("__natW");
         auto itH = node->attrs.find("__natH");
         float natW = (itW != node->attrs.end()) ? std::strtof(itW->second.c_str(), nullptr) : 48.0f;
@@ -949,10 +1004,28 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
     bool unboundedMain = node->isScrollable();
 
     std::vector<FlexItem> allItems;
-    allItems.reserve(node->children.size());
     std::vector<DomNode *> absChildren;
+    bool richTextHasImg = false;
 
-    for (DomNode *ch : node->children) {
+    if (node->tag == "richtext") {
+        auto markRichTextChildrenClean = [&](auto &self, DomNode *cur) -> void {
+            for (DomNode *ch : cur->children) {
+                if (!ch) continue;
+                if (isImageTag(ch->tag)) richTextHasImg = true;
+                ch->layout = LayoutBox{};
+                ch->hasFixedDescendant = false;
+                ch->hasImageDescendant = isImageTag(ch->tag);
+                ch->minSubtreeZ = ch->maxSubtreeZ = 0;
+                ch->visualMinX = ch->visualMinY = ch->visualMaxX = ch->visualMaxY = 0.0f;
+                ch->subtreeLayoutDirty = false;
+                self(self, ch);
+            }
+        };
+        markRichTextChildrenClean(markRichTextChildrenClean, node);
+    } else {
+        allItems.reserve(node->children.size());
+
+        for (DomNode *ch : node->children) {
         if (ch->style.displayNone || ch->tag == "#comment") {
             ch->layout = LayoutBox{};
             ch->hasFixedDescendant = false;
@@ -1029,6 +1102,7 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
         item.finalMain = item.baseMain;
         item.finalCross = item.autoCross;
         allItems.push_back(item);
+        }
     }
 
     // Page root container stretches single auto-sized root component to full viewport height (matches NWindow)
@@ -1081,19 +1155,21 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
                 }
             }
         } else if (!unboundedMain && freeMain < -0.01f) {
-            // In scroller, don't shrink items unless explicitly requested
+            // Match Yoga defaults: in scrollers, or in column containers unless flexShrink/flexGrow is explicit,
+            // do not shrink auto-sized text/rows vertically and clip lines.
+            auto effShrink = [&](const FlexItem &it) -> float {
+                const ComputedStyle &cs = it.node->style;
+                if (node->isScrollable() && !cs.flexShrinkExplicit) return 0.0f;
+                if (!isRow && !cs.flexShrinkExplicit && cs.flexGrow <= 0.0f) return 0.0f;
+                return cs.flexShrink;
+            };
             float sumWeightedShrink = 0.0f;
             for (const auto &it : line.items) {
-                float sh = node->isScrollable() && !it.node->style.flexShrinkExplicit
-                               ? 0.0f
-                               : it.node->style.flexShrink;
-                sumWeightedShrink += sh * std::max(1.0f, it.baseMain);
+                sumWeightedShrink += effShrink(it) * std::max(1.0f, it.baseMain);
             }
             if (sumWeightedShrink > 0.0f) {
                 for (auto &it : line.items) {
-                    float sh = node->isScrollable() && !it.node->style.flexShrinkExplicit
-                                   ? 0.0f
-                                   : it.node->style.flexShrink;
+                    float sh = effShrink(it);
                     float ratio = (sh * std::max(1.0f, it.baseMain)) / sumWeightedShrink;
                     it.finalMain = std::max(0.0f, it.baseMain + freeMain * ratio);
                 }
@@ -1189,8 +1265,14 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
 
             layoutSubtree(it.node, childX, childY, childW, childH, vw, vh, cr);
 
-            maxRight = std::max(maxRight, childX + childW + (isRow ? it.marginMainEnd : it.marginCrossEnd));
-            maxBottom = std::max(maxBottom, childY + childH + (isRow ? it.marginCrossEnd : it.marginMainEnd));
+            float effChildW = (!it.node->style.overflowHidden && !it.node->isScrollable())
+                                  ? std::max(childW, it.node->layout.contentW)
+                                  : childW;
+            float effChildH = (!it.node->style.overflowHidden && !it.node->isScrollable())
+                                  ? std::max(childH, it.node->layout.contentH)
+                                  : childH;
+            maxRight = std::max(maxRight, childX + effChildW + (isRow ? it.marginMainEnd : it.marginCrossEnd));
+            maxBottom = std::max(maxBottom, childY + effChildH + (isRow ? it.marginCrossEnd : it.marginMainEnd));
 
             mainCursor += it.marginMainStart + it.finalMain + it.marginMainEnd + gapMain + mainGapCss;
         }
@@ -1273,7 +1355,7 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
 
     // Compute subtree visual bounding box (in node-local coords) & descendant flags for O(1) culling
     node->hasFixedDescendant = (st.position == PositionType::Fixed);
-    node->hasImageDescendant = (node->tag == "image" || node->tag == "img" || !st.backgroundImage.empty());
+    node->hasImageDescendant = (isImageTag(node->tag) || !st.backgroundImage.empty() || richTextHasImg);
     node->minSubtreeZ = 0;
     node->maxSubtreeZ = 0;
     float vMinX = -2.0f;

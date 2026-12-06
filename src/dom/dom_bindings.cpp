@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/dom_bridge.h"
+#include "openfalcon/richtext.h"
 #include "jsfm_bootstrap.h"
 
 #include <algorithm>
@@ -349,7 +350,7 @@ JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
                 } else if (n->tag == "seekbar" && (ks == "value" || ks == "min" || ks == "max" || ks == "step")) {
                     bridge->markWindowDirty();
                 } else if (ks == "value" || ks == "min" || ks == "max" || ks == "step" ||
-                           ks == "placeholder" ||
+                           ks == "placeholder" || ks == "pseudoRef" || ks == "pseudo-ref" ||
                            ks == "scrollDirection" || ks == "scroll-direction" || ks == "vertical" ||
                            ks == "width" || ks == "height") {
                     n->invalidateTextCache();
@@ -460,6 +461,7 @@ JSValue js_of_set_event_flag(JSContext *ctx, JSValueConst, int, JSValueConst *ar
     bool en = JS_ToBool(ctx, argv[2]);
     if (t) {
         if (strcmp(t, "click") == 0 || strcmp(t, "tap") == 0) n->hasEventClick = en;
+        else if (strcmp(t, "itemclick") == 0) n->hasEventItemClick = en;
         else if (strcmp(t, "longpress") == 0) n->hasEventLongPress = en;
         else if (strcmp(t, "scroll") == 0) n->hasEventScroll = en;
         else if (strcmp(t, "scrollstart") == 0) n->hasEventScrollStart = en;
@@ -589,8 +591,35 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
         if (ss) { st.stroke = parseCssColor(ss); JS_FreeCString(ctx, ss); }
         st.lineWidth = argD(4);
         if (fnt) {
-            double px = std::strtod(fnt, nullptr);
-            if (px > 1.0) st.fontSize = px;
+            std::string fsStr(fnt);
+            std::string fsLower = fsStr;
+            for (char &c : fsLower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            st.fontBold = (fsLower.find("bold") != std::string::npos ||
+                           fsLower.find("600") != std::string::npos ||
+                           fsLower.find("700") != std::string::npos ||
+                           fsLower.find("800") != std::string::npos);
+            st.fontItalic = (fsLower.find("italic") != std::string::npos ||
+                             fsLower.find("oblique") != std::string::npos);
+            double parsedPx = 0.0;
+            for (size_t i = 0; i < fsLower.size(); ++i) {
+                if ((std::isdigit(static_cast<unsigned char>(fsLower[i])) || fsLower[i] == '.') &&
+                    (i == 0 || std::isspace(static_cast<unsigned char>(fsLower[i - 1])))) {
+                    char *endp = nullptr;
+                    double cand = std::strtod(fsLower.c_str() + i, &endp);
+                    if (endp && endp > fsLower.c_str() + i) {
+                        while (*endp == ' ') ++endp;
+                        if (strncmp(endp, "px", 2) == 0 && cand > 1.0) {
+                            parsedPx = cand;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (parsedPx <= 1.0) {
+                double cand = std::strtod(fnt, nullptr);
+                if (cand > 1.0) parsedPx = cand;
+            }
+            if (parsedPx > 1.0) st.fontSize = parsedPx;
             JS_FreeCString(ctx, fnt);
         }
         st.alpha = std::clamp(argD(7), 0.0, 1.0);
@@ -650,7 +679,9 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
     } else if (strcmp(op, "fillText") == 0 && argc >= 5) {
         const char *txt = JS_ToCString(ctx, argv[2]);
         if (txt) {
-            cairo_select_font_face(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+            cairo_select_font_face(cr, defaultUiFontFamily(),
+                                   st.fontItalic ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL,
+                                   st.fontBold ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
             cairo_set_font_size(cr, st.fontSize);
             cairo_set_source_rgba(cr, st.fill.r, st.fill.g, st.fill.b, st.fill.a * st.alpha);
             cairo_move_to(cr, argD(3), argD(4));
@@ -659,6 +690,21 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
             ++n->canvasGen;
             bridge->markWindowDirty();
         }
+    } else if (strcmp(op, "measureText") == 0 && argc >= 3) {
+        const char *txt = JS_ToCString(ctx, argv[2]);
+        double w = 0.0;
+        if (txt) {
+            cairo_select_font_face(cr, defaultUiFontFamily(),
+                                   st.fontItalic ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL,
+                                   st.fontBold ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
+            cairo_set_font_size(cr, st.fontSize);
+            cairo_text_extents_t ext{};
+            cairo_text_extents(cr, txt, &ext);
+            w = ext.x_advance > 0.0 ? ext.x_advance : ext.width;
+            JS_FreeCString(ctx, txt);
+        }
+        JS_FreeCString(ctx, op);
+        return JS_NewFloat64(ctx, w);
     }
     JS_FreeCString(ctx, op);
     return JS_UNDEFINED;
@@ -1101,19 +1147,19 @@ void DomBridge::uncancelTimer(int id) {
 
 void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
                               const std::string &appId, const std::string &workspaceDir,
-                              const std::string &dataDir) {
+                              const std::string &dataDir, bool foreground) {
     detachContext();
     mCtx = ctx;
     mAppId = appId;
     mWorkspaceDir = workspaceDir;
     mDataDir = dataDir;
-    mIsForeground = true;
+    mIsForeground = foreground;
     mDesignViewportWidth = mWindow ? static_cast<float>(mWindow->logicalWidth()) : 800.0f;
     mSeekbarNodeId = 0;
     mScrollStartedEmitted = false;
     mCancelledTimers.clear();
     registerBridgeContext(ctx, this);
-    if (mWindow) mWindow->setAppWorkspace(workspaceDir);
+    if (mIsForeground && mWindow) mWindow->setAppWorkspace(workspaceDir);
 
     JQuick::registerTextEditHooks(
         [](JSContext *c, const std::string &uuid, const std::string &initText,
@@ -1524,7 +1570,7 @@ bool isNodeActionableTarget(const DomNode *node) {
     if (!node) return false;
     if (node->tag == "seekbar") return !isSeekbarDisabled(node);
     if (node->tag == "input" || node->tag == "textarea" || node->tag == "modal") return true;
-    if (node->hasEventClick || node->hasEventLongPress || node->hasEventTouch) return true;
+    if (node->hasEventClick || node->hasEventItemClick || node->hasEventLongPress || node->hasEventTouch) return true;
     return false;
 }
 
@@ -1585,6 +1631,13 @@ DomNode *hitTestImpl(DomNode *node, float px, float py, float offsetX, float off
             return nullptr;
         }
         onlyFixed = true;
+    }
+
+    if (node->tag == "richtext") {
+        if (!insideSelf) return nullptr;
+        return (!requireInteractive || isNodeTouchInteractive(node) || isBlockingOverlayContainer(node))
+            ? node
+            : nullptr;
     }
 
     float childOffX = nx - (node->isScrollable() ? node->scrollX : 0.0f);
@@ -1733,6 +1786,10 @@ void collectFatFingerCandidates(DomNode *node, float px, float py, float radius,
              py < childClipY0 - radius || py > childClipY1 + radius)) {
             return;
         }
+    }
+
+    if (node->tag == "richtext") {
+        return;
     }
 
     float childOffX = nx - (node->isScrollable() ? node->scrollX : 0.0f);
@@ -2142,7 +2199,7 @@ static bool isNodeAttachedToActiveRoot(const DomNode *node, const DomNode *activ
 
 static int findClickTargetIdInChain(DomNode *hit) {
     for (DomNode *cur = hit; cur; cur = cur->parent) {
-        if (cur->hasEventClick || cur->tag == "input" || cur->tag == "textarea" || cur->tag == "modal") {
+        if (cur->hasEventClick || cur->hasEventItemClick || cur->tag == "input" || cur->tag == "textarea" || cur->tag == "modal") {
             return cur->id;
         }
     }
@@ -2884,7 +2941,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
             if (mClickTargetId > 0) {
                 if (DomNode *ct = getNode(mClickTargetId);
                     ct && isNodeAttachedToActiveRoot(ct, mActiveRoot) &&
-                    (ct->hasEventClick || ct->tag == "input" || ct->tag == "textarea" || ct->tag == "modal")) {
+                    (ct->hasEventClick || ct->hasEventItemClick || ct->tag == "input" || ct->tag == "textarea" || ct->tag == "modal")) {
                     liveClickNode = ct;
                     float rx = 0, ry = 0, rw = 0, rh = 0;
                     if (computeNodeScreenRect(ct, rx, ry, rw, rh) && rw > 0.5f && rh > 0.5f) {
@@ -2916,7 +2973,65 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                     }
                 }
                 if (clickTarget > 0) {
-                    emitDomEvent(clickTarget, "click", ux, uy, true);
+                    DomNode *clickNode = getNode(clickTarget);
+                    if (clickNode && clickNode->tag == "richtext") {
+                        float rx = 0, ry = 0, rw = 0, rh = 0;
+                        bool hitFrag = false;
+                        std::string pseudoRef;
+                        int srcNodeId = 0;
+                        if (computeNodeScreenRect(clickNode, rx, ry, rw, rh)) {
+                            const ComputedStyle &st = clickNode->style;
+                            float padL = st.paddingLeft.resolve(rw, vw, vh);
+                            float padR = st.paddingRight.resolve(rw, vw, vh);
+                            float padT = st.paddingTop.resolve(rw, vw, vh);
+                            float padB = st.paddingBottom.resolve(rw, vw, vh);
+                            if (std::isnan(padL)) padL = 0;
+                            if (std::isnan(padR)) padR = 0;
+                            if (std::isnan(padT)) padT = 0;
+                            if (std::isnan(padB)) padB = 0;
+                            padL += st.borderLeftWidth;
+                            padR += st.borderRightWidth;
+                            padT += st.borderTopWidth;
+                            padB += st.borderBottomWidth;
+                            float availW = std::max(1.0f, rw - padL - padR);
+                            cairo_t *mcr = mWindow ? mWindow->getMeasureContext() : nullptr;
+                            RichTextLayout rtl = computeRichTextLayout(clickNode, availW, vw, vh, 1.0f, mcr);
+                            float baseLineH = st.lineHeight > 0.0f
+                                                  ? (st.lineHeight <= 4.0f ? st.fontSize * st.lineHeight : st.lineHeight)
+                                                  : std::round(st.fontSize * 1.32f);
+                            float baseTop = padT;
+                            if (rtl.height > 0.5f && rh > rtl.height + padT + padB && rtl.height <= baseLineH * 1.25f) {
+                                baseTop = std::max(padT, (rh - rtl.height) * 0.5f);
+                            }
+                            hitFrag = hitTestRichText(rtl, ux - rx - padL, uy - ry - baseTop, pseudoRef, srcNodeId);
+                        }
+                        if (hitFrag && clickNode->hasEventItemClick && (!pseudoRef.empty() || srcNodeId > 0)) {
+                            JSValue extra = JS_NewObject(mCtx);
+                            if (!pseudoRef.empty()) {
+                                JS_SetPropertyStr(mCtx, extra, "pseudoRef", JS_NewString(mCtx, pseudoRef.c_str()));
+                            }
+                            if (srcNodeId > 0) {
+                                JS_SetPropertyStr(mCtx, extra, "sourceNodeId", JS_NewInt32(mCtx, srcNodeId));
+                            }
+                            JSValue det = JS_NewObject(mCtx);
+                            if (!pseudoRef.empty()) {
+                                JS_SetPropertyStr(mCtx, det, "pseudoRef", JS_NewString(mCtx, pseudoRef.c_str()));
+                            }
+                            JS_SetPropertyStr(mCtx, extra, "detail", det);
+                            emitDomEvent(clickTarget, "itemclick", ux, uy, true, extra);
+                        }
+                        if (hitFrag && srcNodeId > 0 && srcNodeId != clickTarget) {
+                            if (DomNode *sn = getNode(srcNodeId); sn && sn->hasEventClick) {
+                                emitDomEvent(srcNodeId, "click", ux, uy, true);
+                            } else if (DomNode *cn = getNode(clickTarget); cn && cn->hasEventClick) {
+                                emitDomEvent(clickTarget, "click", ux, uy, true);
+                            }
+                        } else if (DomNode *cn = getNode(clickTarget); cn && cn->hasEventClick) {
+                            emitDomEvent(clickTarget, "click", ux, uy, true);
+                        }
+                    } else {
+                        emitDomEvent(clickTarget, "click", ux, uy, true);
+                    }
                 }
             }
         }

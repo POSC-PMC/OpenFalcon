@@ -2,6 +2,7 @@
 #define WL_EGL_PLATFORM 1
 
 #include "wl_gles_renderer.h"
+#include "openfalcon/richtext.h"
 
 #include <wayland-client.h>
 #include <wayland-egl.h>
@@ -621,7 +622,9 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveTextTex(
     h.addInt(static_cast<int32_t>(std::round(availW * 4.0f)));
     h.addInt(static_cast<int32_t>(std::round(st.fontSize * 4.0f)));
     h.addInt(st.fontWeight >= 600 ? 1 : 0);
+    h.addInt(st.fontItalic ? 1 : 0);
     h.addInt(static_cast<int32_t>(st.textAlign));
+    h.addInt(static_cast<int32_t>(st.textDecoration));
     h.addInt(st.maxLines);
     h.addInt(static_cast<int32_t>(std::round(lineH * 4.0f)));
     h.addInt(static_cast<int32_t>(std::round(padL * 2.0f)));
@@ -642,7 +645,8 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveTextTex(
     cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, texW, texH);
     cairo_t *cr = cairo_create(surf);
 
-    cairo_select_font_face(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL,
+    cairo_select_font_face(cr, defaultUiFontFamily(),
+                           st.fontItalic ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL,
                            st.fontWeight >= 600 ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
     cairo_set_font_size(cr, st.fontSize);
     cairo_font_extents_t fext{};
@@ -660,9 +664,8 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveTextTex(
         if (para.empty()) {
             drawLines.emplace_back("");
         } else {
-            cairo_text_extents_t fullExt{};
-            cairo_text_extents(cr, para.c_str(), &fullExt);
-            double fullW = fullExt.x_advance > 0 ? fullExt.x_advance : fullExt.width;
+            double fullW = measureCairoTextWithFallback(
+                cr, para.c_str(), st.fontSize, st.fontWeight, st.fontItalic);
             if (fullW <= availW + 1.5) {
                 drawLines.push_back(std::move(para));
                 if (st.maxLines > 0 && static_cast<int>(drawLines.size()) >= st.maxLines &&
@@ -686,9 +689,8 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveTextTex(
                     while (lo <= hi) {
                         size_t mid = lo + (hi - lo) / 2;
                         subBuf.assign(para, cpOffsets[idx], cpOffsets[mid] - cpOffsets[idx]);
-                        cairo_text_extents_t ext{};
-                        cairo_text_extents(cr, subBuf.c_str(), &ext);
-                        double w = ext.x_advance > 0 ? ext.x_advance : ext.width;
+                        double w = measureCairoTextWithFallback(
+                            cr, subBuf.c_str(), st.fontSize, st.fontWeight, st.fontItalic);
                         if (w <= availW + 1.5 || mid == idx + 1) {
                             bestIdx = mid;
                             lo = mid + 1;
@@ -724,18 +726,28 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveTextTex(
     for (size_t i = 0; i < drawLines.size(); ++i) {
         const std::string &ln = drawLines[i];
         if (ln.empty()) continue;
-        cairo_text_extents_t ext{};
-        cairo_text_extents(cr, ln.c_str(), &ext);
-        double tw = ext.x_advance > 0 ? ext.x_advance : ext.width;
+        double tw = measureCairoTextWithFallback(
+            cr, ln.c_str(), st.fontSize, st.fontWeight, st.fontItalic);
         double tx = padL;
         if (st.textAlign == TextAlign::Center) {
             tx = padL + std::max(0.0, (availW - tw) * 0.5);
         } else if (st.textAlign == TextAlign::Right) {
             tx = padL + std::max(0.0, availW - tw);
         }
-        double ty = baseTop + i * lineH + (lineH + fext.ascent - fext.descent) * 0.5;
-        cairo_move_to(cr, tx, ty);
-        cairo_show_text(cr, ln.c_str());
+        double ty = computeOpticalBaselineY(baseTop + i * lineH, lineH, st.fontSize, fext.ascent, fext.descent);
+        drawCairoTextWithFallback(cr, tx, ty, ln.c_str(),
+                                  st.fontSize, st.fontWeight, st.fontItalic);
+
+        if (st.textDecoration != TextDecoration::None && tw > 0.5) {
+            double lw = std::max(1.0, std::round(st.fontSize * 0.06));
+            double decY = (st.textDecoration == TextDecoration::Underline)
+                              ? (ty + std::max(2.0, st.fontSize * 0.12))
+                              : (ty - st.fontSize * 0.30);
+            cairo_set_line_width(cr, lw);
+            cairo_move_to(cr, tx, decY);
+            cairo_line_to(cr, tx + tw, decY);
+            cairo_stroke(cr);
+        }
     }
 
     cairo_destroy(cr);
@@ -745,6 +757,99 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveTextTex(
     if (!tex) return nullptr;
 
     auto res = mTextTexCache.emplace(h.h, TextTexEntry{tex, outW, outH, mFrameSeq});
+    return &res.first->second;
+}
+
+const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveRichTextTex(
+    DomNode *node, int logicalW, int logicalH, cairo_t *measureCr, const ImageResolver &imgResolver) {
+    if (!node) return nullptr;
+    const LayoutBox &box = node->layout;
+    const ComputedStyle &st = node->style;
+
+    int texW = std::clamp(static_cast<int>(std::ceil(box.w)), 1, 1600);
+    int texH = std::clamp(static_cast<int>(std::ceil(box.h)), 1, 1024);
+
+    float padL = st.paddingLeft.resolve(box.w, static_cast<float>(logicalW), static_cast<float>(logicalH));
+    float padR = st.paddingRight.resolve(box.w, static_cast<float>(logicalW), static_cast<float>(logicalH));
+    float padT = st.paddingTop.resolve(box.w, static_cast<float>(logicalW), static_cast<float>(logicalH));
+    float padB = st.paddingBottom.resolve(box.w, static_cast<float>(logicalW), static_cast<float>(logicalH));
+    if (std::isnan(padL)) padL = 0;
+    if (std::isnan(padR)) padR = 0;
+    if (std::isnan(padT)) padT = 0;
+    if (std::isnan(padB)) padB = 0;
+    padL += st.borderLeftWidth;
+    padR += st.borderRightWidth;
+    padT += st.borderTopWidth;
+    padB += st.borderBottomWidth;
+
+    float availW = std::max(1.0f, box.w - padL - padR);
+    uint64_t key = hashRichTextNode(node, texW, texH, availW,
+                                    static_cast<float>(logicalW), static_cast<float>(logicalH), 1.0f);
+    // Mix resolved inline image surfaces so async-decoded images regenerate the texture when ready.
+    auto mixImgTree = [&](auto &self, DomNode *cur) -> void {
+        if (!cur || cur->style.displayNone || cur->tag == "#comment") return;
+        if (isImageTag(cur->tag)) {
+            std::string imgSrc = resolveNodeImageSrc(cur);
+            if (!imgSrc.empty()) {
+                cairo_surface_t *s = imgResolver ? imgResolver(imgSrc, node) : nullptr;
+                uintptr_t pv = reinterpret_cast<uintptr_t>(s);
+                key ^= pv + 0x9e3779b97f4a7c15ULL + (key << 6) + (key >> 2);
+            }
+        }
+        for (DomNode *ch : cur->children) self(self, ch);
+    };
+    if (node->hasImageDescendant && imgResolver) {
+        mixImgTree(mixImgTree, node);
+    }
+
+    auto it = mTextTexCache.find(key);
+    if (it != mTextTexCache.end()) {
+        it->second.lastFrame = mFrameSeq;
+        return &it->second;
+    }
+
+    std::vector<std::string> inlineImgs;
+    RichTextLayout rtl = computeRichTextLayout(node, availW,
+                                               static_cast<float>(logicalW),
+                                               static_cast<float>(logicalH),
+                                               1.0f, measureCr, &inlineImgs);
+    if (rtl.fragments.empty()) return nullptr;
+
+    // Also probe JSON-embedded inline images if any
+    if (node->children.empty() && !inlineImgs.empty() && imgResolver) {
+        for (const auto &src : inlineImgs) {
+            cairo_surface_t *s = imgResolver(src, node);
+            uintptr_t pv = reinterpret_cast<uintptr_t>(s);
+            key ^= pv + 0x9e3779b97f4a7c15ULL + (key << 6) + (key >> 2);
+        }
+        auto it2 = mTextTexCache.find(key);
+        if (it2 != mTextTexCache.end()) {
+            it2->second.lastFrame = mFrameSeq;
+            return &it2->second;
+        }
+    }
+
+    pruneTextCacheIfNeeded();
+
+    cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, texW, texH);
+    cairo_t *cr = cairo_create(surf);
+
+    float baseLineH = st.lineHeight > 0.0f
+                          ? (st.lineHeight <= 4.0f ? st.fontSize * st.lineHeight : st.lineHeight)
+                          : std::round(st.fontSize * 1.32f);
+    float baseTop = padT;
+    if (rtl.height > 0.5f && box.h > rtl.height + padT + padB && rtl.height <= baseLineH * 1.25f) {
+        baseTop = std::max(padT, (box.h - rtl.height) * 0.5f);
+    }
+    paintRichTextLayout(cr, rtl, node, padL, baseTop, 1.0f, imgResolver);
+
+    cairo_destroy(cr);
+    int outW = 0, outH = 0;
+    uint32_t tex = uploadCairoSurface(surf, 0, &outW, &outH);
+    cairo_surface_destroy(surf);
+    if (!tex) return nullptr;
+
+    auto res = mTextTexCache.emplace(key, TextTexEntry{tex, outW, outH, mFrameSeq});
     return &res.first->second;
 }
 
@@ -973,10 +1078,10 @@ void Gles2Renderer::prefetchSubtreeImages(DomNode *node,
     if (!node->style.backgroundImage.empty()) {
         (void)imgResolver(node->style.backgroundImage, nullptr);
     }
-    if (node->tag == "image" || node->tag == "img") {
-        auto it = node->attrs.find("src");
-        if (it != node->attrs.end() && !it->second.empty()) {
-            (void)imgResolver(it->second, node);
+    if (isImageTag(node->tag)) {
+        std::string src = resolveNodeImageSrc(node);
+        if (!src.empty()) {
+            (void)imgResolver(src, node);
         }
         return;
     }
@@ -1124,16 +1229,16 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
 
     const bool zeroBox = (box.w <= 0.1f || box.h <= 0.1f);
     if (zeroBox) {
-        if ((node->tag == "image" || node->tag == "img") && imgResolver) {
-            auto it = node->attrs.find("src");
-            if (it != node->attrs.end() && !it->second.empty()) {
-                (void)imgResolver(it->second, node);
+        if (isImageTag(node->tag) && imgResolver) {
+            std::string src = resolveNodeImageSrc(node);
+            if (!src.empty()) {
+                (void)imgResolver(src, node);
             }
         }
         if (!st.backgroundImage.empty() && imgResolver) {
             (void)imgResolver(st.backgroundImage, nullptr);
         }
-        if (node->children.empty() || node->tag == "text" ||
+        if (node->children.empty() || node->tag == "text" || node->tag == "richtext" ||
             ((st.overflowHidden || node->isScrollable()) && !node->hasFixedDescendant)) {
             return;
         }
@@ -1168,10 +1273,8 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
 
     if (zeroBox) {
         // Skip self content rendering for 0-area wrapper containers while still traversing children below
-    } else if (node->tag == "image" || node->tag == "img") {
-        auto itSrc = node->attrs.find("src");
-        static const std::string kEmpty;
-        const std::string &src = (itSrc != node->attrs.end()) ? itSrc->second : kEmpty;
+    } else if (isImageTag(node->tag)) {
+        std::string src = resolveNodeImageSrc(node);
         const GlTexEntry *img = resolveImageTex(src, node, imgResolver);
         if (img && img->w > 0 && img->h > 0) {
             auto itRes = node->attrs.find("resize");
@@ -1272,7 +1375,25 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
             emitSolidRoundedRect(knobX - thumbR, ny + box.h * 0.5f - thumbR, thumbR * 2.0f, thumbR * 2.0f, thumbR,
                                  thumbCol.r, thumbCol.g, thumbCol.b, thumbCol.a * effOpacity);
         }
-    } else if (node->tag == "#text" || node->tag == "text" || node->tag == "richtext" ||
+    } else if (node->tag == "richtext") {
+        bool visible = true;
+        if (!mClipStack.empty()) {
+            const ClipState &cs = mClipStack.back();
+            if (nx + box.w < cs.x0 || nx > cs.x1 || ny + box.h < cs.y0 || ny > cs.y1) {
+                visible = false;
+            }
+        }
+        if (visible) {
+            const TextTexEntry *tt = resolveRichTextTex(node, logicalW, logicalH, mActiveMeasureCr, imgResolver);
+            if (tt) {
+                float sx = std::round(nx);
+                float sy = std::round(ny);
+                auto fw = static_cast<float>(tt->w);
+                auto fh = static_cast<float>(tt->h);
+                emitTexturedQuad(tt->tex, sx, sy, fw, fh, sx, sy, fw, fh, 0.0f, effOpacity);
+            }
+        }
+    } else if (node->tag == "#text" || node->tag == "text" ||
                node->tag == "input" || node->tag == "textarea") {
         const std::string *txtPtr = nullptr;
         ColorRGBA col = node->resolvedColor();
@@ -1312,7 +1433,7 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
         }
     }
 
-    if (node->tag != "text") {
+    if (node->tag != "text" && node->tag != "richtext") {
         float childX = node->isScrollable() ? (nx - node->scrollX) : nx;
         float childY = node->isScrollable() ? (ny - node->scrollY) : ny;
 
@@ -1447,6 +1568,7 @@ void Gles2Renderer::renderTargetPass(int targetW,
     mActiveTargetW = targetW;
     mActiveTargetH = targetH;
     mActiveFlip180 = flip180;
+    mActiveMeasureCr = measureCr;
     mBatch.clear();
     mClipStack.clear();
 

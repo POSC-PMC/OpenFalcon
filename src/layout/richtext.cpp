@@ -1,0 +1,1203 @@
+// SPDX-License-Identifier: MIT
+#include "openfalcon/richtext.h"
+#include "jquick/jquick_json.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
+namespace openfalcon {
+
+namespace {
+
+bool hasNonAsciiByte(const char *s, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        if (static_cast<unsigned char>(s[i]) >= 0x80) return true;
+    }
+    return false;
+}
+
+bool scaledFontHasAllGlyphs(cairo_t *cr, const char *s, size_t len) {
+    if (!cr || !s || len == 0) return true;
+    cairo_scaled_font_t *sf = cairo_get_scaled_font(cr);
+    if (!sf) return true;
+    cairo_glyph_t *glyphs = nullptr;
+    int numGlyphs = 0;
+    cairo_status_t st = cairo_scaled_font_text_to_glyphs(
+        sf, 0.0, 0.0, s, static_cast<int>(len), &glyphs, &numGlyphs, nullptr, nullptr, nullptr);
+    bool ok = true;
+    if (st == CAIRO_STATUS_SUCCESS && glyphs && numGlyphs > 0) {
+        for (int i = 0; i < numGlyphs; ++i) {
+            if (glyphs[i].index == 0) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if (glyphs) cairo_glyph_free(glyphs);
+    return ok;
+}
+
+const char *pickFallbackFamilyForCodepoint(cairo_t *cr,
+                                           const char *cpStart,
+                                           size_t cpLen,
+                                           cairo_font_slant_t slant,
+                                           cairo_font_weight_t weight,
+                                           float fontSize,
+                                           const char *primaryFamily) {
+    if (cpLen == 1 && static_cast<unsigned char>(cpStart[0]) < 0x80) {
+        return primaryFamily;
+    }
+    cairo_select_font_face(cr, primaryFamily, slant, weight);
+    cairo_set_font_size(cr, fontSize);
+    if (scaledFontHasAllGlyphs(cr, cpStart, cpLen)) {
+        return primaryFamily;
+    }
+    static const char *const kFallbackFamilies[] = {
+        "Noto Sans",
+        "DejaVu Sans",
+        "Noto Sans Math",
+        "Noto Sans Symbols",
+        "Noto Sans Symbols 2",
+        "WenQuanYi Micro Hei",
+    };
+    for (const char *fb : kFallbackFamilies) {
+        if (std::strcmp(fb, primaryFamily) == 0) continue;
+        cairo_select_font_face(cr, fb, slant, weight);
+        cairo_set_font_size(cr, fontSize);
+        if (scaledFontHasAllGlyphs(cr, cpStart, cpLen)) {
+            return fb;
+        }
+    }
+    return primaryFamily;
+}
+
+template <typename Callback>
+void runWithCairoFontFallback(cairo_t *cr,
+                              const char *utf8,
+                              float fontSize,
+                              int fontWeight,
+                              bool fontItalic,
+                              Callback &&cb) {
+    if (!cr || !utf8 || !*utf8) return;
+    const size_t totalLen = std::strlen(utf8);
+    const char *primary = defaultUiFontFamily();
+    const cairo_font_slant_t slant = fontItalic ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL;
+    const cairo_font_weight_t weight = fontWeight >= 600 ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL;
+
+    cairo_select_font_face(cr, primary, slant, weight);
+    cairo_set_font_size(cr, fontSize);
+
+    if (!hasNonAsciiByte(utf8, totalLen) || scaledFontHasAllGlyphs(cr, utf8, totalLen)) {
+        cb(utf8, totalLen);
+        return;
+    }
+
+    // Fallback path: split into runs by glyph coverage (e.g. IPA in Noto Sans vs CJK in Noto Sans SC)
+    const char *runFam = nullptr;
+    size_t runStart = 0;
+    std::string runBuf;
+
+    auto flushRun = [&](size_t runEnd) {
+        if (runEnd <= runStart || !runFam) return;
+        cairo_select_font_face(cr, runFam, slant, weight);
+        cairo_set_font_size(cr, fontSize);
+        runBuf.assign(utf8 + runStart, runEnd - runStart);
+        cb(runBuf.c_str(), runBuf.size());
+    };
+
+    for (size_t pos = 0; pos < totalLen;) {
+        unsigned char uc = static_cast<unsigned char>(utf8[pos]);
+        size_t nxt = pos + 1;
+        if (uc >= 0x80) {
+            if ((uc & 0xE0) == 0xC0) nxt = std::min(totalLen, pos + 2);
+            else if ((uc & 0xF0) == 0xE0) nxt = std::min(totalLen, pos + 3);
+            else if ((uc & 0xF8) == 0xF0) nxt = std::min(totalLen, pos + 4);
+        }
+        const char *fam = pickFallbackFamilyForCodepoint(cr, utf8 + pos, nxt - pos, slant, weight, fontSize, primary);
+        if (!runFam) {
+            runFam = fam;
+            runStart = pos;
+        } else if (fam != runFam && std::strcmp(fam, runFam) != 0) {
+            flushRun(pos);
+            runFam = fam;
+            runStart = pos;
+        }
+        pos = nxt;
+    }
+    flushRun(totalLen);
+
+    cairo_select_font_face(cr, primary, slant, weight);
+    cairo_set_font_size(cr, fontSize);
+}
+
+enum class RunKind : uint8_t {
+    Text = 0,
+    Image = 1,
+    LineBreak = 2,
+};
+
+struct RichRun {
+    RunKind kind = RunKind::Text;
+    std::string text;
+    std::string imgSrc;
+    float imgW = 0.0f;
+    float imgH = 0.0f;
+    RichTextStyle style;
+    std::string pseudoRef;
+    int sourceNodeId = 0;
+};
+
+struct Hash64 {
+    uint64_t h = 14695981039346656037ULL;
+    void addBytes(const void *p, size_t n) {
+        const auto *b = static_cast<const uint8_t *>(p);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= b[i];
+            h *= 1099511628211ULL;
+        }
+    }
+    void addInt(int32_t v) { addBytes(&v, sizeof(v)); }
+    void addFloat(float v) { addInt(static_cast<int32_t>(std::round(v * 16.0f))); }
+    void addStr(const std::string &s) {
+        addInt(static_cast<int32_t>(s.size()));
+        if (!s.empty()) addBytes(s.data(), s.size());
+    }
+    void addColor(const ColorRGBA &c) {
+        addInt(static_cast<int32_t>(std::round(c.r * 255.0f)));
+        addInt(static_cast<int32_t>(std::round(c.g * 255.0f)));
+        addInt(static_cast<int32_t>(std::round(c.b * 255.0f)));
+        addInt(static_cast<int32_t>(std::round(c.a * 255.0f)));
+    }
+};
+
+std::string toLowerCopy(const std::string &s) {
+    std::string out = s;
+    for (char &c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+size_t nextUtf8(const std::string &s, size_t pos) {
+    if (pos >= s.size()) return s.size();
+    unsigned char c = static_cast<unsigned char>(s[pos]);
+    if (c < 0x80) return pos + 1;
+    if ((c & 0xE0) == 0xC0) return std::min(s.size(), pos + 2);
+    if ((c & 0xF0) == 0xE0) return std::min(s.size(), pos + 3);
+    if ((c & 0xF8) == 0xF0) return std::min(s.size(), pos + 4);
+    return pos + 1;
+}
+
+void popLastUtf8(std::string &s) {
+    if (s.empty()) return;
+    size_t pos = s.size() - 1;
+    while (pos > 0 && (static_cast<unsigned char>(s[pos]) & 0xC0) == 0x80) {
+        --pos;
+    }
+    s.resize(pos);
+}
+
+std::string normalizeDomRichText(const std::string &raw) {
+    if (raw.find('\n') == std::string::npos && raw.find('\r') == std::string::npos) {
+        return raw;
+    }
+    auto isHws = [](char c) { return c == ' ' || c == '\t'; };
+    auto isAnyWs = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
+
+    // Strip leading [ \t]*[\r\n][ \t\r\n]*
+    size_t start = 0;
+    {
+        size_t p = 0;
+        while (p < raw.size() && isHws(raw[p])) ++p;
+        if (p < raw.size() && (raw[p] == '\n' || raw[p] == '\r')) {
+            while (p < raw.size() && isAnyWs(raw[p])) ++p;
+            start = p;
+        }
+    }
+
+    // Strip trailing [\r\n][ \t\r\n]* while preserving any intentional spaces immediately before the first trailing newline
+    size_t end = raw.size();
+    while (end > start) {
+        size_t p = end;
+        while (p > start && isHws(raw[p - 1])) --p;
+        if (p > start && (raw[p - 1] == '\n' || raw[p - 1] == '\r')) {
+            while (p > start && (raw[p - 1] == '\n' || raw[p - 1] == '\r')) --p;
+            end = p;
+        } else {
+            break;
+        }
+    }
+    if (start >= end) return {};
+
+    // Collapse internal [ \t]*[\r\n][ \t\r\n]* runs into a single ASCII space ' '
+    std::string out;
+    out.reserve(end - start);
+    for (size_t i = start; i < end;) {
+        size_t j = i;
+        while (j < end && isHws(raw[j])) ++j;
+        if (j < end && (raw[j] == '\n' || raw[j] == '\r')) {
+            while (j < end && isAnyWs(raw[j])) ++j;
+            if (out.empty() || out.back() != ' ') out.push_back(' ');
+            i = j;
+        } else {
+            out.append(raw, i, j - i);
+            if (j < end) {
+                out.push_back(raw[j]);
+                i = j + 1;
+            } else {
+                i = j;
+            }
+        }
+    }
+    return out;
+}
+
+std::string decodeHtmlEntities(const std::string &src) {
+    if (src.find('&') == std::string::npos) return src;
+    std::string out;
+    out.reserve(src.size());
+    for (size_t i = 0; i < src.size(); ++i) {
+        if (src[i] == '&') {
+            if (src.compare(i, 6, "&nbsp;") == 0) { out.push_back(' '); i += 5; continue; }
+            if (src.compare(i, 5, "&amp;") == 0) { out.push_back('&'); i += 4; continue; }
+            if (src.compare(i, 4, "&lt;") == 0) { out.push_back('<'); i += 3; continue; }
+            if (src.compare(i, 4, "&gt;") == 0) { out.push_back('>'); i += 3; continue; }
+            if (src.compare(i, 6, "&quot;") == 0) { out.push_back('"'); i += 5; continue; }
+            if (src.compare(i, 5, "&#39;") == 0) { out.push_back('\''); i += 4; continue; }
+            if (src.compare(i, 6, "&apos;") == 0) { out.push_back('\''); i += 5; continue; }
+        }
+        out.push_back(src[i]);
+    }
+    return out;
+}
+
+float resolveOrZero(const CssLength &len, float parentPx, float vw, float vh) {
+    float v = len.resolve(parentPx, vw, vh);
+    return std::isnan(v) ? 0.0f : v;
+}
+
+const std::string *findPseudoRef(const std::unordered_map<std::string, std::string> &attrs) {
+    if (auto it = attrs.find("pseudoRef"); it != attrs.end() && !it->second.empty()) return &it->second;
+    if (auto it = attrs.find("pseudo-ref"); it != attrs.end() && !it->second.empty()) return &it->second;
+    return nullptr;
+}
+
+void applyTagDefaults(const std::string &tag, RichTextStyle &st, float baseRootFontSize) {
+    if (tag == "b" || tag == "strong") {
+        st.fontWeight = 700;
+    } else if (tag == "i" || tag == "em") {
+        st.fontItalic = true;
+    } else if (tag == "u") {
+        st.textDecoration = TextDecoration::Underline;
+    } else if (tag == "s" || tag == "del") {
+        st.textDecoration = TextDecoration::LineThrough;
+    } else if (tag == "small") {
+        st.fontSize = std::max(8.0f, st.fontSize * 0.85f);
+    } else if (tag == "sub") {
+        float prevFs = st.fontSize;
+        st.fontSize = std::max(8.0f, prevFs * 0.72f);
+        st.baselineShift += prevFs * 0.18f;
+    } else if (tag == "sup") {
+        float prevFs = st.fontSize;
+        st.fontSize = std::max(8.0f, prevFs * 0.72f);
+        st.baselineShift -= prevFs * 0.28f;
+    } else if (tag == "h1") {
+        st.fontSize = baseRootFontSize * 1.35f;
+        st.fontWeight = 700;
+    } else if (tag == "h2") {
+        st.fontSize = baseRootFontSize * 1.20f;
+        st.fontWeight = 700;
+    } else if (tag == "h3" || tag == "h4") {
+        st.fontSize = baseRootFontSize * 1.10f;
+        st.fontWeight = 700;
+    } else if (tag == "a") {
+        if (st.textDecoration == TextDecoration::None) {
+            st.textDecoration = TextDecoration::Underline;
+        }
+    }
+}
+
+void appendBlockBreakIfNeeded(std::vector<RichRun> &runs, const RichTextStyle &st) {
+    if (!runs.empty() && runs.back().kind != RunKind::LineBreak) {
+        RichRun br;
+        br.kind = RunKind::LineBreak;
+        br.style = st;
+        runs.push_back(std::move(br));
+    }
+}
+
+void collectDomRuns(DomNode *node,
+                    const RichTextStyle &inherited,
+                    const std::string &inheritedPseudoRef,
+                    float rootFontSize,
+                    float vw,
+                    float vh,
+                    std::vector<RichRun> &runs,
+                    std::vector<std::string> *outImgSrcs) {
+    if (!node || node->style.displayNone || node->tag == "#comment") return;
+
+    const std::string tag = toLowerCopy(node->tag);
+    if (tag == "#text") {
+        std::string txt = normalizeDomRichText(decodeHtmlEntities(node->text));
+        if (txt.empty()) return;
+        RichRun r;
+        r.kind = RunKind::Text;
+        r.text = std::move(txt);
+        r.style = inherited;
+        r.pseudoRef = inheritedPseudoRef;
+        r.sourceNodeId = node->id;
+        runs.push_back(std::move(r));
+        return;
+    }
+
+    RichTextStyle cur = inherited;
+    cur.backgroundColor = ColorRGBA{0.0f, 0.0f, 0.0f, 0.0f};
+    cur.marginLeft = 0.0f;
+    cur.marginRight = 0.0f;
+    cur.paddingLeft = 0.0f;
+    cur.paddingRight = 0.0f;
+
+    applyTagDefaults(tag, cur, rootFontSize);
+
+    // Optional <font color="..." size="..."> HTML attrs
+    if (tag == "font") {
+        if (auto it = node->attrs.find("color"); it != node->attrs.end() && !it->second.empty()) {
+            ColorRGBA fc = parseCssColor(it->second);
+            if (fc.isVisible()) cur.color = fc;
+        }
+    }
+
+    const ComputedStyle &cs = node->style;
+    if (cs.hasExplicitColor) cur.color = cs.color;
+    if (cs.backgroundColor.isVisible()) cur.backgroundColor = cs.backgroundColor;
+    if (cs.hasExplicitFontSize) cur.fontSize = cs.fontSize;
+    if (cs.hasExplicitFontWeight) cur.fontWeight = cs.fontWeight;
+    if (cs.hasExplicitFontItalic) cur.fontItalic = cs.fontItalic;
+    if (cs.hasExplicitTextDecoration) cur.textDecoration = cs.textDecoration;
+
+    cur.marginLeft = resolveOrZero(cs.marginLeft, vw, vw, vh);
+    cur.marginRight = resolveOrZero(cs.marginRight, vw, vw, vh);
+    cur.paddingLeft = resolveOrZero(cs.paddingLeft, vw, vw, vh);
+    cur.paddingRight = resolveOrZero(cs.paddingRight, vw, vw, vh);
+
+    std::string curPseudo = inheritedPseudoRef;
+    if (const std::string *pr = findPseudoRef(node->attrs)) {
+        curPseudo = *pr;
+    }
+
+    if (tag == "br") {
+        RichRun br;
+        br.kind = RunKind::LineBreak;
+        br.style = cur;
+        br.pseudoRef = curPseudo;
+        br.sourceNodeId = node->id;
+        runs.push_back(std::move(br));
+        return;
+    }
+
+    if (isImageTag(tag)) {
+        std::string imgSrc = resolveNodeImageSrc(node);
+        if (imgSrc.empty()) return;
+        float w = cs.width.resolve(vw, vw, vh);
+        float h = cs.height.resolve(vh, vw, vh);
+        if (std::isnan(w) && node->attrs.count("width")) {
+            float aw = std::strtof(node->attrs.at("width").c_str(), nullptr);
+            if (aw > 0.5f) w = aw;
+        }
+        if (std::isnan(h) && node->attrs.count("height")) {
+            float ah = std::strtof(node->attrs.at("height").c_str(), nullptr);
+            if (ah > 0.5f) h = ah;
+        }
+        float natW = 0.0f, natH = 0.0f;
+        if (auto itNw = node->attrs.find("__natW"); itNw != node->attrs.end()) {
+            natW = std::strtof(itNw->second.c_str(), nullptr);
+        }
+        if (auto itNh = node->attrs.find("__natH"); itNh != node->attrs.end()) {
+            natH = std::strtof(itNh->second.c_str(), nullptr);
+        }
+        if (std::isnan(w) && std::isnan(h)) {
+            if (natW > 0.5f && natH > 0.5f) {
+                h = cur.fontSize;
+                w = h * (natW / natH);
+            } else {
+                w = cur.fontSize;
+                h = cur.fontSize;
+            }
+        } else if (std::isnan(w)) {
+            w = (natW > 0.5f && natH > 0.5f) ? h * (natW / natH) : h;
+        } else if (std::isnan(h)) {
+            h = (natW > 0.5f && natH > 0.5f) ? w * (natH / natW) : w;
+        }
+        RichRun r;
+        r.kind = RunKind::Image;
+        r.imgSrc = imgSrc;
+        r.imgW = std::max(1.0f, w);
+        r.imgH = std::max(1.0f, h);
+        r.style = cur;
+        r.pseudoRef = curPseudo;
+        r.sourceNodeId = node->id;
+        runs.push_back(std::move(r));
+        if (outImgSrcs) {
+            if (std::find(outImgSrcs->begin(), outImgSrcs->end(), imgSrc) == outImgSrcs->end()) {
+                outImgSrcs->push_back(imgSrc);
+            }
+        }
+        return;
+    }
+
+    bool isBlock = (tag == "p" || tag == "div" || tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4");
+    if (isBlock) {
+        appendBlockBreakIfNeeded(runs, cur);
+    }
+
+    size_t beforeCount = runs.size();
+    if (!node->children.empty()) {
+        for (DomNode *ch : node->children) {
+            collectDomRuns(ch, cur, curPseudo, rootFontSize, vw, vh, runs, outImgSrcs);
+        }
+    } else if (!node->text.empty()) {
+        std::string txt = decodeHtmlEntities(node->text);
+        if (!txt.empty()) {
+            RichRun r;
+            r.kind = RunKind::Text;
+            r.text = std::move(txt);
+            r.style = cur;
+            r.pseudoRef = curPseudo;
+            r.sourceNodeId = node->id;
+            runs.push_back(std::move(r));
+        }
+    } else if (tag == "text") {
+        if (auto itVal = node->attrs.find("value"); itVal != node->attrs.end() && !itVal->second.empty()) {
+            RichRun r;
+            r.kind = RunKind::Text;
+            r.text = decodeHtmlEntities(itVal->second);
+            r.style = cur;
+            r.pseudoRef = curPseudo;
+            r.sourceNodeId = node->id;
+            runs.push_back(std::move(r));
+        }
+    }
+
+    if (isBlock && runs.size() > beforeCount) {
+        appendBlockBreakIfNeeded(runs, cur);
+    }
+}
+
+void collectJsonRuns(const JQuick::Json &jnode,
+                     const RichTextStyle &inherited,
+                     const std::string &inheritedPseudoRef,
+                     float rootFontSize,
+                     float vw,
+                     float vh,
+                     float pxScale,
+                     std::vector<RichRun> &runs,
+                     std::vector<std::string> *outImgSrcs) {
+    if (!jnode.is_object()) {
+        if (jnode.is_string() && !jnode.string_value().empty()) {
+            RichRun r;
+            r.kind = RunKind::Text;
+            r.text = decodeHtmlEntities(jnode.string_value());
+            r.style = inherited;
+            r.pseudoRef = inheritedPseudoRef;
+            runs.push_back(std::move(r));
+        }
+        return;
+    }
+
+    std::string type = toLowerCopy(jnode["type"].string_value());
+    RichTextStyle cur = inherited;
+    cur.backgroundColor = ColorRGBA{0.0f, 0.0f, 0.0f, 0.0f};
+    cur.marginLeft = 0.0f;
+    cur.marginRight = 0.0f;
+    cur.paddingLeft = 0.0f;
+    cur.paddingRight = 0.0f;
+    applyTagDefaults(type, cur, rootFontSize);
+
+    ComputedStyle tmpCs;
+    const JQuick::Json &jstyle = jnode["style"];
+    if (jstyle.is_object()) {
+        for (const auto &kv : jstyle.object_items()) {
+            std::string vs = kv.second.is_string() ? kv.second.string_value()
+                           : (kv.second.is_number() ? std::to_string(kv.second.number_value()) : "");
+            if (!vs.empty()) {
+                applyStyleProp(tmpCs, kv.first, vs, vw, vh, pxScale);
+            }
+        }
+        if (tmpCs.displayNone) return;
+        if (tmpCs.hasExplicitColor) cur.color = tmpCs.color;
+        if (tmpCs.backgroundColor.isVisible()) cur.backgroundColor = tmpCs.backgroundColor;
+        if (tmpCs.hasExplicitFontSize) cur.fontSize = tmpCs.fontSize;
+        if (tmpCs.hasExplicitFontWeight) cur.fontWeight = tmpCs.fontWeight;
+        if (tmpCs.hasExplicitFontItalic) cur.fontItalic = tmpCs.fontItalic;
+        if (tmpCs.hasExplicitTextDecoration) cur.textDecoration = tmpCs.textDecoration;
+        cur.marginLeft = resolveOrZero(tmpCs.marginLeft, vw, vw, vh);
+        cur.marginRight = resolveOrZero(tmpCs.marginRight, vw, vw, vh);
+        cur.paddingLeft = resolveOrZero(tmpCs.paddingLeft, vw, vw, vh);
+        cur.paddingRight = resolveOrZero(tmpCs.paddingRight, vw, vw, vh);
+    }
+
+    std::string curPseudo = inheritedPseudoRef;
+    const JQuick::Json &jattr = jnode["attr"];
+    std::string attrVal;
+    std::string attrSrc;
+    if (jattr.is_object()) {
+        if (jattr["pseudoRef"].is_string() && !jattr["pseudoRef"].string_value().empty()) {
+            curPseudo = jattr["pseudoRef"].string_value();
+        } else if (jattr["pseudo-ref"].is_string() && !jattr["pseudo-ref"].string_value().empty()) {
+            curPseudo = jattr["pseudo-ref"].string_value();
+        }
+        if (jattr["value"].is_string()) attrVal = jattr["value"].string_value();
+        if (jattr["src"].is_string()) attrSrc = jattr["src"].string_value();
+    }
+
+    if (type == "br") {
+        RichRun br;
+        br.kind = RunKind::LineBreak;
+        br.style = cur;
+        br.pseudoRef = curPseudo;
+        runs.push_back(std::move(br));
+        return;
+    }
+
+    if (type == "img" || type == "image") {
+        if (attrSrc.empty()) return;
+        float w = tmpCs.width.resolve(vw, vw, vh);
+        float h = tmpCs.height.resolve(vh, vw, vh);
+        if (std::isnan(w)) w = cur.fontSize;
+        if (std::isnan(h)) h = cur.fontSize;
+        RichRun r;
+        r.kind = RunKind::Image;
+        r.imgSrc = attrSrc;
+        r.imgW = std::max(1.0f, w);
+        r.imgH = std::max(1.0f, h);
+        r.style = cur;
+        r.pseudoRef = curPseudo;
+        runs.push_back(std::move(r));
+        if (outImgSrcs) {
+            if (std::find(outImgSrcs->begin(), outImgSrcs->end(), attrSrc) == outImgSrcs->end()) {
+                outImgSrcs->push_back(attrSrc);
+            }
+        }
+        return;
+    }
+
+    bool isBlock = (type == "p" || type == "div" || type == "h1" || type == "h2" || type == "h3" || type == "h4");
+    if (isBlock) {
+        appendBlockBreakIfNeeded(runs, cur);
+    }
+    size_t beforeCount = runs.size();
+
+    if (!attrVal.empty()) {
+        RichRun r;
+        r.kind = RunKind::Text;
+        r.text = decodeHtmlEntities(attrVal);
+        r.style = cur;
+        r.pseudoRef = curPseudo;
+        runs.push_back(std::move(r));
+    }
+    const JQuick::Json &jch = jnode["children"];
+    if (jch.is_array()) {
+        for (const auto &c : jch.array_items()) {
+            collectJsonRuns(c, cur, curPseudo, rootFontSize, vw, vh, pxScale, runs, outImgSrcs);
+        }
+    }
+
+    if (isBlock && runs.size() > beforeCount) {
+        appendBlockBreakIfNeeded(runs, cur);
+    }
+}
+
+void collectAllRuns(DomNode *root,
+                    float vw,
+                    float vh,
+                    float pxScale,
+                    std::vector<RichRun> &runs,
+                    std::vector<std::string> *outImgSrcs) {
+    if (!root) return;
+    RichTextStyle rootStyle;
+    rootStyle.color = root->resolvedColor();
+    rootStyle.fontSize = root->style.fontSize;
+    rootStyle.fontWeight = root->style.fontWeight;
+    rootStyle.fontItalic = root->style.fontItalic;
+    rootStyle.textDecoration = root->style.textDecoration;
+
+    std::string rootPseudo;
+    if (const std::string *pr = findPseudoRef(root->attrs)) {
+        rootPseudo = *pr;
+    }
+
+    if (!root->children.empty()) {
+        for (DomNode *ch : root->children) {
+            collectDomRuns(ch, rootStyle, rootPseudo, rootStyle.fontSize, vw, vh, runs, outImgSrcs);
+        }
+    }
+
+    if (runs.empty()) {
+        auto itVal = root->attrs.find("value");
+        if (itVal != root->attrs.end() && !itVal->second.empty()) {
+            const std::string &v = itVal->second;
+            size_t firstNonWs = 0;
+            while (firstNonWs < v.size() && std::isspace(static_cast<unsigned char>(v[firstNonWs]))) {
+                ++firstNonWs;
+            }
+            if (firstNonWs < v.size() && (v[firstNonWs] == '[' || v[firstNonWs] == '{')) {
+                std::string err;
+                JQuick::Json parsed = JQuick::Json::parse(v, err, JQuick::STANDARD);
+                if (err.empty() && parsed.is_array()) {
+                    for (const auto &item : parsed.array_items()) {
+                        collectJsonRuns(item, rootStyle, rootPseudo, rootStyle.fontSize,
+                                        vw, vh, pxScale, runs, outImgSrcs);
+                    }
+                } else if (err.empty() && parsed.is_object()) {
+                    collectJsonRuns(parsed, rootStyle, rootPseudo, rootStyle.fontSize,
+                                    vw, vh, pxScale, runs, outImgSrcs);
+                }
+            }
+            if (runs.empty()) {
+                RichRun r;
+                r.kind = RunKind::Text;
+                r.text = decodeHtmlEntities(v);
+                r.style = rootStyle;
+                r.pseudoRef = rootPseudo;
+                r.sourceNodeId = root->id;
+                runs.push_back(std::move(r));
+            }
+        } else if (!root->text.empty()) {
+            RichRun r;
+            r.kind = RunKind::Text;
+            r.text = decodeHtmlEntities(root->text);
+            r.style = rootStyle;
+            r.pseudoRef = rootPseudo;
+            r.sourceNodeId = root->id;
+            runs.push_back(std::move(r));
+        }
+    }
+
+    // Trim trailing block/line breaks generated by closing </p> or </div>
+    while (!runs.empty() && runs.back().kind == RunKind::LineBreak && runs.back().sourceNodeId != 0) {
+        // Keep explicit <br> only if it's not a trailing block break; sourceNodeId==0 means synthetic block break
+        break;
+    }
+    while (!runs.empty() && runs.back().kind == RunKind::LineBreak && runs.back().sourceNodeId == 0) {
+        runs.pop_back();
+    }
+}
+
+double measureRichTextString(cairo_t *cr, const std::string &txt, const RichTextStyle &st) {
+    if (txt.empty()) return 0.0;
+    if (!cr) {
+        double w = 0.0;
+        for (size_t i = 0; i < txt.size();) {
+            size_t nxt = nextUtf8(txt, i);
+            w += (nxt - i > 1) ? st.fontSize : (st.fontSize * 0.56);
+            i = nxt;
+        }
+        return w;
+    }
+    return measureCairoTextWithFallback(cr, txt.c_str(), st.fontSize, st.fontWeight, st.fontItalic);
+}
+
+void hashSubtree(DomNode *node, float vw, float vh, Hash64 &h) {
+    if (!node) return;
+    h.addStr(node->tag);
+    h.addInt(node->style.displayNone ? 1 : 0);
+    if (node->style.displayNone || node->tag == "#comment") return;
+    h.addStr(node->text);
+    if (auto it = node->attrs.find("src"); it != node->attrs.end()) h.addStr(it->second);
+    if (auto it = node->attrs.find("value"); it != node->attrs.end()) h.addStr(it->second);
+    if (auto it = node->attrs.find("__natW"); it != node->attrs.end()) h.addStr(it->second);
+    if (auto it = node->attrs.find("__natH"); it != node->attrs.end()) h.addStr(it->second);
+    if (const std::string *pr = findPseudoRef(node->attrs)) h.addStr(*pr);
+    const ComputedStyle &st = node->style;
+    h.addInt(st.hasExplicitColor ? 1 : 0);
+    h.addColor(st.color);
+    h.addColor(st.backgroundColor);
+    h.addFloat(st.fontSize);
+    h.addInt(st.fontWeight);
+    h.addInt(st.fontItalic ? 1 : 0);
+    h.addInt(static_cast<int32_t>(st.textDecoration));
+    h.addFloat(resolveOrZero(st.marginLeft, vw, vw, vh));
+    h.addFloat(resolveOrZero(st.marginRight, vw, vw, vh));
+    h.addFloat(resolveOrZero(st.paddingLeft, vw, vw, vh));
+    h.addFloat(resolveOrZero(st.paddingRight, vw, vw, vh));
+    h.addFloat(st.width.resolve(vw, vw, vh));
+    h.addFloat(st.height.resolve(vh, vw, vh));
+    h.addInt(static_cast<int32_t>(node->children.size()));
+    for (DomNode *ch : node->children) {
+        hashSubtree(ch, vw, vh, h);
+    }
+}
+
+} // namespace
+
+double measureCairoTextWithFallback(cairo_t *cr, const char *utf8,
+                                    float fontSize, int fontWeight, bool fontItalic) {
+    if (!cr || !utf8 || !*utf8) return 0.0;
+    double totalW = 0.0;
+    runWithCairoFontFallback(cr, utf8, fontSize, fontWeight, fontItalic,
+                             [&](const char *seg, size_t /*len*/) {
+        cairo_text_extents_t ext{};
+        cairo_text_extents(cr, seg, &ext);
+        totalW += (ext.x_advance > 0.0) ? ext.x_advance : ext.width;
+    });
+    return totalW;
+}
+
+void drawCairoTextWithFallback(cairo_t *cr, double x, double y, const char *utf8,
+                               float fontSize, int fontWeight, bool fontItalic) {
+    if (!cr || !utf8 || !*utf8) return;
+    double curX = x;
+    runWithCairoFontFallback(cr, utf8, fontSize, fontWeight, fontItalic,
+                             [&](const char *seg, size_t /*len*/) {
+        cairo_move_to(cr, curX, y);
+        cairo_show_text(cr, seg);
+        cairo_text_extents_t ext{};
+        cairo_text_extents(cr, seg, &ext);
+        curX += (ext.x_advance > 0.0) ? ext.x_advance : ext.width;
+    });
+}
+
+double computeOpticalBaselineY(double lineTop, double lineH, double fontSize,
+                               double ascent, double descent) {
+    double halfSpan = std::min((ascent - descent) * 0.5, fontSize * 0.38);
+    double ty = lineTop + (lineH * 0.5) + halfSpan;
+    double minTy = lineTop + std::min(lineH * 0.85, fontSize * 0.84);
+    double maxTy = lineTop + lineH - std::max(1.5, fontSize * 0.12);
+    if (maxTy >= minTy) {
+        ty = std::clamp(ty, minTy, maxTy);
+    }
+    return ty;
+}
+
+RichTextLayout computeRichTextLayout(DomNode *node,
+                                     float maxWidth,
+                                     float vw,
+                                     float vh,
+                                     float pxScale,
+                                     cairo_t *cr,
+                                     std::vector<std::string> *outInlineImageSrcs) {
+    RichTextLayout out;
+    if (!node) return out;
+
+    std::vector<RichRun> runs;
+    collectAllRuns(node, vw, vh, pxScale, runs, outInlineImageSrcs);
+    if (runs.empty()) return out;
+
+    const ComputedStyle &rootSt = node->style;
+    float baseLineH = rootSt.lineHeight > 0.0f
+                          ? (rootSt.lineHeight <= 4.0f ? rootSt.fontSize * rootSt.lineHeight : rootSt.lineHeight)
+                          : std::round(rootSt.fontSize * 1.32f);
+    bool constrained = !std::isnan(maxWidth) && maxWidth > 1.0f;
+    float limitW = constrained ? maxWidth : 1e9f;
+    int maxLines = rootSt.maxLines;
+
+    struct LineBuf {
+        std::vector<RichTextFragment> frags;
+        float curX = 0.0f;
+        float maxFont = 0.0f;
+        float maxItemH = 0.0f;
+    };
+
+    std::vector<LineBuf> lines;
+    lines.emplace_back();
+    lines.back().maxFont = rootSt.fontSize;
+    lines.back().maxItemH = baseLineH;
+
+    bool truncated = false;
+    auto canAddMoreLines = [&]() -> bool {
+        return maxLines <= 0 || static_cast<int>(lines.size()) < maxLines;
+    };
+    auto startNewLine = [&]() -> bool {
+        if (!canAddMoreLines()) {
+            truncated = true;
+            return false;
+        }
+        lines.emplace_back();
+        lines.back().maxFont = rootSt.fontSize;
+        lines.back().maxItemH = baseLineH;
+        return true;
+    };
+
+    auto appendEllipsisToLastLine = [&]() {
+        if (lines.empty()) return;
+        for (auto it = lines.back().frags.rbegin(); it != lines.back().frags.rend(); ++it) {
+            if (!it->isImage && !it->text.empty()) {
+                popLastUtf8(it->text);
+                it->text += "…";
+                it->w = static_cast<float>(measureRichTextString(cr, it->text, it->style)) +
+                        it->style.paddingLeft + it->style.paddingRight;
+                return;
+            }
+        }
+    };
+
+    std::vector<size_t> cpOffsets;
+    std::string subBuf;
+
+    for (const RichRun &run : runs) {
+        if (truncated) break;
+
+        if (run.kind == RunKind::LineBreak) {
+            if (!startNewLine()) break;
+            continue;
+        }
+
+        if (run.kind == RunKind::Image) {
+            float needW = run.style.marginLeft + run.imgW + run.style.marginRight;
+            if (constrained && lines.back().curX > 0.5f && lines.back().curX + needW > limitW + 0.5f) {
+                if (!startNewLine()) break;
+            }
+            LineBuf &ln = lines.back();
+            RichTextFragment f;
+            f.isImage = true;
+            f.x = ln.curX + run.style.marginLeft;
+            f.w = run.imgW;
+            f.h = run.imgH;
+            f.imgSrc = run.imgSrc;
+            f.style = run.style;
+            f.pseudoRef = run.pseudoRef;
+            f.sourceNodeId = run.sourceNodeId;
+            ln.curX = f.x + f.w + run.style.marginRight;
+            ln.maxItemH = std::max(ln.maxItemH, run.imgH);
+            ln.frags.push_back(std::move(f));
+            continue;
+        }
+
+        // RunKind::Text — split by embedded '\n'
+        size_t pStart = 0;
+        while (pStart <= run.text.size()) {
+            if (truncated) break;
+            size_t nl = run.text.find('\n', pStart);
+            std::string para = (nl == std::string::npos) ? run.text.substr(pStart)
+                                                         : run.text.substr(pStart, nl - pStart);
+            if (!para.empty()) {
+                float padH = run.style.paddingLeft + run.style.paddingRight;
+                float fontLineH = std::max(baseLineH, std::round(run.style.fontSize * 1.25f));
+                double fullW = measureRichTextString(cr, para, run.style);
+                float totalW = run.style.marginLeft + static_cast<float>(fullW) + padH + run.style.marginRight;
+
+                if (!constrained || lines.back().curX + totalW <= limitW + 1.0f) {
+                    LineBuf &ln = lines.back();
+                    RichTextFragment f;
+                    f.x = ln.curX + run.style.marginLeft;
+                    f.w = static_cast<float>(fullW) + padH;
+                    f.h = fontLineH;
+                    f.text = std::move(para);
+                    f.style = run.style;
+                    f.pseudoRef = run.pseudoRef;
+                    f.sourceNodeId = run.sourceNodeId;
+                    ln.curX = f.x + f.w + run.style.marginRight;
+                    ln.maxFont = std::max(ln.maxFont, run.style.fontSize);
+                    ln.maxItemH = std::max(ln.maxItemH, fontLineH);
+                    ln.frags.push_back(std::move(f));
+                } else {
+                    // Wrap paragraph across lines
+                    cpOffsets.clear();
+                    cpOffsets.push_back(0);
+                    for (size_t p = 0; p < para.size();) {
+                        p = nextUtf8(para, p);
+                        cpOffsets.push_back(p);
+                    }
+                    size_t idx = 0;
+                    const size_t nCp = cpOffsets.size() - 1;
+                    bool firstSlice = true;
+                    while (idx < nCp) {
+                        float mL = firstSlice ? run.style.marginLeft : 0.0f;
+                        float remW = limitW - lines.back().curX - mL - padH;
+
+                        // If current line already has content and the first word up to whitespace doesn't fit
+                        // (but would fit on a fresh line), break before placing it.
+                        if (lines.back().curX > 0.5f) {
+                            size_t firstSpaceCp = idx;
+                            while (firstSpaceCp < nCp) {
+                                size_t b0 = cpOffsets[firstSpaceCp];
+                                size_t b1 = cpOffsets[firstSpaceCp + 1];
+                                if (b1 - b0 == 1 && (para[b0] == ' ' || para[b0] == '\t')) break;
+                                if (static_cast<unsigned char>(para[b0]) >= 0x80) break;
+                                ++firstSpaceCp;
+                            }
+                            if (firstSpaceCp > idx && firstSpaceCp <= nCp) {
+                                subBuf.assign(para, cpOffsets[idx], cpOffsets[firstSpaceCp] - cpOffsets[idx]);
+                                double wordW = measureRichTextString(cr, subBuf, run.style);
+                                if (wordW > remW + 1.0 && wordW <= limitW + 1.0) {
+                                    if (!startNewLine()) {
+                                        truncated = true;
+                                        break;
+                                    }
+                                    remW = limitW - mL - padH;
+                                }
+                            }
+                        }
+
+                        if (remW < run.style.fontSize * 0.4f && lines.back().curX > 0.5f) {
+                            if (!startNewLine()) {
+                                truncated = true;
+                                break;
+                            }
+                            remW = limitW - mL - padH;
+                        }
+
+                        size_t lo = idx + 1;
+                        size_t hi = nCp;
+                        size_t bestIdx = idx + 1;
+                        double bestW = 0.0;
+                        while (lo <= hi) {
+                            size_t mid = lo + (hi - lo) / 2;
+                            subBuf.assign(para, cpOffsets[idx], cpOffsets[mid] - cpOffsets[idx]);
+                            double cw = measureRichTextString(cr, subBuf, run.style);
+                            if (cw <= remW + 1.0 || mid == idx + 1) {
+                                bestIdx = mid;
+                                bestW = cw;
+                                lo = mid + 1;
+                            } else {
+                                hi = mid - 1;
+                            }
+                        }
+
+                        // Snap ASCII word break back to whitespace if splitting mid-word
+                        if (bestIdx < nCp) {
+                            unsigned char nextCh = static_cast<unsigned char>(para[cpOffsets[bestIdx]]);
+                            unsigned char prevCh = static_cast<unsigned char>(para[cpOffsets[bestIdx] - 1]);
+                            if (nextCh < 0x80 && prevCh < 0x80 &&
+                                !std::isspace(nextCh) && !std::isspace(prevCh)) {
+                                for (size_t k = bestIdx; k > idx + 1; --k) {
+                                    unsigned char ck = static_cast<unsigned char>(para[cpOffsets[k] - 1]);
+                                    if (ck == ' ' || ck == '\t') {
+                                        bestIdx = k;
+                                        subBuf.assign(para, cpOffsets[idx], cpOffsets[bestIdx] - cpOffsets[idx]);
+                                        bestW = measureRichTextString(cr, subBuf, run.style);
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            subBuf.assign(para, cpOffsets[idx], cpOffsets[bestIdx] - cpOffsets[idx]);
+                            bestW = measureRichTextString(cr, subBuf, run.style);
+                        }
+
+                        LineBuf &ln = lines.back();
+                        RichTextFragment f;
+                        f.x = ln.curX + mL;
+                        f.w = static_cast<float>(bestW) + padH;
+                        f.h = fontLineH;
+                        f.text = para.substr(cpOffsets[idx], cpOffsets[bestIdx] - cpOffsets[idx]);
+                        f.style = run.style;
+                        f.pseudoRef = run.pseudoRef;
+                        f.sourceNodeId = run.sourceNodeId;
+                        float mR = (bestIdx == nCp) ? run.style.marginRight : 0.0f;
+                        ln.curX = f.x + f.w + mR;
+                        ln.maxFont = std::max(ln.maxFont, run.style.fontSize);
+                        ln.maxItemH = std::max(ln.maxItemH, fontLineH);
+                        ln.frags.push_back(std::move(f));
+
+                        idx = bestIdx;
+                        firstSlice = false;
+                        if (idx < nCp) {
+                            if (!startNewLine()) {
+                                truncated = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (nl == std::string::npos) break;
+            if (!startNewLine()) break;
+            pStart = nl + 1;
+        }
+    }
+
+    if (truncated) {
+        appendEllipsisToLastLine();
+    }
+
+    float widest = 0.0f;
+    float yCursor = 0.0f;
+    for (const auto &ln : lines) {
+        widest = std::max(widest, ln.curX);
+        yCursor += ln.maxItemH;
+    }
+    out.width = std::ceil(widest);
+    out.height = std::ceil(yCursor);
+
+    float alignRefW = constrained ? maxWidth : out.width;
+    yCursor = 0.0f;
+    for (auto &ln : lines) {
+        float lineH = ln.maxItemH;
+        double fAsc = ln.maxFont * 1.16;
+        double fDesc = ln.maxFont * 0.28;
+        if (cr) {
+            cairo_select_font_face(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+            cairo_set_font_size(cr, ln.maxFont);
+            cairo_font_extents_t fext{};
+            cairo_font_extents(cr, &fext);
+            fAsc = fext.ascent;
+            fDesc = fext.descent;
+        }
+        double lineBaseline = computeOpticalBaselineY(yCursor, lineH, ln.maxFont, fAsc, fDesc);
+
+        float xShift = 0.0f;
+        if (rootSt.textAlign == TextAlign::Center) {
+            xShift = std::max(0.0f, (alignRefW - ln.curX) * 0.5f);
+        } else if (rootSt.textAlign == TextAlign::Right) {
+            xShift = std::max(0.0f, alignRefW - ln.curX);
+        }
+
+        for (auto &f : ln.frags) {
+            f.x += xShift;
+            if (f.isImage) {
+                f.y = yCursor + std::max(0.0f, (lineH - f.h) * 0.5f);
+                f.baselineY = static_cast<float>(lineBaseline);
+            } else {
+                f.y = yCursor;
+                f.h = lineH;
+                f.baselineY = static_cast<float>(lineBaseline) + f.style.baselineShift;
+            }
+            out.fragments.push_back(std::move(f));
+        }
+        yCursor += lineH;
+    }
+
+    return out;
+}
+
+void paintRichTextLayout(cairo_t *cr,
+                         const RichTextLayout &rtl,
+                         DomNode *ownerNode,
+                         float originX,
+                         float originY,
+                         float opacity,
+                         const RichTextImageResolver &imgResolver) {
+    if (!cr || rtl.fragments.empty() || opacity <= 0.002f) return;
+
+    for (const auto &f : rtl.fragments) {
+        double fx = originX + f.x;
+        double fy = originY + f.y;
+
+        if (f.style.backgroundColor.isVisible()) {
+            cairo_set_source_rgba(cr, f.style.backgroundColor.r, f.style.backgroundColor.g,
+                                  f.style.backgroundColor.b, f.style.backgroundColor.a * opacity);
+            cairo_rectangle(cr, fx, fy, f.w, f.h);
+            cairo_fill(cr);
+        }
+
+        if (f.isImage) {
+            if (imgResolver && !f.imgSrc.empty()) {
+                cairo_surface_t *img = imgResolver(f.imgSrc, ownerNode);
+                if (img) {
+                    int iw = cairo_image_surface_get_width(img);
+                    int ih = cairo_image_surface_get_height(img);
+                    if (iw > 0 && ih > 0) {
+                        cairo_save(cr);
+                        cairo_translate(cr, fx, fy);
+                        cairo_scale(cr, f.w / static_cast<double>(iw), f.h / static_cast<double>(ih));
+                        cairo_set_source_surface(cr, img, 0.0, 0.0);
+                        cairo_paint_with_alpha(cr, opacity);
+                        cairo_restore(cr);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (f.text.empty()) continue;
+        cairo_set_source_rgba(cr, f.style.color.r, f.style.color.g, f.style.color.b, f.style.color.a * opacity);
+
+        double tx = fx + f.style.paddingLeft;
+        double ty = originY + f.baselineY;
+        drawCairoTextWithFallback(cr, tx, ty, f.text.c_str(),
+                                  f.style.fontSize, f.style.fontWeight, f.style.fontItalic);
+
+        if (f.style.textDecoration != TextDecoration::None) {
+            double lineW = std::max(0.0, static_cast<double>(f.w) - f.style.paddingLeft - f.style.paddingRight);
+            if (lineW > 0.5) {
+                double lw = std::max(1.0, std::round(f.style.fontSize * 0.06));
+                double decY = (f.style.textDecoration == TextDecoration::Underline)
+                                  ? (ty + std::max(2.0, f.style.fontSize * 0.12))
+                                  : (ty - f.style.fontSize * 0.30);
+                cairo_set_line_width(cr, lw);
+                cairo_move_to(cr, tx, decY);
+                cairo_line_to(cr, tx + lineW, decY);
+                cairo_stroke(cr);
+            }
+        }
+    }
+}
+
+bool hitTestRichText(const RichTextLayout &rtl,
+                     float localX,
+                     float localY,
+                     std::string &outPseudoRef,
+                     int &outSourceNodeId) {
+    outPseudoRef.clear();
+    outSourceNodeId = 0;
+    constexpr float kPad = 4.0f;
+    for (const auto &f : rtl.fragments) {
+        if (localX >= f.x - kPad && localX <= f.x + f.w + kPad &&
+            localY >= f.y - kPad && localY <= f.y + f.h + kPad) {
+            outPseudoRef = f.pseudoRef;
+            outSourceNodeId = f.sourceNodeId;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint64_t hashRichTextNode(DomNode *node,
+                          int texW,
+                          int texH,
+                          float availW,
+                          float vw,
+                          float vh,
+                          float pxScale) {
+    Hash64 h;
+    h.addInt(texW);
+    h.addInt(texH);
+    h.addFloat(availW);
+    h.addFloat(pxScale);
+    if (node) {
+        h.addInt(static_cast<int32_t>(node->style.textAlign));
+        h.addInt(node->style.maxLines);
+        h.addFloat(node->style.lineHeight);
+        h.addColor(node->resolvedColor());
+        hashSubtree(node, vw, vh, h);
+    }
+    return h.h;
+}
+
+std::string resolveNodeImageSrc(const DomNode *node) {
+    if (!node) return {};
+    auto it = node->attrs.find("src");
+    if (it == node->attrs.end() || it->second.empty()) return {};
+    const std::string &raw = it->second;
+    if (node->tag != "image-frame") {
+        return raw;
+    }
+    std::vector<std::string> frames;
+    size_t start = 0;
+    while (start <= raw.size()) {
+        size_t comma = raw.find(',', start);
+        std::string item = (comma == std::string::npos) ? raw.substr(start) : raw.substr(start, comma - start);
+        size_t a = 0;
+        size_t b = item.size();
+        while (a < b && (std::isspace(static_cast<unsigned char>(item[a])) || item[a] == '[' || item[a] == '"' || item[a] == '\'')) ++a;
+        while (b > a && (std::isspace(static_cast<unsigned char>(item[b - 1])) || item[b - 1] == ']' || item[b - 1] == '"' || item[b - 1] == '\'')) --b;
+        if (b > a) frames.push_back(item.substr(a, b - a));
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    if (frames.empty()) return {};
+    size_t idx = 0;
+    if (auto itIdx = node->attrs.find("index"); itIdx != node->attrs.end() && !itIdx->second.empty()) {
+        long v = std::strtol(itIdx->second.c_str(), nullptr, 10);
+        if (v > 0) idx = static_cast<size_t>(v);
+    } else if (auto itFrm = node->attrs.find("frame"); itFrm != node->attrs.end() && !itFrm->second.empty()) {
+        long v = std::strtol(itFrm->second.c_str(), nullptr, 10);
+        if (v > 0) idx = static_cast<size_t>(v);
+    }
+    if (idx >= frames.size()) idx = frames.size() - 1;
+    return frames[idx];
+}
+
+} // namespace openfalcon

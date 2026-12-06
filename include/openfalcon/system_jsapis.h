@@ -23,7 +23,24 @@ struct RunningAppStatus {
 struct SystemSessionHooks {
     std::function<std::vector<RunningAppStatus>()> listRunningApps;
     std::function<bool(const std::string &appId)> stopApp;
+    std::function<std::string(const std::string &rawUrl)> normalizeServiceUrl;
+    std::function<void(const std::string &serviceKey)> requestStartService;
+    std::function<void(uint64_t proxyId)> scheduleProxyConnected;
+    std::function<void(const std::string &serviceKey, int32_t reqId, const std::string &action,
+                       const std::string &paramsJson)>
+        dispatchServiceCommand;
+    std::function<void(const std::string &serviceKey, bool connected)> notifyServiceLinkState;
 };
+
+void notifyServiceReady(const std::string &serviceKey);
+void notifyProxyConnectedById(uint64_t proxyId);
+void deliverServiceMessage(const std::string &serviceKey, const std::string &topic,
+                           const std::string &payloadJson);
+void deliverServiceCommandReply(int32_t reqId, int32_t code, const std::string &resultJson);
+bool serviceHasConnection(const std::string &serviceKey);
+void unregisterServiceKey(const std::string &serviceKey);
+void cleanupServiceProxiesForContext(JSContext *ctx);
+void registerServiceRuntimeGlobals(JSContext *ctx);
 
 void registerCoreSystemJsapis(WlCairoWindow *window,
                               PackageManager *pkgMgr,

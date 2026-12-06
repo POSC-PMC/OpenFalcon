@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/renderer.h"
+#include "openfalcon/richtext.h"
 #include "wl_gles_renderer.h"
 #include "xdg-shell-client-protocol.h"
 
@@ -1365,16 +1366,16 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
     }
     const bool zeroBox = (box.w <= 0.1f || box.h <= 0.1f);
     if (zeroBox) {
-        if (node->tag == "image" || node->tag == "img") {
-            auto it = node->attrs.find("src");
-            if (it != node->attrs.end() && !it->second.empty()) {
-                (void)resolveImageSurface(it->second, node);
+        if (isImageTag(node->tag)) {
+            std::string src = resolveNodeImageSrc(node);
+            if (!src.empty()) {
+                (void)resolveImageSurface(src, node);
             }
         }
         if (!st.backgroundImage.empty()) {
             (void)resolveImageSurface(st.backgroundImage, nullptr);
         }
-        if (node->children.empty() || node->tag == "text" ||
+        if (node->children.empty() || node->tag == "text" || node->tag == "richtext" ||
             ((st.overflowHidden || node->isScrollable()) && !node->hasFixedDescendant)) {
             return;
         }
@@ -1418,7 +1419,7 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
 
     // Clip when overflow:hidden, scrollable, or rounded corners with children
     bool doClip = !zeroBox && (st.overflowHidden || node->isScrollable() ||
-                  (st.borderRadius > 0.5f && (!node->children.empty() || node->tag == "image")));
+                  (st.borderRadius > 0.5f && (!node->children.empty() || isImageTag(node->tag))));
     if (doClip) {
         cairo_save(cr);
         roundedRectPath(cr, 0, 0, box.w, box.h, st.borderRadius);
@@ -1428,10 +1429,8 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
     // Content rendering by tag
     if (zeroBox) {
         // Skip self content rendering on 0-area wrappers while traversing children below
-    } else if (node->tag == "image" || node->tag == "img") {
-        auto itSrc = node->attrs.find("src");
-        static const std::string kEmpty;
-        const std::string &src = (itSrc != node->attrs.end()) ? itSrc->second : kEmpty;
+    } else if (isImageTag(node->tag)) {
+        std::string src = resolveNodeImageSrc(node);
         cairo_surface_t *img = resolveImageSurface(src, node);
         if (img) {
             int iw = cairo_image_surface_get_width(img);
@@ -1543,7 +1542,35 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
             cairo_set_source_rgba(cr, thumbCol.r, thumbCol.g, thumbCol.b, thumbCol.a);
             cairo_fill(cr);
         }
-    } else if (node->tag == "#text" || node->tag == "text" || node->tag == "richtext" ||
+    } else if (node->tag == "richtext") {
+        float padL = st.paddingLeft.resolve(box.w, mLogicalW, mLogicalH);
+        float padR = st.paddingRight.resolve(box.w, mLogicalW, mLogicalH);
+        float padT = st.paddingTop.resolve(box.w, mLogicalW, mLogicalH);
+        float padB = st.paddingBottom.resolve(box.w, mLogicalW, mLogicalH);
+        if (std::isnan(padL)) padL = 0;
+        if (std::isnan(padR)) padR = 0;
+        if (std::isnan(padT)) padT = 0;
+        if (std::isnan(padB)) padB = 0;
+        padL += st.borderLeftWidth;
+        padR += st.borderRightWidth;
+        padT += st.borderTopWidth;
+        padB += st.borderBottomWidth;
+        float availW = std::max(1.0f, box.w - padL - padR);
+        RichTextLayout rtl = computeRichTextLayout(node, availW, mLogicalW, mLogicalH, 1.0f, cr);
+        if (!rtl.fragments.empty()) {
+            float baseLineH = st.lineHeight > 0.0f
+                                  ? (st.lineHeight <= 4.0f ? st.fontSize * st.lineHeight : st.lineHeight)
+                                  : std::round(st.fontSize * 1.32f);
+            float baseTop = padT;
+            if (rtl.height > 0.5f && box.h > rtl.height + padT + padB && rtl.height <= baseLineH * 1.25f) {
+                baseTop = std::max(padT, (box.h - rtl.height) * 0.5f);
+            }
+            paintRichTextLayout(cr, rtl, node, padL, baseTop, 1.0f,
+                                [this](const std::string &src, DomNode *owner) {
+                                    return resolveImageSurface(src, owner);
+                                });
+        }
+    } else if (node->tag == "#text" || node->tag == "text" ||
                node->tag == "input" || node->tag == "textarea") {
         const std::string *txtPtr = nullptr;
         ColorRGBA col = node->resolvedColor();
@@ -1580,7 +1607,8 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
                               ? (st.lineHeight <= 4.0f ? st.fontSize * st.lineHeight : st.lineHeight)
                               : std::round(st.fontSize * 1.32f);
 
-            cairo_select_font_face(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL,
+            cairo_select_font_face(cr, defaultUiFontFamily(),
+                                   st.fontItalic ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL,
                                    st.fontWeight >= 600 ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
             cairo_set_font_size(cr, st.fontSize);
             cairo_font_extents_t fext{};
@@ -1599,9 +1627,8 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
                 if (para.empty()) {
                     drawLines.emplace_back("");
                 } else {
-                    cairo_text_extents_t fullExt{};
-                    cairo_text_extents(cr, para.c_str(), &fullExt);
-                    double fullW = fullExt.x_advance > 0 ? fullExt.x_advance : fullExt.width;
+                    double fullW = measureCairoTextWithFallback(
+                        cr, para.c_str(), st.fontSize, st.fontWeight, st.fontItalic);
                     if (fullW <= availW + 1.5) {
                         drawLines.push_back(std::move(para));
                         if (st.maxLines > 0 && static_cast<int>(drawLines.size()) >= st.maxLines &&
@@ -1625,9 +1652,8 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
                             while (lo <= hi) {
                                 size_t mid = lo + (hi - lo) / 2;
                                 subBuf.assign(para, cpOffsets[idx], cpOffsets[mid] - cpOffsets[idx]);
-                                cairo_text_extents_t ext{};
-                                cairo_text_extents(cr, subBuf.c_str(), &ext);
-                                double w = ext.x_advance > 0 ? ext.x_advance : ext.width;
+                                double w = measureCairoTextWithFallback(
+                                    cr, subBuf.c_str(), st.fontSize, st.fontWeight, st.fontItalic);
                                 if (w <= availW + 1.5 || mid == idx + 1) {
                                     bestIdx = mid;
                                     lo = mid + 1;
@@ -1663,24 +1689,34 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
             for (size_t i = 0; i < drawLines.size(); ++i) {
                 const std::string &ln = drawLines[i];
                 if (ln.empty()) continue;
-                cairo_text_extents_t ext{};
-                cairo_text_extents(cr, ln.c_str(), &ext);
-                double tw = ext.x_advance > 0 ? ext.x_advance : ext.width;
+                double tw = measureCairoTextWithFallback(
+                    cr, ln.c_str(), st.fontSize, st.fontWeight, st.fontItalic);
                 double tx = padL;
                 if (st.textAlign == TextAlign::Center) {
                     tx = padL + std::max(0.0, (availW - tw) * 0.5);
                 } else if (st.textAlign == TextAlign::Right) {
                     tx = padL + std::max(0.0, availW - tw);
                 }
-                double ty = baseTop + i * lineH + (lineH + fext.ascent - fext.descent) * 0.5;
-                cairo_move_to(cr, tx, ty);
-                cairo_show_text(cr, ln.c_str());
+                double ty = computeOpticalBaselineY(baseTop + i * lineH, lineH, st.fontSize, fext.ascent, fext.descent);
+                drawCairoTextWithFallback(cr, tx, ty, ln.c_str(),
+                                          st.fontSize, st.fontWeight, st.fontItalic);
+
+                if (st.textDecoration != TextDecoration::None && tw > 0.5) {
+                    double lw = std::max(1.0, std::round(st.fontSize * 0.06));
+                    double decY = (st.textDecoration == TextDecoration::Underline)
+                                      ? (ty + std::max(2.0, st.fontSize * 0.12))
+                                      : (ty - st.fontSize * 0.30);
+                    cairo_set_line_width(cr, lw);
+                    cairo_move_to(cr, tx, decY);
+                    cairo_line_to(cr, tx + tw, decY);
+                    cairo_stroke(cr);
+                }
             }
         }
     }
 
     // Children (with scroll offset if <scroller> / <list>)
-    if (node->tag != "text") {
+    if (node->tag != "text" && node->tag != "richtext") {
         cairo_save(cr);
         if (node->isScrollable()) {
             cairo_translate(cr, -node->scrollX, -node->scrollY);

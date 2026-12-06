@@ -141,6 +141,8 @@ private:
     const GlTexEntry *resolveImageTex(const std::string &src, DomNode *ownerNode, const ImageResolver &imgResolver);
     const TextTexEntry *resolveTextTex(DomNode *node, const std::string &txt, ColorRGBA col,
                                        int logicalW, int logicalH);
+    const TextTexEntry *resolveRichTextTex(DomNode *node, int logicalW, int logicalH,
+                                           cairo_t *measureCr, const ImageResolver &imgResolver);
     const CanvasTexEntry *resolveCanvasTex(DomNode *node);
     void pruneImageCacheIfNeeded();
     void pruneTextCacheIfNeeded();
@@ -180,6 +182,7 @@ private:
 
     uint64_t mFrameSeq = 0;
     int64_t mLastFrameUs = 0;
+    cairo_t *mActiveMeasureCr = nullptr;
 
     std::string mGlVendor;
     std::string mGlRenderer;

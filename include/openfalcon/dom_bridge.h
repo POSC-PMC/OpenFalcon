@@ -28,7 +28,7 @@ public:
 
     void attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
                        const std::string &appId, const std::string &workspaceDir,
-                       const std::string &dataDir);
+                       const std::string &dataDir, bool foreground = true);
     void detachContext();
 
     void setForeground(bool fg);
@@ -108,6 +108,8 @@ public:
         ColorRGBA stroke{1, 1, 1, 1};
         double lineWidth = 1.0;
         double fontSize = 18.0;
+        bool fontBold = false;
+        bool fontItalic = false;
         double alpha = 1.0;
         cairo_t *cr = nullptr;
     };

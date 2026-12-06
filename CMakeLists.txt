@@ -194,6 +194,7 @@ set(OF_RUNTIME_SRCS
     src/abi/jquick_json.cpp
     src/abi/jquick_pkg_bridge.cpp
     src/layout/flexbox.cpp
+    src/layout/richtext.cpp
     src/dom/dom_bindings.cpp
     src/ipc/pkg_manager.cpp
     src/jsapi/system_jsapis.cpp

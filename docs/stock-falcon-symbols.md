@@ -132,6 +132,29 @@ All addresses below are relative to the P5 stock `/usr/lib/libfalcon.so` (`7,606
 - On `OF_PLATFORM_YOUDAO_STOCK`, `JQObjectTemplate::Caller` (`libjsapi_proxy.so`) intercepts `startTextEdit` / `closeTextEdit` via `JQuick::registerTextEditHooks` (`DomBridge::attachContext`) to open OpenFalcon's responsive native IME overlay and publish `textEditFinished` directly on `Global` without switching away from the foreground app.
 - Note: Changes to `src/jsapi_proxy/` require pushing both `libfalcon.so` and `libjsapi_proxy.so` to `/tmp/openfalcon_test/`.
 
+### 3.4 Yoga Defaults (`YGStyle::YGStyle`) & Layout Parity
+- Stock `libfalcon.so` `YGStyle::YGStyle` (`0x5362c0`) sets `useWebDefaults = false`, initializing `flexGrow = 0.0f` and `flexShrink = 0.0f`. Column containers must not implicitly shrink children unless `flexShrink` is explicitly non-zero.
+- Unitless `lineHeight` values (`<= 4.0f`) are line-height multipliers rather than pixel heights scaled by `pxScale`.
+
+### 3.5 Stock RichText (`WXRichText`, `RichtextConverter`, `richtext::Layout`)
+- Stock symbols in `libfalcon.so`:
+  - `JQuick::WXRichText` (`0x4b05e0`–`0x4b3890`) & `JQuick::RichTextView::performClick` (`0x4b23c0`)
+  - `richtext::HtmlNode` (`0x1fdb20` / `0x4d8ef0`+) & `richtext::Layout` (`0x4b4b30`–`0x4b4e80`, `findNodeRef` at `0x207f60` / `0x4b4e80`)
+  - `RichtextConverter` (`0x43c6a0`–`0x441360`, `parseStyle` `0x43c7e0`, `parseStyleNodeExp` `0x43cba0`)
+- Supported tags include `b, div, font, h1..h4, i, image, img, latex, p, small, span, strong, sub, sup`; styles include `backgroundColor, color, fontFamily, fontSize, fontStyle, fontWeight, lineHeight, margin, marginLeft, marginRight, textDecoration, textDecorationColor, textDecorationThickness, verticalAlign`.
+- `RichTextView::performClick` resolves hit nodes via `findNodeRef` and emits `"itemclick"` with `{ pseudoRef }`. `TranslResultHeader` calls `JSON.parse(e.pseudoRef)`, so object `:pseudo-ref` attributes must be JSON-stringified.
+- Vue 2 `<richtext>` templates emit indentation whitespace (e.g. `"\n            "` inside `<span>`) that must be collapsed rather than treated as hard line breaks or underlined trailing whitespace.
+
+### 3.6 Stock Dictionary UI (`8080252464522508` `ScanTransl`) & IPA Font Fallback
+- `ScanTransl` uses `<image-frame src="img0.png,img1.png,...">` for animated speaker icons inside translation/example cards.
+- IPA phonetic glyphs (such as `ː` `U+02D0`) are absent from `Noto Sans SC` and require Cairo glyph fallback probing (`Noto Sans` at `/usr/share/fonts/youdao/NotoSans-Regular.ttf`, `DejaVu Sans`, `Noto Sans Math`, `Noto Sans Symbols`, `Noto Sans Symbols 2`).
+
+### 3.7 Background Services (`$service_proxy`, `falcon::Service`, `bootupServices`)
+- `$service_proxy` (`sub_2F1FE0`, init `sub_2F3500`, registered via `falcon::register_service_jsapi` `0x2f50e0`) exposes constructible `ServiceProxy` backed by `falcon::JSDLink`: `connect` (`linkToPoint` `0x2faa10`), `isConnected` (`isDLinkLinked` `0x2f2ad0`), `sendCommand` (`0x2f9850`), `disconnect` (`unlinkDLink` `0x2f2bf0`), and `JQPublishObject` `on`/`off` returning numeric tokens.
+- `falcon::Service` (`0x20a300`, `0x2f12b0`–`0x2fa510`: `sendDLinkMessage` `0x2f4750`, `onCmdCallback` `0x2f5760`) and `falcon::bootupServices` (`0x2e67b0`, reading manifest `props.Bootup` and invoking `FalconStack::startAppService`) manage app-scoped background services.
+- Compiled `.js.bin` modules in `<pkg>/services/*.js.bin` record bare filenames (e.g. `lookup.js`) rather than `services/lookup.js`, so `moduleNormalize` must strip leading `..` when `parts` is empty (`../lookupWordManager-*.js`).
+- Background service `DomBridge::attachContext` calls must pass `foreground = false` so background services do not overwrite the foreground window's `mWorkspaceDir`.
+
 ---
 
 ## 4. Stock Hardware JSAPI Symbols (`libjsapi_export.so`)

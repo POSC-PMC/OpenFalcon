@@ -198,7 +198,7 @@ static const char *const kPreVueBootstrapJs = R"JS(
       fill: function() { sync(); __of_canvas_cmd(el._nid, "fill"); },
       stroke: function() { sync(); __of_canvas_cmd(el._nid, "stroke"); },
       fillText: function(t, x, y) { sync(); __of_canvas_cmd(el._nid, "fillText", String(t), +x||0, +y||0); },
-      measureText: function(t) { return { width: String(t || "").length * 12 }; }
+      measureText: function(t) { sync(); return { width: Number(__of_canvas_cmd(el._nid, "measureText", String(t || ""))) || 0 }; }
     };
   }
   g.createCanvasContext = function(el) {
@@ -305,6 +305,7 @@ static const char *const kPreVueBootstrapJs = R"JS(
     this.parentNode = null;
     this.childNodes = [];
     this._attrs = {};
+    this._rawAttrs = {};
     this._inlineStyle = {};
     this._hasInlineStyle = false;
     this._styleProxy = null;
@@ -450,13 +451,25 @@ static const char *const kPreVueBootstrapJs = R"JS(
   };
 
   DomNodeJS.prototype.setAttribute = function(key, val) {
-    var sv = val == null ? "" : String(val);
     if (key === "class") {
-      if (sv === this._rawClass) return;
-      this._rawClass = sv;
-      this._classList = sv ? sv.split(/[\s,]+/).filter(Boolean) : [];
+      var csv = val == null ? "" : String(val);
+      if (csv === this._rawClass) return;
+      this._rawClass = csv;
+      this._classList = csv ? csv.split(/[\s,]+/).filter(Boolean) : [];
       recomputeElementStyle(this);
       return;
+    }
+    var sv;
+    if (key === "pseudoRef" || key === "pseudo-ref") {
+      if (!this._rawAttrs) this._rawAttrs = {};
+      this._rawAttrs[key] = val;
+      if (val && typeof val === "object") {
+        try { sv = JSON.stringify(val); } catch (_) { sv = String(val); }
+      } else {
+        sv = val == null ? "" : String(val);
+      }
+    } else {
+      sv = val == null ? "" : String(val);
     }
     if (Object.prototype.hasOwnProperty.call(this._attrs, key) && this._attrs[key] === sv &&
         !(this.localName === "slider" && key === "index")) return;
@@ -471,6 +484,9 @@ static const char *const kPreVueBootstrapJs = R"JS(
       this._classList = [];
       recomputeElementStyle(this);
       return;
+    }
+    if (this._rawAttrs && Object.prototype.hasOwnProperty.call(this._rawAttrs, key)) {
+      delete this._rawAttrs[key];
     }
     if (!Object.prototype.hasOwnProperty.call(this._attrs, key)) return;
     delete this._attrs[key];
@@ -1364,6 +1380,31 @@ static const char *const kPostVueBootstrapJs = R"JS(
 
   function ServiceProvider() {}
 
+  function FalconService() {
+    this._serviceKey = "";
+    this._serviceName = "";
+  }
+  FalconService.prototype.onCreate = function() {};
+  FalconService.prototype.onNewOptions = function() {};
+  FalconService.prototype.onConnected = function() {};
+  FalconService.prototype.onDisconnected = function() {};
+  FalconService.prototype.onCommand = function() {};
+  FalconService.prototype.onDestroy = function() {};
+  FalconService.prototype.sendMessage = function(topic, payload) {
+    if (!this._serviceKey || typeof __of_service_send_message !== "function") return;
+    var jsonStr = "";
+    if (payload !== undefined) {
+      try { jsonStr = typeof payload === "string" ? payload : JSON.stringify(payload); }
+      catch (_) { jsonStr = ""; }
+    }
+    __of_service_send_message(this._serviceKey, String(topic || ""), jsonStr);
+  };
+  FalconService.prototype.hasConnection = function() {
+    if (!this._serviceKey || typeof __of_service_has_connection !== "function") return false;
+    return !!__of_service_has_connection(this._serviceKey);
+  };
+  FalconService.prototype.finish = function() {};
+
   function closePageAtIndex(idx) {
     if (idx < 0 || idx >= pageStack.length) return false;
     var isTop = (idx === pageStack.length - 1);
@@ -1443,7 +1484,9 @@ static const char *const kPostVueBootstrapJs = R"JS(
   var $falcon = {
     App: FalconApp,
     Page: FalconPage,
+    Service: FalconService,
     ServiceProvider: ServiceProvider,
+    startService: function() { return true; },
     theme: defaultTheme,
     $_appInfo: { id: g.$appid || "", appid: g.$appid || "" },
     get $app() { return appInstance; },
@@ -1666,21 +1709,36 @@ static const char *const kPostVueBootstrapJs = R"JS(
   }
   if (!g.$fs.fetch) g.$fs.fetch = g.fetch;
 
+  g.__of_boot_app_only = async function(entryPage) {
+    g.__of_boot_failed = false;
+    try {
+      if (!appInstance) {
+        await import("./app.js");
+        var AppCtor = $falcon.__AppClazz || FalconApp;
+        if (AppCtor.meta && AppCtor.meta.styles) {
+          g.__of_global_styles = AppCtor.meta.styles;
+          g.__of_global_style_ver = (g.__of_global_style_ver || 1) + 1;
+        }
+        appInstance = new AppCtor();
+        g.$app = appInstance;
+        try {
+          var lr = appInstance.onLaunch({ page: entryPage || "" });
+          if (lr && typeof lr.then === "function") lr.catch(function(e) { g.console.error("app.onLaunch async err:", e); });
+        } catch (e) { g.console.error("app.onLaunch err:", e); }
+      }
+      return true;
+    } catch (e) {
+      g.__of_boot_failed = true;
+      g.console.error("[OpenFalcon] Boot app_only error:", e);
+      return false;
+    }
+  };
+
   g.__of_boot_app = async function(entryPage) {
     g.__of_boot_failed = false;
     try {
-      await import("./app.js");
-      var AppCtor = $falcon.__AppClazz || FalconApp;
-      if (AppCtor.meta && AppCtor.meta.styles) {
-        g.__of_global_styles = AppCtor.meta.styles;
-        g.__of_global_style_ver = (g.__of_global_style_ver || 1) + 1;
-      }
-      appInstance = new AppCtor();
-      g.$app = appInstance;
-      try {
-        var lr = appInstance.onLaunch({ page: entryPage || "index" });
-        if (lr && typeof lr.then === "function") lr.catch(function(e) { g.console.error("app.onLaunch async err:", e); });
-      } catch (e) { g.console.error("app.onLaunch err:", e); }
+      await g.__of_boot_app_only(entryPage || "index");
+      if (!appInstance) return;
       try {
         var sr = appInstance.onShow({ page: entryPage || "index" });
         if (sr && typeof sr.then === "function") sr.catch(function(e) { g.console.error("app.onShow async err:", e); });
@@ -1689,6 +1747,89 @@ static const char *const kPostVueBootstrapJs = R"JS(
     } catch (e) {
       g.__of_boot_failed = true;
       g.console.error("[OpenFalcon] Boot app error:", e);
+    }
+  };
+
+  g.__of_services = Object.create(null);
+
+  g.__of_start_service = async function(serviceKey, serviceName, opts) {
+    try {
+      await g.__of_boot_app_only("");
+      var existing = g.__of_services[serviceKey];
+      if (existing) {
+        try { if (typeof existing.onNewOptions === "function") existing.onNewOptions(opts || {}); }
+        catch (e) { g.console.error("service.onNewOptions err:", e); }
+        if (typeof __of_service_ready === "function") __of_service_ready(serviceKey);
+        return true;
+      }
+      var mod = await import("./services/" + serviceName + ".js");
+      var Def = mod && (mod.default || mod);
+      var svc = null;
+      if (typeof Def === "function") {
+        svc = new Def();
+      } else if (Def && typeof Def === "object") {
+        svc = new FalconService();
+        Object.assign(svc, Def);
+      } else {
+        svc = new FalconService();
+      }
+      if (typeof svc.sendMessage !== "function") svc.sendMessage = FalconService.prototype.sendMessage;
+      if (typeof svc.hasConnection !== "function") svc.hasConnection = FalconService.prototype.hasConnection;
+      if (typeof svc.finish !== "function") svc.finish = FalconService.prototype.finish;
+      svc._serviceKey = serviceKey;
+      svc._serviceName = serviceName;
+      g.__of_services[serviceKey] = svc;
+      try {
+        if (typeof svc.onCreate === "function") {
+          var cr = svc.onCreate(opts || {});
+          if (cr && typeof cr.then === "function") await cr;
+        }
+      } catch (e) { g.console.error("service.onCreate err:", e); }
+      if (typeof __of_service_ready === "function") __of_service_ready(serviceKey);
+      return true;
+    } catch (e) {
+      g.console.error("[OpenFalcon] Start service error (" + serviceKey + "):", e);
+      return false;
+    }
+  };
+
+  g.__of_dispatch_service_command = function(serviceKey, reqId, action, paramsJson) {
+    var svc = g.__of_services && g.__of_services[serviceKey];
+    var reply = function(code, result) {
+      var s = "";
+      if (result !== undefined) {
+        try { s = (typeof result === "string") ? result : JSON.stringify(result); }
+        catch (_) { s = String(result); }
+      }
+      if (typeof __of_service_command_reply === "function") {
+        __of_service_command_reply(reqId, Number(code) || 0, s);
+      }
+    };
+    if (!svc || typeof svc.onCommand !== "function") {
+      reply(2, "");
+      return;
+    }
+    var params = undefined;
+    if (typeof paramsJson === "string" && paramsJson.length > 0) {
+      try { params = JSON.parse(paramsJson); }
+      catch (_) { params = paramsJson; }
+    }
+    try {
+      svc.onCommand(action, params, reply);
+    } catch (e) {
+      g.console.error("service.onCommand err:", e);
+      reply(-1, "");
+    }
+  };
+
+  g.__of_dispatch_service_link = function(serviceKey, connected) {
+    var svc = g.__of_services && g.__of_services[serviceKey];
+    if (!svc) return;
+    try {
+      if (connected && typeof svc.onConnected === "function") svc.onConnected();
+      else if (!connected && typeof svc.onDisconnected === "function") svc.onDisconnected();
+    } catch (e) {
+      g.console.error("service link cb err:", e);
     }
   };
 
