@@ -705,8 +705,17 @@ public:
 
                 if (mWindow.isImeActive()) mWindow.closeIme("", false);
                 if (mSession) {
-                    if (forceCloseCurrent) {
-                        destroySession(std::move(mSession));
+                    if (forceCloseCurrent && !isProtectedResidentApp(mSession->appId)) {
+                        if (mSession->hasActiveServices) {
+                            closeUiPagesKeepServices(mSession.get());
+                            mSession->lastActiveMs = monotonicNowMs();
+                            mBackgroundSessions.push_back(std::move(mSession));
+                            mRt = nullptr;
+                            mCtx = nullptr;
+                            pruneBackgroundSessions();
+                        } else {
+                            destroySession(std::move(mSession));
+                        }
                     } else {
                         suspendCurrentSession();
                     }
@@ -809,8 +818,17 @@ public:
 
         if (mWindow.isImeActive()) mWindow.closeIme("", false);
         if (mSession) {
-            if (forceCloseCurrent) {
-                destroySession(std::move(mSession));
+            if (forceCloseCurrent && !isProtectedResidentApp(mSession->appId)) {
+                if (mSession->hasActiveServices) {
+                    closeUiPagesKeepServices(mSession.get());
+                    mSession->lastActiveMs = monotonicNowMs();
+                    mBackgroundSessions.push_back(std::move(mSession));
+                    mRt = nullptr;
+                    mCtx = nullptr;
+                    pruneBackgroundSessions();
+                } else {
+                    destroySession(std::move(mSession));
+                }
             } else {
                 suspendCurrentSession();
             }
@@ -1101,6 +1119,56 @@ private:
         return false;
     }
 
+    bool isProtectedResidentApp(const std::string &appId) const {
+        if (appId.empty()) return false;
+        if (appId == mHomeAppId) return true;
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+        if (appId == "8080222501178405") return true;
+#endif
+        return false;
+    }
+
+    template <typename Fn>
+    void withSessionLooperScope(JsSession *sess, Fn &&fn) {
+        JQuick::sp<JQuick::Looper> prevLooper = JQuick::Looper::getMainLooper();
+        if (sess && sess->rtOpaque.mainLooper.get()) {
+            JQuick::Looper::setMainLooper(sess->rtOpaque.mainLooper);
+        }
+        fn();
+        JQuick::sp<JQuick::Looper> restoreLooper =
+            (mSession && mSession->rtOpaque.mainLooper.get()) ? mSession->rtOpaque.mainLooper : prevLooper;
+        JQuick::Looper::setMainLooper(restoreLooper);
+    }
+
+    void closeUiPagesKeepServices(JsSession *s) {
+        if (!s) return;
+        if (mWindow.isImeActive() && s == mSession.get()) {
+            mWindow.closeIme("", false);
+        }
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
+        if (mPowerMgr && mPowerMgr->domBridge() == s->domBridge.get()) {
+            mPowerMgr->setDomBridge(nullptr);
+        }
+#endif
+        if (s->ctx) {
+            withSessionLooperScope(s, [&]() {
+                const char *closeJs =
+                    "if (typeof __of_close_all_pages_keep_services === 'function') "
+                    "__of_close_all_pages_keep_services();";
+                JSValue r = JS_Eval(s->ctx, closeJs, strlen(closeJs), "<close_pages>", JS_EVAL_TYPE_GLOBAL);
+                JS_FreeValue(s->ctx, r);
+                drainRuntimeJobs(s->rt);
+            });
+        }
+        if (s->domBridge) {
+            s->domBridge->setForeground(false);
+            s->domBridge->flushKvStoreNow();
+        }
+        if (!s->appId.empty()) {
+            JQuick::notifyAppLifecycle(JQuick::LifecycleOnHide, s->appId);
+        }
+    }
+
     bool hasLiveSession(const std::string &appId) const {
         if (appId.empty()) return false;
         if (mSession && mSession->appId == appId) return true;
@@ -1132,13 +1200,14 @@ private:
         openfalcon::SystemSessionHooks hooks;
         hooks.listRunningApps = [this]() {
             std::vector<openfalcon::RunningAppStatus> out;
-            if (mSession && !mSession->appId.empty()) {
+            if (mSession && !mSession->appId.empty() && !isProtectedResidentApp(mSession->appId)) {
                 out.push_back({mSession->appId, true, isAppPlayingAudio(mSession->appId)});
             }
             for (auto it = mBackgroundSessions.rbegin(); it != mBackgroundSessions.rend(); ++it) {
-                if (*it && !(*it)->appId.empty()) {
-                    out.push_back({(*it)->appId, false, isAppPlayingAudio((*it)->appId)});
-                }
+                const auto &bg = *it;
+                if (!bg || bg->appId.empty() || isProtectedResidentApp(bg->appId)) continue;
+                if (!bg->domBridge || !bg->domBridge->activeRoot()) continue;
+                out.push_back({bg->appId, false, isAppPlayingAudio(bg->appId)});
             }
             return out;
         };
@@ -1171,11 +1240,13 @@ private:
             if (!parseServiceKey(serviceKey, appId, svcName)) return;
             JsSession *sess = findLiveSession(appId);
             if (!sess || !sess->ctx || sess->activeServices.count(serviceKey) == 0) return;
-            std::string js = "__of_dispatch_service_link('" + jsonEscapeStr(serviceKey) + "'," +
-                             (connected ? "true" : "false") + ");";
-            JSValue r = JS_Eval(sess->ctx, js.c_str(), js.size(), "<svc_link>", JS_EVAL_TYPE_GLOBAL);
-            JS_FreeValue(sess->ctx, r);
-            if (sess->rt) drainRuntimeJobs(sess->rt);
+            withSessionLooperScope(sess, [&]() {
+                std::string js = "__of_dispatch_service_link('" + jsonEscapeStr(serviceKey) + "'," +
+                                 (connected ? "true" : "false") + ");";
+                JSValue r = JS_Eval(sess->ctx, js.c_str(), js.size(), "<svc_link>", JS_EVAL_TYPE_GLOBAL);
+                JS_FreeValue(sess->ctx, r);
+                if (sess->rt) drainRuntimeJobs(sess->rt);
+            });
         };
         return hooks;
     }
@@ -1266,7 +1337,7 @@ private:
         openfalcon::registerAllSystemJsapis(&mWindow, &mPkgMgr, mPowerMgr.get(), makeSessionHooks());
 #endif
         sess->hasNativeJsapi = loadAppNativeLibraries(workspaceDir + "/libs");
-        if (sess->hasNativeJsapi) {
+        if (sess->hasNativeJsapi && mLastNativePluginAppId.empty()) {
             mLastNativePluginAppId = appId;
         }
         sess->domBridge->setCModuleLoaders(JQuick::snapshotCModuleLoaders());
@@ -1277,12 +1348,6 @@ private:
         sess->domBridge->attachContext(sess->ctx, mVueRuntimeJs, appId, workspaceDir, sess->dataDir,
                                        /*foreground=*/false);
         openfalcon::registerServiceRuntimeGlobals(sess->ctx);
-
-        // Restore foreground JQuick globals before pumping looper/jobs
-        JQuick::restoreCModuleLoaders(savedLoaders);
-        JQuick::setTopApp(savedTopApp);
-        if (!savedTopApp.empty()) falcon::setJSModuleContext(savedTopApp);
-        JQuick::Looper::setMainLooper(savedMainLooper);
 
         const char *bootOnly = "__of_boot_app_only('');";
         JSValue r = JS_Eval(sess->ctx, bootOnly, strlen(bootOnly), "<boot_svc>", JS_EVAL_TYPE_GLOBAL);
@@ -1295,6 +1360,12 @@ private:
         }
         JS_FreeValue(sess->ctx, r);
         drainRuntimeJobs(sess->rt);
+
+        // Restore foreground JQuick globals after app boot / microtasks bind to this session's looper
+        JQuick::restoreCModuleLoaders(savedLoaders);
+        JQuick::setTopApp(savedTopApp);
+        if (!savedTopApp.empty()) falcon::setJSModuleContext(savedTopApp);
+        JQuick::Looper::setMainLooper(savedMainLooper);
 
         JsSession *rawPtr = sess.get();
         mBackgroundSessions.push_back(std::move(sess));
@@ -1309,18 +1380,22 @@ private:
         if (!sess || !sess->ctx) return;
         sess->hasActiveServices = true;
         sess->activeServices.insert(serviceKey);
-        std::string call = "__of_start_service('" + jsonEscapeStr(serviceKey) + "','" +
-                           jsonEscapeStr(svcName) + "',{});";
-        JSValue r = JS_Eval(sess->ctx, call.c_str(), call.size(), "<start_svc>", JS_EVAL_TYPE_GLOBAL);
-        if (JS_IsException(r)) {
-            JSValue exc = JS_GetException(sess->ctx);
-            const char *es = JS_ToCString(sess->ctx, exc);
-            fprintf(stderr, "[OpenFalcon] startService exception (%s): %s\n", serviceKey.c_str(), es ? es : "?");
-            if (es) JS_FreeCString(sess->ctx, es);
-            JS_FreeValue(sess->ctx, exc);
-        }
-        JS_FreeValue(sess->ctx, r);
-        drainRuntimeJobs(sess->rt);
+        withSessionLooperScope(sess, [&]() {
+            if (!sess->appId.empty()) falcon::setJSModuleContext(sess->appId);
+            std::string call = "__of_start_service('" + jsonEscapeStr(serviceKey) + "','" +
+                               jsonEscapeStr(svcName) + "',{});";
+            JSValue r = JS_Eval(sess->ctx, call.c_str(), call.size(), "<start_svc>", JS_EVAL_TYPE_GLOBAL);
+            if (JS_IsException(r)) {
+                JSValue exc = JS_GetException(sess->ctx);
+                const char *es = JS_ToCString(sess->ctx, exc);
+                fprintf(stderr, "[OpenFalcon] startService exception (%s): %s\n", serviceKey.c_str(), es ? es : "?");
+                if (es) JS_FreeCString(sess->ctx, es);
+                JS_FreeValue(sess->ctx, exc);
+            }
+            JS_FreeValue(sess->ctx, r);
+            drainRuntimeJobs(sess->rt);
+            if (!mCurrentAppId.empty()) falcon::setJSModuleContext(mCurrentAppId);
+        });
     }
 
     void checkPendingServicesAndCommands() {
@@ -1333,20 +1408,40 @@ private:
             if (!mPendingProxyConnects.empty()) pendingConns.swap(mPendingProxyConnects);
             if (!mPendingServiceCommands.empty()) pendingCmds.swap(mPendingServiceCommands);
         }
+        bool coldBooted = false;
+        std::vector<std::string> deferredSvcs;
         for (const std::string &sk : pendingSvcs) {
+            std::string appId, svcName;
+            bool needColdBoot = parseServiceKey(sk, appId, svcName) &&
+                                (findLiveSession(resolveAppAlias(appId)) == nullptr);
+            if (needColdBoot && coldBooted) {
+                deferredSvcs.push_back(sk);
+                continue;
+            }
+            if (needColdBoot) coldBooted = true;
             startAppServiceByKey(sk);
         }
+
         for (uint64_t pid : pendingConns) {
             openfalcon::notifyProxyConnectedById(pid);
         }
         if (!pendingConns.empty() || !pendingSvcs.empty()) {
             drainAllLoopersAndJobs();
         }
+
+        std::vector<PendingSvcCmd> deferredCmds;
         for (const auto &cmd : pendingCmds) {
             std::string appId, svcName;
             if (!parseServiceKey(cmd.serviceKey, appId, svcName)) continue;
             JsSession *sess = findLiveSession(appId);
             if (!sess || !sess->ctx || sess->activeServices.count(cmd.serviceKey) == 0) {
+                bool deferredBySvc = (std::find(deferredSvcs.begin(), deferredSvcs.end(), cmd.serviceKey) != deferredSvcs.end());
+                bool needColdBoot = (findLiveSession(resolveAppAlias(appId)) == nullptr);
+                if (deferredBySvc || (needColdBoot && coldBooted)) {
+                    deferredCmds.push_back(cmd);
+                    continue;
+                }
+                if (needColdBoot) coldBooted = true;
                 startAppServiceByKey(cmd.serviceKey);
                 sess = findLiveSession(appId);
             }
@@ -1354,21 +1449,49 @@ private:
                 openfalcon::deliverServiceCommandReply(cmd.reqId, 50, "");
                 continue;
             }
-            std::string js = "__of_dispatch_service_command('" + jsonEscapeStr(cmd.serviceKey) + "'," +
-                             std::to_string(cmd.reqId) + ",'" + jsonEscapeStr(cmd.action) + "','" +
-                             jsonEscapeStr(cmd.paramsJson) + "');";
-            JSValue r = JS_Eval(sess->ctx, js.c_str(), js.size(), "<svc_cmd>", JS_EVAL_TYPE_GLOBAL);
-            if (JS_IsException(r)) {
-                JSValue exc = JS_GetException(sess->ctx);
-                const char *es = JS_ToCString(sess->ctx, exc);
-                fprintf(stderr, "[OpenFalcon] Service cmd exception (%s/%s): %s\n",
-                        cmd.serviceKey.c_str(), cmd.action.c_str(), es ? es : "?");
-                if (es) JS_FreeCString(sess->ctx, es);
-                JS_FreeValue(sess->ctx, exc);
-            }
-            JS_FreeValue(sess->ctx, r);
+            withSessionLooperScope(sess, [&]() {
+                std::string js = "__of_dispatch_service_command('" + jsonEscapeStr(cmd.serviceKey) + "'," +
+                                 std::to_string(cmd.reqId) + ",'" + jsonEscapeStr(cmd.action) + "','" +
+                                 jsonEscapeStr(cmd.paramsJson) + "');";
+                JSValue r = JS_Eval(sess->ctx, js.c_str(), js.size(), "<svc_cmd>", JS_EVAL_TYPE_GLOBAL);
+                if (JS_IsException(r)) {
+                    JSValue exc = JS_GetException(sess->ctx);
+                    const char *es = JS_ToCString(sess->ctx, exc);
+                    fprintf(stderr, "[OpenFalcon] Service cmd exception (%s/%s): %s\n",
+                            cmd.serviceKey.c_str(), cmd.action.c_str(), es ? es : "?");
+                    if (es) JS_FreeCString(sess->ctx, es);
+                    JS_FreeValue(sess->ctx, exc);
+                }
+                JS_FreeValue(sess->ctx, r);
+            });
             drainAllLoopersAndJobs();
             mWindow.markDirty();
+        }
+
+        if (!deferredSvcs.empty() || !deferredCmds.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                if (!deferredSvcs.empty()) {
+                    std::vector<std::string> merged;
+                    merged.reserve(deferredSvcs.size() + mPendingServices.size());
+                    for (const std::string &sk : deferredSvcs) {
+                        if (std::find(merged.begin(), merged.end(), sk) == merged.end()) {
+                            merged.push_back(sk);
+                        }
+                    }
+                    for (const std::string &sk : mPendingServices) {
+                        if (std::find(merged.begin(), merged.end(), sk) == merged.end()) {
+                            merged.push_back(sk);
+                        }
+                    }
+                    mPendingServices.swap(merged);
+                }
+                if (!deferredCmds.empty()) {
+                    mPendingServiceCommands.insert(mPendingServiceCommands.begin(),
+                                                   deferredCmds.begin(), deferredCmds.end());
+                }
+            }
+            wakeMainLooper();
         }
     }
 
@@ -1380,6 +1503,15 @@ private:
 #endif
         for (size_t i = 0; i < mBackgroundSessions.size(); ++i) {
             if (mBackgroundSessions[i] && mBackgroundSessions[i]->appId == targetAppId) {
+                if (isProtectedResidentApp(targetAppId)) {
+                    mWindow.markDirty();
+                    return true;
+                }
+                if (mBackgroundSessions[i]->hasActiveServices) {
+                    closeUiPagesKeepServices(mBackgroundSessions[i].get());
+                    mWindow.markDirty();
+                    return true;
+                }
                 auto dead = std::move(mBackgroundSessions[i]);
                 mBackgroundSessions.erase(mBackgroundSessions.begin() + static_cast<std::ptrdiff_t>(i));
                 destroySession(std::move(dead));
@@ -1388,11 +1520,15 @@ private:
             }
         }
         if (mSession && mSession->appId == targetAppId) {
+            const bool keepAlive = mSession->hasActiveServices || isProtectedResidentApp(targetAppId);
+            if (mSession->hasActiveServices && !isProtectedResidentApp(targetAppId)) {
+                closeUiPagesKeepServices(mSession.get());
+            }
             {
                 std::lock_guard<std::mutex> lk(mControlMutex);
-                mPendingLaunchApp = mHomeAppId;
+                mPendingLaunchApp = popPreviousAppOrHome();
                 mPendingLaunchPage = "index";
-                mPendingForceCloseCurrent = true;
+                mPendingForceCloseCurrent = !keepAlive;
             }
             wakeMainLooper();
             return true;
@@ -1489,11 +1625,27 @@ private:
     }
 
     void drainJobs() {
-        drainRuntimeJobs(mRt);
-        for (size_t i = 0; i < mBackgroundSessions.size(); ++i) {
-            if (mBackgroundSessions[i] && mBackgroundSessions[i]->rt) {
-                drainRuntimeJobs(mBackgroundSessions[i]->rt);
+        if (mSession && mSession->rt) {
+            withSessionLooperScope(mSession.get(), [&]() {
+                drainRuntimeJobs(mSession->rt);
+            });
+        } else {
+            drainRuntimeJobs(mRt);
+        }
+        std::vector<JsSession *> bgList;
+        bgList.reserve(mBackgroundSessions.size());
+        for (const auto &bg : mBackgroundSessions) {
+            if (bg && bg->rt) bgList.push_back(bg.get());
+        }
+        for (JsSession *bg : bgList) {
+            bool stillPresent = false;
+            for (const auto &cur : mBackgroundSessions) {
+                if (cur.get() == bg) { stillPresent = true; break; }
             }
+            if (!stillPresent || !bg->rt) continue;
+            withSessionLooperScope(bg, [&]() {
+                drainRuntimeJobs(bg->rt);
+            });
         }
     }
 
@@ -1505,8 +1657,10 @@ private:
         };
 
         if (mSession && mSession->rtOpaque.mainLooper.get()) {
-            merge(mSession->rtOpaque.mainLooper->drainDueTasks());
-            drainRuntimeJobs(mSession->rt);
+            withSessionLooperScope(mSession.get(), [&]() {
+                merge(mSession->rtOpaque.mainLooper->drainDueTasks());
+                drainRuntimeJobs(mSession->rt);
+            });
         }
 
         // Snapshot raw pointers in case a task manipulates sessions
@@ -1521,10 +1675,12 @@ private:
                 if (cur.get() == bg) { stillPresent = true; break; }
             }
             if (!stillPresent) continue;
-            if (bg->rtOpaque.mainLooper.get()) {
-                merge(bg->rtOpaque.mainLooper->drainDueTasks());
-            }
-            drainRuntimeJobs(bg->rt);
+            withSessionLooperScope(bg, [&]() {
+                if (bg->rtOpaque.mainLooper.get()) {
+                    merge(bg->rtOpaque.mainLooper->drainDueTasks());
+                }
+                drainRuntimeJobs(bg->rt);
+            });
         }
         return nextWakeMs;
     }
@@ -1812,8 +1968,15 @@ private:
                     recordBackStack = false;
                 }
                 if (pendingApp != cid) {
-                    if (cforce) {
-                        destroySession(std::move(mSession));
+                    if (cforce && !isProtectedResidentApp(cid)) {
+                        if (mSession->hasActiveServices) {
+                            closeUiPagesKeepServices(mSession.get());
+                            mSession->lastActiveMs = monotonicNowMs();
+                            mBackgroundSessions.push_back(std::move(mSession));
+                            pruneBackgroundSessions();
+                        } else {
+                            destroySession(std::move(mSession));
+                        }
                     } else {
                         suspendCurrentSession();
                     }
@@ -1881,7 +2044,7 @@ private:
             for (size_t i = 0; i < mBackgroundSessions.size(); ++i) {
                 const auto &s = mBackgroundSessions[i];
                 if (!s) continue;
-                if (s->appId == mHomeAppId) continue;
+                if (isProtectedResidentApp(s->appId)) continue;
                 if (s->hasActiveServices) continue;
                 if (isAppPlayingAudio(s->appId)) continue;
                 ++idleCount;
@@ -2297,13 +2460,17 @@ private:
                     addApp(mSession->appId, true);
                 }
                 for (auto it = mBackgroundSessions.rbegin(); it != mBackgroundSessions.rend(); ++it) {
-                    if (*it) {
-                        addApp((*it)->appId, false);
-                    }
+                    const auto &bg = *it;
+                    if (!bg || isProtectedResidentApp(bg->appId)) continue;
+                    if (!bg->domBridge || !bg->domBridge->activeRoot()) continue;
+                    addApp(bg->appId, false);
                 }
                 size_t bgCount = 0;
                 for (const auto &bg : mBackgroundSessions) {
-                    if (bg && bg->appId != mHomeAppId) ++bgCount;
+                    if (bg && !isProtectedResidentApp(bg->appId) &&
+                        bg->domBridge && bg->domBridge->activeRoot()) {
+                        ++bgCount;
+                    }
                 }
                 std::string out = "{\"ret\":0,\"code\":0,\"activeApp\":\"" + jsonEscapeStr(mCurrentAppId) +
                                   "\",\"backgroundCount\":" + std::to_string(bgCount) + ",\"apps\":[";

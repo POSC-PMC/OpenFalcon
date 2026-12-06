@@ -368,6 +368,7 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
                 st.flexGrow = 0.0f;
                 st.flexShrink = 0.0f;
                 st.flexShrinkExplicit = true;
+                st.flexBasisFromFlexShorthand = false;
                 st.flexBasis = CssLength{UnitType::Auto, 0.0f};
             } else {
                 float fg = std::strtof(parts[0].c_str(), nullptr);
@@ -375,13 +376,24 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
                 if (fg > 0.0f) {
                     st.flexShrink = 1.0f;
                     st.flexBasis = CssLength{UnitType::Px, 0.0f};
+                    st.flexBasisFromFlexShorthand = true;
+                } else {
+                    st.flexBasisFromFlexShorthand = false;
                 }
             }
         } else if (parts.size() >= 2) {
             st.flexGrow = std::strtof(parts[0].c_str(), nullptr);
             st.flexShrink = std::strtof(parts[1].c_str(), nullptr);
             st.flexShrinkExplicit = true;
-            if (parts.size() >= 3) st.flexBasis = parseCssLengthScaled(parts[2], pxScale);
+            if (parts.size() >= 3) {
+                st.flexBasis = parseCssLengthScaled(parts[2], pxScale);
+                st.flexBasisFromFlexShorthand = false;
+            } else if (st.flexGrow > 0.0f) {
+                st.flexBasis = CssLength{UnitType::Px, 0.0f};
+                st.flexBasisFromFlexShorthand = true;
+            } else {
+                st.flexBasisFromFlexShorthand = false;
+            }
         }
     } else if (key == "flexGrow") {
         st.flexGrow = std::max(0.0f, std::strtof(val.c_str(), nullptr));
@@ -390,6 +402,7 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
         st.flexShrinkExplicit = true;
     } else if (key == "flexBasis") {
         st.flexBasis = parseCssLengthScaled(val, pxScale);
+        st.flexBasisFromFlexShorthand = false;
     } else if (key == "justifyContent") {
         std::string lv = toLowerCopy(val);
         if (lv == "center") st.justifyContent = Justify::Center;
@@ -952,6 +965,17 @@ struct FlexLine {
     float crossSize = 0.0f;
 };
 
+bool hasScrollableDescendantOrSelf(const DomNode *n) {
+    if (!n || n->style.displayNone || n->tag == "#comment" || n->tag == "#text") return false;
+    if (n->isScrollable() && !n->isSliderCarousel()) return true;
+    for (const DomNode *ch : n->children) {
+        if (ch && ch->style.position == PositionType::Relative && hasScrollableDescendantOrSelf(ch)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void layoutSubtree(DomNode *node, float x, float y, float w, float h,
                    float vw, float vh, cairo_t *cr) {
     const ComputedStyle &st = node->style;
@@ -1065,7 +1089,10 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
 
         float cw = cs.width.resolve(innerW, vw, vh);
         float chH = cs.height.resolve(innerH, vw, vh);
-        float basis = cs.flexBasis.resolve(containerMain, vw, vh);
+        float basis = (unboundedMain && cs.flexBasisFromFlexShorthand &&
+                       (isRow ? cs.width.isAuto() : cs.height.isAuto()))
+                          ? NAN
+                          : cs.flexBasis.resolve(containerMain, vw, vh);
 
         // Measure intrinsic dimensions ONLY when main or cross axis actually needs auto measurement
         float intrW = 0.0f, intrH = 0.0f;
@@ -1155,12 +1182,16 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
                 }
             }
         } else if (!unboundedMain && freeMain < -0.01f) {
-            // Match Yoga defaults: in scrollers, or in column containers unless flexShrink/flexGrow is explicit,
+            // Match Yoga defaults: in scrollers, or in column containers unless flexShrink/flexGrow is explicit
+            // (or the item is / wraps a scrollable viewport that must shrink to its parent constraint),
             // do not shrink auto-sized text/rows vertically and clip lines.
             auto effShrink = [&](const FlexItem &it) -> float {
                 const ComputedStyle &cs = it.node->style;
                 if (node->isScrollable() && !cs.flexShrinkExplicit) return 0.0f;
-                if (!isRow && !cs.flexShrinkExplicit && cs.flexGrow <= 0.0f) return 0.0f;
+                if (!isRow && !cs.flexShrinkExplicit && cs.flexGrow <= 0.0f &&
+                    !hasScrollableDescendantOrSelf(it.node)) {
+                    return 0.0f;
+                }
                 return cs.flexShrink;
             };
             float sumWeightedShrink = 0.0f;

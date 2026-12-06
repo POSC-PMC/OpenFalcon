@@ -59,6 +59,7 @@ struct ComputedStyle {
     float flexGrow = 0.0f;
     float flexShrink = 1.0f;
     bool flexShrinkExplicit = false;
+    bool flexBasisFromFlexShorthand = false;
     CssLength flexBasis;
 
     Justify justifyContent = Justify::FlexStart;
@@ -277,9 +278,15 @@ struct DomNode {
             return true;
         }
         auto it = attrs.find("scrollDirection");
-        if (it != attrs.end() && it->second == "horizontal") return true;
+        if (it != attrs.end()) {
+            if (it->second == "horizontal") return true;
+            if (it->second == "vertical") return false;
+        }
         auto it2 = attrs.find("scroll-direction");
-        if (it2 != attrs.end() && it2->second == "horizontal") return true;
+        if (it2 != attrs.end()) {
+            if (it2->second == "horizontal") return true;
+            if (it2->second == "vertical") return false;
+        }
         return style.flexDirection == FlexDir::Row;
     }
 

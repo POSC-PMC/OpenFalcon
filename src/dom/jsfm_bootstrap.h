@@ -1428,6 +1428,18 @@ static const char *const kPostVueBootstrapJs = R"JS(
     return true;
   }
 
+  g.__of_close_all_pages_keep_services = function() {
+    while (pageStack.length > 0) {
+      var p = pageStack.pop();
+      if (!p) continue;
+      p._aborted = true;
+      callPageHide(p);
+      callPageUnload(p);
+      try { if (p.$vm) p.$vm.$destroy(); } catch (_) {}
+    }
+    __of_set_active_root(0);
+  };
+
   var platStr = g.__of_platform || "x3s_platform";
   var defaultTheme = "theme-x3s";
   if (platStr.indexOf("almond") === 0) defaultTheme = "theme-almond";
