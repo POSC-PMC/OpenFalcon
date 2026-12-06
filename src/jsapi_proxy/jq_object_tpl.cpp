@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "jquick/jquick_abi.h"
-#if defined(OF_PLATFORM_YOUDAO_STOCK)
-#include "openfalcon/dom_bridge.h"
-#endif
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,7 +12,6 @@
 
 namespace {
 
-#if defined(OF_PLATFORM_YOUDAO_STOCK)
 int64_t jqSteadyNowMs() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
@@ -23,7 +20,6 @@ int64_t jqSteadyNowMs() {
 std::atomic<int64_t> g_lastSetVolumeMs{0};
 std::atomic<int32_t> g_lastSetVolumeVal{-1};
 std::atomic<int64_t> g_lastSetBrightnessMs{0};
-#endif
 
 JSClassID g_jq_base_ref_class_id = 0;
 JSClassID g_jq_base_obj_class_id = 0;
@@ -413,36 +409,35 @@ JSValue JQBaseObject::_SignalUnsubscribe(JSContext *ctx, JSValueConst, int argc,
 void JQBaseObject::_SignalDoPublish(JQBaseObject *obj, unsigned int prop,
                                     JSContext *ctx, std::vector<JSValue> &args) {
     if (!obj || !ctx) return;
-#if defined(OF_PLATFORM_YOUDAO_STOCK)
-    const char *sigName = JS_AtomToCString(ctx, static_cast<JSAtom>(prop));
-    if (sigName) {
-        if (std::strcmp(sigName, "callBackVolumeValue") == 0) {
-            openfalcon::DomBridge *bridge = openfalcon::DomBridge::fromContext(ctx);
-            if (bridge && bridge->isDraggingSeekbar()) {
-                JS_FreeCString(ctx, sigName);
-                return;
-            }
-            int64_t setMs = g_lastSetVolumeMs.load();
-            int32_t targetV = g_lastSetVolumeVal.load();
-            if (setMs > 0 && (jqSteadyNowMs() - setMs) < 600 && !args.empty()) {
-                int32_t cbV = -1;
-                if (JS_ToInt32(ctx, &cbV, args[0]) == 0 &&
-                    cbV >= 0 && targetV >= 0 && std::abs(cbV - targetV) > 1) {
+    if (JQuick::isSliderEchoSuppressionEnabled()) {
+        const char *sigName = JS_AtomToCString(ctx, static_cast<JSAtom>(prop));
+        if (sigName) {
+            if (std::strcmp(sigName, "callBackVolumeValue") == 0) {
+                if (JQuick::isContextDraggingSeekbar(ctx)) {
+                    JS_FreeCString(ctx, sigName);
+                    return;
+                }
+                int64_t setMs = g_lastSetVolumeMs.load(std::memory_order_relaxed);
+                int32_t targetV = g_lastSetVolumeVal.load(std::memory_order_relaxed);
+                if (setMs > 0 && (jqSteadyNowMs() - setMs) < 600 && !args.empty()) {
+                    int32_t cbV = -1;
+                    if (JS_ToInt32(ctx, &cbV, args[0]) == 0 &&
+                        cbV >= 0 && targetV >= 0 && std::abs(cbV - targetV) > 1) {
+                        JS_FreeCString(ctx, sigName);
+                        return;
+                    }
+                }
+            } else if (std::strcmp(sigName, "brightnessChanged") == 0) {
+                int64_t setMs = g_lastSetBrightnessMs.load(std::memory_order_relaxed);
+                if (JQuick::isContextDraggingSeekbar(ctx) ||
+                    (setMs > 0 && (jqSteadyNowMs() - setMs) < 350)) {
                     JS_FreeCString(ctx, sigName);
                     return;
                 }
             }
-        } else if (std::strcmp(sigName, "brightnessChanged") == 0) {
-            openfalcon::DomBridge *bridge = openfalcon::DomBridge::fromContext(ctx);
-            if ((bridge && bridge->isDraggingSeekbar()) ||
-                (g_lastSetBrightnessMs.load() > 0 && (jqSteadyNowMs() - g_lastSetBrightnessMs.load()) < 350)) {
-                JS_FreeCString(ctx, sigName);
-                return;
-            }
+            JS_FreeCString(ctx, sigName);
         }
-        JS_FreeCString(ctx, sigName);
     }
-#endif
     JSContext *dupCtx = JS_DupContext(ctx);
     obj->incStrong();
 
@@ -639,26 +634,29 @@ JSValue JQObjectTemplate::Caller(JSContext *ctx, JSValueConst this_val, int argc
     info.mIsConstructorCall = false;
     info.mReturnValue = JQReturnValue(ctx);
 
-#if defined(OF_PLATFORM_YOUDAO_STOCK)
-    if (!isSetter && (prop.type == JQObjectProperty::PROP_FN_CB ||
-                      prop.type == JQObjectProperty::PROP_CFUNC)) {
+    const bool suppressEcho = JQuick::isSliderEchoSuppressionEnabled();
+    const auto startEditHook = JQuick::getStartTextEditHook();
+    const auto closeEditHook = JQuick::getCloseTextEditHook();
+    if (!isSetter && (suppressEcho || startEditHook || closeEditHook) &&
+        (prop.type == JQObjectProperty::PROP_FN_CB ||
+         prop.type == JQObjectProperty::PROP_CFUNC)) {
         const char *propName = JS_AtomToCString(ctx, static_cast<JSAtom>(propAtom));
-        bool isStartTextEdit = (propName && std::strcmp(propName, "startTextEdit") == 0);
-        bool isCloseTextEdit = (propName && std::strcmp(propName, "closeTextEdit") == 0);
-        bool isSetVolume = (propName && std::strcmp(propName, "setVolume") == 0);
-        bool isSetBrightness = (propName && std::strcmp(propName, "setBrightness") == 0);
+        bool isStartTextEdit = (startEditHook && propName && std::strcmp(propName, "startTextEdit") == 0);
+        bool isCloseTextEdit = (closeEditHook && propName && std::strcmp(propName, "closeTextEdit") == 0);
+        bool isSetVolume = (suppressEcho && propName && std::strcmp(propName, "setVolume") == 0);
+        bool isSetBrightness = (suppressEcho && propName && std::strcmp(propName, "setBrightness") == 0);
         if (propName) JS_FreeCString(ctx, propName);
 
         if (isSetVolume && argc > 0) {
             int32_t v = -1;
             if (JS_ToInt32(ctx, &v, argv[0]) == 0) {
-                g_lastSetVolumeVal.store(v);
-                g_lastSetVolumeMs.store(jqSteadyNowMs());
+                g_lastSetVolumeVal.store(v, std::memory_order_relaxed);
+                g_lastSetVolumeMs.store(jqSteadyNowMs(), std::memory_order_relaxed);
             }
         } else if (isSetBrightness && argc > 0) {
-            g_lastSetBrightnessMs.store(jqSteadyNowMs());
+            g_lastSetBrightnessMs.store(jqSteadyNowMs(), std::memory_order_relaxed);
         } else if (isStartTextEdit) {
-            if (auto startHook = JQuick::getStartTextEditHook()) {
+            {
                 std::string initText;
                 std::string placeholder = "输入文字...";
                 int32_t maxLen = -1;
@@ -733,7 +731,7 @@ JSValue JQObjectTemplate::Caller(JSContext *ctx, JSValueConst this_val, int argc
                         });
                 }
 
-                if (startHook(ctx, uuid, initText, placeholder, maxLen, initialPage,
+                if (startEditHook(ctx, uuid, initText, placeholder, maxLen, initialPage,
                               [ctx, weakTarget](const std::string &id,
                                                 const std::string &jsonPayload) {
                                   if (!weakTarget) return;
@@ -755,19 +753,16 @@ JSValue JQObjectTemplate::Caller(JSContext *ctx, JSValueConst this_val, int argc
                 }
             }
         } else if (isCloseTextEdit) {
-            if (auto closeHook = JQuick::getCloseTextEditHook()) {
-                std::string uuid;
-                if (argc > 0 && JS_IsString(argv[0])) {
-                    const char *s = JS_ToCString(ctx, argv[0]);
-                    if (s) { uuid = s; JS_FreeCString(ctx, s); }
-                }
-                if (closeHook(ctx, uuid)) {
-                    return JS_TRUE;
-                }
+            std::string uuid;
+            if (argc > 0 && JS_IsString(argv[0])) {
+                const char *s = JS_ToCString(ctx, argv[0]);
+                if (s) { uuid = s; JS_FreeCString(ctx, s); }
+            }
+            if (closeEditHook(ctx, uuid)) {
+                return JS_TRUE;
             }
         }
     }
-#endif
 
     switch (prop.type) {
         case JQObjectProperty::PROP_CFUNC_GETSET: {

@@ -11,11 +11,13 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <poll.h>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#if defined(OF_DISPLAY_WAYLAND)
 struct wl_display;
 struct wl_registry;
 struct wl_compositor;
@@ -29,9 +31,11 @@ struct wl_callback;
 struct xdg_wm_base;
 struct xdg_surface;
 struct xdg_toplevel;
+#endif
 
 namespace openfalcon {
 
+#if defined(OF_DISPLAY_WAYLAND)
 class Gles2Renderer;
 
 struct ShmBuffer {
@@ -44,6 +48,11 @@ struct ShmBuffer {
     bool busy = false;
     cairo_surface_t *cairoSurface = nullptr;
 };
+#endif
+
+#if defined(OF_DISPLAY_KMS)
+class KmsDisplayBackend;
+#endif
 
 enum class TouchPhase : uint8_t {
     Down = 0,
@@ -92,6 +101,9 @@ public:
     bool canPresentFrame(int64_t nowMs) const;
     int64_t nextFrameWaitMs(int64_t nowMs) const;
     void onSurfaceFrameDone();
+    void appendPollFds(std::vector<struct pollfd> &pfds) const;
+    void processPollEvents(const std::vector<struct pollfd> &pfds, size_t startIdx);
+    void setScreenPower(bool on);
 
     void setAppWorkspace(const std::string &workspaceDir);
     void setPreTouchCallback(PreTouchCallback cb) { mPreTouchCb = std::move(cb); }
@@ -152,19 +164,23 @@ public:
     OcrStitchDirection ocrStitchDirection() const { return gripHandToOcrStitchDirection(mGripHand); }
     void setGripHand(PenGripHand hand);
 
-    // Public Wayland listener hooks
+    // Public display listener hooks
     void onGlobal(uint32_t name, const char *interface, uint32_t version);
     void onSeatCapabilities(uint32_t caps);
     void onSurfaceInput(TouchPhase phase, double sx, double sy, int64_t eventTimeMs = -1);
     void injectLogicalTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeMs = -1);
 
+#if defined(OF_DISPLAY_WAYLAND)
     struct xdg_wm_base *wmBase() const { return mWmBase; }
+#endif
     bool configured() const { return mConfigured; }
     void setConfigured(bool c) { mConfigured = c; mDirty = true; }
 
 private:
+#if defined(OF_DISPLAY_WAYLAND)
     bool createShmBuffer(ShmBuffer &buf, int w, int h);
     void destroyShmBuffer(ShmBuffer &buf);
+#endif
     void paintScene(cairo_t *cr, DomNode *root, bool flip180 = false);
     void paintNode(cairo_t *cr, DomNode *node);
     void paintImeOverlay(cairo_t *cr);
@@ -183,6 +199,7 @@ private:
         cairo_surface_t *surface = nullptr;
         int origW = 0;
         int origH = 0;
+        size_t byteSize = 0;
         uint64_t lastUse = 0;
     };
 
@@ -193,6 +210,7 @@ private:
         int origH = 0;
     };
 
+#if defined(OF_DISPLAY_WAYLAND)
     struct wl_display *mDisplay = nullptr;
     struct wl_registry *mRegistry = nullptr;
     struct wl_compositor *mCompositor = nullptr;
@@ -205,6 +223,7 @@ private:
     struct xdg_wm_base *mWmBase = nullptr;
     struct xdg_surface *mXdgSurface = nullptr;
     struct xdg_toplevel *mXdgToplevel = nullptr;
+#endif
 
     bool mStripMode = true;
     int mBufW = 800;
@@ -214,6 +233,7 @@ private:
     int mOffsetY = 113;
     PenGripHand mGripHand = PenGripHand::Right;
     bool mRotate180 = true;
+    bool mSceneFlip180 = false;
 
     bool mConfigured = false;
     bool mDirty = true;
@@ -223,16 +243,22 @@ private:
     double mPointerY = 0.0;
     bool mPointerDown = false;
 
+#if defined(OF_DISPLAY_WAYLAND)
     ShmBuffer mBuffers[2];
     int mCurBuf = 0;
     int64_t mLastShmFrameUs = 0;
     std::unique_ptr<Gles2Renderer> mGlRenderer;
+#endif
+#if defined(OF_DISPLAY_KMS)
+    std::unique_ptr<KmsDisplayBackend> mKms;
+#endif
 
     cairo_surface_t *mMeasureSurface = nullptr;
     cairo_t *mMeasureCr = nullptr;
 
     std::string mWorkspaceDir;
     uint64_t mImageUseSeq = 0;
+    size_t mImageCacheBytes = 0;
     std::unordered_map<std::string, CachedImageEntry> mImageCache;
     std::mutex mDownloadMutex;
     uint64_t mCacheEpoch = 1;

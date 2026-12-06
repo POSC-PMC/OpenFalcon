@@ -274,14 +274,15 @@ export default {
   },
   style: {
     root: {
-      width: "800px",
-      height: "254px",
+      width: "100vw",
+      height: "100vh",
       backgroundColor: "#000000",
       flexDirection: "column"
     },
     header: {
-      width: "800px",
+      width: "100vw",
       height: "40px",
+      flexShrink: "0",
       backgroundColor: "#000000",
       borderBottomWidth: "1px",
       borderColor: "#1c1c21",
@@ -311,8 +312,8 @@ export default {
       color: "#f5f5f7"
     },
     scroller: {
-      width: "800px",
-      height: "214px",
+      width: "100vw",
+      flex: "1",
       backgroundColor: "#000000",
       paddingLeft: "18px",
       paddingRight: "18px",
@@ -320,13 +321,13 @@ export default {
       paddingBottom: "14px"
     },
     dualRow: {
-      width: "764px",
+      width: "100%",
       flexDirection: "row",
       justifyContent: "space-between",
       marginBottom: "8px"
     },
     halfSection: {
-      width: "376px",
+      width: "49.2%",
       backgroundColor: "#0b0b0e",
       borderWidth: "1px",
       borderColor: "#222227",
@@ -335,7 +336,7 @@ export default {
       flexDirection: "column"
     },
     section: {
-      width: "764px",
+      width: "100%",
       backgroundColor: "#0b0b0e",
       borderWidth: "1px",
       borderColor: "#222227",
@@ -345,7 +346,7 @@ export default {
       flexDirection: "column"
     },
     gripSection: {
-      width: "764px",
+      width: "100%",
       backgroundColor: "#0b0b0e",
       borderWidth: "1px",
       borderColor: "#222227",
@@ -360,11 +361,13 @@ export default {
       justifyContent: "space-between"
     },
     gripInfoCol: {
-      width: "510px",
+      flex: "1",
+      marginRight: "10px",
       flexDirection: "column"
     },
     aiInfoCol: {
-      width: "430px",
+      flex: "1",
+      marginRight: "10px",
       flexDirection: "column"
     },
     rowBetween: {

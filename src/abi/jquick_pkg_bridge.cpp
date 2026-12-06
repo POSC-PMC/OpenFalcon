@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: MIT
 #include "jquick/jquick_pkg_bridge.h"
+#include "jquick/jquick_json.h"
+#include "openfalcon/platform_config.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <dirent.h>
 #include <fstream>
 #include <map>
 #include <mutex>
 #include <sstream>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace JQuick {
 
@@ -137,12 +142,19 @@ private:
     void reloadFromDiskLocked() {
         mPackages.clear();
 
-        const char *pkgFiles[] = {
-            "/userdisk/miniapp/data/mini_app/pkg/packages.json",
-            "/etc/miniapp/resources/local_packages.json",
-        };
+        const auto &prof = openfalcon::activeDeviceProfile();
+        std::vector<std::string> pkgFiles = prof.storage.packageRegistryFiles;
+        // Prefer mutable user registry entries before static /etc fallbacks
+        std::reverse(pkgFiles.begin(), pkgFiles.end());
+        if (pkgFiles.empty()) {
+            pkgFiles = {
+                "/userdisk/miniapp/data/mini_app/pkg/packages.json",
+                "/userdata/miniapp/data/mini_app/pkg/packages.json",
+                "/etc/miniapp/resources/local_packages.json",
+            };
+        }
 
-        for (const char *path : pkgFiles) {
+        for (const std::string &path : pkgFiles) {
             std::string raw = readTextFile(path);
             if (raw.empty()) continue;
             std::string err;
@@ -174,14 +186,16 @@ private:
                 info.installPath = item["installPath"].is_string() ? item["installPath"].string_value()
                                  : item["pkgDir"].string_value();
                 if (info.installPath.empty()) {
-                    std::string base = "/userdisk/miniapp/data/mini_app/pkg/" + id;
                     bool useB = item["b"].bool_value();
-                    if (useB && pathExists(base + "/b")) info.installPath = base + "/b";
-                    else if (pathExists(base + "/a")) info.installPath = base + "/a";
-                    else if (pathExists(base + "/b")) info.installPath = base + "/b";
-                    else if (pathExists(base)) info.installPath = base;
+                    for (const std::string &rawRoot : prof.storage.packageSearchRoots) {
+                        std::string base = rawRoot + "/" + id;
+                        if (useB && pathExists(base + "/b")) { info.installPath = base + "/b"; break; }
+                        if (pathExists(base + "/a")) { info.installPath = base + "/a"; break; }
+                        if (pathExists(base + "/b")) { info.installPath = base + "/b"; break; }
+                        if (pathExists(base)) { info.installPath = base; break; }
+                    }
                 }
-                info.dataDir = "/userdisk/miniapp/data/mini_app/data/" + id;
+                info.dataDir = openfalcon::resolveAppDataDirectory(id, info.installPath);
                 info.flag = item["flag"].int_value();
                 mPackages.emplace(id, std::move(info));
             }
@@ -245,3 +259,160 @@ void AppUpdateManager::installUpdate(
 } // namespace Updater
 
 } // namespace JQuick
+
+namespace FileUtil {
+
+__attribute__((visibility("default"))) bool FileExists(const std::string &path) {
+    if (path.empty()) return false;
+    struct stat st{};
+    return stat(path.c_str(), &st) == 0 && !S_ISDIR(st.st_mode);
+}
+
+__attribute__((visibility("default"))) bool DirExists(const std::string &path) {
+    if (path.empty()) return false;
+    struct stat st{};
+    return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+__attribute__((visibility("default"))) bool MakeDir(const std::string &path) {
+    if (path.empty()) return false;
+    return mkdir(path.c_str(), 0755) == 0 || DirExists(path);
+}
+
+__attribute__((visibility("default"))) bool MakeDirs(const std::string &path) {
+    if (path.empty()) return false;
+    if (DirExists(path)) return true;
+    for (size_t pos = 0; pos < path.size();) {
+        size_t sl = path.find('/', pos + 1);
+        std::string cur = (sl == std::string::npos) ? path : path.substr(0, sl);
+        if (!cur.empty() && !DirExists(cur)) {
+            mkdir(cur.c_str(), 0755);
+        }
+        if (sl == std::string::npos) break;
+        pos = sl;
+    }
+    return DirExists(path);
+}
+
+__attribute__((visibility("default"))) bool DeleteDir(const std::string &path) {
+    if (path.empty()) return false;
+    if (!DirExists(path)) return true;
+    DIR *dir = opendir(path.c_str());
+    if (!dir) return false;
+    struct dirent *ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        std::string child = path + "/" + ent->d_name;
+        struct stat st{};
+        if (lstat(child.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            DeleteDir(child);
+        } else {
+            remove(child.c_str());
+        }
+    }
+    closedir(dir);
+    return rmdir(path.c_str()) == 0;
+}
+
+__attribute__((visibility("default"))) bool DeleteFile(const std::string &path) {
+    if (FileExists(path)) return remove(path.c_str()) == 0;
+    if (DirExists(path)) return DeleteDir(path);
+    return true;
+}
+
+__attribute__((visibility("default"))) bool WriteStringToFile(const std::string &path, const std::string &content) {
+    if (path.empty()) return false;
+    size_t sl = path.rfind('/');
+    if (sl != std::string::npos && sl > 0) {
+        MakeDirs(path.substr(0, sl));
+    }
+    std::ofstream ofs(path, std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) return false;
+    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    ofs.flush();
+    return ofs.good();
+}
+
+__attribute__((visibility("default"))) bool appendStringToFile(const std::string &path, const std::string &content) {
+    if (path.empty()) return false;
+    size_t sl = path.rfind('/');
+    if (sl != std::string::npos && sl > 0) {
+        MakeDirs(path.substr(0, sl));
+    }
+    std::ofstream ofs(path, std::ios::out | std::ios::binary | std::ios::app);
+    if (!ofs.is_open()) return false;
+    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    ofs.flush();
+    return ofs.good();
+}
+
+__attribute__((visibility("default"))) std::string ReadFileAsString(const std::string &path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) return {};
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return oss.str();
+}
+
+__attribute__((visibility("default"))) bool ReadFileAsBinary(const std::string &path, std::vector<uint8_t> &out) {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs.is_open()) return false;
+    std::streamsize sz = ifs.tellg();
+    if (sz < 0) return false;
+    ifs.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(sz));
+    if (sz > 0) ifs.read(reinterpret_cast<char *>(out.data()), sz);
+    return ifs.good() || ifs.eof();
+}
+
+__attribute__((visibility("default"))) long GetFileSize(const std::string &path) {
+    struct stat st{};
+    if (path.empty() || stat(path.c_str(), &st) != 0) return -1;
+    return static_cast<long>(st.st_size);
+}
+
+} // namespace FileUtil
+
+namespace falcon {
+
+struct __attribute__((visibility("default"))) SecondaryStartup {
+    static bool sSecondaryStartValid;
+    static void setSecondaryStartIsValid(bool valid);
+};
+
+bool SecondaryStartup::sSecondaryStartValid = false;
+
+void SecondaryStartup::setSecondaryStartIsValid(bool valid) {
+    sSecondaryStartValid = valid;
+    JQuick::setIsSecondaryStartUp(valid);
+}
+
+} // namespace falcon
+
+namespace greenui {
+
+class __attribute__((visibility("default"))) WindowManager {
+public:
+    static WindowManager *instance();
+    void setVisible(bool v);
+    bool isVisible() const;
+
+private:
+    uint8_t mPad[24]{};
+    bool mVisible = true;
+};
+
+WindowManager *WindowManager::instance() {
+    static WindowManager sInst;
+    return &sInst;
+}
+
+void WindowManager::setVisible(bool v) {
+    mVisible = v;
+}
+
+bool WindowManager::isVisible() const {
+    return mVisible;
+}
+
+} // namespace greenui

@@ -76,7 +76,7 @@ void printUsage() {
         "  kill <appID>              Force-close foreground or background MiniApp\n"
         "  ps                        List foreground and background running MiniApps\n"
         "  list                      List installed MiniApps\n"
-        "  capture [out.png]         Capture 800x254 viewport screenshot\n"
+        "  capture [out.png]         Capture logical viewport screenshot\n"
         "  tap <x> <y>               Inject logical viewport tap\n"
         "  swipe <x1> <y1> <x2> <y2> Inject logical viewport swipe\n"
         "  grip [left|right]         Query or set pen grip hand (180-deg screen + OCR stitch)\n"
@@ -93,7 +93,18 @@ int main(int argc, char **argv) {
     }
 
     const char *envSock = getenv("OPENFALCON_SOCKET");
-    std::string sockPath = (envSock && envSock[0]) ? envSock : "/var/run/miniapp-dbg.socket";
+    std::string sockPath = (envSock && envSock[0]) ? envSock : "";
+    if (sockPath.empty()) {
+        for (const char *cand : {"/userdisk/openfalcon/miniapp-dbg.socket",
+                                 "/userdisk/openfalcon/tmp/miniapp-dbg.socket",
+                                 "/var/run/miniapp-dbg.socket"}) {
+            if (access(cand, F_OK) == 0) {
+                sockPath = cand;
+                break;
+            }
+        }
+        if (sockPath.empty()) sockPath = "/var/run/miniapp-dbg.socket";
+    }
 
     std::string cmd = argv[1];
     std::string method = "POST";

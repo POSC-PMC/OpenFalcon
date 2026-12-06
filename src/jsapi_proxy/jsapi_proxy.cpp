@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +28,8 @@ JQuick::StartAppFunc g_start_app_service_func = nullptr;
 JQuick::CloseAppFunc g_close_app_func = nullptr;
 JQuick::StartTextEditHook g_start_text_edit_hook;
 JQuick::CloseTextEditHook g_close_text_edit_hook;
+std::atomic<bool> g_slider_echo_suppression{false};
+std::atomic<JQuick::SeekbarDraggingQueryFn> g_seekbar_dragging_fn{nullptr};
 bool (*g_inject_key_func)(JQuick::KeyAction, KeyCode, int) = nullptr;
 std::string (*g_get_app_data_dir_func)(const std::string &) = nullptr;
 std::string (*g_exchange_appid_func)(const std::string &) = nullptr;
@@ -202,6 +205,23 @@ CloseTextEditHook getCloseTextEditHook() {
     return g_close_text_edit_hook;
 }
 
+void setSliderEchoSuppression(bool enabled) {
+    g_slider_echo_suppression.store(enabled, std::memory_order_release);
+}
+
+bool isSliderEchoSuppressionEnabled() {
+    return g_slider_echo_suppression.load(std::memory_order_acquire);
+}
+
+void registerSeekbarDraggingQuery(SeekbarDraggingQueryFn fn) {
+    g_seekbar_dragging_fn.store(fn, std::memory_order_release);
+}
+
+bool isContextDraggingSeekbar(JSContext *ctx) {
+    SeekbarDraggingQueryFn fn = g_seekbar_dragging_fn.load(std::memory_order_acquire);
+    return (fn && ctx) ? fn(ctx) : false;
+}
+
 void closeAppForce(const std::string &appid, bool force) {
     CloseAppFunc fn = nullptr;
     {
@@ -285,9 +305,46 @@ bool injectKeyEvent(KeyAction action, KeyCode code, int flags) {
     return fn ? fn(action, code, flags) : false;
 }
 
+bool injectKeyEvent(KeyAction action, JKKeyCode code, int flags) {
+    return injectKeyEvent(action, static_cast<KeyCode>(code), flags);
+}
+
+bool injectKeyEvent(KeyAction action, JKKeyCode code, int flags, int /*a*/, int /*b*/) {
+    return injectKeyEvent(action, static_cast<KeyCode>(code), flags);
+}
+
 void registerInjectKeyEventFunc(bool (*fn)(KeyAction, KeyCode, int)) {
     std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
     g_inject_key_func = fn;
+}
+
+static std::mutex g_page_finish_mutex;
+static std::vector<PageCreateFinishCallback> g_page_finish_cbs;
+
+void registerPageCreateFinishCallback(PageCreateFinishCallback cb) {
+    if (!cb) return;
+    std::lock_guard<std::mutex> lk(g_page_finish_mutex);
+    if (std::find(g_page_finish_cbs.begin(), g_page_finish_cbs.end(), cb) == g_page_finish_cbs.end()) {
+        g_page_finish_cbs.push_back(cb);
+    }
+}
+
+void unregisterPageCreateFinishCallback(PageCreateFinishCallback cb) {
+    std::lock_guard<std::mutex> lk(g_page_finish_mutex);
+    g_page_finish_cbs.erase(
+        std::remove(g_page_finish_cbs.begin(), g_page_finish_cbs.end(), cb),
+        g_page_finish_cbs.end());
+}
+
+void notifyPageCreateFinish(const std::string &appId, const std::string &pageName, int64_t timeMs) {
+    std::vector<PageCreateFinishCallback> snap;
+    {
+        std::lock_guard<std::mutex> lk(g_page_finish_mutex);
+        snap = g_page_finish_cbs;
+    }
+    for (auto cb : snap) {
+        if (cb) cb(appId, pageName, timeMs);
+    }
 }
 
 std::string getAppid(JSContext *ctx) {

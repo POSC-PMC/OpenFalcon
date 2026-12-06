@@ -8,11 +8,13 @@ set_property(CACHE OF_PLATFORM PROPERTY STRINGS openpenos youdao_stock host)
 set(OF_BUILD_TARGET "miniapp_bin" CACHE STRING "Primary runtime artifact: miniapp_bin | libfalcon_so")
 set_property(CACHE OF_BUILD_TARGET PROPERTY STRINGS miniapp_bin libfalcon_so)
 
-set(OF_DISPLAY "wayland" CACHE STRING "Display backend: wayland | drm")
-set_property(CACHE OF_DISPLAY PROPERTY STRINGS wayland drm)
+set(OF_DISPLAY "wayland" CACHE STRING "Display backend: wayland | kms")
+set_property(CACHE OF_DISPLAY PROPERTY STRINGS wayland kms)
 
 option(OF_GLIBC_COMPAT_229 "Emit hidden shims for Buildroot glibc <= 2.29 / GLIBCXX <= 3.4.27" OFF)
+option(OF_STATIC_CAIRO "Link Cairo/Pixman/FreeType statically with hidden visibility" OFF)
 set(OF_SYSROOT "" CACHE PATH "Explicit sysroot path for cross toolchains built without --with-sysroot")
+set(OF_DEPS_DIR "" CACHE PATH "Optional staging prefix for cross-compiled static deps & headers")
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
@@ -23,12 +25,38 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
-# Sysroot handling for cross compilers (e.g. Arch aarch64-linux-gnu-gcc without built-in sysroot)
+execute_process(
+    COMMAND ${CMAKE_CXX_COMPILER} -dumpmachine
+    OUTPUT_VARIABLE OF_COMPILER_TRIPLE
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+)
+if(OF_COMPILER_TRIPLE MATCHES "^aarch64")
+    set(OF_MULTIARCH "aarch64-linux-gnu")
+elseif(OF_COMPILER_TRIPLE MATCHES "^arm.*gnueabihf")
+    set(OF_MULTIARCH "arm-linux-gnueabihf")
+elseif(OF_COMPILER_TRIPLE MATCHES "^arm")
+    set(OF_MULTIARCH "arm-linux-gnu")
+elseif(OF_COMPILER_TRIPLE MATCHES "^riscv64")
+    set(OF_MULTIARCH "riscv64-linux-gnu")
+else()
+    set(OF_MULTIARCH "x86_64-linux-gnu")
+endif()
+
+# Sysroot handling for cross compilers (e.g. distro cross-gcc without built-in sysroot or standalone SDKs)
 set(OF_EXTRA_C_FLAGS "")
 set(OF_EXTRA_CXX_FLAGS "")
 set(OF_EXTRA_LD_FLAGS "")
 
-if(OF_SYSROOT)
+if(OF_SYSROOT AND OF_COMPILER_TRIPLE MATCHES "(uclibc|buildroot)")
+    set(OF_EXTRA_C_FLAGS "--sysroot=${OF_SYSROOT}")
+    set(OF_EXTRA_CXX_FLAGS "--sysroot=${OF_SYSROOT}")
+    set(OF_EXTRA_LD_FLAGS
+        "--sysroot=${OF_SYSROOT}"
+        "-L${OF_SYSROOT}/usr/lib"
+        "-L${OF_SYSROOT}/lib"
+        "-Wl,-rpath-link,${OF_SYSROOT}/usr/lib:${OF_SYSROOT}/lib"
+    )
+elseif(OF_SYSROOT)
     execute_process(
         COMMAND ${CMAKE_CXX_COMPILER} -dumpfullversion
         OUTPUT_VARIABLE OF_GCC_VER
@@ -45,13 +73,18 @@ if(OF_SYSROOT)
         OUTPUT_VARIABLE OF_GCC_INC
         OUTPUT_STRIP_TRAILING_WHITESPACE
     )
+    get_filename_component(OF_TC_DIR1 "${OF_GCC_INC}" DIRECTORY)
+    get_filename_component(OF_TC_DIR2 "${OF_TC_DIR1}" DIRECTORY)
+    get_filename_component(OF_TC_DIR3 "${OF_TC_DIR2}" DIRECTORY)
+    get_filename_component(OF_TC_DIR4 "${OF_TC_DIR3}" DIRECTORY)
+    get_filename_component(OF_TOOLCHAIN_ROOT "${OF_TC_DIR4}" DIRECTORY)
 
     set(OF_SYS_INC_FLAGS
         "-nostdinc"
         "-isystem" "${OF_GCC_INC}"
     )
-    if(EXISTS "${OF_SYSROOT}/usr/include/aarch64-linux-gnu")
-        list(APPEND OF_SYS_INC_FLAGS "-isystem" "${OF_SYSROOT}/usr/include/aarch64-linux-gnu")
+    if(EXISTS "${OF_SYSROOT}/usr/include/${OF_MULTIARCH}")
+        list(APPEND OF_SYS_INC_FLAGS "-isystem" "${OF_SYSROOT}/usr/include/${OF_MULTIARCH}")
     endif()
     list(APPEND OF_SYS_INC_FLAGS
         "-isystem" "${OF_SYSROOT}/usr/include"
@@ -60,15 +93,31 @@ if(OF_SYSROOT)
 
     set(OF_EXTRA_C_FLAGS ${OF_SYS_INC_FLAGS})
     set(OF_CXX_STDLIB_INCS "")
-    foreach(CXX_VER_CAND "${OF_GCC_VER}" "${OF_GCC_SHORT_VER}" "${OF_GCC_MAJOR}")
-        if(CXX_VER_CAND AND EXISTS "/usr/aarch64-linux-gnu/include/c++/${CXX_VER_CAND}")
-            list(APPEND OF_CXX_STDLIB_INCS
-                "-isystem" "/usr/aarch64-linux-gnu/include/c++/${CXX_VER_CAND}"
-                "-isystem" "/usr/aarch64-linux-gnu/include/c++/${CXX_VER_CAND}/aarch64-linux-gnu"
-            )
+    set(OF_CXX_ROOT_CANDS
+        "/usr/${OF_COMPILER_TRIPLE}/include/c++"
+        "/usr/${OF_MULTIARCH}/include/c++"
+        "${OF_TOOLCHAIN_ROOT}/${OF_COMPILER_TRIPLE}/include/c++"
+        "${OF_SYSROOT}/usr/include/c++"
+    )
+    foreach(CXX_ROOT ${OF_CXX_ROOT_CANDS})
+        foreach(CXX_VER_CAND "${OF_GCC_VER}" "${OF_GCC_SHORT_VER}" "${OF_GCC_MAJOR}")
+            if(CXX_VER_CAND AND EXISTS "${CXX_ROOT}/${CXX_VER_CAND}")
+                list(APPEND OF_CXX_STDLIB_INCS "-isystem" "${CXX_ROOT}/${CXX_VER_CAND}")
+                if(EXISTS "${CXX_ROOT}/${CXX_VER_CAND}/${OF_COMPILER_TRIPLE}")
+                    list(APPEND OF_CXX_STDLIB_INCS "-isystem" "${CXX_ROOT}/${CXX_VER_CAND}/${OF_COMPILER_TRIPLE}")
+                elseif(EXISTS "${CXX_ROOT}/${CXX_VER_CAND}/${OF_MULTIARCH}")
+                    list(APPEND OF_CXX_STDLIB_INCS "-isystem" "${CXX_ROOT}/${CXX_VER_CAND}/${OF_MULTIARCH}")
+                elseif(EXISTS "${OF_SYSROOT}/usr/include/${OF_MULTIARCH}/c++/${CXX_VER_CAND}")
+                    list(APPEND OF_CXX_STDLIB_INCS "-isystem" "${OF_SYSROOT}/usr/include/${OF_MULTIARCH}/c++/${CXX_VER_CAND}")
+                endif()
+                break()
+            endif()
+        endforeach()
+        if(OF_CXX_STDLIB_INCS)
             break()
         endif()
     endforeach()
+
     set(OF_EXTRA_CXX_FLAGS
         "-nostdinc++"
         "-D_GLIBCXX_USE_CXX11_ABI=1"
@@ -78,8 +127,10 @@ if(OF_SYSROOT)
 
     set(OF_LIB_DIRS "")
     foreach(CAND_DIR
-        "${OF_SYSROOT}/usr/lib/aarch64-linux-gnu"
-        "${OF_SYSROOT}/lib/aarch64-linux-gnu"
+        "${OF_SYSROOT}/usr/lib/${OF_MULTIARCH}"
+        "${OF_SYSROOT}/lib/${OF_MULTIARCH}"
+        "${OF_SYSROOT}/usr/lib64"
+        "${OF_SYSROOT}/lib64"
         "${OF_SYSROOT}/usr/lib"
         "${OF_SYSROOT}/lib")
         if(EXISTS "${CAND_DIR}")
@@ -87,8 +138,10 @@ if(OF_SYSROOT)
         endif()
     endforeach()
 
-    if(EXISTS "${OF_SYSROOT}/usr/lib/aarch64-linux-gnu/crt1.o")
-        list(APPEND OF_EXTRA_LD_FLAGS "-B${OF_SYSROOT}/usr/lib/aarch64-linux-gnu")
+    if(EXISTS "${OF_SYSROOT}/usr/lib/${OF_MULTIARCH}/crt1.o")
+        list(APPEND OF_EXTRA_LD_FLAGS "-B${OF_SYSROOT}/usr/lib/${OF_MULTIARCH}")
+    elseif(EXISTS "${OF_SYSROOT}/usr/lib64/crt1.o")
+        list(APPEND OF_EXTRA_LD_FLAGS "-B${OF_SYSROOT}/usr/lib64")
     elseif(EXISTS "${OF_SYSROOT}/usr/lib/crt1.o")
         list(APPEND OF_EXTRA_LD_FLAGS "-B${OF_SYSROOT}/usr/lib")
     endif()
@@ -117,6 +170,22 @@ else()
     endif()
 endif()
 
+if(OF_DEPS_DIR)
+    foreach(DEP_INC
+        "${OF_DEPS_DIR}/include"
+        "${OF_DEPS_DIR}/include/cairo"
+        "${OF_DEPS_DIR}/include/freetype2"
+        "${OF_DEPS_DIR}/include/libdrm")
+        if(EXISTS "${DEP_INC}")
+            list(APPEND OF_EXTRA_C_FLAGS "-isystem" "${DEP_INC}")
+            list(APPEND OF_EXTRA_CXX_FLAGS "-isystem" "${DEP_INC}")
+        endif()
+    endforeach()
+    if(EXISTS "${OF_DEPS_DIR}/lib")
+        list(APPEND OF_EXTRA_LD_FLAGS "-L${OF_DEPS_DIR}/lib")
+    endif()
+endif()
+
 string(JOIN " " OF_C_FLAGS_STR ${OF_EXTRA_C_FLAGS})
 string(JOIN " " OF_CXX_FLAGS_STR ${OF_EXTRA_CXX_FLAGS})
 string(JOIN " " OF_LD_FLAGS_STR ${OF_EXTRA_LD_FLAGS})
@@ -129,9 +198,9 @@ set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} ${OF_LD_FLAGS_STR}")
 if(OF_PLATFORM STREQUAL "youdao_stock")
     add_compile_definitions(OF_PLATFORM_YOUDAO_STOCK=1)
 elseif(OF_PLATFORM STREQUAL "host")
-    add_compile_definitions(OF_PLATFORM_HOST=1)
+    add_compile_definitions(OF_PLATFORM_HOST=1 OF_WITH_BUILTIN_HW_JSAPIS=1)
 else()
-    add_compile_definitions(OF_PLATFORM_OPENPENOS=1)
+    add_compile_definitions(OF_PLATFORM_OPENPENOS=1 OF_WITH_BUILTIN_HW_JSAPIS=1)
 endif()
 
 if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
@@ -140,17 +209,28 @@ else()
     add_compile_definitions(OF_TARGET_MINIAPP_BIN=1)
 endif()
 
-if(OF_DISPLAY STREQUAL "drm")
-    add_compile_definitions(OF_DISPLAY_DRM=1)
-else()
+if(OF_DISPLAY STREQUAL "wayland")
     add_compile_definitions(OF_DISPLAY_WAYLAND=1)
+elseif(OF_DISPLAY STREQUAL "kms")
+    add_compile_definitions(OF_DISPLAY_KMS=1 OF_USE_FREETYPE_FONTS=1 OF_HAVE_TSLIB=1)
+else()
+    message(FATAL_ERROR "Unsupported OF_DISPLAY='${OF_DISPLAY}'. Expected 'wayland' or 'kms'.")
+endif()
+
+if(OF_STATIC_CAIRO)
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -ffunction-sections -fdata-sections")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -ffunction-sections -fdata-sections")
 endif()
 
 set(OF_COMPAT_SRCS "")
 if(OF_GLIBC_COMPAT_229)
     add_compile_definitions(OF_GLIBC_COMPAT_229=1)
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mno-outline-atomics")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-semantic-interposition -mno-outline-atomics")
+    if(OF_MULTIARCH STREQUAL "aarch64-linux-gnu")
+        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mno-outline-atomics")
+        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-semantic-interposition -mno-outline-atomics")
+    else()
+        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-semantic-interposition")
+    endif()
     set(OF_COMPAT_SRCS src/platform/glibc_229_compat.cpp)
 endif()
 
@@ -189,7 +269,7 @@ add_library(jsapi_proxy SHARED
 set_target_properties(jsapi_proxy PROPERTIES OUTPUT_NAME "jsapi_proxy")
 target_link_libraries(jsapi_proxy PRIVATE JQuickBase quickjs dl pthread)
 
-# 4. Core runtime sources
+# 4. Core runtime sources (platform-agnostic core + runtime JSON DeviceProfile)
 set(OF_RUNTIME_SRCS
     src/abi/jquick_json.cpp
     src/abi/jquick_pkg_bridge.cpp
@@ -198,12 +278,14 @@ set(OF_RUNTIME_SRCS
     src/dom/dom_bindings.cpp
     src/ipc/pkg_manager.cpp
     src/jsapi/system_jsapis.cpp
-    src/platform/stock_platform.cpp
+    src/platform/device_profile.cpp
+    src/renderer/font_manager.cpp
     src/runtime/main.cpp
     ${OF_COMPAT_SRCS}
 )
 
 set(OF_DISPLAY_LIBS "")
+set(OF_EXTRA_TARGET_LINK_OPTS "")
 if(OF_DISPLAY STREQUAL "wayland")
     list(APPEND OF_RUNTIME_SRCS
         src/renderer/xdg-shell-protocol.c
@@ -211,11 +293,32 @@ if(OF_DISPLAY STREQUAL "wayland")
         src/renderer/wl_cairo_window.cpp
     )
     list(APPEND OF_DISPLAY_LIBS wayland-egl EGL GLESv2 wayland-client cairo jpeg z)
+elseif(OF_DISPLAY STREQUAL "kms")
+    list(APPEND OF_RUNTIME_SRCS
+        src/renderer/wl_cairo_window.cpp
+        src/renderer/kms_display.cpp
+    )
+    if(OF_STATIC_CAIRO AND OF_DEPS_DIR)
+        list(APPEND OF_DISPLAY_LIBS
+            "${OF_DEPS_DIR}/lib/libcairo.a"
+            "${OF_DEPS_DIR}/lib/libpixman-1.a"
+            "${OF_DEPS_DIR}/lib/libfreetype.a"
+            drm ts png16 jpeg z
+        )
+        list(APPEND OF_EXTRA_TARGET_LINK_OPTS "-Wl,--gc-sections" "-Wl,--exclude-libs,ALL")
+    else()
+        list(APPEND OF_DISPLAY_LIBS drm ts cairo freetype png16 jpeg z)
+    endif()
 endif()
 
 set(OF_PLATFORM_LIBS "")
-if(NOT OF_PLATFORM STREQUAL "youdao_stock")
+if(OF_PLATFORM STREQUAL "youdao_stock")
     list(APPEND OF_RUNTIME_SRCS
+        src/platform/stock_platform.cpp
+    )
+else()
+    list(APPEND OF_RUNTIME_SRCS
+        src/platform/openpenos_platform.cpp
         src/runtime/power_manager.cpp
         src/runtime/aid_client.cpp
         src/runtime/audio_player.cpp
@@ -226,6 +329,9 @@ endif()
 if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
     add_library(falcon SHARED ${OF_RUNTIME_SRCS})
     set_target_properties(falcon PROPERTIES OUTPUT_NAME "falcon")
+    if(OF_EXTRA_TARGET_LINK_OPTS)
+        target_link_options(falcon PRIVATE ${OF_EXTRA_TARGET_LINK_OPTS})
+    endif()
     target_link_libraries(falcon PRIVATE
         jsapi_proxy JQuickBase quickjs
         ${OF_DISPLAY_LIBS} ${OF_PLATFORM_LIBS}
@@ -233,14 +339,10 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
     )
 else()
     add_executable(miniapp ${OF_RUNTIME_SRCS})
-    if(CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64" OR OF_SYSROOT)
-        set(OF_MULTIARCH "aarch64-linux-gnu")
-    else()
-        set(OF_MULTIARCH "x86_64-linux-gnu")
-    endif()
     target_link_options(miniapp PRIVATE
         "-rdynamic"
         "-Wl,-rpath,\$ORIGIN/../lib/${OF_MULTIARCH}:\$ORIGIN"
+        ${OF_EXTRA_TARGET_LINK_OPTS}
     )
     target_link_libraries(miniapp PRIVATE
         jsapi_proxy JQuickBase quickjs

@@ -1,48 +1,155 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#include "jquick/jquick_abi.h"
-
-#include <functional>
-#include <map>
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <string>
+#include <vector>
 
 namespace openfalcon {
 
-class WlCairoWindow;
+enum class VolumeCurveKind : uint8_t {
+    LinearPercent = 0,
+    Rk817Db = 1,
+};
+
+struct PlatformQuirks {
+    bool readOnlyStockFs = false;
+    bool useStockJsapiExport = false;
+    bool useStockPackageBridge = false;
+    bool resolveHomeAliasFromRegistry = false;
+    bool suppressSliderEcho = false;
+    bool interceptStockTextEdit = false;
+    bool filterSyntheticKeepAwakeTap = false;
+    bool enableStockEdgeGestures = false;
+};
+
+struct HardwareHalConfig {
+    std::string backlightPath = "/sys/class/backlight/backlight/brightness";
+    int backlightMax = 255;
+    int backlightDefault = 65;
+    int backlightDim = 12;
+    std::vector<std::string> batteryPaths = {
+        "/sys/class/power_supply/battery",
+        "/sys/class/power_supply/rk817-battery"
+    };
+    std::string wifiIface = "wlan0";
+    int alsaCard = 0;
+    std::string alsaVolumeControl = "DAC Playback Volume";
+    std::string alsaFallbackControl = "DAC";
+    VolumeCurveKind volumeCurve = VolumeCurveKind::Rk817Db;
+    int volumeRawMin = 148;
+    int volumeRawMax = 252;
+    int powerKeyCode = 116; // KEY_POWER
+    std::vector<int> penTipKeyCodes = {183, 184}; // KEY_F13, KEY_F14
+    std::vector<int> funcKeyCodes = {115, 1, 158}; // KEY_VOLUMEUP, KEY_ESC, KEY_BACK
+
+    bool isPenTipKey(int code) const {
+        return std::find(penTipKeyCodes.begin(), penTipKeyCodes.end(), code) != penTipKeyCodes.end();
+    }
+    bool isFuncKey(int code) const {
+        return std::find(funcKeyCodes.begin(), funcKeyCodes.end(), code) != funcKeyCodes.end();
+    }
+};
+
+struct DisplayHalConfig {
+    std::string drmDevice = "/dev/dri/card0";
+    std::string fbDevice = "/dev/fb0";
+    int drmConnectorId = -1;
+    int drmBpp = 32;
+    int panelRotation = 0;
+    std::string touchDevice;
+    int tpDirection = 0;
+    int tpXOffset = 0;
+    int tpYOffset = 0;
+};
+
+struct MemoryPolicyConfig {
+    size_t jsHeapLimitBytes = 96ULL * 1024ULL * 1024ULL;
+    size_t jsStackLimitBytes = 2ULL * 1024ULL * 1024ULL;
+    size_t maxIdleBackgroundApps = 2;
+    size_t imageCacheMaxBytes = 32ULL * 1024ULL * 1024ULL;
+    int maxImageDecodeWidth = 1600;
+    int maxImageDecodeHeight = 1200;
+};
+
+struct StoragePathsConfig {
+    std::string tempDir = "/tmp";
+    std::string fontsXmlPath = "/etc/miniapp/resources/fonts/fonts.xml";
+    std::vector<std::string> packageRegistryFiles = {
+        "/etc/miniapp/resources/local_packages.json",
+        "/etc/miniapp/resources/local_packages_thirdparty.json",
+        "/userdata/miniapp/data/mini_app/pkg/packages.json",
+        "/userdisk/miniapp/data/mini_app/pkg/packages.json",
+    };
+    std::vector<std::string> packageSearchRoots = {
+        "/userdisk/miniapp/data/mini_app/pkg",
+        "/userdata/miniapp/data/mini_app/pkg",
+        "/userdisk/secondary/miniapp/data/mini_app/pkg",
+    };
+    std::string appDataRoot = "/userdisk/miniapp/data/mini_app/data";
+    std::vector<std::string> stockJsapiLibs = {
+        "/etc/miniapp/jsapis/libjsapi_export_core.so",
+        "/oem/secondary/etc/miniapp/jsapis/libjsapi_export.so",
+        "/etc/miniapp/jsapis/libjsapi_export.so",
+    };
+};
 
 struct RuntimePlatformProfile {
+    std::string boardId = "youdao-x3s";
     std::string platformId = "x3s_platform";
+    std::string theme = "theme-x3s";
     std::string deviceModel = "Youdao Dictionary Pen X3S";
+    std::string shortModel = "Youdao X3S";
     std::string osName = "OpenPenOS";
+    std::string osVersion = "OpenPenOS 1.0";
+    std::string fallbackSn = "OPENPENOS-X3S";
+    std::string fallbackSku = "OVERHEAD_X3S_SKU_CHN_STD";
+    std::string defaultFontFamily = "WenQuanYi Micro Hei";
+
     std::string defaultHomeAppId = "openpen-home";
+    std::string topPanelAppId;
+    std::vector<std::string> protectedResidentAppIds;
+    std::vector<std::string> bootServices;
+    std::vector<std::string> desktopFallbackPlatforms = {"x3s_platform"};
+    std::vector<std::string> iconFallbackKeys = {"x3s_platform", "theme-coco", "default"};
+
     int screenWidth = 800;
     int screenHeight = 254;
     int xOffset = 0;
     int yOffset = 113;
+    int surfaceWidth = 800;
     int surfaceHeight = 480;
     bool stripMode = true;
-    bool readOnlyStockFs = false;
-    bool useStockJsapiExport = false;
-};
+    bool supportsLeftHandMode = true;
+    bool gripRightRotates180 = true;
 
-RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag);
+    PlatformQuirks quirks;
+    HardwareHalConfig hal;
+    DisplayHalConfig display;
+    MemoryPolicyConfig memory;
+    StoragePathsConfig storage;
 
-#if defined(OF_PLATFORM_YOUDAO_STOCK)
-class StockPlatformAdapter {
-public:
-    using NavigateBackFn = std::function<void()>;
-
-    bool init(WlCairoWindow *window, NavigateBackFn onBackKey);
-    void shutdown();
-
-    const std::map<std::string, JQuickCModuleLoaderFn> &systemModuleLoaders() const {
-        return mSystemLoaders;
+    bool isProtectedResidentApp(const std::string &appId) const {
+        if (appId.empty()) return false;
+        if (!topPanelAppId.empty() && appId == topPanelAppId) return true;
+        return std::find(protectedResidentAppIds.begin(),
+                         protectedResidentAppIds.end(),
+                         appId) != protectedResidentAppIds.end();
     }
-
-private:
-    std::map<std::string, JQuickCModuleLoaderFn> mSystemLoaders;
 };
-#endif
+
+using DeviceProfile = RuntimePlatformProfile;
+
+std::string deriveThemeFromPlatformId(const std::string &platformId);
+std::string resolveAppDataDirectory(const std::string &appId, const std::string &workspaceDir = "");
+
+const RuntimePlatformProfile &activeDeviceProfile();
+void setActiveDeviceProfile(const RuntimePlatformProfile &profile);
+
+RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
+                                             const std::string &explicitProfilePath = "",
+                                             int stripOverride = -1);
 
 } // namespace openfalcon

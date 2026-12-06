@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/dom_bridge.h"
+#include "openfalcon/font_manager.h"
+#include "openfalcon/platform_config.h"
 #include "openfalcon/richtext.h"
 #include "jsfm_bootstrap.h"
 
@@ -191,8 +193,9 @@ JSValue js_of_create_node(JSContext *ctx, JSValueConst, int, JSValueConst *argv)
     const char *tag = JS_ToCString(ctx, argv[0]);
     int id = bridge->createNode(tag ? tag : "div");
     if (DomNode *n = bridge->getNode(id)) {
-        float vw = bridge->window() ? static_cast<float>(bridge->window()->logicalWidth()) : 800.0f;
-        float vh = bridge->window() ? static_cast<float>(bridge->window()->logicalHeight()) : 254.0f;
+        const auto &prof = activeDeviceProfile();
+        float vw = bridge->window() ? static_cast<float>(bridge->window()->logicalWidth()) : static_cast<float>(prof.screenWidth);
+        float vh = bridge->window() ? static_cast<float>(bridge->window()->logicalHeight()) : static_cast<float>(prof.screenHeight);
         enforceModalStyle(n, n->style, vw, vh);
     }
     if (tag) JS_FreeCString(ctx, tag);
@@ -342,8 +345,9 @@ JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
                 } else if (ks == "show" || ks == "visible") {
                     if (n->tag == "modal") {
                         n->style.displayNone = !isModalShown(n);
-                        float vw = bridge->window() ? static_cast<float>(bridge->window()->logicalWidth()) : 800.0f;
-                        float vh = bridge->window() ? static_cast<float>(bridge->window()->logicalHeight()) : 254.0f;
+                        const auto &prof = activeDeviceProfile();
+                        float vw = bridge->window() ? static_cast<float>(bridge->window()->logicalWidth()) : static_cast<float>(prof.screenWidth);
+                        float vh = bridge->window() ? static_cast<float>(bridge->window()->logicalHeight()) : static_cast<float>(prof.screenHeight);
                         enforceModalStyle(n, n->style, vw, vh);
                         n->markLayoutDirty();
                     }
@@ -679,9 +683,9 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
     } else if (strcmp(op, "fillText") == 0 && argc >= 5) {
         const char *txt = JS_ToCString(ctx, argv[2]);
         if (txt) {
-            cairo_select_font_face(cr, defaultUiFontFamily(),
-                                   st.fontItalic ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL,
-                                   st.fontBold ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
+            selectUiFontFace(cr, defaultUiFontFamily(),
+                             st.fontItalic ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL,
+                             st.fontBold ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
             cairo_set_font_size(cr, st.fontSize);
             cairo_set_source_rgba(cr, st.fill.r, st.fill.g, st.fill.b, st.fill.a * st.alpha);
             cairo_move_to(cr, argD(3), argD(4));
@@ -694,9 +698,9 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
         const char *txt = JS_ToCString(ctx, argv[2]);
         double w = 0.0;
         if (txt) {
-            cairo_select_font_face(cr, defaultUiFontFamily(),
-                                   st.fontItalic ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL,
-                                   st.fontBold ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
+            selectUiFontFace(cr, defaultUiFontFamily(),
+                             st.fontItalic ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL,
+                             st.fontBold ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
             cairo_set_font_size(cr, st.fontSize);
             cairo_text_extents_t ext{};
             cairo_text_extents(cr, txt, &ext);
@@ -1114,8 +1118,9 @@ std::vector<std::string> DomBridge::storageKeys() const {
 }
 
 float DomBridge::pxScale() const {
-    float vw = mWindow ? static_cast<float>(mWindow->logicalWidth()) : 800.0f;
-    float dw = mDesignViewportWidth > 0.0f ? mDesignViewportWidth : 800.0f;
+    float defW = static_cast<float>(activeDeviceProfile().screenWidth);
+    float vw = mWindow ? static_cast<float>(mWindow->logicalWidth()) : defW;
+    float dw = mDesignViewportWidth > 0.0f ? mDesignViewportWidth : vw;
     return vw / dw;
 }
 
@@ -1149,83 +1154,95 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
                               const std::string &appId, const std::string &workspaceDir,
                               const std::string &dataDir, bool foreground) {
     detachContext();
+    const auto &prof = activeDeviceProfile();
     mCtx = ctx;
     mAppId = appId;
     mWorkspaceDir = workspaceDir;
     mDataDir = dataDir;
     mIsForeground = foreground;
-    mDesignViewportWidth = mWindow ? static_cast<float>(mWindow->logicalWidth()) : 800.0f;
+    mDesignViewportWidth = mWindow ? static_cast<float>(mWindow->logicalWidth())
+                                   : static_cast<float>(prof.screenWidth);
     mSeekbarNodeId = 0;
     mScrollStartedEmitted = false;
     mCancelledTimers.clear();
     registerBridgeContext(ctx, this);
     if (mIsForeground && mWindow) mWindow->setAppWorkspace(workspaceDir);
 
-    JQuick::registerTextEditHooks(
-        [](JSContext *c, const std::string &uuid, const std::string &initText,
-           const std::string &placeholder, int32_t maxLen, int initialPage,
-           std::function<void(const std::string &, const std::string &)> onFinish) -> bool {
-            DomBridge *dom = DomBridge::fromContext(c);
-            if (!dom || !dom->isForeground() || !dom->window()) return false;
-            dom->window()->openIme(
-                uuid, initText, placeholder, maxLen,
-                [c, onFinish = std::move(onFinish)](const std::string &id,
-                                                    const std::string &finalText,
-                                                    bool confirmed) {
-                    DomBridge *d = DomBridge::fromContext(c);
-                    if (!d) return;
-                    size_t cpCount = 0;
-                    for (unsigned char ch : finalText) {
-                        if ((ch & 0xC0) != 0x80) ++cpCount;
-                    }
-                    std::string jsonPayload =
-                        std::string("{\"text\":\"") + jsonEscape(finalText) +
-                        "\",\"editConfirmed\":" + (confirmed ? "true" : "false") +
-                        ",\"editCanceled\":" + (confirmed ? "false" : "true") +
-                        ",\"cursorIndex\":" + std::to_string(cpCount) + "}";
-                    if (onFinish) {
-                        onFinish(id, jsonPayload);
-                    }
-                    JSValue global = JS_GetGlobalObject(c);
-                    JSValue falcon = JS_GetPropertyStr(c, global, "$falcon");
-                    if (JS_IsObject(falcon)) {
-                        JSValue trig = JS_GetPropertyStr(c, falcon, "trigger");
-                        if (JS_IsFunction(c, trig)) {
-                            JSValue evObj = JS_ParseJSON(c, jsonPayload.c_str(),
-                                                         jsonPayload.size(), "<ime_ev>");
-                            JSValue tArgs[2] = {JS_NewString(c, "textEditFinished"), evObj};
-                            JSValue r = JS_Call(c, trig, falcon, 2, tArgs);
-                            JS_FreeValue(c, r);
-                            JS_FreeValue(c, tArgs[0]);
-                            JS_FreeValue(c, tArgs[1]);
+    JQuick::registerSeekbarDraggingQuery([](JSContext *c) -> bool {
+        DomBridge *dom = DomBridge::fromContext(c);
+        return dom && dom->isDraggingSeekbar();
+    });
+
+    if (prof.quirks.interceptStockTextEdit) {
+        JQuick::registerTextEditHooks(
+            [](JSContext *c, const std::string &uuid, const std::string &initText,
+               const std::string &placeholder, int32_t maxLen, int initialPage,
+               std::function<void(const std::string &, const std::string &)> onFinish) -> bool {
+                DomBridge *dom = DomBridge::fromContext(c);
+                if (!dom || !dom->isForeground() || !dom->window()) return false;
+                dom->window()->openIme(
+                    uuid, initText, placeholder, maxLen,
+                    [c, onFinish = std::move(onFinish)](const std::string &id,
+                                                        const std::string &finalText,
+                                                        bool confirmed) {
+                        DomBridge *d = DomBridge::fromContext(c);
+                        if (!d) return;
+                        size_t cpCount = 0;
+                        for (unsigned char ch : finalText) {
+                            if ((ch & 0xC0) != 0x80) ++cpCount;
                         }
-                        JS_FreeValue(c, trig);
-                    }
-                    JS_FreeValue(c, falcon);
-                    JS_FreeValue(c, global);
-                    drainPendingMicrotasks(c);
-                    d->markWindowDirty();
-                },
-                initialPage);
-            return true;
-        },
-        [](JSContext *c, const std::string &uuid) -> bool {
-            DomBridge *dom = DomBridge::fromContext(c);
-            if (!dom || !dom->window()) return false;
-            dom->window()->closeIme(uuid, /*invokeCancel=*/true);
-            dom->markWindowDirty();
-            return true;
-        });
+                        std::string jsonPayload =
+                            std::string("{\"text\":\"") + jsonEscape(finalText) +
+                            "\",\"editConfirmed\":" + (confirmed ? "true" : "false") +
+                            ",\"editCanceled\":" + (confirmed ? "false" : "true") +
+                            ",\"cursorIndex\":" + std::to_string(cpCount) + "}";
+                        if (onFinish) {
+                            onFinish(id, jsonPayload);
+                        }
+                        JSValue global = JS_GetGlobalObject(c);
+                        JSValue falcon = JS_GetPropertyStr(c, global, "$falcon");
+                        if (JS_IsObject(falcon)) {
+                            JSValue trig = JS_GetPropertyStr(c, falcon, "trigger");
+                            if (JS_IsFunction(c, trig)) {
+                                JSValue evObj = JS_ParseJSON(c, jsonPayload.c_str(),
+                                                             jsonPayload.size(), "<ime_ev>");
+                                JSValue tArgs[2] = {JS_NewString(c, "textEditFinished"), evObj};
+                                JSValue r = JS_Call(c, trig, falcon, 2, tArgs);
+                                JS_FreeValue(c, r);
+                                JS_FreeValue(c, tArgs[0]);
+                                JS_FreeValue(c, tArgs[1]);
+                            }
+                            JS_FreeValue(c, trig);
+                        }
+                        JS_FreeValue(c, falcon);
+                        JS_FreeValue(c, global);
+                        drainPendingMicrotasks(c);
+                        d->markWindowDirty();
+                    },
+                    initialPage);
+                return true;
+            },
+            [](JSContext *c, const std::string &uuid) -> bool {
+                DomBridge *dom = DomBridge::fromContext(c);
+                if (!dom || !dom->window()) return false;
+                dom->window()->closeIme(uuid, /*invokeCancel=*/true);
+                dom->markWindowDirty();
+                return true;
+            });
+    } else {
+        JQuick::registerTextEditHooks(nullptr, nullptr);
+    }
 
     mkdirsRecursive(dataDir);
     loadKvStore(ctx, dataDir + "/kv_storage.json");
 
-    int scrW = mWindow ? mWindow->logicalWidth() : 800;
-    int scrH = mWindow ? mWindow->logicalHeight() : 254;
-    std::string platId = "x3s_platform";
+    int scrW = mWindow ? mWindow->logicalWidth() : prof.screenWidth;
+    int scrH = mWindow ? mWindow->logicalHeight() : prof.screenHeight;
+    std::string platId = prof.platformId;
     JQuick::getEnv(platId);
-    std::string devModel = "Youdao Dictionary Pen X3S";
+    std::string devModel = prof.deviceModel;
     JQuick::getCustomEnvString("deviceModel", devModel);
+    std::string themeName = prof.theme.empty() ? deriveThemeFromPlatformId(platId) : prof.theme;
 
     JSValue global = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, global, "$appid", JS_NewString(ctx, appId.c_str()));
@@ -1234,7 +1251,10 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     JS_SetPropertyStr(ctx, global, "__of_screenWidth", JS_NewInt32(ctx, scrW));
     JS_SetPropertyStr(ctx, global, "__of_screenHeight", JS_NewInt32(ctx, scrH));
     JS_SetPropertyStr(ctx, global, "__of_platform", JS_NewString(ctx, platId.c_str()));
+    JS_SetPropertyStr(ctx, global, "__of_theme", JS_NewString(ctx, themeName.c_str()));
     JS_SetPropertyStr(ctx, global, "__of_deviceModel", JS_NewString(ctx, devModel.c_str()));
+    JS_SetPropertyStr(ctx, global, "__of_shortModel", JS_NewString(ctx, prof.shortModel.c_str()));
+    JS_SetPropertyStr(ctx, global, "__of_osName", JS_NewString(ctx, prof.osName.c_str()));
 
     std::string customEnvJson;
     for (const char *envPath : {"/userdisk/miniapp/resources/env.json", "/etc/miniapp/resources/env.json"}) {
@@ -1431,8 +1451,9 @@ bool DomBridge::applyCachedStyle(int nodeId, const std::string &cacheKey) {
         }
     }
     if (n->tag == "modal") {
-        float vw = mWindow ? static_cast<float>(mWindow->logicalWidth()) : 800.0f;
-        float vh = mWindow ? static_cast<float>(mWindow->logicalHeight()) : 254.0f;
+        const auto &prof = activeDeviceProfile();
+        float vw = mWindow ? static_cast<float>(mWindow->logicalWidth()) : static_cast<float>(prof.screenWidth);
+        float vh = mWindow ? static_cast<float>(mWindow->logicalHeight()) : static_cast<float>(prof.screenHeight);
         enforceModalStyle(n, fresh, vw, vh);
     }
     n->style = fresh;
@@ -1820,8 +1841,9 @@ DomNode *DomBridge::hitTestTouchAdjusted(float px, float py, DomNode *&outRawHit
     DomNode *exactInteractive = hitTestInteractive(mActiveRoot, px, py, 0.0f, 0.0f);
     outRawHit = exactInteractive ? exactInteractive : hitTest(mActiveRoot, px, py, 0.0f, 0.0f);
 
-    const float vpW = mWindow ? static_cast<float>(mWindow->logicalWidth()) : 800.0f;
-    const float vpH = mWindow ? static_cast<float>(mWindow->logicalHeight()) : 254.0f;
+    const auto &prof = activeDeviceProfile();
+    const float vpW = mWindow ? static_cast<float>(mWindow->logicalWidth()) : static_cast<float>(prof.screenWidth);
+    const float vpH = mWindow ? static_cast<float>(mWindow->logicalHeight()) : static_cast<float>(prof.screenHeight);
 
     // Determine whether touch landed on an opaque fixed overlay so fat-finger search stays inside that layer
     DomNode *blockingOverlay = nullptr;
@@ -2380,8 +2402,9 @@ int64_t DomBridge::tickAnimations(int64_t nowMs) {
 
 void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeMs) {
     if (!mActiveRoot) return;
-    const float vw = mWindow ? static_cast<float>(mWindow->logicalWidth()) : 800.0f;
-    const float vh = mWindow ? static_cast<float>(mWindow->logicalHeight()) : 254.0f;
+    const auto &prof = activeDeviceProfile();
+    const float vw = mWindow ? static_cast<float>(mWindow->logicalWidth()) : static_cast<float>(prof.screenWidth);
+    const float vh = mWindow ? static_cast<float>(mWindow->logicalHeight()) : static_cast<float>(prof.screenHeight);
     const float baseSlopX = std::clamp(vw * 0.016f, 13.0f, 15.5f);
     const float baseSlopY = std::clamp(vh * 0.048f, 12.0f, 13.5f);
     const float fastSlopX = 9.5f;

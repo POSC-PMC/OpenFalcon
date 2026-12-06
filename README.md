@@ -6,34 +6,45 @@ It executes `.amr` MiniApp packages (including community stores such as `PStore`
 
 ## Key Features
 
-- **Unified Multi-Platform Architecture (`openpenos` / `youdao_stock` / `host`)**: Builds either as the standalone `miniapp` runtime executable for OpenPenOS & desktop Wayland or as a drop-in `libfalcon.so` (`OF_PLATFORM=youdao_stock`, `OF_GLIBC_COMPAT_229=ON`) that coexists directly on stock Youdao Dictionary Pen firmware (e.g. P5 / X7 Pro) alongside `libjsapi_export.so` and OEM hardware daemons.
+- **Data-Driven Multi-Platform Architecture (`RuntimePlatformProfile` + `IPlatformBackend`)**: Separates hardware/distro policies via `profiles/*.json` and platform backends (`openpenos`, `youdao_stock`, `host`), isolating per-device quirks, screen geometry, memory limits, storage paths, and `supportsLeftHandMode`. Builds either as the standalone `miniapp` runtime executable or as a drop-in `libfalcon.so` (`OF_PLATFORM=youdao_stock`) that coexists directly on stock Youdao Dictionary Pen firmware (e.g. P5 / X7 Pro / R3) alongside `libjsapi_export.so` and OEM hardware daemons.
 - **Security-Hardened QuickJS Engine (`2025-09-13`)**: Backports 2025–2026 QuickJS memory-safety fixes while seamlessly deserializing legacy QuickJS `2020-07-05` (`BC_VERSION = 1`) `.js.bin` ES modules and preserving the 64-bit `JSValue` C ABI.
-- **Clean-Room Native Plugin ABI (`libJQuickBase.so`, `libjsapi_proxy.so`, `libfalcon.so`)**: Loads unmodified system & per-app `libjsapi_*.so` native extensions with `RTLD_LOCAL` symbol isolation (`JQuick::ObjectTemplate`, `JQuick::Json`, `JQuick::IotPackageManager`, `JQuick::Looper`, `JQuick::Handler`, `JQuick::ThreadPool`, `JQuick::sp<T>`), plus built-in Falcon SDK JSAPIs.
-- **GPU-Accelerated Pure-Black (`#000000`) Wayland-EGL + OpenGL ES 2.0 Strip Renderer**: Hardware-accelerated batched GLES2 renderer (`wl_gles_renderer.cpp`) with analytical SDF anti-aliased rounded rectangles/borders, `background-image` & `<slider>` carousel support, W3C `z-index` stacking contexts, cached `GL_TEXTURE_2D` glyph labels & PNG/JPEG/WebP async `libcurl` image loader, **Left/Right-Hand Grip 180° display & touch rotation**, `0fps` idle sleep, and automatic `Cairo-SHM` fallback (`OPENFALCON_RENDERER=shm`).
+- **32-bit `ILP32` & 64-bit `LP64` Clean-Room Native Plugin ABI (`libJQuickBase.so`, `libjsapi_proxy.so`, `libfalcon.so`)**: Supports both `aarch64` (`glibc`) and `armv7l` (`uClibc-ng`) stock system & per-app `libjsapi_*.so` native extensions with `RTLD_LOCAL` symbol isolation (`JQuick::ObjectTemplate`, `JQuick::Json`, `JQuick::IotPackageManager`, `JQuick::Looper`, `JQuick::Handler`, `JQuick::ThreadPool`, `JQuick::sp<T>`), plus built-in Falcon SDK JSAPIs.
+- **Dual Display Backends (`OF_DISPLAY=wayland` & `OF_DISPLAY=kms`) & FontManager**:
+  - **Wayland (`OF_DISPLAY=wayland`)**: Pure-black (`#000000`) Wayland-EGL + OpenGL ES 2.0 batched strip renderer (`wl_gles_renderer.cpp`) with analytical SDF anti-aliased rounded rectangles/borders, `background-image` & `<slider>` carousel support, W3C `z-index` stacking contexts, cached `GL_TEXTURE_2D` glyph labels & PNG/JPEG/WebP async `libcurl` image loader, Left/Right-Hand Grip 180° display & touch rotation (when `supportsLeftHandMode` is enabled), `0fps` idle sleep, and automatic `Cairo-SHM` fallback (`OPENFALCON_RENDERER=shm`).
+  - **Direct DRM/KMS (`OF_DISPLAY=kms`)**: Zero-Wayland KMS/DRM dumb-buffer page-flipping backend (`kms_display.cpp`) with hardware-less software `RGB565`/`XRGB8888` panel rotation, `fbdev` fallback, and `tslib`/evdev touch input, plus FreeType-direct `FontManager` (`font_manager.cpp`) parsing stock `fonts.xml` without `fontconfig` and optional static Cairo/Pixman/FreeType linking (`OF_STATIC_CAIRO=ON`).
 - **On-Device OCR & Speech Integration (`openpen-aid`)**: Connects to `/run/openpen/ai.sock` on OpenPenOS for live pen-tip scan & PDM voice events, and delegates directly to stock hardware JSAPIs when built with `OF_PLATFORM=youdao_stock`.
 - **Built-in `.amr` Package Manager & `miniapp_cli`**: Pure `zlib` `.amr` installer/uninstaller (with stock A/B slot `packages.json` read-only compatibility) and HTTP-over-Unix-socket (`/var/run/miniapp-dbg.socket`) control tool.
 
 ## Building
 
-OpenFalcon uses CMake (`CMakeLists.txt`) with a compatibility `Makefile` wrapper supporting three target profiles:
+OpenFalcon uses CMake (`CMakeLists.txt`) with a compatibility `Makefile` wrapper supporting four target profiles:
 
-### 1. Host (`x86_64` Wayland desktop window)
+### 1. Host (`x86_64` Wayland desktop window & multi-device simulation)
 ```bash
 make -j$(nproc)
-OPENFALCON_WINDOWED=1 ./build/host/miniapp --socket /tmp/miniapp-dbg.socket
+./build/host/miniapp --windowed --profile profiles/youdao-x3s.json --socket /tmp/miniapp-dbg.socket
+./build/host/miniapp --windowed --profile profiles/youdao-p5-openpenos.json --socket /tmp/miniapp-dbg.socket
 ```
 
-### 2. OpenPenOS (`aarch64` Debian Bookworm sysroot)
+### 2. OpenPenOS (`aarch64` Debian Bookworm sysroot, per-board isolated build)
 ```bash
 make -j$(nproc) \
+  BOARD=youdao-x3s \
   CROSS_COMPILE=aarch64-linux-gnu- \
   SYSROOT=/path/to/OpenPenOS/build/bookworm-sysroot
 ```
+On target devices, board hardware parameters, screen geometry, and platform quirks are loaded at runtime from `/etc/openfalcon/device_profile.json` (or `--profile <path>` / `OPENFALCON_PROFILE`).
 
-### 3. Stock Youdao OS Drop-In `libfalcon.so` (`aarch64` Buildroot `glibc 2.29` sysroot)
+### 3. Stock Youdao P5 (`aarch64` Buildroot `glibc 2.29` sysroot + Wayland)
 ```bash
 make p5-stock -j$(nproc) \
   P5_SYSROOT=/path/to/OpenPenOS/build/p5-sysroot
+```
+
+### 4. Stock Youdao R3 (`armv7l` Cortex-A7 `uClibc-ng` + Direct DRM/KMS + Static Cairo/FreeType)
+```bash
+../scripts/setup-r3-sdk.sh
+make r3-stock -j$(nproc)
 ```
 
 ## License

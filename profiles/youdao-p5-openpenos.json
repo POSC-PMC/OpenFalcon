@@ -1,0 +1,58 @@
+{
+  "boardId": "youdao-p5",
+  "platformId": "almond_platform",
+  "theme": "theme-almond",
+  "deviceModel": "Youdao Dictionary Pen P5",
+  "shortModel": "Youdao P5",
+  "osName": "OpenPenOS",
+  "osVersion": "OpenPenOS 1.0",
+  "fallbackSn": "OPENPENOS-P5",
+  "fallbackSku": "OVERHEAD_P5_SKU_CHN_STD",
+  "defaultFontFamily": "WenQuanYi Micro Hei",
+  "defaultHomeAppId": "openpen-home",
+  "topPanelAppId": "",
+  "protectedResidentAppIds": [],
+  "bootServices": [],
+  "desktopFallbackPlatforms": ["almond_platform", "x3s_platform"],
+  "iconFallbackKeys": ["almond_platform", "x3s_platform", "theme-coco", "default"],
+  "screen": {
+    "width": 960,
+    "height": 280,
+    "xOffset": 0,
+    "yOffset": 0,
+    "surfaceWidth": 960,
+    "surfaceHeight": 280,
+    "stripMode": true,
+    "gripRightRotates180": true
+  },
+  "quirks": {
+    "readOnlyStockFs": false,
+    "useStockJsapiExport": false,
+    "useStockPackageBridge": false,
+    "resolveHomeAliasFromRegistry": false,
+    "suppressSliderEcho": false,
+    "interceptStockTextEdit": false,
+    "filterSyntheticKeepAwakeTap": false,
+    "enableStockEdgeGestures": false
+  },
+  "hal": {
+    "backlightPath": "/sys/class/backlight/backlight/brightness",
+    "backlightMax": 255,
+    "backlightDefault": 80,
+    "backlightDim": 16,
+    "batteryPaths": [
+      "/sys/class/power_supply/battery",
+      "/sys/class/power_supply/rk817-battery"
+    ],
+    "wifiIface": "wlan0",
+    "alsaCard": 0,
+    "alsaVolumeControl": "DAC Playback Volume",
+    "alsaFallbackControl": "DAC",
+    "volumeCurve": "rk817_db",
+    "volumeRawMin": 148,
+    "volumeRawMax": 252,
+    "powerKeyCode": 116,
+    "penTipKeyCodes": [183, 184],
+    "funcKeyCodes": [115, 1, 158]
+  }
+}

@@ -1,0 +1,625 @@
+// SPDX-License-Identifier: MIT
+#include "openfalcon/platform_config.h"
+#include "openfalcon/platform_backend.h"
+#include "jquick/jquick_abi.h"
+#include "jquick/jquick_json.h"
+#include "openfalcon/device_identity.h"
+#include "openfalcon/dom_bridge.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <mutex>
+#include <sys/stat.h>
+
+namespace openfalcon {
+
+namespace {
+
+constexpr const char *kDefaultDeviceProfilePath = "/etc/openfalcon/device_profile.json";
+constexpr const char *kStockCfgPath = "/etc/miniapp/resources/cfg.json";
+
+std::mutex g_profileMutex;
+RuntimePlatformProfile g_activeProfile;
+
+std::string readWholeFile(const std::string &path) {
+    if (path.empty()) return {};
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return {};
+    return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+}
+
+bool fileExists(const std::string &path) {
+    if (path.empty()) return false;
+    struct stat st{};
+    return stat(path.c_str(), &st) == 0;
+}
+
+bool dirExists(const std::string &path) {
+    if (path.empty()) return false;
+    struct stat st{};
+    return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+size_t detectSystemMemTotalKb() {
+    std::ifstream ifs("/proc/meminfo");
+    if (!ifs) return 0;
+    std::string key;
+    size_t val = 0;
+    std::string unit;
+    while (ifs >> key >> val) {
+        if (key == "MemTotal:") {
+            return val;
+        }
+        std::getline(ifs, unit);
+    }
+    return 0;
+}
+
+struct StockModelPreset {
+    const char *skuToken;
+    int matchWidth;
+    const char *boardId;
+    const char *platformId;
+    const char *deviceModel;
+    const char *shortModel;
+    bool supportsLeftHandMode;
+    bool gripRightRotates180;
+};
+
+constexpr StockModelPreset kKnownYoudaoModels[] = {
+    {"Y11",    640,  "youdao-r3",    "y11_platform",    "Youdao Dictionary Pen R3",     "Youdao R3",     false, false},
+    {"P5",     960,  "youdao-p5",    "almond_platform", "Youdao Dictionary Pen P5",     "Youdao P5",     true,  true},
+    {"YDPY02", 1120, "youdao-x7pro", "plum_platform",   "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
+    {"X7",     1120, "youdao-x7pro", "plum_platform",   "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
+    {"P6",     0,    "youdao-p6",    "coco_platform",   "Youdao Dictionary Pen P6",     "Youdao P6",     true,  true},
+    {"X3S",    800,  "youdao-x3s",   "x3s_platform",    "Youdao Dictionary Pen X3S",    "Youdao X3S",    true,  true},
+};
+
+void applyStockCfgJson(const JQuick::Json &cfg, RuntimePlatformProfile &prof) {
+    if (!cfg.is_object()) return;
+    if (cfg["platform"].is_string() && !cfg["platform"].string_value().empty()) {
+        prof.platformId = cfg["platform"].string_value();
+    }
+    const JQuick::Json &scr = cfg["screen"];
+    if (scr.is_object()) {
+        int w = scr["width"].int_value();
+        int h = scr["height"].int_value();
+        if (w >= 200 && h >= 100) {
+            prof.screenWidth = w;
+            prof.screenHeight = h;
+            prof.xOffset = scr["xoffset"].int_value();
+            prof.yOffset = scr["yoffset"].int_value();
+            prof.surfaceWidth = w + (prof.xOffset > 0 ? prof.xOffset * 2 : 0);
+            prof.surfaceHeight = (prof.yOffset > 0) ? (h + prof.yOffset * 2) : h;
+        }
+        if (scr["bpp"].is_number() && scr["bpp"].int_value() > 0) {
+            prof.display.drmBpp = scr["bpp"].int_value();
+        }
+        if (scr["direction"].is_number()) {
+            prof.display.panelRotation = scr["direction"].int_value();
+        }
+        if (scr["tp_direction"].is_number()) {
+            prof.display.tpDirection = scr["tp_direction"].int_value();
+        }
+        if (scr["tp_xoffset"].is_number()) {
+            prof.display.tpXOffset = scr["tp_xoffset"].int_value();
+        }
+        if (scr["tp_yoffset"].is_number()) {
+            prof.display.tpYOffset = scr["tp_yoffset"].int_value();
+        }
+    } else {
+        int w = cfg["width"].int_value();
+        int h = cfg["height"].int_value();
+        if (w >= 200 && h >= 100) {
+            prof.screenWidth = w;
+            prof.screenHeight = h;
+            prof.surfaceWidth = w;
+            prof.surfaceHeight = (prof.yOffset > 0) ? (h + prof.yOffset * 2) : h;
+        }
+    }
+    const JQuick::Json &dev = cfg["device"];
+    if (dev.is_object()) {
+        if (dev["tp"].is_string() && !dev["tp"].string_value().empty()) {
+            prof.display.touchDevice = dev["tp"].string_value();
+        }
+    }
+    const JQuick::Json &imgLdr = cfg["imageloader"];
+    if (imgLdr.is_object() && imgLdr["image_cache_size"].is_number()) {
+        int sz = imgLdr["image_cache_size"].int_value();
+        if (sz >= 512 * 1024) {
+            prof.memory.imageCacheMaxBytes = static_cast<size_t>(sz);
+        }
+    }
+}
+
+void inferModelFromSkuAndScreen(const std::string &sku, RuntimePlatformProfile &prof) {
+    for (const auto &m : kKnownYoudaoModels) {
+        if (!sku.empty() && m.skuToken[0] && sku.find(m.skuToken) != std::string::npos) {
+            prof.boardId = m.boardId;
+            prof.platformId = m.platformId;
+            prof.deviceModel = m.deviceModel;
+            prof.shortModel = m.shortModel;
+            prof.supportsLeftHandMode = m.supportsLeftHandMode;
+            prof.gripRightRotates180 = m.gripRightRotates180;
+            prof.theme = deriveThemeFromPlatformId(prof.platformId);
+            return;
+        }
+    }
+    for (const auto &m : kKnownYoudaoModels) {
+        if (m.matchWidth > 0 && prof.screenWidth == m.matchWidth) {
+            prof.boardId = m.boardId;
+            prof.platformId = m.platformId;
+            prof.deviceModel = m.deviceModel;
+            prof.shortModel = m.shortModel;
+            prof.supportsLeftHandMode = m.supportsLeftHandMode;
+            prof.gripRightRotates180 = m.gripRightRotates180;
+            prof.theme = deriveThemeFromPlatformId(prof.platformId);
+            return;
+        }
+    }
+}
+
+void readJsonStringArray(const JQuick::Json &arr, std::vector<std::string> &out) {
+    if (!arr.is_array()) return;
+    out.clear();
+    for (const auto &it : arr.array_items()) {
+        if (it.is_string() && !it.string_value().empty()) {
+            out.push_back(it.string_value());
+        }
+    }
+}
+
+void readJsonIntArray(const JQuick::Json &arr, std::vector<int> &out) {
+    if (!arr.is_array()) return;
+    out.clear();
+    for (const auto &it : arr.array_items()) {
+        if (it.is_number()) {
+            out.push_back(it.int_value());
+        }
+    }
+}
+
+bool applyDeviceProfileJsonText(const std::string &txt, RuntimePlatformProfile &prof) {
+    if (txt.empty()) return false;
+    std::string err;
+    JQuick::Json j = JQuick::Json::parse(txt, err, JQuick::COMMENTS);
+    if (!err.empty() || !j.is_object()) {
+        fprintf(stderr, "[OpenFalcon] Invalid device_profile JSON: %s\n", err.c_str());
+        return false;
+    }
+
+    auto strField = [&](const char *k, std::string &dst) {
+        if (j[k].is_string()) dst = j[k].string_value();
+    };
+    auto intField = [&](const char *k, int &dst) {
+        if (j[k].is_number()) dst = j[k].int_value();
+    };
+    auto boolField = [&](const char *k, bool &dst) {
+        if (j[k].is_bool()) dst = j[k].bool_value();
+    };
+
+    strField("boardId", prof.boardId);
+    strField("platformId", prof.platformId);
+    strField("platform", prof.platformId);
+    bool explicitTheme = j["theme"].is_string() && !j["theme"].string_value().empty();
+    if (explicitTheme) prof.theme = j["theme"].string_value();
+    strField("deviceModel", prof.deviceModel);
+    strField("shortModel", prof.shortModel);
+    strField("osName", prof.osName);
+    strField("osVersion", prof.osVersion);
+    strField("fallbackSn", prof.fallbackSn);
+    strField("fallbackSku", prof.fallbackSku);
+    strField("defaultFontFamily", prof.defaultFontFamily);
+    strField("defaultHomeAppId", prof.defaultHomeAppId);
+    strField("topPanelAppId", prof.topPanelAppId);
+
+    readJsonStringArray(j["protectedResidentAppIds"], prof.protectedResidentAppIds);
+    readJsonStringArray(j["bootServices"], prof.bootServices);
+    readJsonStringArray(j["desktopFallbackPlatforms"], prof.desktopFallbackPlatforms);
+    readJsonStringArray(j["iconFallbackKeys"], prof.iconFallbackKeys);
+
+    const JQuick::Json &scr = j["screen"];
+    if (scr.is_object()) {
+        if (scr["width"].is_number()) prof.screenWidth = scr["width"].int_value();
+        if (scr["height"].is_number()) prof.screenHeight = scr["height"].int_value();
+        if (scr["xOffset"].is_number()) prof.xOffset = scr["xOffset"].int_value();
+        if (scr["xoffset"].is_number()) prof.xOffset = scr["xoffset"].int_value();
+        if (scr["yOffset"].is_number()) prof.yOffset = scr["yOffset"].int_value();
+        if (scr["yoffset"].is_number()) prof.yOffset = scr["yoffset"].int_value();
+        if (scr["surfaceWidth"].is_number()) prof.surfaceWidth = scr["surfaceWidth"].int_value();
+        if (scr["surfaceHeight"].is_number()) prof.surfaceHeight = scr["surfaceHeight"].int_value();
+        if (scr["stripMode"].is_bool()) prof.stripMode = scr["stripMode"].bool_value();
+        if (scr["supportsLeftHandMode"].is_bool()) prof.supportsLeftHandMode = scr["supportsLeftHandMode"].bool_value();
+        if (scr["gripRightRotates180"].is_bool()) prof.gripRightRotates180 = scr["gripRightRotates180"].bool_value();
+    }
+    intField("screenWidth", prof.screenWidth);
+    intField("screenHeight", prof.screenHeight);
+    intField("xOffset", prof.xOffset);
+    intField("yOffset", prof.yOffset);
+    intField("surfaceWidth", prof.surfaceWidth);
+    intField("surfaceHeight", prof.surfaceHeight);
+    boolField("stripMode", prof.stripMode);
+    boolField("supportsLeftHandMode", prof.supportsLeftHandMode);
+    boolField("gripRightRotates180", prof.gripRightRotates180);
+
+    const JQuick::Json &qk = j["quirks"];
+    if (qk.is_object()) {
+        auto qBool = [&](const char *k, bool &dst) {
+            if (qk[k].is_bool()) dst = qk[k].bool_value();
+        };
+        qBool("readOnlyStockFs", prof.quirks.readOnlyStockFs);
+        qBool("useStockJsapiExport", prof.quirks.useStockJsapiExport);
+        qBool("useStockPackageBridge", prof.quirks.useStockPackageBridge);
+        qBool("resolveHomeAliasFromRegistry", prof.quirks.resolveHomeAliasFromRegistry);
+        qBool("suppressSliderEcho", prof.quirks.suppressSliderEcho);
+        qBool("interceptStockTextEdit", prof.quirks.interceptStockTextEdit);
+        qBool("filterSyntheticKeepAwakeTap", prof.quirks.filterSyntheticKeepAwakeTap);
+        qBool("enableStockEdgeGestures", prof.quirks.enableStockEdgeGestures);
+    }
+
+    const JQuick::Json &hal = j["hal"];
+    if (hal.is_object()) {
+        if (hal["backlightPath"].is_string()) prof.hal.backlightPath = hal["backlightPath"].string_value();
+        if (hal["backlightMax"].is_number()) prof.hal.backlightMax = hal["backlightMax"].int_value();
+        if (hal["backlightDefault"].is_number()) prof.hal.backlightDefault = hal["backlightDefault"].int_value();
+        if (hal["backlightDim"].is_number()) prof.hal.backlightDim = hal["backlightDim"].int_value();
+        readJsonStringArray(hal["batteryPaths"], prof.hal.batteryPaths);
+        if (hal["wifiIface"].is_string()) prof.hal.wifiIface = hal["wifiIface"].string_value();
+        if (hal["alsaCard"].is_number()) prof.hal.alsaCard = hal["alsaCard"].int_value();
+        if (hal["alsaVolumeControl"].is_string()) prof.hal.alsaVolumeControl = hal["alsaVolumeControl"].string_value();
+        if (hal["alsaFallbackControl"].is_string()) prof.hal.alsaFallbackControl = hal["alsaFallbackControl"].string_value();
+        if (hal["volumeCurve"].is_string()) {
+            std::string vc = hal["volumeCurve"].string_value();
+            prof.hal.volumeCurve = (vc == "linear" || vc == "linear_percent")
+                                       ? VolumeCurveKind::LinearPercent
+                                       : VolumeCurveKind::Rk817Db;
+        }
+        if (hal["volumeRawMin"].is_number()) prof.hal.volumeRawMin = hal["volumeRawMin"].int_value();
+        if (hal["volumeRawMax"].is_number()) prof.hal.volumeRawMax = hal["volumeRawMax"].int_value();
+        if (hal["powerKeyCode"].is_number()) prof.hal.powerKeyCode = hal["powerKeyCode"].int_value();
+        readJsonIntArray(hal["penTipKeyCodes"], prof.hal.penTipKeyCodes);
+        readJsonIntArray(hal["funcKeyCodes"], prof.hal.funcKeyCodes);
+    }
+
+    const JQuick::Json &disp = j["display"];
+    if (disp.is_object()) {
+        if (disp["drmDevice"].is_string()) prof.display.drmDevice = disp["drmDevice"].string_value();
+        if (disp["fbDevice"].is_string()) prof.display.fbDevice = disp["fbDevice"].string_value();
+        if (disp["drmConnectorId"].is_number()) prof.display.drmConnectorId = disp["drmConnectorId"].int_value();
+        if (disp["bpp"].is_number()) prof.display.drmBpp = disp["bpp"].int_value();
+        if (disp["drmBpp"].is_number()) prof.display.drmBpp = disp["drmBpp"].int_value();
+        if (disp["rotation"].is_number()) prof.display.panelRotation = disp["rotation"].int_value();
+        if (disp["panelRotation"].is_number()) prof.display.panelRotation = disp["panelRotation"].int_value();
+        if (disp["touchDevice"].is_string()) prof.display.touchDevice = disp["touchDevice"].string_value();
+        if (disp["tpDirection"].is_number()) prof.display.tpDirection = disp["tpDirection"].int_value();
+        if (disp["tpXOffset"].is_number()) prof.display.tpXOffset = disp["tpXOffset"].int_value();
+        if (disp["tpYOffset"].is_number()) prof.display.tpYOffset = disp["tpYOffset"].int_value();
+    }
+
+    const JQuick::Json &mem = j["memory"];
+    if (mem.is_object()) {
+        if (mem["jsHeapLimitMB"].is_number() && mem["jsHeapLimitMB"].int_value() > 0) {
+            prof.memory.jsHeapLimitBytes = static_cast<size_t>(mem["jsHeapLimitMB"].int_value()) * 1024ULL * 1024ULL;
+        }
+        if (mem["jsHeapLimitBytes"].is_number() && mem["jsHeapLimitBytes"].number_value() > 0) {
+            prof.memory.jsHeapLimitBytes = static_cast<size_t>(mem["jsHeapLimitBytes"].number_value());
+        }
+        if (mem["jsStackLimitKB"].is_number() && mem["jsStackLimitKB"].int_value() > 0) {
+            prof.memory.jsStackLimitBytes = static_cast<size_t>(mem["jsStackLimitKB"].int_value()) * 1024ULL;
+        }
+        if (mem["jsStackLimitBytes"].is_number() && mem["jsStackLimitBytes"].number_value() > 0) {
+            prof.memory.jsStackLimitBytes = static_cast<size_t>(mem["jsStackLimitBytes"].number_value());
+        }
+        if (mem["maxIdleBackgroundApps"].is_number() && mem["maxIdleBackgroundApps"].int_value() >= 0) {
+            prof.memory.maxIdleBackgroundApps = static_cast<size_t>(mem["maxIdleBackgroundApps"].int_value());
+        }
+        if (mem["imageCacheMaxMB"].is_number() && mem["imageCacheMaxMB"].int_value() > 0) {
+            prof.memory.imageCacheMaxBytes = static_cast<size_t>(mem["imageCacheMaxMB"].int_value()) * 1024ULL * 1024ULL;
+        }
+        if (mem["imageCacheMaxBytes"].is_number() && mem["imageCacheMaxBytes"].number_value() > 0) {
+            prof.memory.imageCacheMaxBytes = static_cast<size_t>(mem["imageCacheMaxBytes"].number_value());
+        }
+        if (mem["maxImageDecodeWidth"].is_number() && mem["maxImageDecodeWidth"].int_value() > 0) {
+            prof.memory.maxImageDecodeWidth = mem["maxImageDecodeWidth"].int_value();
+        }
+        if (mem["maxImageDecodeHeight"].is_number() && mem["maxImageDecodeHeight"].int_value() > 0) {
+            prof.memory.maxImageDecodeHeight = mem["maxImageDecodeHeight"].int_value();
+        }
+    }
+
+    const JQuick::Json &stor = j["storage"];
+    if (stor.is_object()) {
+        if (stor["tempDir"].is_string() && !stor["tempDir"].string_value().empty()) {
+            prof.storage.tempDir = stor["tempDir"].string_value();
+        }
+        if (stor["fontsXmlPath"].is_string() && !stor["fontsXmlPath"].string_value().empty()) {
+            prof.storage.fontsXmlPath = stor["fontsXmlPath"].string_value();
+        }
+        readJsonStringArray(stor["packageRegistryFiles"], prof.storage.packageRegistryFiles);
+        readJsonStringArray(stor["packageSearchRoots"], prof.storage.packageSearchRoots);
+        if (stor["appDataRoot"].is_string() && !stor["appDataRoot"].string_value().empty()) {
+            prof.storage.appDataRoot = stor["appDataRoot"].string_value();
+        }
+        readJsonStringArray(stor["stockJsapiLibs"], prof.storage.stockJsapiLibs);
+    }
+
+    if (!explicitTheme) {
+        prof.theme = deriveThemeFromPlatformId(prof.platformId);
+    }
+    return true;
+}
+
+} // namespace
+
+std::string deriveThemeFromPlatformId(const std::string &platformId) {
+    if (platformId.empty()) return "theme-x3s";
+    if (platformId.rfind("theme-", 0) == 0) return platformId;
+    size_t sep = platformId.find('_');
+    std::string prefix = (sep == std::string::npos) ? platformId : platformId.substr(0, sep);
+    if (prefix.empty()) return "theme-x3s";
+    return "theme-" + prefix;
+}
+
+std::string resolveAppDataDirectory(const std::string &appId, const std::string &workspaceDir) {
+    std::string ws = workspaceDir;
+    while (ws.size() > 1 && ws.back() == '/') ws.pop_back();
+    if (ws.size() > 2) {
+        std::string tail = ws.substr(ws.size() - 2);
+        if (tail == "/a" || tail == "/b") {
+            std::string candidate = ws.substr(0, ws.size() - 2) + "/data";
+            if (dirExists(candidate)) {
+                return candidate;
+            }
+        }
+    }
+    if (appId.empty()) return {};
+    const auto &prof = activeDeviceProfile();
+    std::string root = prof.storage.appDataRoot.empty()
+                           ? std::string("/userdisk/miniapp/data/mini_app/data")
+                           : prof.storage.appDataRoot;
+    while (root.size() > 1 && root.back() == '/') root.pop_back();
+    return root + "/" + appId;
+}
+
+const RuntimePlatformProfile &activeDeviceProfile() {
+    std::lock_guard<std::mutex> lk(g_profileMutex);
+    return g_activeProfile;
+}
+
+void setActiveDeviceProfile(const RuntimePlatformProfile &profile) {
+    {
+        std::lock_guard<std::mutex> lk(g_profileMutex);
+        g_activeProfile = profile;
+    }
+    if (!profile.storage.tempDir.empty()) {
+        detail::setFallbackSysConfigPath(profile.storage.tempDir + "/openfalcon_sys_config.conf");
+    }
+    JQuick::setCustomEnvString("platform", profile.platformId);
+    JQuick::setCustomEnvString("theme", profile.theme);
+    JQuick::setCustomEnvString("deviceModel", profile.deviceModel);
+    JQuick::setCustomEnvString("osName", profile.osName);
+    JQuick::setCustomEnvInt("screenWidth", profile.screenWidth);
+    JQuick::setCustomEnvInt("screenHeight", profile.screenHeight);
+    JQuick::setSliderEchoSuppression(profile.quirks.suppressSliderEcho);
+}
+
+RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
+                                             const std::string &explicitProfilePath,
+                                             int stripOverride) {
+    RuntimePlatformProfile prof;
+    prof.stripMode = stripModeFlag;
+
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+    prof.osName = "YoudaoOS";
+    prof.osVersion = "YoudaoOS";
+    prof.defaultFontFamily = "Noto Sans SC";
+    prof.defaultHomeAppId = "8080222437664451";
+    prof.topPanelAppId = "8080222501178405";
+    prof.protectedResidentAppIds = {"8080222501178405"};
+    prof.bootServices = {"falcon://8080252464522508/lookup"};
+    prof.quirks.readOnlyStockFs = true;
+    prof.quirks.useStockJsapiExport = true;
+    prof.quirks.useStockPackageBridge = true;
+    prof.quirks.resolveHomeAliasFromRegistry = true;
+    prof.quirks.suppressSliderEcho = true;
+    prof.quirks.interceptStockTextEdit = true;
+    prof.quirks.filterSyntheticKeepAwakeTap = true;
+    prof.quirks.enableStockEdgeGestures = true;
+#endif
+
+    // 0. Auto-tune safe low-RAM defaults (e.g. 128 MB RV1106 R3) before JSON profile overrides
+    size_t memTotalKb = detectSystemMemTotalKb();
+    if (memTotalKb > 0 && memTotalKb < 196608) {
+        if (dirExists("/userdisk")) {
+            mkdir("/userdisk/openfalcon", 0755);
+            mkdir("/userdisk/openfalcon/tmp", 0755);
+            prof.storage.tempDir = "/userdisk/openfalcon/tmp";
+        }
+        prof.memory.jsHeapLimitBytes = 24ULL * 1024ULL * 1024ULL;
+        prof.memory.jsStackLimitBytes = 512ULL * 1024ULL;
+        prof.memory.maxIdleBackgroundApps = 0;
+        prof.memory.imageCacheMaxBytes = 4ULL * 1024ULL * 1024ULL;
+        prof.memory.maxImageDecodeWidth = 640;
+        prof.memory.maxImageDecodeHeight = 320;
+    }
+
+    // 1. Parse /etc/miniapp/resources/cfg.json if present (on both Stock and OpenPenOS)
+    if (fileExists(kStockCfgPath)) {
+        std::string cfgTxt = readWholeFile(kStockCfgPath);
+        if (!cfgTxt.empty()) {
+            std::string err;
+            JQuick::Json cfg = JQuick::Json::parse(cfgTxt, err, JQuick::COMMENTS);
+            if (err.empty()) {
+                applyStockCfgJson(cfg, prof);
+            }
+        }
+    }
+
+    // 2. Auto-detect known Youdao hardware models from vendor_storage / sys_config SKU or viewport
+    std::string sku = detail::readVendorStorageString(detail::kVendorSkuId);
+    if (sku.empty()) sku = detail::readSysConfigValue("sku");
+    inferModelFromSkuAndScreen(sku, prof);
+    if (prof.platformId == "y11_platform") {
+        prof.supportsLeftHandMode = false;
+        prof.gripRightRotates180 = false;
+    }
+
+    // 3. Apply board-level /etc/openfalcon/device_profile.json if installed
+    if (fileExists(kDefaultDeviceProfilePath)) {
+        applyDeviceProfileJsonText(readWholeFile(kDefaultDeviceProfilePath), prof);
+    }
+
+    // 4. Apply explicit CLI --profile or OPENFALCON_PROFILE override
+    std::string overridePath = explicitProfilePath;
+    if (overridePath.empty()) {
+        if (const char *envProf = std::getenv("OPENFALCON_PROFILE")) {
+            if (envProf[0]) overridePath = envProf;
+        }
+    }
+    if (!overridePath.empty()) {
+        if (!applyDeviceProfileJsonText(readWholeFile(overridePath), prof)) {
+            fprintf(stderr, "[OpenFalcon] Warning: failed loading profile '%s'\n", overridePath.c_str());
+        }
+    }
+
+    // 5. Apply runtime CLI/environment overrides (for Host simulation & windowed debugging)
+    if (stripOverride == 0) {
+        prof.stripMode = false;
+    } else if (stripOverride == 1) {
+        prof.stripMode = true;
+    }
+    if (const char *envW = std::getenv("OPENFALCON_SCREEN_WIDTH")) {
+        int w = std::atoi(envW);
+        if (w >= 200 && w <= 3840) prof.screenWidth = w;
+    }
+    if (const char *envH = std::getenv("OPENFALCON_SCREEN_HEIGHT")) {
+        int h = std::atoi(envH);
+        if (h >= 100 && h <= 2160) prof.screenHeight = h;
+    }
+    if (const char *envPlat = std::getenv("OPENFALCON_PLATFORM_ID")) {
+        if (envPlat[0]) {
+            prof.platformId = envPlat;
+            prof.theme = deriveThemeFromPlatformId(prof.platformId);
+        }
+    }
+
+    if (prof.theme.empty()) {
+        prof.theme = deriveThemeFromPlatformId(prof.platformId);
+    }
+    prof.surfaceWidth = std::max(prof.screenWidth, prof.xOffset > 0 ? prof.screenWidth + prof.xOffset * 2 : prof.screenWidth);
+    if (prof.stripMode) {
+        if (prof.yOffset > 0) {
+            prof.surfaceHeight = prof.screenHeight + prof.yOffset * 2;
+        } else {
+            prof.surfaceHeight = std::max(prof.surfaceHeight, prof.screenHeight);
+        }
+    } else {
+        prof.surfaceHeight = prof.screenHeight;
+    }
+
+    setActiveDeviceProfile(prof);
+    return prof;
+}
+
+bool EdgeGestureRecognizer::onTouch(const RuntimePlatformProfile &profile,
+                                    WlCairoWindow *window,
+                                    TouchPhase phase,
+                                    float lx,
+                                    float ly,
+                                    int64_t eventTimeMs,
+                                    const std::string &currentAppId,
+                                    const std::string &homeAppId,
+                                    DomBridge *dom,
+                                    const PlatformHostCallbacks &hostCbs) {
+    if (!profile.quirks.enableStockEdgeGestures || !window) return false;
+    const std::string &panelId = profile.topPanelAppId;
+
+    if (phase == TouchPhase::Down) {
+        mKind = Kind::None;
+        mConsumed = false;
+        mDownX = mLastX = lx;
+        mDownY = mLastY = ly;
+        mDownMs = eventTimeMs;
+
+        const float vw = static_cast<float>(window->logicalWidth());
+        const float vh = static_cast<float>(window->logicalHeight());
+        const float xCornerMargin = std::max(44.0f, vw * 0.05f);
+
+        if (!panelId.empty() && currentAppId == panelId && ly >= vh - 30.0f &&
+            lx >= xCornerMargin && lx <= vw - xCornerMargin) {
+            mKind = Kind::BottomClosePanel;
+        } else if (!panelId.empty() && currentAppId != panelId && ly <= 18.0f &&
+                   lx >= xCornerMargin && lx <= vw - xCornerMargin) {
+            mKind = Kind::TopOpenPanel;
+        } else if (lx <= 22.0f && currentAppId != homeAppId &&
+                   (panelId.empty() || currentAppId != panelId) &&
+                   (!dom || !dom->canHorizontalScrollRightAt(lx, ly))) {
+            mKind = Kind::LeftSwipeBack;
+        }
+        return false; // Never block TouchPhase::Down so edge buttons remain 1-tap clickable
+    }
+
+    if (phase == TouchPhase::Cancel || phase == TouchPhase::Up) {
+        bool wasConsumed = mConsumed;
+        mKind = Kind::None;
+        mConsumed = false;
+        return wasConsumed;
+    }
+
+    if (mConsumed) return true;
+    if (mKind == Kind::None) return false;
+    if (eventTimeMs - mDownMs > 1200 || (dom && dom->isDraggingSeekbar())) {
+        mKind = Kind::None;
+        return false;
+    }
+
+    const float dx = lx - mDownX;
+    const float dy = ly - mDownY;
+    const float adx = std::fabs(dx);
+    const float ady = std::fabs(dy);
+
+    if (mKind == Kind::LeftSwipeBack) {
+        if (lx < mLastX - 3.5f || (ady > 18.0f && ady > adx)) {
+            mKind = Kind::None;
+            return false;
+        }
+        if (dx >= 40.0f && dx > ady * 1.7f && (!dom || !dom->isDraggingHorizontalScroller())) {
+            mConsumed = true;
+            if (dom) dom->onTouch(TouchPhase::Cancel, lx, ly, eventTimeMs);
+            if (hostCbs.navigateBack) hostCbs.navigateBack();
+            return true;
+        }
+    } else if (mKind == Kind::TopOpenPanel) {
+        if (ly < mLastY - 3.5f || (adx > 18.0f && adx > ady)) {
+            mKind = Kind::None;
+            return false;
+        }
+        if (dy >= 32.0f && dy > adx * 1.6f && !panelId.empty()) {
+            mConsumed = true;
+            if (dom) dom->onTouch(TouchPhase::Cancel, lx, ly, eventTimeMs);
+            if (hostCbs.launchApp) hostCbs.launchApp(panelId, "index");
+            return true;
+        }
+    } else if (mKind == Kind::BottomClosePanel) {
+        if (ly > mLastY + 3.5f || (adx > 20.0f && adx > ady)) {
+            mKind = Kind::None;
+            return false;
+        }
+        if (-dy >= 26.0f && -dy > adx * 1.4f) {
+            mConsumed = true;
+            if (dom) dom->onTouch(TouchPhase::Cancel, lx, ly, eventTimeMs);
+            if (hostCbs.navigateBack) hostCbs.navigateBack();
+            return true;
+        }
+    }
+
+    mLastX = lx;
+    mLastY = ly;
+    return false;
+}
+
+} // namespace openfalcon

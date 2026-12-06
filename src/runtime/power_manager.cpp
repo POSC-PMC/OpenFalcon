@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/power_manager.h"
+#include "openfalcon/platform_config.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -17,9 +18,8 @@ namespace openfalcon {
 
 namespace {
 
-const char *kBacklightPath = "/sys/class/backlight/backlight/brightness";
-const int64_t kDimTimeoutMs = 20000;       // 20s idle -> dim to 12/255
-const int64_t kScreenOffTimeoutMs = 45000; // 45s idle -> 0/255 + 0fps freeze
+const int64_t kDimTimeoutMs = 20000;       // 20s idle -> dim
+const int64_t kScreenOffTimeoutMs = 45000; // 45s idle -> 0 + 0fps freeze
 const int64_t kPowerHoldMs = 750;
 const int64_t kFuncHoldVoiceMs = 520;      // Long-press side func key -> toggle Voice Input (ASR)
 const int64_t kFuncDoubleClickMs = 270;    // Double-click side func key -> Go Home
@@ -40,25 +40,33 @@ PowerManager::~PowerManager() {
 }
 
 int PowerManager::readBacklight() const {
-    FILE *fp = fopen(kBacklightPath, "r");
-    if (!fp) return 65;
-    int v = 65;
-    if (fscanf(fp, "%d", &v) != 1) v = 65;
+    const auto &hal = activeDeviceProfile().hal;
+    int defVal = std::clamp(hal.backlightDefault, 1, std::max(1, hal.backlightMax));
+    if (hal.backlightPath.empty()) return defVal;
+    FILE *fp = fopen(hal.backlightPath.c_str(), "r");
+    if (!fp) return defVal;
+    int v = defVal;
+    if (fscanf(fp, "%d", &v) != 1) v = defVal;
     fclose(fp);
-    return std::clamp(v, 0, 255);
+    return std::clamp(v, 0, std::max(1, hal.backlightMax));
 }
 
 void PowerManager::writeBacklight(int val) {
-    val = std::clamp(val, 0, 255);
-    FILE *fp = fopen(kBacklightPath, "w");
+    const auto &hal = activeDeviceProfile().hal;
+    if (hal.backlightPath.empty()) return;
+    val = std::clamp(val, 0, std::max(1, hal.backlightMax));
+    FILE *fp = fopen(hal.backlightPath.c_str(), "w");
     if (!fp) return;
     fprintf(fp, "%d\n", val);
     fclose(fp);
 }
 
 void PowerManager::init() {
+    const auto &hal = activeDeviceProfile().hal;
+    int maxBl = std::max(1, hal.backlightMax);
+    int defBl = std::clamp(hal.backlightDefault, 1, maxBl);
     int cur = readBacklight();
-    mActiveBrightness = (cur >= 10 && cur <= 255) ? cur : 65;
+    mActiveBrightness = (cur >= 10 && cur <= maxBl) ? cur : defBl;
     writeBacklight(mActiveBrightness);
     mLastActivityMs = nowMonotonicMs();
 
@@ -127,7 +135,8 @@ void PowerManager::setScreenOff(bool off) {
 }
 
 void PowerManager::setBrightness(int level) {
-    mActiveBrightness = std::clamp(level, 8, 255);
+    int maxBl = std::max(8, activeDeviceProfile().hal.backlightMax);
+    mActiveBrightness = std::clamp(level, 8, maxBl);
     mDimmed = false;
     mLastActivityMs = nowMonotonicMs();
     if (!mScreenOff) {
@@ -179,6 +188,7 @@ void PowerManager::performSingleBackClick() {
 }
 
 void PowerManager::processPollEvents(const std::vector<struct pollfd> &pfds, size_t startIdx) {
+    const auto &hal = activeDeviceProfile().hal;
     int64_t now = nowMonotonicMs();
     for (size_t i = 0; i < mEvdevFds.size() && (startIdx + i) < pfds.size(); ++i) {
         if (!(pfds[startIdx + i].revents & POLLIN)) continue;
@@ -190,10 +200,10 @@ void PowerManager::processPollEvents(const std::vector<struct pollfd> &pfds, siz
             int code = ev.code;
             bool down = (ev.value == 1);
 
-            // Pen-tip micro-switch (KEY_F13 / KEY_F14): handled by openpen-aid for scan stitching;
+            // Pen-tip micro-switch: handled by openpen-aid for scan stitching;
             // here we wake/keep screen awake and forward optional raw hardware key event without
             // interfering with Power / Side-Function-Key hold state!
-            if (code == KEY_F13 || code == KEY_F14) {
+            if (hal.isPenTipKey(code)) {
                 if (down) {
                     if (mScreenOff) setScreenOff(false);
                     notifyUserActivity();
@@ -201,7 +211,8 @@ void PowerManager::processPollEvents(const std::vector<struct pollfd> &pfds, siz
                     notifyUserActivity();
                 }
                 if (mDomBridge) {
-                    mDomBridge->dispatchHardwareKey(code == KEY_F13 ? "PEN_TIP" : "PEN_BTN", down ? 1 : 0);
+                    const bool isPrimaryTip = !hal.penTipKeyCodes.empty() && code == hal.penTipKeyCodes.front();
+                    mDomBridge->dispatchHardwareKey(isPrimaryTip ? "PEN_TIP" : "PEN_BTN", down ? 1 : 0);
                 }
                 continue;
             }
@@ -217,7 +228,7 @@ void PowerManager::processPollEvents(const std::vector<struct pollfd> &pfds, siz
                 mKeyHoldTriggered = false;
                 if (alreadyHandled) continue;
 
-                if (code == KEY_POWER) {
+                if (code == hal.powerKeyCode) {
                     if (mWindow && mWindow->isPowerMenuActive()) {
                         mWindow->closePowerMenu();
                     } else if (mScreenOff) {
@@ -238,7 +249,7 @@ void PowerManager::processPollEvents(const std::vector<struct pollfd> &pfds, siz
                 }
                 notifyUserActivity();
 
-                if (code == KEY_VOLUMEUP || code == KEY_ESC || code == KEY_BACK) {
+                if (hal.isFuncKey(code)) {
                     // Long press (if released right around threshold before timer tick) -> Voice toggle
                     if (heldMs >= kFuncHoldVoiceMs) {
                         mPendingFuncClicks = 0;
@@ -274,6 +285,7 @@ void PowerManager::processPollEvents(const std::vector<struct pollfd> &pfds, siz
 }
 
 int64_t PowerManager::checkIdleAndHoldTimers(int64_t nowMs) {
+    const auto &hal = activeDeviceProfile().hal;
     int64_t nextWake = -1;
 
     // Pending single-click vs double-click disambiguation timer on side function key
@@ -289,18 +301,18 @@ int64_t PowerManager::checkIdleAndHoldTimers(int64_t nowMs) {
 
     // Long-press detection while button is still held down
     if (mHeldKeyCode != 0 && !mKeyHoldTriggered) {
-        int64_t threshold = (mHeldKeyCode == KEY_POWER) ? kPowerHoldMs : kFuncHoldVoiceMs;
+        int64_t threshold = (mHeldKeyCode == hal.powerKeyCode) ? kPowerHoldMs : kFuncHoldVoiceMs;
         int64_t elapsed = nowMs - mKeyDownMs;
         if (elapsed >= threshold) {
             mKeyHoldTriggered = true;
             mPendingFuncClicks = 0;
-            if (mHeldKeyCode == KEY_POWER) {
+            if (mHeldKeyCode == hal.powerKeyCode) {
                 if (mScreenOff) setScreenOff(false);
                 notifyUserActivity();
                 if (mWindow) {
                     mWindow->openPowerMenu([this](PowerAction act) { executePowerAction(act); });
                 }
-            } else if (mHeldKeyCode == KEY_VOLUMEUP || mHeldKeyCode == KEY_ESC || mHeldKeyCode == KEY_BACK) {
+            } else if (hal.isFuncKey(mHeldKeyCode)) {
                 if (mScreenOff) setScreenOff(false);
                 notifyUserActivity();
                 if (mVoiceToggleCb) {
@@ -321,7 +333,7 @@ int64_t PowerManager::checkIdleAndHoldTimers(int64_t nowMs) {
         } else if (idle >= kDimTimeoutMs) {
             if (!mDimmed) {
                 mDimmed = true;
-                writeBacklight(std::min(12, mActiveBrightness));
+                writeBacklight(std::min(std::max(1, hal.backlightDim), mActiveBrightness));
             }
             int64_t rem = kScreenOffTimeoutMs - idle;
             nextWake = (nextWake < 0) ? rem : std::min(nextWake, rem);

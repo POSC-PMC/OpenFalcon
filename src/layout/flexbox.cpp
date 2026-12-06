@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/dom_node.h"
+#include "openfalcon/font_manager.h"
+#include "openfalcon/platform_config.h"
 #include "openfalcon/richtext.h"
 
 #include <algorithm>
@@ -128,8 +130,8 @@ TextMetrics measureTextBlock(const std::string &text, const ComputedStyle &st, f
     }
 
     if (cr) {
-        cairo_select_font_face(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL,
-                               st.fontWeight >= 600 ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
+        selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL,
+                         st.fontWeight >= 600 ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
         cairo_set_font_size(cr, st.fontSize);
     }
 
@@ -1456,11 +1458,8 @@ const char *defaultUiFontFamily() {
                 return c.family;
             }
         }
-#if defined(OF_PLATFORM_YOUDAO_STOCK)
-        return "Noto Sans SC";
-#else
-        return "WenQuanYi Micro Hei";
-#endif
+        static std::string sProfFallback = activeDeviceProfile().defaultFontFamily;
+        return sProfFallback.empty() ? "WenQuanYi Micro Hei" : sProfFallback.c_str();
     }();
     return sFamily;
 }

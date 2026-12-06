@@ -30,7 +30,9 @@
 #include <assert.h>
 #include <sys/time.h>
 #include <time.h>
+#if defined(__has_include) && __has_include(<fenv.h>)
 #include <fenv.h>
+#endif
 #include <math.h>
 #if defined(__APPLE__)
 #include <malloc/malloc.h>

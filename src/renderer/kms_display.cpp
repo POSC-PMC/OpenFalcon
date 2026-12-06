@@ -1,0 +1,932 @@
+// SPDX-License-Identifier: MIT
+#include "openfalcon/kms_display.h"
+#include "openfalcon/renderer.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <dirent.h>
+#include <fcntl.h>
+#include <linux/fb.h>
+#include <linux/input.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <drm_mode.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+
+#if defined(OF_HAVE_TSLIB)
+#include <tslib.h>
+#endif
+
+namespace openfalcon {
+
+namespace {
+
+static_assert(sizeof(drmModeModeInfo) <= 68, "mModeStorage too small for drmModeModeInfo");
+
+int64_t kmsMonotonicMs() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
+int64_t kmsMonotonicUs() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000LL + ts.tv_nsec / 1000LL;
+}
+
+void drmPageFlipHandler(int /*fd*/, unsigned int /*sequence*/, unsigned int /*tv_sec*/,
+                        unsigned int /*tv_usec*/, void *user_data) {
+    if (auto *self = static_cast<KmsDisplayBackend *>(user_data)) {
+        self->onPageFlipComplete();
+    }
+}
+
+bool testBit(const unsigned long *bits, int bit) {
+    constexpr int bitsPerWord = static_cast<int>(sizeof(unsigned long) * 8);
+    return (bits[bit / bitsPerWord] & (1UL << (bit % bitsPerWord))) != 0;
+}
+
+std::string findTouchEvdevPath() {
+    for (const char *cand : {"/dev/input/by-path/axs_ts", "/dev/input/touchscreen0"}) {
+        if (access(cand, R_OK) == 0) return cand;
+    }
+    DIR *dir = opendir("/dev/input");
+    if (!dir) return {};
+    std::string fallback;
+    struct dirent *ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (strncmp(ent->d_name, "event", 5) != 0) continue;
+        std::string p = std::string("/dev/input/") + ent->d_name;
+        int fd = open(p.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        unsigned long evBits[(EV_MAX + sizeof(unsigned long) * 8) / (sizeof(unsigned long) * 8)]{};
+        unsigned long absBits[(ABS_MAX + sizeof(unsigned long) * 8) / (sizeof(unsigned long) * 8)]{};
+        if (ioctl(fd, EVIOCGBIT(0, sizeof(evBits)), evBits) >= 0 && testBit(evBits, EV_ABS) &&
+            ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(absBits)), absBits) >= 0) {
+            if (testBit(absBits, ABS_MT_POSITION_X) && testBit(absBits, ABS_MT_POSITION_Y)) {
+                close(fd);
+                closedir(dir);
+                return p;
+            }
+            if (fallback.empty() && testBit(absBits, ABS_X) && testBit(absBits, ABS_Y)) {
+                fallback = p;
+            }
+        }
+        close(fd);
+    }
+    closedir(dir);
+    return fallback;
+}
+
+inline uint16_t argb8888ToRgb565(uint32_t px) {
+    uint32_t r5 = (px >> 19) & 0x1Fu;
+    uint32_t g6 = (px >> 10) & 0x3Fu;
+    uint32_t b5 = (px >> 3) & 0x1Fu;
+    return static_cast<uint16_t>((r5 << 11) | (g6 << 5) | b5);
+}
+
+} // namespace
+
+KmsDisplayBackend::~KmsDisplayBackend() {
+    shutdown();
+}
+
+void KmsDisplayBackend::onPageFlipComplete() {
+    mFlipPending = false;
+}
+
+bool KmsDisplayBackend::createDumbBuffer(DumbBuffer &buf, uint32_t w, uint32_t h, int bpp) {
+    struct drm_mode_create_dumb creq{};
+    creq.width = w;
+    creq.height = h;
+    creq.bpp = static_cast<uint32_t>(bpp);
+    if (drmIoctl(mDrmFd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0) {
+        fprintf(stderr, "[OpenFalcon/KMS] DRM_IOCTL_MODE_CREATE_DUMB(%ux%u bpp=%d) failed: %s\n",
+                w, h, bpp, strerror(errno));
+        return false;
+    }
+
+    buf.width = w;
+    buf.height = h;
+    buf.handle = creq.handle;
+    buf.pitch = creq.pitch;
+    buf.size = creq.size;
+
+    uint32_t depth = (bpp == 16) ? 16 : 24;
+    if (drmModeAddFB(mDrmFd, w, h, depth, static_cast<uint8_t>(bpp), buf.pitch, buf.handle, &buf.fbId) != 0) {
+        fprintf(stderr, "[OpenFalcon/KMS] drmModeAddFB failed: %s\n", strerror(errno));
+        destroyDumbBuffer(buf);
+        return false;
+    }
+
+    struct drm_mode_map_dumb mreq{};
+    mreq.handle = buf.handle;
+    if (drmIoctl(mDrmFd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0) {
+        fprintf(stderr, "[OpenFalcon/KMS] DRM_IOCTL_MODE_MAP_DUMB failed: %s\n", strerror(errno));
+        destroyDumbBuffer(buf);
+        return false;
+    }
+
+    void *mapped = mmap(nullptr, static_cast<size_t>(buf.size), PROT_READ | PROT_WRITE,
+                        MAP_SHARED, mDrmFd, static_cast<off_t>(mreq.offset));
+    if (mapped == MAP_FAILED) {
+        fprintf(stderr, "[OpenFalcon/KMS] mmap dumb buffer failed: %s\n", strerror(errno));
+        destroyDumbBuffer(buf);
+        return false;
+    }
+    buf.map = static_cast<uint8_t *>(mapped);
+    memset(buf.map, 0, static_cast<size_t>(buf.size));
+    return true;
+}
+
+void KmsDisplayBackend::destroyDumbBuffer(DumbBuffer &buf) {
+    if (buf.map && buf.size > 0) {
+        munmap(buf.map, static_cast<size_t>(buf.size));
+        buf.map = nullptr;
+    }
+    if (buf.fbId && mDrmFd >= 0) {
+        drmModeRmFB(mDrmFd, buf.fbId);
+        buf.fbId = 0;
+    }
+    if (buf.handle && mDrmFd >= 0) {
+        struct drm_mode_destroy_dumb dreq{};
+        dreq.handle = buf.handle;
+        drmIoctl(mDrmFd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+        buf.handle = 0;
+    }
+    buf.pitch = 0;
+    buf.size = 0;
+}
+
+uint32_t KmsDisplayBackend::findDpmsPropertyId() {
+    if (mDrmFd < 0 || !mConnId) return 0;
+    drmModeConnector *conn = drmModeGetConnector(mDrmFd, mConnId);
+    if (!conn) return 0;
+    uint32_t found = 0;
+    for (int i = 0; i < conn->count_props; ++i) {
+        drmModePropertyRes *prop = drmModeGetProperty(mDrmFd, conn->props[i]);
+        if (prop) {
+            if (strcmp(prop->name, "DPMS") == 0) {
+                found = prop->prop_id;
+            }
+            drmModeFreeProperty(prop);
+            if (found) break;
+        }
+    }
+    drmModeFreeConnector(conn);
+    return found;
+}
+
+void KmsDisplayBackend::applyConnectorDpms(int dpmsValue) {
+    if (mDrmFd < 0 || !mConnId || !mHasDpmsProp) return;
+    if (drmModeConnectorSetProperty(mDrmFd, mConnId, mDpmsPropId, static_cast<uint64_t>(dpmsValue)) != 0) {
+        // Re-query DPMS prop ID once in case DRM state changed
+        uint32_t pid = findDpmsPropertyId();
+        if (pid) {
+            mDpmsPropId = pid;
+            drmModeConnectorSetProperty(mDrmFd, mConnId, mDpmsPropId, static_cast<uint64_t>(dpmsValue));
+        }
+    }
+}
+
+bool KmsDisplayBackend::initDrm(const RuntimePlatformProfile &profile) {
+    const char *devPath = profile.display.drmDevice.empty() ? "/dev/dri/card0" : profile.display.drmDevice.c_str();
+    mDrmFd = open(devPath, O_RDWR | O_CLOEXEC);
+    if (mDrmFd < 0) {
+        fprintf(stderr, "[OpenFalcon/KMS] Cannot open %s: %s\n", devPath, strerror(errno));
+        return false;
+    }
+    // Clear master drop shouldn't fail fatal; attempt setMaster in case previous process lingered
+    drmSetMaster(mDrmFd);
+
+    drmModeRes *res = drmModeGetResources(mDrmFd);
+    if (!res) {
+        fprintf(stderr, "[OpenFalcon/KMS] drmModeGetResources failed on %s: %s\n", devPath, strerror(errno));
+        close(mDrmFd);
+        mDrmFd = -1;
+        return false;
+    }
+
+    drmModeConnector *chosenConn = nullptr;
+    drmModeConnector *fallbackConn = nullptr;
+    for (int i = 0; i < res->count_connectors; ++i) {
+        drmModeConnector *c = drmModeGetConnector(mDrmFd, res->connectors[i]);
+        if (!c) continue;
+        if (c->count_modes <= 0) {
+            drmModeFreeConnector(c);
+            continue;
+        }
+        if (profile.display.drmConnectorId > 0 &&
+            static_cast<int>(c->connector_id) == profile.display.drmConnectorId) {
+            chosenConn = c;
+            break;
+        }
+        if (c->connection == DRM_MODE_CONNECTED && !chosenConn) {
+            chosenConn = c;
+        } else if (!fallbackConn) {
+            fallbackConn = c;
+        } else {
+            drmModeFreeConnector(c);
+        }
+    }
+    if (!chosenConn) chosenConn = fallbackConn;
+    else if (fallbackConn) drmModeFreeConnector(fallbackConn);
+
+    if (!chosenConn || chosenConn->count_modes <= 0) {
+        fprintf(stderr, "[OpenFalcon/KMS] No usable DRM connector with modes found\n");
+        if (chosenConn) drmModeFreeConnector(chosenConn);
+        drmModeFreeResources(res);
+        close(mDrmFd);
+        mDrmFd = -1;
+        return false;
+    }
+
+    mConnId = chosenConn->connector_id;
+    // Choose preferred mode, else mode[0]
+    int modeIdx = 0;
+    for (int i = 0; i < chosenConn->count_modes; ++i) {
+        if (chosenConn->modes[i].type & DRM_MODE_TYPE_PREFERRED) {
+            modeIdx = i;
+            break;
+        }
+    }
+    drmModeModeInfo mode = chosenConn->modes[modeIdx];
+    memcpy(mModeStorage, &mode, sizeof(mode));
+    mHasMode = true;
+    mModeW = mode.hdisplay;
+    mModeH = mode.vdisplay;
+
+    uint32_t crtcId = 0;
+    uint32_t encId = chosenConn->encoder_id;
+    if (encId) {
+        drmModeEncoder *enc = drmModeGetEncoder(mDrmFd, encId);
+        if (enc) {
+            crtcId = enc->crtc_id;
+            if (!crtcId) {
+                for (int c = 0; c < res->count_crtcs; ++c) {
+                    if (enc->possible_crtcs & (1u << c)) {
+                        crtcId = res->crtcs[c];
+                        break;
+                    }
+                }
+            }
+            drmModeFreeEncoder(enc);
+        }
+    }
+    if (!crtcId) {
+        for (int e = 0; e < chosenConn->count_encoders && !crtcId; ++e) {
+            drmModeEncoder *enc = drmModeGetEncoder(mDrmFd, chosenConn->encoders[e]);
+            if (!enc) continue;
+            for (int c = 0; c < res->count_crtcs; ++c) {
+                if (enc->possible_crtcs & (1u << c)) {
+                    crtcId = res->crtcs[c];
+                    encId = enc->encoder_id;
+                    break;
+                }
+            }
+            drmModeFreeEncoder(enc);
+        }
+    }
+
+    drmModeFreeConnector(chosenConn);
+    drmModeFreeResources(res);
+
+    if (!crtcId) {
+        fprintf(stderr, "[OpenFalcon/KMS] Failed to find CRTC for connector %u\n", mConnId);
+        close(mDrmFd);
+        mDrmFd = -1;
+        return false;
+    }
+
+    mEncId = encId;
+    mCrtcId = crtcId;
+    mSavedCrtc = drmModeGetCrtc(mDrmFd, mCrtcId);
+    mDpmsPropId = findDpmsPropertyId();
+    mHasDpmsProp = (mDpmsPropId != 0);
+
+    if (!createDumbBuffer(mBuffers[0], mModeW, mModeH, mDrmBpp) ||
+        !createDumbBuffer(mBuffers[1], mModeW, mModeH, mDrmBpp)) {
+        destroyDumbBuffer(mBuffers[0]);
+        destroyDumbBuffer(mBuffers[1]);
+        if (mSavedCrtc) {
+            drmModeFreeCrtc(static_cast<drmModeCrtc *>(mSavedCrtc));
+            mSavedCrtc = nullptr;
+        }
+        close(mDrmFd);
+        mDrmFd = -1;
+        return false;
+    }
+
+    mFrontBuf = 0;
+    mScreenOn = true;
+    applyConnectorDpms(DRM_MODE_DPMS_ON);
+
+    drmModeModeInfo activeMode{};
+    memcpy(&activeMode, mModeStorage, sizeof(activeMode));
+    if (drmModeSetCrtc(mDrmFd, mCrtcId, mBuffers[mFrontBuf].fbId, 0, 0, &mConnId, 1, &activeMode) != 0) {
+        fprintf(stderr, "[OpenFalcon/KMS] Initial drmModeSetCrtc(conn=%u, crtc=%u, %ux%u) failed: %s\n",
+                mConnId, mCrtcId, mModeW, mModeH, strerror(errno));
+        // Keep initialized and retry on render if temporary, else caller can inspect
+        mNeedSetCrtc = true;
+    }
+
+    fprintf(stderr, "[OpenFalcon/KMS] DRM initialized: %s conn=%u crtc=%u mode=%ux%u@%uHz bpp=%d rot=%d\n",
+            devPath, mConnId, mCrtcId, mModeW, mModeH, activeMode.vrefresh, mDrmBpp, mPanelRotation);
+    return true;
+}
+
+bool KmsDisplayBackend::initFbdev(const RuntimePlatformProfile &profile) {
+    const char *fbPath = profile.display.fbDevice.empty() ? "/dev/fb0" : profile.display.fbDevice.c_str();
+    mFbFd = open(fbPath, O_RDWR | O_CLOEXEC);
+    if (mFbFd < 0) {
+        fprintf(stderr, "[OpenFalcon/FBDEV] Cannot open %s: %s\n", fbPath, strerror(errno));
+        return false;
+    }
+    struct fb_var_screeninfo vinfo{};
+    struct fb_fix_screeninfo finfo{};
+    if (ioctl(mFbFd, FBIOGET_VSCREENINFO, &vinfo) != 0 ||
+        ioctl(mFbFd, FBIOGET_FSCREENINFO, &finfo) != 0) {
+        fprintf(stderr, "[OpenFalcon/FBDEV] ioctl screeninfo failed: %s\n", strerror(errno));
+        close(mFbFd);
+        mFbFd = -1;
+        return false;
+    }
+    mFbW = static_cast<int>(vinfo.xres);
+    mFbH = static_cast<int>(vinfo.yres);
+    mFbBpp = static_cast<int>(vinfo.bits_per_pixel);
+    mFbPitch = finfo.line_length ? finfo.line_length : static_cast<uint32_t>(mFbW * (mFbBpp / 8));
+    mFbMapSize = static_cast<size_t>(mFbPitch) * static_cast<size_t>(vinfo.yres_virtual > 0 ? vinfo.yres_virtual : vinfo.yres);
+    if (mFbMapSize == 0) mFbMapSize = finfo.smem_len;
+    void *mapped = mmap(nullptr, mFbMapSize, PROT_READ | PROT_WRITE, MAP_SHARED, mFbFd, 0);
+    if (mapped == MAP_FAILED) {
+        fprintf(stderr, "[OpenFalcon/FBDEV] mmap failed: %s\n", strerror(errno));
+        close(mFbFd);
+        mFbFd = -1;
+        return false;
+    }
+    mFbMap = static_cast<uint8_t *>(mapped);
+    fprintf(stderr, "[OpenFalcon/FBDEV] Fallback initialized: %s (%dx%d bpp=%d pitch=%u rot=%d)\n",
+            fbPath, mFbW, mFbH, mFbBpp, mFbPitch, mPanelRotation);
+    return true;
+}
+
+bool KmsDisplayBackend::initTouch(const RuntimePlatformProfile &profile) {
+    std::string dev = profile.display.touchDevice;
+    if (dev.empty() || access(dev.c_str(), R_OK) != 0) {
+        std::string probed = findTouchEvdevPath();
+        if (!probed.empty()) dev = probed;
+    }
+    if (dev.empty()) {
+        fprintf(stderr, "[OpenFalcon/KMS] Warning: no touchscreen device found\n");
+        return false;
+    }
+
+#if defined(OF_HAVE_TSLIB)
+    setenv("TSLIB_TSDEVICE", dev.c_str(), 0);
+    mTs = ts_setup(dev.c_str(), 1 /* nonblock */);
+    if (mTs) {
+        mTouchFd = ts_fd(mTs);
+        fprintf(stderr, "[OpenFalcon/KMS] Touch via tslib: %s (fd=%d, tpDir=%d, offset=(%d,%d))\n",
+                dev.c_str(), mTouchFd, mTpDirection, mTpXOffset, mTpYOffset);
+        return true;
+    }
+    fprintf(stderr, "[OpenFalcon/KMS] ts_setup(%s) returned null, falling back to raw evdev\n", dev.c_str());
+#endif
+
+    mTouchFd = open(dev.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (mTouchFd < 0) {
+        fprintf(stderr, "[OpenFalcon/KMS] Failed to open touch %s: %s\n", dev.c_str(), strerror(errno));
+        return false;
+    }
+
+    struct input_absinfo absX{}, absY{};
+    if (ioctl(mTouchFd, EVIOCGABS(ABS_MT_POSITION_X), &absX) == 0 &&
+        ioctl(mTouchFd, EVIOCGABS(ABS_MT_POSITION_Y), &absY) == 0 &&
+        absX.maximum > absX.minimum && absY.maximum > absY.minimum) {
+        mEvdevMtActive = true;
+        mEvdevMinX = absX.minimum;
+        mEvdevMaxX = absX.maximum;
+        mEvdevMinY = absY.minimum;
+        mEvdevMaxY = absY.maximum;
+    } else if (ioctl(mTouchFd, EVIOCGABS(ABS_X), &absX) == 0 &&
+               ioctl(mTouchFd, EVIOCGABS(ABS_Y), &absY) == 0 &&
+               absX.maximum > absX.minimum && absY.maximum > absY.minimum) {
+        mEvdevMtActive = false;
+        mEvdevMinX = absX.minimum;
+        mEvdevMaxX = absX.maximum;
+        mEvdevMinY = absY.minimum;
+        mEvdevMaxY = absY.maximum;
+    }
+    fprintf(stderr, "[OpenFalcon/KMS] Touch via raw evdev: %s (fd=%d, mt=%d, range=[%d..%d]x[%d..%d])\n",
+            dev.c_str(), mTouchFd, mEvdevMtActive ? 1 : 0, mEvdevMinX, mEvdevMaxX, mEvdevMinY, mEvdevMaxY);
+    return true;
+}
+
+void KmsDisplayBackend::shutdownTouch() {
+#if defined(OF_HAVE_TSLIB)
+    if (mTs) {
+        ts_close(mTs);
+        mTs = nullptr;
+        mTouchFd = -1;
+    }
+#endif
+    if (mTouchFd >= 0) {
+        close(mTouchFd);
+        mTouchFd = -1;
+    }
+    mTouchDown = false;
+}
+
+bool KmsDisplayBackend::init(const RuntimePlatformProfile &profile, int logicalW, int logicalH) {
+    shutdown();
+
+    mLogicalW = std::max(1, logicalW);
+    mLogicalH = std::max(1, logicalH);
+    mPanelRotation = ((profile.display.panelRotation % 360) + 360) % 360;
+    mDrmBpp = (profile.display.drmBpp == 16) ? 16 : 32;
+    mTpDirection = ((profile.display.tpDirection % 360) + 360) % 360;
+    mTpXOffset = profile.display.tpXOffset;
+    mTpYOffset = profile.display.tpYOffset;
+
+    if (!initDrm(profile) && !initFbdev(profile)) {
+        return false;
+    }
+
+    mCanvasSurface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, mLogicalW, mLogicalH);
+    if (!mCanvasSurface || cairo_surface_status(mCanvasSurface) != CAIRO_STATUS_SUCCESS) {
+        shutdown();
+        return false;
+    }
+    mCanvasCr = cairo_create(mCanvasSurface);
+    if (!mCanvasCr || cairo_status(mCanvasCr) != CAIRO_STATUS_SUCCESS) {
+        shutdown();
+        return false;
+    }
+
+    (void)initTouch(profile);
+    return true;
+}
+
+void KmsDisplayBackend::shutdown() {
+    shutdownTouch();
+
+    if (mCanvasCr) {
+        cairo_destroy(mCanvasCr);
+        mCanvasCr = nullptr;
+    }
+    if (mCanvasSurface) {
+        cairo_surface_destroy(mCanvasSurface);
+        mCanvasSurface = nullptr;
+    }
+
+    if (mDrmFd >= 0) {
+        if (mSavedCrtc) {
+            auto *saved = static_cast<drmModeCrtc *>(mSavedCrtc);
+            if (saved->buffer_id != 0) {
+                drmModeSetCrtc(mDrmFd, saved->crtc_id, saved->buffer_id, saved->x, saved->y,
+                               &mConnId, 1, saved->mode_valid ? &saved->mode : nullptr);
+            }
+            drmModeFreeCrtc(saved);
+            mSavedCrtc = nullptr;
+        }
+        destroyDumbBuffer(mBuffers[0]);
+        destroyDumbBuffer(mBuffers[1]);
+        drmDropMaster(mDrmFd);
+        close(mDrmFd);
+        mDrmFd = -1;
+    }
+
+    if (mFbMap && mFbMapSize > 0) {
+        munmap(mFbMap, mFbMapSize);
+        mFbMap = nullptr;
+    }
+    mFbMapSize = 0;
+    if (mFbFd >= 0) {
+        close(mFbFd);
+        mFbFd = -1;
+    }
+
+    mConnId = 0;
+    mEncId = 0;
+    mCrtcId = 0;
+    mDpmsPropId = 0;
+    mHasDpmsProp = false;
+    mHasMode = false;
+    mFlipPending = false;
+    mNeedSetCrtc = false;
+}
+
+void KmsDisplayBackend::setScreenPower(bool on) {
+    if (mDrmFd < 0) return;
+    if (on && !mScreenOn) {
+        applyConnectorDpms(DRM_MODE_DPMS_ON);
+        mNeedSetCrtc = true;
+    } else if (!on && mScreenOn) {
+        applyConnectorDpms(DRM_MODE_DPMS_OFF);
+    }
+    mScreenOn = on;
+}
+
+bool KmsDisplayBackend::canPresentFrame(int64_t nowMs) const {
+    if (mDrmFd < 0) return true;
+    if (!mFlipPending) return true;
+    // Safety fallback if vblank event wasn't delivered (e.g. DPMS transition)
+    return (nowMs - mFlipSubmitMs) >= 100;
+}
+
+int64_t KmsDisplayBackend::nextFrameWaitMs(int64_t nowMs) const {
+    if (!mFlipPending) return 0;
+    int64_t elapsed = nowMs - mFlipSubmitMs;
+    if (elapsed >= 100) return 0;
+    return 17;
+}
+
+void KmsDisplayBackend::blitCanvasToTarget(uint8_t *dst, uint32_t dstPitch, int dstW, int dstH, int dstBpp) const {
+    if (!mCanvasSurface || !dst) return;
+    const uint8_t *srcBase = cairo_image_surface_get_data(mCanvasSurface);
+    const int srcW = cairo_image_surface_get_width(mCanvasSurface);
+    const int srcH = cairo_image_surface_get_height(mCanvasSurface);
+    const int srcStride = cairo_image_surface_get_stride(mCanvasSurface);
+    if (!srcBase || srcW <= 0 || srcH <= 0) return;
+
+    if (dstBpp == 16) {
+        const uint32_t dstStride16 = dstPitch >> 1;
+        uint16_t *dst16 = reinterpret_cast<uint16_t *>(dst);
+
+        if (mPanelRotation == 270) {
+            // (sx, sy) -> (dx = sy, dy = srcW - 1 - sx)
+            if (dstW < srcH || dstH < srcW) return;
+            for (int sy = 0; sy < srcH; ++sy) {
+                const uint32_t *srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
+                uint16_t *dstCol = dst16 + sy;
+                uint32_t dstOffset = static_cast<uint32_t>(srcW - 1) * dstStride16;
+                for (int sx = 0; sx < srcW; ++sx) {
+                    dstCol[dstOffset] = argb8888ToRgb565(srcRow[sx]);
+                    dstOffset -= dstStride16;
+                }
+            }
+        } else if (mPanelRotation == 90) {
+            // (sx, sy) -> (dx = srcH - 1 - sy, dy = sx)
+            if (dstW < srcH || dstH < srcW) return;
+            for (int sy = 0; sy < srcH; ++sy) {
+                const uint32_t *srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
+                uint16_t *dstCol = dst16 + (srcH - 1 - sy);
+                uint32_t dstOffset = 0;
+                for (int sx = 0; sx < srcW; ++sx) {
+                    dstCol[dstOffset] = argb8888ToRgb565(srcRow[sx]);
+                    dstOffset += dstStride16;
+                }
+            }
+        } else if (mPanelRotation == 180) {
+            const int copyW = std::min(srcW, dstW);
+            const int copyH = std::min(srcH, dstH);
+            for (int sy = 0; sy < copyH; ++sy) {
+                const uint32_t *srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
+                uint16_t *dstRow = dst16 + static_cast<uint32_t>(srcH - 1 - sy) * dstStride16;
+                for (int sx = 0; sx < copyW; ++sx) {
+                    dstRow[srcW - 1 - sx] = argb8888ToRgb565(srcRow[sx]);
+                }
+            }
+        } else {
+            const int copyW = std::min(srcW, dstW);
+            const int copyH = std::min(srcH, dstH);
+            for (int sy = 0; sy < copyH; ++sy) {
+                const uint32_t *srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
+                uint16_t *dstRow = dst16 + static_cast<uint32_t>(sy) * dstStride16;
+                for (int sx = 0; sx < copyW; ++sx) {
+                    dstRow[sx] = argb8888ToRgb565(srcRow[sx]);
+                }
+            }
+        }
+    } else {
+        // 32-bpp XRGB8888
+        const uint32_t dstStride32 = dstPitch >> 2;
+        uint32_t *dst32 = reinterpret_cast<uint32_t *>(dst);
+        if (mPanelRotation == 270) {
+            if (dstW < srcH || dstH < srcW) return;
+            for (int sy = 0; sy < srcH; ++sy) {
+                const uint32_t *srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
+                uint32_t *dstCol = dst32 + sy;
+                uint32_t dstOffset = static_cast<uint32_t>(srcW - 1) * dstStride32;
+                for (int sx = 0; sx < srcW; ++sx) {
+                    dstCol[dstOffset] = srcRow[sx];
+                    dstOffset -= dstStride32;
+                }
+            }
+        } else if (mPanelRotation == 90) {
+            if (dstW < srcH || dstH < srcW) return;
+            for (int sy = 0; sy < srcH; ++sy) {
+                const uint32_t *srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
+                uint32_t *dstCol = dst32 + (srcH - 1 - sy);
+                uint32_t dstOffset = 0;
+                for (int sx = 0; sx < srcW; ++sx) {
+                    dstCol[dstOffset] = srcRow[sx];
+                    dstOffset += dstStride32;
+                }
+            }
+        } else if (mPanelRotation == 180) {
+            const int copyW = std::min(srcW, dstW);
+            const int copyH = std::min(srcH, dstH);
+            for (int sy = 0; sy < copyH; ++sy) {
+                const uint32_t *srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
+                uint32_t *dstRow = dst32 + static_cast<uint32_t>(srcH - 1 - sy) * dstStride32;
+                for (int sx = 0; sx < copyW; ++sx) {
+                    dstRow[srcW - 1 - sx] = srcRow[sx];
+                }
+            }
+        } else {
+            const int copyW = std::min(srcW, dstW);
+            const int copyH = std::min(srcH, dstH);
+            for (int sy = 0; sy < copyH; ++sy) {
+                const uint32_t *srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
+                uint32_t *dstRow = dst32 + static_cast<uint32_t>(sy) * dstStride32;
+                memcpy(dstRow, srcRow, static_cast<size_t>(copyW) * 4);
+            }
+        }
+    }
+}
+
+void KmsDisplayBackend::renderAndPresent(const std::function<void(cairo_t *cr)> &paintFn) {
+    if (!mCanvasCr || !mCanvasSurface || !paintFn) return;
+
+    int64_t t0 = kmsMonotonicUs();
+    paintFn(mCanvasCr);
+    cairo_surface_flush(mCanvasSurface);
+
+    if (mDrmFd >= 0) {
+        int backIdx = 1 - mFrontBuf;
+        DumbBuffer &back = mBuffers[backIdx];
+        blitCanvasToTarget(back.map, back.pitch, static_cast<int>(back.width),
+                           static_cast<int>(back.height), mDrmBpp);
+
+        if (mNeedSetCrtc) {
+            applyConnectorDpms(DRM_MODE_DPMS_ON);
+            drmModeModeInfo activeMode{};
+            memcpy(&activeMode, mModeStorage, sizeof(activeMode));
+            if (drmModeSetCrtc(mDrmFd, mCrtcId, back.fbId, 0, 0, &mConnId, 1, &activeMode) == 0) {
+                mFrontBuf = backIdx;
+                mNeedSetCrtc = false;
+                mFlipPending = false;
+            }
+        } else {
+            int rc = drmModePageFlip(mDrmFd, mCrtcId, back.fbId, DRM_MODE_PAGE_FLIP_EVENT, this);
+            if (rc == 0) {
+                mFrontBuf = backIdx;
+                mFlipPending = true;
+                mFlipSubmitMs = kmsMonotonicMs();
+            } else {
+                // Fallback to synchronous SetCrtc if CRTC wasn't bound or resumed from DPMS Off
+                applyConnectorDpms(DRM_MODE_DPMS_ON);
+                drmModeModeInfo activeMode{};
+                memcpy(&activeMode, mModeStorage, sizeof(activeMode));
+                if (drmModeSetCrtc(mDrmFd, mCrtcId, back.fbId, 0, 0, &mConnId, 1, &activeMode) == 0) {
+                    mFrontBuf = backIdx;
+                }
+                mFlipPending = false;
+            }
+        }
+    } else if (mFbMap) {
+        blitCanvasToTarget(mFbMap, mFbPitch, mFbW, mFbH, mFbBpp);
+    }
+
+    mLastFrameUs = kmsMonotonicUs() - t0;
+}
+
+void KmsDisplayBackend::emitMappedTouch(TouchPhase phase, int rawX, int rawY, int64_t eventTimeMs) {
+    if (!mTouchCb) return;
+
+    int x = rawX - mTpXOffset;
+    int y = rawY - mTpYOffset;
+    double sx = 0.0;
+    double sy = 0.0;
+
+    switch (mTpDirection) {
+        case 90:
+            sx = static_cast<double>(y);
+            sy = static_cast<double>(mLogicalH - 1 - x);
+            break;
+        case 180:
+            sx = static_cast<double>(mLogicalW - 1 - x);
+            sy = static_cast<double>(mLogicalH - 1 - y);
+            break;
+        case 270:
+            sx = static_cast<double>(mLogicalW - 1 - y);
+            sy = static_cast<double>(x);
+            break;
+        default: // 0
+            sx = static_cast<double>(x);
+            sy = static_cast<double>(y);
+            break;
+    }
+
+    sx = std::clamp(sx, 0.0, static_cast<double>(mLogicalW - 1));
+    sy = std::clamp(sy, 0.0, static_cast<double>(mLogicalH - 1));
+    mTouchCb(phase, sx, sy, eventTimeMs);
+}
+
+void KmsDisplayBackend::drainTslibEvents() {
+#if defined(OF_HAVE_TSLIB)
+    if (!mTs) return;
+
+    struct ts_sample_mt *sampMt[1] = {nullptr};
+    struct ts_sample_mt mtSlot{};
+    sampMt[0] = &mtSlot;
+
+    bool havePendingMove = false;
+    int pendingMoveX = mLastRawX;
+    int pendingMoveY = mLastRawY;
+    int64_t pendingMoveMs = 0;
+
+    for (int iter = 0; iter < 64; ++iter) {
+        int ret = ts_read_mt(mTs, sampMt, 1, 1);
+        if (ret == 0 || (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
+            break;
+        }
+        if (ret < 0) {
+            // Fallback to single-touch ts_read if driver doesn't emit MT
+            struct ts_sample samp{};
+            ret = ts_read(mTs, &samp, 1);
+            if (ret <= 0) break;
+            int64_t evMs = kmsMonotonicMs();
+            bool pressed = (samp.pressure > 0);
+            if (pressed) {
+                mLastRawX = samp.x;
+                mLastRawY = samp.y;
+                if (!mTouchDown) {
+                    mTouchDown = true;
+                    havePendingMove = false;
+                    emitMappedTouch(TouchPhase::Down, mLastRawX, mLastRawY, evMs);
+                } else {
+                    havePendingMove = true;
+                    pendingMoveX = mLastRawX;
+                    pendingMoveY = mLastRawY;
+                    pendingMoveMs = evMs;
+                }
+            } else if (mTouchDown) {
+                if (havePendingMove) {
+                    emitMappedTouch(TouchPhase::Move, pendingMoveX, pendingMoveY, pendingMoveMs);
+                    havePendingMove = false;
+                }
+                mTouchDown = false;
+                emitMappedTouch(TouchPhase::Up, samp.x, samp.y, evMs);
+            }
+            continue;
+        }
+        if (!(mtSlot.valid & TSLIB_MT_VALID)) continue;
+
+        int64_t evMs = kmsMonotonicMs();
+        bool pressed = (mtSlot.pressure > 0 && mtSlot.tracking_id != -1 && mtSlot.pen_down != 0);
+        if (pressed) {
+            mLastRawX = mtSlot.x;
+            mLastRawY = mtSlot.y;
+            if (!mTouchDown) {
+                mTouchDown = true;
+                havePendingMove = false;
+                emitMappedTouch(TouchPhase::Down, mLastRawX, mLastRawY, evMs);
+            } else {
+                havePendingMove = true;
+                pendingMoveX = mLastRawX;
+                pendingMoveY = mLastRawY;
+                pendingMoveMs = evMs;
+            }
+        } else if (mTouchDown) {
+            if (havePendingMove) {
+                emitMappedTouch(TouchPhase::Move, pendingMoveX, pendingMoveY, pendingMoveMs);
+                havePendingMove = false;
+            }
+            mTouchDown = false;
+            emitMappedTouch(TouchPhase::Up, mLastRawX, mLastRawY, evMs);
+        }
+    }
+
+    if (havePendingMove && mTouchDown) {
+        emitMappedTouch(TouchPhase::Move, pendingMoveX, pendingMoveY, pendingMoveMs);
+    }
+#endif
+}
+
+void KmsDisplayBackend::drainEvdevEvents() {
+    if (mTouchFd < 0) return;
+
+    auto scaleAxis = [](int val, int minV, int maxV, int span) -> int {
+        if (maxV <= minV) return val;
+        if (maxV + 1 == span && minV == 0) return val;
+        double norm = static_cast<double>(val - minV) / static_cast<double>(maxV - minV);
+        return static_cast<int>(norm * static_cast<double>(span - 1) + 0.5);
+    };
+
+    bool syncPendingDown = false;
+    bool syncPendingUp = false;
+    bool havePendingMove = false;
+    int pendingMoveX = mLastRawX;
+    int pendingMoveY = mLastRawY;
+    int64_t pendingMoveMs = 0;
+
+    struct input_event ev[64];
+    for (;;) {
+        ssize_t n = read(mTouchFd, ev, sizeof(ev));
+        if (n <= 0) break;
+        size_t count = static_cast<size_t>(n) / sizeof(struct input_event);
+        for (size_t i = 0; i < count; ++i) {
+            const auto &e = ev[i];
+            if (e.type == EV_ABS) {
+                if (e.code == ABS_MT_SLOT) {
+                    mEvdevSlot = e.value;
+                } else if (mEvdevSlot == 0 && (e.code == ABS_MT_POSITION_X || e.code == ABS_X)) {
+                    mLastRawX = (mTpDirection == 90 || mTpDirection == 270)
+                                    ? scaleAxis(e.value, mEvdevMinX, mEvdevMaxX, mLogicalH)
+                                    : scaleAxis(e.value, mEvdevMinX, mEvdevMaxX, mLogicalW);
+                    mEvdevHasCoords = true;
+                } else if (mEvdevSlot == 0 && (e.code == ABS_MT_POSITION_Y || e.code == ABS_Y)) {
+                    mLastRawY = (mTpDirection == 90 || mTpDirection == 270)
+                                    ? scaleAxis(e.value, mEvdevMinY, mEvdevMaxY, mLogicalW)
+                                    : scaleAxis(e.value, mEvdevMinY, mEvdevMaxY, mLogicalH);
+                    mEvdevHasCoords = true;
+                } else if (mEvdevSlot == 0 && e.code == ABS_MT_TRACKING_ID) {
+                    if (e.value >= 0) syncPendingDown = true;
+                    else syncPendingUp = true;
+                }
+            } else if (e.type == EV_KEY && e.code == BTN_TOUCH) {
+                if (e.value != 0) syncPendingDown = true;
+                else syncPendingUp = true;
+            } else if (e.type == EV_SYN && e.code == SYN_REPORT) {
+                int64_t evMs = kmsMonotonicMs();
+                if (syncPendingDown && !mTouchDown) {
+                    mTouchDown = true;
+                    syncPendingDown = false;
+                    havePendingMove = false;
+                    emitMappedTouch(TouchPhase::Down, mLastRawX, mLastRawY, evMs);
+                } else if (syncPendingUp && mTouchDown) {
+                    if (havePendingMove) {
+                        emitMappedTouch(TouchPhase::Move, pendingMoveX, pendingMoveY, pendingMoveMs);
+                        havePendingMove = false;
+                    }
+                    mTouchDown = false;
+                    syncPendingUp = false;
+                    emitMappedTouch(TouchPhase::Up, mLastRawX, mLastRawY, evMs);
+                } else if (mTouchDown && mEvdevHasCoords) {
+                    havePendingMove = true;
+                    pendingMoveX = mLastRawX;
+                    pendingMoveY = mLastRawY;
+                    pendingMoveMs = evMs;
+                }
+                mEvdevHasCoords = false;
+                syncPendingDown = false;
+                syncPendingUp = false;
+            }
+        }
+    }
+
+    if (havePendingMove && mTouchDown) {
+        emitMappedTouch(TouchPhase::Move, pendingMoveX, pendingMoveY, pendingMoveMs);
+    }
+}
+
+void KmsDisplayBackend::appendPollFds(std::vector<struct pollfd> &pfds) const {
+    if (mDrmFd >= 0) {
+        pfds.push_back(pollfd{mDrmFd, POLLIN, 0});
+    }
+    if (mTouchFd >= 0) {
+        pfds.push_back(pollfd{mTouchFd, POLLIN, 0});
+    }
+}
+
+void KmsDisplayBackend::processPollEvents(const std::vector<struct pollfd> &pfds, size_t startIdx) {
+    size_t idx = startIdx;
+    if (mDrmFd >= 0) {
+        if (idx < pfds.size() && (pfds[idx].revents & POLLIN)) {
+            drmEventContext evCtx{};
+            evCtx.version = DRM_EVENT_CONTEXT_VERSION;
+            evCtx.page_flip_handler = drmPageFlipHandler;
+            drmHandleEvent(mDrmFd, &evCtx);
+        }
+        ++idx;
+    }
+    if (mTouchFd >= 0) {
+        if (idx < pfds.size() && (pfds[idx].revents & POLLIN)) {
+            if (mTs) drainTslibEvents();
+            else drainEvdevEvents();
+        }
+    }
+}
+
+std::string KmsDisplayBackend::rendererName() const {
+    if (mDrmFd >= 0) {
+        return "Cairo-KMS(" + std::to_string(mModeW) + "x" + std::to_string(mModeH) +
+               "@" + std::to_string(mDrmBpp) + "bpp)";
+    }
+    if (mFbFd >= 0) {
+        return "Cairo-FBDEV(" + std::to_string(mFbW) + "x" + std::to_string(mFbH) + ")";
+    }
+    return "Cairo-KMS";
+}
+
+} // namespace openfalcon

@@ -20,9 +20,21 @@ struct RunningAppStatus {
     bool playingAudio = false;
 };
 
+struct SessionAudioSnapshot {
+    bool active = false;
+    bool playing = false;
+    bool paused = false;
+    std::string appId;
+    std::string uuid;
+    int64_t positionMs = 0;
+    double rate = 1.0;
+};
+
 struct SystemSessionHooks {
     std::function<std::vector<RunningAppStatus>()> listRunningApps;
     std::function<bool(const std::string &appId)> stopApp;
+    std::function<void(const std::string &appId)> stopAudioForApp;
+    std::function<SessionAudioSnapshot()> queryAudioStatus;
     std::function<std::string(const std::string &rawUrl)> normalizeServiceUrl;
     std::function<void(const std::string &serviceKey)> requestStartService;
     std::function<void(uint64_t proxyId)> scheduleProxyConnected;

@@ -12,6 +12,10 @@ enum KeyCode : int {
     KEYCODE_UNKNOWN = 0,
 };
 
+enum JKKeyCode : int {
+    JK_KEYCODE_UNKNOWN = 0,
+};
+
 extern "C" {
 #include "quickjs.h"
 
@@ -43,7 +47,7 @@ int jquick_condition_wait_with_timeout(void *cond, void *mutex, int32_t timeout_
 void *jquick_thread_create(const char *name, void *(*fn)(void *), void *arg);
 void *jquick_thread_create_with_stack_size(const char *name, void *(*fn)(void *), void *arg, int stack_size);
 int jquick_thread_destroy(void *thread);
-uint64_t jquick_thread_get_current(void);
+uintptr_t jquick_thread_get_current(void);
 void jquick_thread_set_current_name(const char *name);
 void jquick_thread_set_name(void *thread, const char *name);
 void jquick_thread_set_priority(void *thread, int priority);
@@ -202,9 +206,10 @@ uint32_t JenkinsHashWhiten(uint32_t hash);
 uint32_t JenkinsHashMixBytes(uint32_t hash, const uint8_t *bytes, uint32_t size);
 uint32_t JenkinsHashMixShorts(uint32_t hash, const uint16_t *shorts, uint32_t size);
 
-// Offset +64 (qword[8]) MUST hold uint64_t mThreadId and +80 MUST hold mContext for ABI compatibility!
+// Offset +64 on LP64 / +32 on ILP32 MUST hold mThreadId and +80 / +40 MUST hold mContext for ABI compatibility!
 class Looper : public REF_BASE {
 public:
+#if INTPTR_MAX == INT64_MAX
     void *mQueueMutex;                      // +16
     void *mQueueCond;                       // +24
     int mWakeEventFd;                       // +32
@@ -212,11 +217,24 @@ public:
     void *mInternalQueue;                   // +40
     uint64_t mReserved1;                    // +48
     uint64_t mReserved2;                    // +56
-    uint64_t mThreadId;                     // +64 (exact offset 8 * sizeof(uint64_t))
+    uintptr_t mThreadId;                    // +64
     void (*mCallback)(sp<Looper>, Message *);// +72
     void *mContext;                         // +80
     int mTimeoutThreshold;                  // +88
     int mFlags;                             // +92
+#else
+    void *mQueueMutex;                      // +8
+    void *mQueueCond;                       // +12
+    int mWakeEventFd;                       // +16
+    int mRunning;                           // +20
+    void *mInternalQueue;                   // +24
+    uintptr_t mReserved1;                   // +28
+    uintptr_t mThreadId;                    // +32
+    void (*mCallback)(sp<Looper>, Message *);// +36
+    void *mContext;                         // +40
+    int mTimeoutThreshold;                  // +44
+    int mFlags;                             // +48
+#endif
 
     Looper();
     explicit Looper(bool allowNonCallbacks);
@@ -231,7 +249,7 @@ public:
     static void prepareMainLooper();
     static void prepareMainLooper(sp<Looper> looper);
 
-    uint64_t getThreadId() const;
+    uintptr_t getThreadId() const;
     int getWakeFd() const { return mWakeEventFd; }
     void loop();
     void loopOnce();
@@ -336,7 +354,7 @@ public:
     uint64_t mReserved[24] = {};
 
     ThreadPool();
-    ThreadPool(const std::string &name, int coreSize, int maxSize, unsigned long idleTimeoutMs);
+    ThreadPool(const std::string &name, int coreSize, int maxSize, size_t idleTimeoutMs);
     ~ThreadPool();
     static ThreadPool *instance();
     void execute(Function<void ()> fn);
@@ -393,9 +411,14 @@ using StartTextEditHook = std::function<bool(
     int initialPage,
     std::function<void(const std::string &id, const std::string &jsonPayload)> onFinish)>;
 using CloseTextEditHook = std::function<bool(JSContext *ctx, const std::string &uuid)>;
+using SeekbarDraggingQueryFn = bool (*)(JSContext *ctx);
 void registerTextEditHooks(StartTextEditHook startFn, CloseTextEditHook closeFn);
 StartTextEditHook getStartTextEditHook();
 CloseTextEditHook getCloseTextEditHook();
+void setSliderEchoSuppression(bool enabled);
+bool isSliderEchoSuppressionEnabled();
+void registerSeekbarDraggingQuery(SeekbarDraggingQueryFn fn);
+bool isContextDraggingSeekbar(JSContext *ctx);
 void registerStartAppFunc(StartAppFunc fn);
 void registerStartAppServiceFunc(StartAppFunc fn);
 void startApp(const std::string &appid, const std::string &page, const std::map<std::string, std::string> &params);
@@ -417,7 +440,14 @@ enum KeyAction : int {
     KeyUp = 2,
 };
 bool injectKeyEvent(KeyAction action, KeyCode code, int flags);
+bool injectKeyEvent(KeyAction action, JKKeyCode code, int flags);
+bool injectKeyEvent(KeyAction action, JKKeyCode code, int flags, int a, int b);
 void registerInjectKeyEventFunc(bool (*fn)(KeyAction, KeyCode, int));
+
+using PageCreateFinishCallback = void (*)(const std::string &, const std::string &, int64_t);
+void registerPageCreateFinishCallback(PageCreateFinishCallback cb);
+void unregisterPageCreateFinishCallback(PageCreateFinishCallback cb);
+void notifyPageCreateFinish(const std::string &appId, const std::string &pageName, int64_t timeMs);
 
 std::string getAppid(JSContext *ctx);
 std::string getDataDir(JSContext *ctx);

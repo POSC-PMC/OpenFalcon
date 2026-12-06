@@ -30,12 +30,21 @@ struct PackageInfo {
     int32_t flag = 0;         // +0xe8
 };
 
+#if INTPTR_MAX == INT64_MAX
 static_assert(sizeof(PackageInfo) == 240, "JQuick::PackageInfo ABI size must be 240 bytes");
 static_assert(offsetof(PackageInfo, props) == 96, "PackageInfo::props offset mismatch");
 static_assert(offsetof(PackageInfo, category) == 104, "PackageInfo::category offset mismatch");
 static_assert(offsetof(PackageInfo, installPath) == 168, "PackageInfo::installPath offset mismatch");
 static_assert(offsetof(PackageInfo, dataDir) == 200, "PackageInfo::dataDir offset mismatch");
 static_assert(offsetof(PackageInfo, flag) == 232, "PackageInfo::flag offset mismatch");
+#else
+static_assert(sizeof(PackageInfo) == 176, "JQuick::PackageInfo ABI size must be 176 bytes on ILP32");
+static_assert(offsetof(PackageInfo, props) == 72, "PackageInfo::props offset mismatch on ILP32");
+static_assert(offsetof(PackageInfo, category) == 76, "PackageInfo::category offset mismatch on ILP32");
+static_assert(offsetof(PackageInfo, installPath) == 124, "PackageInfo::installPath offset mismatch on ILP32");
+static_assert(offsetof(PackageInfo, dataDir) == 148, "PackageInfo::dataDir offset mismatch on ILP32");
+static_assert(offsetof(PackageInfo, flag) == 172, "PackageInfo::flag offset mismatch on ILP32");
+#endif
 
 enum ObserverType : int {
     OBS_INSTALLED = 0,

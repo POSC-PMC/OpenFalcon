@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/richtext.h"
+#include "openfalcon/font_manager.h"
 #include "jquick/jquick_json.h"
 
 #include <algorithm>
@@ -50,7 +51,7 @@ const char *pickFallbackFamilyForCodepoint(cairo_t *cr,
     if (cpLen == 1 && static_cast<unsigned char>(cpStart[0]) < 0x80) {
         return primaryFamily;
     }
-    cairo_select_font_face(cr, primaryFamily, slant, weight);
+    selectUiFontFace(cr, primaryFamily, slant, weight);
     cairo_set_font_size(cr, fontSize);
     if (scaledFontHasAllGlyphs(cr, cpStart, cpLen)) {
         return primaryFamily;
@@ -65,7 +66,7 @@ const char *pickFallbackFamilyForCodepoint(cairo_t *cr,
     };
     for (const char *fb : kFallbackFamilies) {
         if (std::strcmp(fb, primaryFamily) == 0) continue;
-        cairo_select_font_face(cr, fb, slant, weight);
+        selectUiFontFace(cr, fb, slant, weight);
         cairo_set_font_size(cr, fontSize);
         if (scaledFontHasAllGlyphs(cr, cpStart, cpLen)) {
             return fb;
@@ -87,7 +88,7 @@ void runWithCairoFontFallback(cairo_t *cr,
     const cairo_font_slant_t slant = fontItalic ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL;
     const cairo_font_weight_t weight = fontWeight >= 600 ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL;
 
-    cairo_select_font_face(cr, primary, slant, weight);
+    selectUiFontFace(cr, primary, slant, weight);
     cairo_set_font_size(cr, fontSize);
 
     if (!hasNonAsciiByte(utf8, totalLen) || scaledFontHasAllGlyphs(cr, utf8, totalLen)) {
@@ -102,7 +103,7 @@ void runWithCairoFontFallback(cairo_t *cr,
 
     auto flushRun = [&](size_t runEnd) {
         if (runEnd <= runStart || !runFam) return;
-        cairo_select_font_face(cr, runFam, slant, weight);
+        selectUiFontFace(cr, runFam, slant, weight);
         cairo_set_font_size(cr, fontSize);
         runBuf.assign(utf8 + runStart, runEnd - runStart);
         cb(runBuf.c_str(), runBuf.size());
@@ -129,7 +130,7 @@ void runWithCairoFontFallback(cairo_t *cr,
     }
     flushRun(totalLen);
 
-    cairo_select_font_face(cr, primary, slant, weight);
+    selectUiFontFace(cr, primary, slant, weight);
     cairo_set_font_size(cr, fontSize);
 }
 
@@ -1028,7 +1029,7 @@ RichTextLayout computeRichTextLayout(DomNode *node,
         double fAsc = ln.maxFont * 1.16;
         double fDesc = ln.maxFont * 0.28;
         if (cr) {
-            cairo_select_font_face(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+            selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
             cairo_set_font_size(cr, ln.maxFont);
             cairo_font_extents_t fext{};
             cairo_font_extents(cr, &fext);

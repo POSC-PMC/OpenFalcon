@@ -101,14 +101,15 @@ export default {
   },
   style: {
     root: {
-      width: "800px",
-      height: "254px",
+      width: "100vw",
+      height: "100vh",
       backgroundColor: "#000000",
       flexDirection: "column"
     },
     header: {
-      width: "800px",
+      width: "100vw",
       height: "40px",
+      flexShrink: "0",
       backgroundColor: "#000000",
       borderBottomWidth: "1px",
       borderColor: "#1c1c21",
@@ -159,8 +160,8 @@ export default {
       height: "28px"
     },
     scroller: {
-      width: "800px",
-      height: "214px",
+      width: "100vw",
+      flex: "1",
       backgroundColor: "#000000",
       paddingLeft: "18px",
       paddingRight: "18px",
@@ -168,7 +169,7 @@ export default {
       paddingBottom: "12px"
     },
     emptyBox: {
-      width: "764px",
+      width: "100%",
       height: "186px",
       alignItems: "center",
       justifyContent: "center",
@@ -185,7 +186,7 @@ export default {
       marginTop: "8px"
     },
     rowCard: {
-      width: "764px",
+      width: "100%",
       height: "62px",
       backgroundColor: "#0b0b0e",
       borderWidth: "1px",
@@ -199,7 +200,7 @@ export default {
       justifyContent: "space-between"
     },
     rowCardPlaying: {
-      width: "764px",
+      width: "100%",
       height: "62px",
       backgroundColor: "#09160f",
       borderWidth: "1px",

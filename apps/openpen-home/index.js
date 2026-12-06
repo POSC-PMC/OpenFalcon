@@ -160,14 +160,15 @@ export default {
   },
   style: {
     root: {
-      width: "800px",
-      height: "254px",
+      width: "100vw",
+      height: "100vh",
       backgroundColor: "#000000",
       flexDirection: "column"
     },
     topbar: {
-      width: "800px",
+      width: "100vw",
       height: "40px",
+      flexShrink: "0",
       backgroundColor: "#000000",
       borderBottomWidth: "1px",
       borderColor: "#18181c",
@@ -265,8 +266,8 @@ export default {
       color: "#30d158"
     },
     bodyScroller: {
-      width: "800px",
-      height: "214px",
+      width: "100vw",
+      flex: "1",
       backgroundColor: "#000000",
       paddingTop: "14px",
       paddingBottom: "18px",

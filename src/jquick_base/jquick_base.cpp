@@ -185,8 +185,8 @@ int jquick_thread_destroy(void *thread) {
     return 0;
 }
 
-uint64_t jquick_thread_get_current(void) {
-    return static_cast<uint64_t>(pthread_self());
+uintptr_t jquick_thread_get_current(void) {
+    return static_cast<uintptr_t>(pthread_self());
 }
 
 void jquick_thread_set_current_name(const char *name) {
@@ -350,7 +350,7 @@ static void insertTaskLocked(LooperQueueImpl *q, Task *task, int64_t due_ms, int
 
 static thread_local Looper *tls_looper = nullptr;
 static std::mutex g_main_looper_mutex;
-static std::map<uint64_t, sp<Looper>> g_thread_loopers;
+static std::map<uintptr_t, sp<Looper>> g_thread_loopers;
 static sp<Looper> g_main_looper;
 
 Looper::Looper() : Looper(true) {}
@@ -361,16 +361,24 @@ Looper::Looper(bool allowNonCallbacks)
       mWakeEventFd(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
       mRunning(1),
       mInternalQueue(new LooperQueueImpl()),
-      mReserved1(allowNonCallbacks ? 1ULL : 0ULL),
+      mReserved1(allowNonCallbacks ? 1U : 0U),
+#if INTPTR_MAX == INT64_MAX
       mReserved2(0),
+#endif
       mThreadId(jquick_thread_get_current()),
       mCallback(nullptr),
       mContext(nullptr),
       mTimeoutThreshold(0),
       mFlags(allowNonCallbacks ? 1 : 0) {
+#if INTPTR_MAX == INT64_MAX
     static_assert(offsetof(Looper, mThreadId) == 64, "Looper::mThreadId ABI offset must be 64");
     static_assert(offsetof(Looper, mContext) == 80, "Looper::mContext ABI offset must be 80");
     static_assert(offsetof(Looper, mTimeoutThreshold) == 88, "Looper::mTimeoutThreshold ABI offset must be 88");
+#else
+    static_assert(offsetof(Looper, mThreadId) == 32, "Looper::mThreadId 32-bit ABI offset must be 32");
+    static_assert(offsetof(Looper, mContext) == 40, "Looper::mContext 32-bit ABI offset must be 40");
+    static_assert(offsetof(Looper, mTimeoutThreshold) == 44, "Looper::mTimeoutThreshold 32-bit ABI offset must be 44");
+#endif
     if (!tls_looper) tls_looper = this;
 }
 
@@ -390,7 +398,7 @@ Looper::~Looper() {
 
 sp<Looper> Looper::myLooper() {
     if (tls_looper) return sp<Looper>(tls_looper);
-    uint64_t tid = jquick_thread_get_current();
+    uintptr_t tid = jquick_thread_get_current();
     std::lock_guard<std::mutex> lk(g_main_looper_mutex);
     auto it = g_thread_loopers.find(tid);
     return (it != g_thread_loopers.end()) ? it->second : sp<Looper>();
@@ -403,7 +411,7 @@ sp<Looper> Looper::getMainLooper() {
 }
 
 void Looper::setMainLooper(sp<Looper> looper) {
-    uint64_t tid = jquick_thread_get_current();
+    uintptr_t tid = jquick_thread_get_current();
     std::lock_guard<std::mutex> lk(g_main_looper_mutex);
     g_main_looper = looper;
     tls_looper = looper.get();
@@ -417,7 +425,7 @@ void Looper::prepare() {
 }
 
 void Looper::prepare(bool allowNonCallbacks) {
-    uint64_t tid = jquick_thread_get_current();
+    uintptr_t tid = jquick_thread_get_current();
     if (!tls_looper) {
         sp<Looper> l(new Looper(allowNonCallbacks));
         std::lock_guard<std::mutex> lk(g_main_looper_mutex);
@@ -427,7 +435,7 @@ void Looper::prepare(bool allowNonCallbacks) {
 
 void Looper::prepare(void *threadId, sp<Looper> looper) {
     std::lock_guard<std::mutex> lk(g_main_looper_mutex);
-    g_thread_loopers[reinterpret_cast<uint64_t>(threadId)] = looper;
+    g_thread_loopers[reinterpret_cast<uintptr_t>(threadId)] = looper;
 }
 
 void Looper::prepareMainLooper() {
@@ -438,13 +446,13 @@ void Looper::prepareMainLooper() {
 }
 
 void Looper::prepareMainLooper(sp<Looper> looper) {
-    uint64_t tid = looper.get() ? looper->getThreadId() : jquick_thread_get_current();
+    uintptr_t tid = looper.get() ? looper->getThreadId() : jquick_thread_get_current();
     std::lock_guard<std::mutex> lk(g_main_looper_mutex);
     g_thread_loopers[tid] = looper;
     g_main_looper = looper;
 }
 
-uint64_t Looper::getThreadId() const {
+uintptr_t Looper::getThreadId() const {
     return mThreadId;
 }
 
@@ -847,7 +855,7 @@ void *detached_pool_worker(void *arg) {
 } // namespace
 
 ThreadPool::ThreadPool() : mImpl(nullptr) {}
-ThreadPool::ThreadPool(const std::string & /*name*/, int /*coreSize*/, int /*maxSize*/, unsigned long /*idleTimeoutMs*/)
+ThreadPool::ThreadPool(const std::string & /*name*/, int /*coreSize*/, int /*maxSize*/, size_t /*idleTimeoutMs*/)
     : mImpl(nullptr) {}
 ThreadPool::~ThreadPool() = default;
 
@@ -956,6 +964,7 @@ Thread::Thread()
     : mName("jq_thread"),
       mMutex(jquick_mutex_create()),
       mCond(jquick_condition_create()) {
+#if INTPTR_MAX == INT64_MAX
     static_assert(offsetof(Thread, mRunning) == 8, "Thread::mRunning ABI offset must be 8");
     static_assert(offsetof(Thread, mThread) == 16, "Thread::mThread ABI offset must be 16");
     static_assert(offsetof(Thread, mPriority) == 24, "Thread::mPriority ABI offset must be 24");
@@ -963,6 +972,15 @@ Thread::Thread()
     static_assert(offsetof(Thread, mName) == 40, "Thread::mName ABI offset must be 40");
     static_assert(offsetof(Thread, mMutex) == 72, "Thread::mMutex ABI offset must be 72");
     static_assert(offsetof(Thread, mCond) == 80, "Thread::mCond ABI offset must be 80");
+#else
+    static_assert(offsetof(Thread, mRunning) == 4, "Thread::mRunning 32-bit ABI offset must be 4");
+    static_assert(offsetof(Thread, mThread) == 8, "Thread::mThread 32-bit ABI offset must be 8");
+    static_assert(offsetof(Thread, mPriority) == 12, "Thread::mPriority 32-bit ABI offset must be 12");
+    static_assert(offsetof(Thread, mReleaseFunc) == 16, "Thread::mReleaseFunc 32-bit ABI offset must be 16");
+    static_assert(offsetof(Thread, mName) == 20, "Thread::mName 32-bit ABI offset must be 20");
+    static_assert(offsetof(Thread, mMutex) == 44, "Thread::mMutex 32-bit ABI offset must be 44");
+    static_assert(offsetof(Thread, mCond) == 48, "Thread::mCond 32-bit ABI offset must be 48");
+#endif
 }
 
 Thread::Thread(const std::string &name, int priority, void (*releaseFunc)(Thread *))
@@ -1047,7 +1065,11 @@ static void *handler_thread_entry(void *arg) {
 
 HandlerThread::HandlerThread(const std::string &name, void (*releaseFunc)(Thread *))
     : Thread(name, 0, releaseFunc) {
+#if INTPTR_MAX == INT64_MAX
     static_assert(offsetof(HandlerThread, mLooper) == 88, "HandlerThread::mLooper ABI offset must be 88");
+#else
+    static_assert(offsetof(HandlerThread, mLooper) == 52, "HandlerThread::mLooper 32-bit ABI offset must be 52");
+#endif
 }
 
 HandlerThread::HandlerThread(const std::string &name, int priority, void (*releaseFunc)(Thread *))

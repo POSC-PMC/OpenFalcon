@@ -1,0 +1,78 @@
+{
+  "boardId": "youdao-r3",
+  "platformId": "y11_platform",
+  "theme": "theme-y11",
+  "deviceModel": "Youdao Dictionary Pen R3",
+  "shortModel": "Youdao R3",
+  "osName": "YoudaoOS",
+  "osVersion": "YoudaoOS",
+  "fallbackSn": "YOUDAO-R3",
+  "fallbackSku": "OVERHEAD_Y11WG_SKU_CHN_PRO",
+  "defaultFontFamily": "PuHuiTi",
+  "defaultHomeAppId": "8080222437664451",
+  "topPanelAppId": "8080222501178405",
+  "protectedResidentAppIds": ["8080222501178405"],
+  "bootServices": ["falcon://8080252464522508/lookup"],
+  "desktopFallbackPlatforms": ["y11_platform", "x3s_platform"],
+  "iconFallbackKeys": ["y11_platform", "theme-y11", "theme-coco", "default"],
+  "screen": {
+    "width": 640,
+    "height": 172,
+    "xOffset": 0,
+    "yOffset": 0,
+    "surfaceWidth": 640,
+    "surfaceHeight": 172,
+    "stripMode": true,
+    "supportsLeftHandMode": false,
+    "gripRightRotates180": false
+  },
+  "display": {
+    "drmDevice": "/dev/dri/card0",
+    "fbDevice": "/dev/fb0",
+    "drmConnectorId": -1,
+    "bpp": 16,
+    "rotation": 270,
+    "touchDevice": "/dev/input/by-path/axs_ts",
+    "tpDirection": 0,
+    "tpXOffset": 0,
+    "tpYOffset": 0
+  },
+  "memory": {
+    "jsHeapLimitMB": 24,
+    "jsStackLimitKB": 512,
+    "maxIdleBackgroundApps": 0,
+    "imageCacheMaxMB": 4,
+    "maxImageDecodeWidth": 640,
+    "maxImageDecodeHeight": 320
+  },
+  "storage": {
+    "tempDir": "/userdisk/openfalcon/tmp",
+    "fontsXmlPath": "/etc/miniapp/resources/fonts/fonts.xml",
+    "packageRegistryFiles": [
+      "/etc/miniapp/resources/local_packages.json",
+      "/etc/miniapp/resources/local_packages_thirdparty.json",
+      "/userdata/miniapp/data/mini_app/pkg/packages.json",
+      "/userdisk/miniapp/data/mini_app/pkg/packages.json"
+    ],
+    "packageSearchRoots": [
+      "/userdata/miniapp/data/mini_app/pkg",
+      "/userdisk/secondary/miniapp/data/mini_app/pkg",
+      "/userdisk/miniapp/data/mini_app/pkg"
+    ],
+    "appDataRoot": "/userdisk/miniapp/data/mini_app/data",
+    "stockJsapiLibs": [
+      "/etc/miniapp/jsapis/libjsapi_export_core.so",
+      "/oem/secondary/etc/miniapp/jsapis/libjsapi_export.so"
+    ]
+  },
+  "quirks": {
+    "readOnlyStockFs": true,
+    "useStockJsapiExport": true,
+    "useStockPackageBridge": true,
+    "resolveHomeAliasFromRegistry": true,
+    "suppressSliderEcho": true,
+    "interceptStockTextEdit": true,
+    "filterSyntheticKeepAwakeTap": true,
+    "enableStockEdgeGestures": true
+  }
+}

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/pkg_manager.h"
 #include "openfalcon/device_identity.h"
+#include "openfalcon/platform_config.h"
 
 #include <zlib.h>
 
@@ -117,17 +118,23 @@ bool evaluateDesktopVisibility(JSContext *ctx, JSValueConst propsObj) {
     if (JS_IsBool(addDesk)) {
         vis = JS_ToBool(ctx, addDesk) != 0;
     } else if (JS_IsObject(addDesk)) {
-        std::string activePlat = "x3s_platform";
+        const auto &prof = activeDeviceProfile();
+        std::string activePlat = prof.platformId;
         JQuick::getEnv(activePlat);
         JSValue pv = JS_GetPropertyStr(ctx, addDesk, activePlat.c_str());
         if (JS_IsBool(pv)) {
             vis = JS_ToBool(ctx, pv) != 0;
         } else {
-            JSValue x3s = JS_GetPropertyStr(ctx, addDesk, "x3s_platform");
-            if (JS_IsBool(x3s)) {
-                vis = JS_ToBool(ctx, x3s) != 0;
+            for (const auto &fbPlat : prof.desktopFallbackPlatforms) {
+                if (fbPlat.empty() || fbPlat == activePlat) continue;
+                JSValue fbv = JS_GetPropertyStr(ctx, addDesk, fbPlat.c_str());
+                if (JS_IsBool(fbv)) {
+                    vis = JS_ToBool(ctx, fbv) != 0;
+                    JS_FreeValue(ctx, fbv);
+                    break;
+                }
+                JS_FreeValue(ctx, fbv);
             }
-            JS_FreeValue(ctx, x3s);
         }
         JS_FreeValue(ctx, pv);
     }
@@ -171,9 +178,21 @@ std::string locateUnpackedPkgDir(const std::string &appId, const std::string &hi
     std::string cleanHint = stripTrailingSlashes(hintDir);
     if (hasAppEntry(cleanHint)) return cleanHint;
     if (!appId.empty()) {
-        for (const char *sub : {"", "/b", "/a"}) {
-            std::string cand = std::string(kUserPkgRoot) + "/" + appId + sub;
-            if (hasAppEntry(cand)) return cand;
+        const auto &roots = activeDeviceProfile().storage.packageSearchRoots;
+        if (!roots.empty()) {
+            for (const auto &rawRoot : roots) {
+                std::string root = stripTrailingSlashes(rawRoot);
+                if (root.empty()) continue;
+                for (const char *sub : {"", "/b", "/a"}) {
+                    std::string cand = root + "/" + appId + sub;
+                    if (hasAppEntry(cand)) return cand;
+                }
+            }
+        } else {
+            for (const char *sub : {"", "/b", "/a"}) {
+                std::string cand = std::string(kUserPkgRoot) + "/" + appId + sub;
+                if (hasAppEntry(cand)) return cand;
+            }
         }
     }
     return {};
@@ -184,10 +203,16 @@ std::string resolvePreferredIcon(JSContext *ctx, JSValueConst propsObj,
     if (JS_IsObject(propsObj)) {
         JSValue icons = JS_GetPropertyStr(ctx, propsObj, "Icons");
         if (JS_IsObject(icons)) {
-            std::string activePlat = "x3s_platform";
+            const auto &prof = activeDeviceProfile();
+            std::string activePlat = prof.platformId;
             JQuick::getEnv(activePlat);
-            for (const char *k : {activePlat.c_str(), "x3s_platform", "theme-coco", "default"}) {
-                std::string cand = jsPropStr(ctx, icons, k);
+            std::vector<std::string> candidates = {activePlat, prof.theme};
+            for (const auto &fb : prof.iconFallbackKeys) {
+                if (!fb.empty()) candidates.push_back(fb);
+            }
+            for (const auto &k : candidates) {
+                if (k.empty()) continue;
+                std::string cand = jsPropStr(ctx, icons, k.c_str());
                 if (!cand.empty()) {
                     std::string full = (cand[0] == '/') ? cand : (pkgDir + "/" + cand);
                     struct stat st{};
@@ -379,29 +404,35 @@ bool PackageManager::readManifestFile(JSContext *ctx, const std::string &pkgDir,
 
 void PackageManager::ensureDirectoriesAndRegistry(JSContext *parseCtx) {
     std::lock_guard<std::recursive_mutex> lk(mMutex);
-    mkdirp(kUserPkgRoot);
-    mkdirp(kUserDataRoot);
     if (mReadOnlyStockMode) {
-        // On Youdao Stock OS, never overwrite /etc/miniapp/* or stock packages.json!
+        // On Youdao Stock OS, never create /userdisk/miniapp/data dirs or overwrite stock registries!
         return;
     }
+    mkdirp(kUserPkgRoot);
+    mkdirp(kUserDataRoot);
     mkdirp("/userdisk/pstore");
     mkdirp("/userdisk/loli/datas");
     mkdirp("/userdata/cfg");
     mkdirp("/userdata/pstore");
     mkdirp("/userdata/applog");
     mkdirp("/etc/miniapp/resources");
-    ensureSysConfigFile();
+    const auto &prof = activeDeviceProfile();
+    ensureSysConfigFile(prof.fallbackSn, prof.fallbackSku, prof.hal.backlightDefault);
 
     struct stat st{};
     if (stat(kSysCfgJson, &st) != 0) {
-        writeFileAtomic(kSysCfgJson,
-            "{\n"
-            "  \"width\": 800,\n"
-            "  \"height\": 254,\n"
-            "  \"screen\": { \"width\": 800, \"height\": 254 },\n"
-            "  \"platform\": \"x3s_platform\"\n"
-            "}\n");
+        char cfgBuf[512];
+        snprintf(cfgBuf, sizeof(cfgBuf),
+                 "{\n"
+                 "  \"width\": %d,\n"
+                 "  \"height\": %d,\n"
+                 "  \"screen\": { \"width\": %d, \"height\": %d, \"xoffset\": %d, \"yoffset\": %d },\n"
+                 "  \"platform\": \"%s\"\n"
+                 "}\n",
+                 prof.screenWidth, prof.screenHeight,
+                 prof.screenWidth, prof.screenHeight, prof.xOffset, prof.yOffset,
+                 prof.platformId.c_str());
+        writeFileAtomic(kSysCfgJson, cfgBuf);
     }
     if (stat(kSysPackagesJson, &st) != 0) {
         writeFileAtomic(kSysPackagesJson, "{\n  \"packages\": []\n}\n");
@@ -569,8 +600,17 @@ std::vector<MiniAppInfo> PackageManager::listInstalledApps(JSContext *parseCtx, 
         JS_FreeValue(parseCtx, root);
     };
 
-    scanRegistry(kSysPackagesJson, true);
-    scanRegistry(kUserPackagesJson, false);
+    const auto &regFiles = activeDeviceProfile().storage.packageRegistryFiles;
+    if (!regFiles.empty()) {
+        for (const auto &path : regFiles) {
+            if (path.empty()) continue;
+            bool isSys = (path.rfind("/etc/", 0) == 0);
+            scanRegistry(path, isSys);
+        }
+    } else {
+        scanRegistry(kSysPackagesJson, true);
+        scanRegistry(kUserPackagesJson, false);
+    }
 
     for (const auto &kv : byId) {
         if (includeHidden || kv.second.showOnDesktop) {

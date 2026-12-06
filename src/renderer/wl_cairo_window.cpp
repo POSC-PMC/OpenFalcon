@@ -1,15 +1,24 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/renderer.h"
+#include "openfalcon/font_manager.h"
+#include "openfalcon/platform_config.h"
 #include "openfalcon/richtext.h"
+
+#if defined(OF_DISPLAY_KMS)
+#include "openfalcon/kms_display.h"
+#endif
+
+#if defined(OF_DISPLAY_WAYLAND)
 #include "wl_gles_renderer.h"
 #include "xdg-shell-client-protocol.h"
-
 #include <wayland-client.h>
+#endif
+
 #include <jpeglib.h>
 
 #include <cstdarg>
 
-#if defined(OF_GLIBC_COMPAT_229)
+#if defined(OF_DISPLAY_WAYLAND) && defined(OF_GLIBC_COMPAT_229)
 // Wayland < 1.20 (e.g. Youdao P5 Buildroot libwayland-client.so.0) lacks wl_proxy_marshal_flags.
 // Implement it in terms of wl_proxy_marshal_array_constructor[_versioned] + wl_proxy_destroy.
 extern "C" __attribute__((visibility("hidden"))) struct wl_proxy *wl_proxy_marshal_flags(
@@ -306,8 +315,13 @@ cairo_surface_t *downscaleSurfaceIfOversized(cairo_surface_t *surf, int maxW = 1
 }
 
 cairo_surface_t *decodeImageMemorySized(const uint8_t *buf, size_t len, int *outOrigW = nullptr, int *outOrigH = nullptr,
-                                          int maxW = 1600, int maxH = 1200) {
+                                          int maxW = -1, int maxH = -1) {
     if (!buf || len < 4) return nullptr;
+    const auto &mem = activeDeviceProfile().memory;
+    int capW = (maxW > 0) ? std::min(maxW, std::max(64, mem.maxImageDecodeWidth))
+                          : std::max(64, mem.maxImageDecodeWidth);
+    int capH = (maxH > 0) ? std::min(maxH, std::max(64, mem.maxImageDecodeHeight))
+                          : std::max(64, mem.maxImageDecodeHeight);
     cairo_surface_t *raw = nullptr;
     // PNG magic
     if (len >= 8 && buf[0] == 0x89 && buf[1] == 'P' && buf[2] == 'N' && buf[3] == 'G') {
@@ -329,11 +343,11 @@ cairo_surface_t *decodeImageMemorySized(const uint8_t *buf, size_t len, int *out
     if (!raw) return nullptr;
     if (outOrigW) *outOrigW = cairo_image_surface_get_width(raw);
     if (outOrigH) *outOrigH = cairo_image_surface_get_height(raw);
-    return downscaleSurfaceIfOversized(raw, maxW, maxH);
+    return downscaleSurfaceIfOversized(raw, capW, capH);
 }
 
 cairo_surface_t *loadImageFileAuto(const std::string &path, int *outOrigW = nullptr, int *outOrigH = nullptr,
-                                   int maxW = 1600, int maxH = 1200) {
+                                   int maxW = -1, int maxH = -1) {
     FILE *fp = fopen(path.c_str(), "rb");
     if (!fp) return nullptr;
     fseek(fp, 0, SEEK_END);
@@ -409,8 +423,18 @@ size_t curlFileWriteCb(void *ptr, size_t size, size_t nmemb, void *userdata) {
     return fwrite(ptr, size, nmemb, fp);
 }
 
+std::string imageCacheDirPath() {
+    const std::string &tmp = activeDeviceProfile().storage.tempDir;
+    std::string base = tmp.empty() ? std::string("/tmp") : tmp;
+    while (base.size() > 1 && base.back() == '/') base.pop_back();
+    mkdir(base.c_str(), 0755);
+    std::string dir = base + "/of_img_cache";
+    mkdir(dir.c_str(), 0755);
+    return dir;
+}
+
 bool downloadUrlToCache(void *curlHandle, const std::string &url, const std::string &cachePath) {
-    mkdir("/tmp/of_img_cache", 0755);
+    (void)imageCacheDirPath();
     static std::atomic<uint32_t> sTmpSeq{1};
     std::string tmpPath = cachePath + ".part." + std::to_string(sTmpSeq.fetch_add(1));
 
@@ -535,6 +559,16 @@ private:
     bool mStarted = false;
 };
 
+bool isSyntheticKeepAwakePoint(const WlCairoWindow *win, double sx, double sy) {
+    if (!win || !activeDeviceProfile().quirks.filterSyntheticKeepAwakeTap) return false;
+    const double maxW = static_cast<double>(win->surfaceWidth());
+    const double maxH = static_cast<double>(win->surfaceHeight());
+    // Stock HAL yd_hal_tap() injects off-panel (1024,1024)/(1025,1025) evdev coordinates
+    // to poke input-event-daemon; ignore them so they never corrupt real finger tracking.
+    return sx < -64.0 || sy < -64.0 || sx > maxW + 64.0 || sy > maxH + 64.0;
+}
+
+#if defined(OF_DISPLAY_WAYLAND)
 // Wayland C callbacks
 void bufferRelease(void *data, struct wl_buffer * /*wl_buffer*/) {
     auto *buf = static_cast<ShmBuffer *>(data);
@@ -672,15 +706,6 @@ struct TouchTracker {
 };
 static TouchTracker g_touch;
 
-bool isSyntheticKeepAwakePoint(const WlCairoWindow *win, double sx, double sy) {
-    if (!win) return false;
-    const double maxW = static_cast<double>(win->surfaceWidth());
-    const double maxH = static_cast<double>(win->surfaceHeight());
-    // Stock HAL yd_hal_tap() injects off-panel (1024,1024)/(1025,1025) evdev coordinates
-    // to poke input-event-daemon; ignore them so they never corrupt real finger tracking.
-    return sx < -64.0 || sy < -64.0 || sx > maxW + 64.0 || sy > maxH + 64.0;
-}
-
 void touchDown(void *data, struct wl_touch *, uint32_t, uint32_t time, struct wl_surface *,
                int32_t id, wl_fixed_t x, wl_fixed_t y) {
     auto *win = static_cast<WlCairoWindow *>(data);
@@ -777,6 +802,7 @@ void registryGlobalRemove(void *, struct wl_registry *, uint32_t) {}
 const struct wl_registry_listener kRegistryListener = {
     registryGlobal, registryGlobalRemove
 };
+#endif // OF_DISPLAY_WAYLAND
 
 } // namespace
 
@@ -793,6 +819,7 @@ WlCairoWindow::~WlCairoWindow() {
 }
 
 void WlCairoWindow::onGlobal(uint32_t name, const char *interface, uint32_t version) {
+#if defined(OF_DISPLAY_WAYLAND)
     if (strcmp(interface, wl_compositor_interface.name) == 0) {
         mCompositor = static_cast<wl_compositor *>(
             wl_registry_bind(mRegistry, name, &wl_compositor_interface, std::min(version, 4u)));
@@ -808,9 +835,15 @@ void WlCairoWindow::onGlobal(uint32_t name, const char *interface, uint32_t vers
             wl_registry_bind(mRegistry, name, &wl_seat_interface, std::min(version, 5u)));
         wl_seat_add_listener(mSeat, &kSeatListener, this);
     }
+#else
+    (void)name;
+    (void)interface;
+    (void)version;
+#endif
 }
 
 void WlCairoWindow::onSeatCapabilities(uint32_t caps) {
+#if defined(OF_DISPLAY_WAYLAND)
     if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && g_touch.activeId != -1) {
         bool hadDeliveredDown = !g_touch.downPending;
         double lx = g_touch.lastX;
@@ -829,10 +862,16 @@ void WlCairoWindow::onSeatCapabilities(uint32_t caps) {
         mPointer = wl_seat_get_pointer(mSeat);
         wl_pointer_add_listener(mPointer, &kPointerListener, this);
     }
+#else
+    (void)caps;
+#endif
 }
 
 void WlCairoWindow::onSurfaceInput(TouchPhase phase, double sx, double sy, int64_t eventTimeMs) {
     if (sx > -9000.0) {
+        if (isSyntheticKeepAwakePoint(this, sx, sy)) {
+            return;
+        }
         mPointerX = sx;
         mPointerY = sy;
     } else {
@@ -841,9 +880,11 @@ void WlCairoWindow::onSurfaceInput(TouchPhase phase, double sx, double sy, int64
         if (phase == TouchPhase::Down) mPointerDown = true;
         else if (phase == TouchPhase::Up || phase == TouchPhase::Cancel) mPointerDown = false;
     }
+#if defined(OF_DISPLAY_WAYLAND)
     if (phase == TouchPhase::Move && sx > -9000.0 && g_touch.activeId == -1 && !mPointerDown) {
         return; // hover without button/touch held
     }
+#endif
 
     float rawX = static_cast<float>(sx);
     float rawY = static_cast<float>(sy);
@@ -878,6 +919,7 @@ void WlCairoWindow::injectLogicalTouch(TouchPhase phase, float lx, float ly, int
     }
 }
 
+#if defined(OF_DISPLAY_WAYLAND)
 bool WlCairoWindow::createShmBuffer(ShmBuffer &buf, int w, int h) {
     buf.width = w;
     buf.height = h;
@@ -923,25 +965,40 @@ void WlCairoWindow::destroyShmBuffer(ShmBuffer &buf) {
         buf.data = nullptr;
     }
 }
+#endif
 
 bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stripOffsetY, bool manageSysConfig) {
+    const auto &prof = activeDeviceProfile();
     mStripMode = x3sStripMode;
     mLogicalW = logicalW;
     mLogicalH = logicalH;
     mOffsetY = x3sStripMode ? stripOffsetY : 0;
-    mBufW = logicalW;
-    mBufH = x3sStripMode ? (stripOffsetY > 0 ? logicalH + stripOffsetY * 2 : 480) : logicalH;
+    mBufW = x3sStripMode ? std::max(logicalW, prof.surfaceWidth) : logicalW;
+    mBufH = x3sStripMode ? (stripOffsetY > 0 ? logicalH + stripOffsetY * 2 : std::max(logicalH, prof.surfaceHeight)) : logicalH;
 
     if (manageSysConfig) {
-        ensureSysConfigFile();
+        ensureSysConfigFile(prof.fallbackSn, prof.fallbackSku, prof.hal.backlightDefault);
     }
-    mGripHand = queryGripHand();
-    mRotate180 = (mGripHand == PenGripHand::Right);
+    mGripHand = prof.supportsLeftHandMode ? queryGripHand() : PenGripHand::Right;
+    mRotate180 = (gripHandScreenRotationDeg(mGripHand, prof.gripRightRotates180, prof.supportsLeftHandMode) == 180);
     fprintf(stderr, "[OpenFalcon] Grip hand: %s (screen rotation=%d deg, OCR stitch=%s)\n",
             gripHandToString(mGripHand),
             screenRotationDeg(),
             ocrStitchDirectionToString(mGripHand));
 
+#if defined(OF_DISPLAY_KMS)
+    mKms = std::make_unique<KmsDisplayBackend>();
+    mKms->setTouchCallback([this](TouchPhase phase, double sx, double sy, int64_t eventTimeMs) {
+        onSurfaceInput(phase, sx, sy, eventTimeMs);
+    });
+    if (!mKms->init(prof, mBufW, mBufH)) {
+        mKms.reset();
+        return false;
+    }
+    mConfigured = true;
+    mDirty = true;
+    return true;
+#elif defined(OF_DISPLAY_WAYLAND)
     mDisplay = wl_display_connect(nullptr);
     if (!mDisplay) {
         fprintf(stderr, "[OpenFalcon] Failed to connect to Wayland display (XDG_RUNTIME_DIR=%s)\n",
@@ -993,9 +1050,18 @@ bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stri
         fprintf(stderr, "[OpenFalcon] Using software Cairo-SHM renderer (%dx%d)\n", mBufW, mBufH);
     }
     return true;
+#else
+    return false;
+#endif
 }
 
 void WlCairoWindow::shutdown() {
+#if defined(OF_DISPLAY_KMS)
+    if (mKms) {
+        mKms->shutdown();
+        mKms.reset();
+    }
+#elif defined(OF_DISPLAY_WAYLAND)
     if (mFrameCallback) {
         wl_callback_destroy(mFrameCallback);
         mFrameCallback = nullptr;
@@ -1018,36 +1084,55 @@ void WlCairoWindow::shutdown() {
     if (mCompositor) { wl_compositor_destroy(mCompositor); mCompositor = nullptr; }
     if (mRegistry) { wl_registry_destroy(mRegistry); mRegistry = nullptr; }
     if (mDisplay) { wl_display_disconnect(mDisplay); mDisplay = nullptr; }
+#endif
+    mConfigured = false;
 }
 
 int WlCairoWindow::getDisplayFd() const {
+#if defined(OF_DISPLAY_WAYLAND)
     return mDisplay ? wl_display_get_fd(mDisplay) : -1;
+#else
+    return -1;
+#endif
 }
 
 bool WlCairoWindow::dispatchPending() {
+#if defined(OF_DISPLAY_WAYLAND)
     if (!mDisplay) return false;
     if (wl_display_dispatch_pending(mDisplay) < 0) return false;
     if (wl_display_prepare_read(mDisplay) == 0) {
         wl_display_read_events(mDisplay);
     }
     return wl_display_dispatch_pending(mDisplay) >= 0;
+#else
+    return true;
+#endif
 }
 
 bool WlCairoWindow::tryPrepareRead() {
+#if defined(OF_DISPLAY_WAYLAND)
     if (!mDisplay) return false;
     if (wl_display_prepare_read(mDisplay) != 0) {
         return false;
     }
     wl_display_flush(mDisplay);
     return true;
+#else
+    return false;
+#endif
 }
 
 bool WlCairoWindow::dispatchPendingOnly() {
+#if defined(OF_DISPLAY_WAYLAND)
     if (!mDisplay) return false;
     return wl_display_dispatch_pending(mDisplay) >= 0;
+#else
+    return true;
+#endif
 }
 
 bool WlCairoWindow::finishRead(bool hasInput) {
+#if defined(OF_DISPLAY_WAYLAND)
     if (!mDisplay) return false;
     if (hasInput) {
         if (wl_display_read_events(mDisplay) < 0) return false;
@@ -1055,34 +1140,77 @@ bool WlCairoWindow::finishRead(bool hasInput) {
         wl_display_cancel_read(mDisplay);
     }
     return wl_display_dispatch_pending(mDisplay) >= 0;
+#else
+    (void)hasInput;
+    return true;
+#endif
 }
 
 void WlCairoWindow::flush() {
+#if defined(OF_DISPLAY_WAYLAND)
     if (mDisplay) wl_display_flush(mDisplay);
+#endif
 }
 
 void WlCairoWindow::onSurfaceFrameDone() {
+#if defined(OF_DISPLAY_WAYLAND)
     if (mFrameCallback) {
         wl_callback_destroy(mFrameCallback);
         mFrameCallback = nullptr;
     }
+#endif
     mFrameCallbackPending = false;
 }
 
 bool WlCairoWindow::canPresentFrame(int64_t nowMs) const {
+#if defined(OF_DISPLAY_KMS)
+    return mKms ? mKms->canPresentFrame(nowMs) : true;
+#else
     return !mFrameCallbackPending || (nowMs - mLastPresentMs >= 25);
+#endif
 }
 
 int64_t WlCairoWindow::nextFrameWaitMs(int64_t nowMs) const {
+#if defined(OF_DISPLAY_KMS)
+    return mKms ? mKms->nextFrameWaitMs(nowMs) : 0;
+#else
     if (!mFrameCallbackPending) return 0;
     int64_t elapsed = nowMs - mLastPresentMs;
     if (elapsed >= 25) return 0;
     return std::max<int64_t>(1, 25 - elapsed);
+#endif
+}
+
+void WlCairoWindow::appendPollFds(std::vector<struct pollfd> &pfds) const {
+#if defined(OF_DISPLAY_KMS)
+    if (mKms) mKms->appendPollFds(pfds);
+#else
+    (void)pfds;
+#endif
+}
+
+void WlCairoWindow::processPollEvents(const std::vector<struct pollfd> &pfds, size_t startIdx) {
+#if defined(OF_DISPLAY_KMS)
+    if (mKms) mKms->processPollEvents(pfds, startIdx);
+#else
+    (void)pfds;
+    (void)startIdx;
+#endif
+}
+
+void WlCairoWindow::setScreenPower(bool on) {
+#if defined(OF_DISPLAY_KMS)
+    if (mKms) mKms->setScreenPower(on);
+#else
+    (void)on;
+#endif
 }
 
 void WlCairoWindow::setAppWorkspace(const std::string &workspaceDir) {
     mWorkspaceDir = workspaceDir;
+#if defined(OF_DISPLAY_WAYLAND)
     if (mGlRenderer) mGlRenderer->setWorkspaceDir(workspaceDir);
+#endif
 }
 
 void WlCairoWindow::showToast(const std::string &msg, int64_t durationMs) {
@@ -1105,13 +1233,16 @@ int64_t WlCairoWindow::checkTimers(int64_t nowMs) {
 }
 
 void WlCairoWindow::trimImageCache() {
+#if defined(OF_DISPLAY_WAYLAND)
     if (mGlRenderer) {
         mGlRenderer->clearCaches();
     }
+#endif
     for (auto &kv : mImageCache) {
         if (kv.second.surface) cairo_surface_destroy(kv.second.surface);
     }
     mImageCache.clear();
+    mImageCacheBytes = 0;
     mPendingImageEvents.clear();
     std::vector<CompletedImageDecode> staleDecodes;
     {
@@ -1134,52 +1265,89 @@ std::vector<WlCairoWindow::PendingImageEvent> WlCairoWindow::takePendingImageEve
 }
 
 bool WlCairoWindow::isGpuAccelerated() const {
+#if defined(OF_DISPLAY_WAYLAND)
     return mGlRenderer && mGlRenderer->isReady();
+#else
+    return false;
+#endif
 }
 
 std::string WlCairoWindow::rendererName() const {
+#if defined(OF_DISPLAY_KMS)
+    return mKms ? mKms->rendererName() : "Cairo-KMS";
+#elif defined(OF_DISPLAY_WAYLAND)
     if (mGlRenderer && mGlRenderer->isReady()) {
         return mGlRenderer->rendererSummary();
     }
     return "Cairo-SHM";
+#else
+    return "Cairo-None";
+#endif
 }
 
 size_t WlCairoWindow::glTextureCacheCount() const {
+#if defined(OF_DISPLAY_WAYLAND)
     return (mGlRenderer && mGlRenderer->isReady()) ? mGlRenderer->textureCacheCount() : 0;
+#else
+    return 0;
+#endif
 }
 
 int64_t WlCairoWindow::lastFrameUs() const {
+#if defined(OF_DISPLAY_KMS)
+    return mKms ? mKms->lastFrameUs() : 0;
+#elif defined(OF_DISPLAY_WAYLAND)
     return (mGlRenderer && mGlRenderer->isReady()) ? mGlRenderer->lastFrameUs() : mLastShmFrameUs;
+#else
+    return 0;
+#endif
 }
 
 void WlCairoWindow::insertImageCacheEntry(const std::string &src, cairo_surface_t *surf, int origW, int origH) {
     if (!surf) return;
+    size_t surfBytes = static_cast<size_t>(std::max(0, cairo_image_surface_get_stride(surf))) *
+                       static_cast<size_t>(std::max(0, cairo_image_surface_get_height(surf)));
     auto existing = mImageCache.find(src);
     if (existing != mImageCache.end()) {
+        if (mImageCacheBytes >= existing->second.byteSize) {
+            mImageCacheBytes -= existing->second.byteSize;
+        } else {
+            mImageCacheBytes = 0;
+        }
         if (existing->second.surface && existing->second.surface != surf) {
             cairo_surface_destroy(existing->second.surface);
         }
-        existing->second = CachedImageEntry{surf, origW, origH, ++mImageUseSeq};
+        existing->second = CachedImageEntry{surf, origW, origH, surfBytes, ++mImageUseSeq};
+        mImageCacheBytes += surfBytes;
         return;
     }
 
-    if (mImageCache.size() >= 256) {
+    const size_t maxBytes = activeDeviceProfile().memory.imageCacheMaxBytes;
+    if (mImageCache.size() >= 256 || (maxBytes > 0 && mImageCacheBytes + surfBytes > maxBytes)) {
         std::vector<std::pair<uint64_t, std::string>> byAge;
         byAge.reserve(mImageCache.size());
         for (const auto &kv : mImageCache) {
             byAge.emplace_back(kv.second.lastUse, kv.first);
         }
         std::sort(byAge.begin(), byAge.end());
-        size_t toDrop = std::min<size_t>(32, byAge.size());
-        for (size_t i = 0; i < toDrop; ++i) {
+        for (size_t i = 0; i < byAge.size(); ++i) {
+            if (mImageCache.size() < 224 && (maxBytes == 0 || mImageCacheBytes + surfBytes <= maxBytes)) {
+                break;
+            }
             auto vit = mImageCache.find(byAge[i].second);
             if (vit != mImageCache.end()) {
+                if (mImageCacheBytes >= vit->second.byteSize) {
+                    mImageCacheBytes -= vit->second.byteSize;
+                } else {
+                    mImageCacheBytes = 0;
+                }
                 if (vit->second.surface) cairo_surface_destroy(vit->second.surface);
                 mImageCache.erase(vit);
             }
         }
     }
-    mImageCache.emplace(src, CachedImageEntry{surf, origW, origH, ++mImageUseSeq});
+    mImageCache.emplace(src, CachedImageEntry{surf, origW, origH, surfBytes, ++mImageUseSeq});
+    mImageCacheBytes += surfBytes;
 }
 
 void WlCairoWindow::drainCompletedImageDecodes() {
@@ -1297,10 +1465,10 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
             return nullptr;
         }
         if (needSubmit) {
-            char buf[128];
-            snprintf(buf, sizeof(buf), "/tmp/of_img_cache/%016llx.img",
+            char buf[64];
+            snprintf(buf, sizeof(buf), "/%016llx.img",
                      static_cast<unsigned long long>(fnv1a64(src)));
-            std::string cacheFile(buf);
+            std::string cacheFile = imageCacheDirPath() + buf;
             AsyncWakeCallback wake = mAsyncWakeCb;
             ImageDownloadPool::instance().submit(DownloadJob{
                 src,
@@ -1387,6 +1555,10 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
         // Reset transform & clip to logical viewport origin for position: fixed
         cairo_reset_clip(cr);
         cairo_identity_matrix(cr);
+        if (mSceneFlip180) {
+            cairo_translate(cr, mBufW, mBufH);
+            cairo_rotate(cr, M_PI);
+        }
         cairo_translate(cr, 0.0, mStripMode ? mOffsetY : 0.0);
         cairo_rectangle(cr, 0.0, 0.0, mLogicalW, mLogicalH);
         cairo_clip(cr);
@@ -1607,9 +1779,9 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
                               ? (st.lineHeight <= 4.0f ? st.fontSize * st.lineHeight : st.lineHeight)
                               : std::round(st.fontSize * 1.32f);
 
-            cairo_select_font_face(cr, defaultUiFontFamily(),
-                                   st.fontItalic ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL,
-                                   st.fontWeight >= 600 ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
+            selectUiFontFace(cr, defaultUiFontFamily(),
+                             st.fontItalic ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL,
+                             st.fontWeight >= 600 ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
             cairo_set_font_size(cr, st.fontSize);
             cairo_font_extents_t fext{};
             cairo_font_extents(cr, &fext);
@@ -1923,7 +2095,7 @@ void WlCairoWindow::paintImeOverlay(cairo_t *cr) {
     cairo_rectangle(cr, 0, 0, W, H);
     cairo_fill(cr);
 
-    cairo_select_font_face(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
 
     // Top bar: [取消] [ #111113 text input box + live cursor ] [确定]
     auto addKey = [&](float x, float y, float w, float h, const std::string &lbl, const std::string &act,
@@ -2287,7 +2459,7 @@ void WlCairoWindow::paintPowerMenuOverlay(cairo_t *cr) {
     cairo_rectangle(cr, 0, 0, mLogicalW, mLogicalH);
     cairo_fill(cr);
 
-    cairo_select_font_face(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
     cairo_set_font_size(cr, 22.0);
     cairo_set_source_rgba(cr, 0.96, 0.96, 0.98, 1.0);
     cairo_move_to(cr, 24.0, 38.0);
@@ -2325,7 +2497,7 @@ void WlCairoWindow::paintPowerMenuOverlay(cairo_t *cr) {
         cairo_set_line_width(cr, pressed ? 1.5 : 1.0);
         cairo_stroke(cr);
 
-        cairo_select_font_face(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+        selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
         cairo_set_font_size(cr, 22.0);
         cairo_text_extents_t ext{};
         cairo_text_extents(cr, kPowerCards[i].title, &ext);
@@ -2333,7 +2505,7 @@ void WlCairoWindow::paintPowerMenuOverlay(cairo_t *cr) {
         cairo_move_to(cr, cx + (cw - ext.width) * 0.5, cy + 78.0);
         cairo_show_text(cr, kPowerCards[i].title);
 
-        cairo_select_font_face(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
         cairo_set_font_size(cr, 15.0);
         cairo_text_extents(cr, kPowerCards[i].sub, &ext);
         cairo_set_source_rgba(cr, 0.65, 0.66, 0.70, 1.0);
@@ -2417,7 +2589,7 @@ bool WlCairoWindow::handlePowerMenuTouch(TouchPhase phase, float lx, float ly) {
 
 void WlCairoWindow::paintToastOverlay(cairo_t *cr) {
     if (mToast.text.empty()) return;
-    cairo_select_font_face(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
     cairo_set_font_size(cr, 19.0);
     cairo_text_extents_t ext{};
     cairo_text_extents(cr, mToast.text.c_str(), &ext);
@@ -2448,7 +2620,11 @@ void WlCairoWindow::paintToastOverlay(cairo_t *cr) {
 }
 
 void WlCairoWindow::setGripHand(PenGripHand hand) {
-    bool rot180 = (hand == PenGripHand::Right);
+    const auto &prof = activeDeviceProfile();
+    if (!prof.supportsLeftHandMode) {
+        hand = PenGripHand::Right;
+    }
+    bool rot180 = (gripHandScreenRotationDeg(hand, prof.gripRightRotates180, prof.supportsLeftHandMode) == 180);
     if (mGripHand == hand && mRotate180 == rot180) return;
     mGripHand = hand;
     mRotate180 = rot180;
@@ -2462,6 +2638,9 @@ void WlCairoWindow::paintScene(cairo_t *cr, DomNode *root, bool flip180) {
     cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 1.0);
     cairo_paint(cr);
     cairo_restore(cr);
+
+    bool prevFlip = mSceneFlip180;
+    mSceneFlip180 = flip180;
 
     cairo_save(cr);
     if (flip180) {
@@ -2482,9 +2661,18 @@ void WlCairoWindow::paintScene(cairo_t *cr, DomNode *root, bool flip180) {
     }
     paintToastOverlay(cr);
     cairo_restore(cr);
+    mSceneFlip180 = prevFlip;
 }
 
 void WlCairoWindow::renderAndPresent(DomNode *root) {
+#if defined(OF_DISPLAY_KMS)
+    if (!mConfigured || !mKms || !mKms->isReady()) return;
+    mKms->renderAndPresent([this, root](cairo_t *cr) {
+        paintScene(cr, root, mRotate180);
+    });
+    mLastPresentMs = monotonicMs();
+    mDirty = false;
+#elif defined(OF_DISPLAY_WAYLAND)
     if (!mConfigured || !mSurface) return;
 
     auto attachFrameCallback = [&]() {
@@ -2561,9 +2749,13 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
     clock_gettime(CLOCK_MONOTONIC, &ts1);
     mLastShmFrameUs = (static_cast<int64_t>(ts1.tv_sec - ts0.tv_sec) * 1000000LL) +
                       (ts1.tv_nsec - ts0.tv_nsec) / 1000LL;
+#else
+    (void)root;
+#endif
 }
 
 bool WlCairoWindow::captureViewportPng(const std::string &outPath, DomNode *root) {
+#if defined(OF_DISPLAY_WAYLAND)
     if (mGlRenderer && mGlRenderer->isReady()) {
         bool hasModal = mPowerMenu.active || mIme.active;
         std::string modalSig;
@@ -2595,6 +2787,7 @@ bool WlCairoWindow::captureViewportPng(const std::string &outPath, DomNode *root
             return true;
         }
     }
+#endif
     cairo_surface_t *cap = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, mLogicalW, mLogicalH);
     cairo_t *cr = cairo_create(cap);
     bool savedStrip = mStripMode;

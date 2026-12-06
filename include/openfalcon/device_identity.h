@@ -31,7 +31,21 @@ constexpr uint16_t kVendorWifiMacId = 2;
 constexpr uint16_t kVendorBtMacId = 4;
 constexpr uint16_t kVendorSkuId = 14; // VENDOR_CUSTOM_ID_0E
 constexpr const char *kSysConfigPath = "/userdata/cfg/sys_config.conf";
-constexpr const char *kFallbackSysConfigPath = "/tmp/openfalcon_sys_config.conf";
+
+inline std::string &fallbackSysConfigPathStorage() {
+    static std::string sPath = "/tmp/openfalcon_sys_config.conf";
+    return sPath;
+}
+
+inline void setFallbackSysConfigPath(const std::string &path) {
+    if (!path.empty()) {
+        fallbackSysConfigPathStorage() = path;
+    }
+}
+
+inline const char *fallbackSysConfigPath() {
+    return fallbackSysConfigPathStorage().c_str();
+}
 
 } // namespace detail
 
@@ -112,7 +126,7 @@ inline std::string readSysConfigValueFromFile(const char *cfgPath, const char *t
 inline std::string readSysConfigValue(const char *targetKey) {
     std::string v = readSysConfigValueFromFile(kSysConfigPath, targetKey);
     if (!v.empty()) return v;
-    return readSysConfigValueFromFile(kFallbackSysConfigPath, targetKey);
+    return readSysConfigValueFromFile(fallbackSysConfigPath(), targetKey);
 }
 
 inline bool writeSysConfigValueToFile(const char *cfgPath, const char *key, const std::string &val) {
@@ -173,7 +187,7 @@ inline bool writeSysConfigValue(const char *key, const std::string &val) {
     if (writeSysConfigValueToFile(kSysConfigPath, key, val)) {
         return true;
     }
-    return writeSysConfigValueToFile(kFallbackSysConfigPath, key, val);
+    return writeSysConfigValueToFile(fallbackSysConfigPath(), key, val);
 }
 
 } // namespace detail
@@ -196,10 +210,12 @@ inline const char *gripHandToString(PenGripHand hand) {
     return (hand == PenGripHand::Left) ? "left" : "right";
 }
 
-inline int gripHandScreenRotationDeg(PenGripHand hand) {
-    // Native Weston rotate-270 strip output is Left-Hand perspective (0 deg);
-    // Right-Hand grip rotates the viewport and touch input by 180 degrees.
-    return (hand == PenGripHand::Right) ? 180 : 0;
+inline int gripHandScreenRotationDeg(PenGripHand hand, bool rightHandRotates180 = true, bool supportsLeftHandMode = true) {
+    if (!supportsLeftHandMode) return 0;
+    // On rotate-270 strip panels (e.g. X3S/P5), Left-Hand perspective is 0 deg and Right-Hand rotates 180 deg.
+    // Boards mounted in rotate-90 orientation can set gripRightRotates180=false in device_profile.json.
+    const bool rot180 = rightHandRotates180 ? (hand == PenGripHand::Right) : (hand == PenGripHand::Left);
+    return rot180 ? 180 : 0;
 }
 
 inline OcrStitchDirection gripHandToOcrStitchDirection(PenGripHand hand) {
@@ -210,8 +226,9 @@ inline const char *ocrStitchDirectionToString(PenGripHand hand) {
     return (hand == PenGripHand::Left) ? "left_hand" : "right_hand";
 }
 
-inline bool isOcrSensorRotated180(PenGripHand hand) {
-    return hand == PenGripHand::Right;
+inline bool isOcrSensorRotated180(PenGripHand hand, bool rightHandRotates180 = true, bool supportsLeftHandMode = true) {
+    if (!supportsLeftHandMode) return false;
+    return rightHandRotates180 ? (hand == PenGripHand::Right) : (hand == PenGripHand::Left);
 }
 
 inline PenGripHand queryGripHand() {
@@ -228,7 +245,7 @@ inline bool saveGripHand(PenGripHand hand) {
     return detail::writeSysConfigValue("grip_hand", gripHandToString(hand));
 }
 
-inline std::string queryDeviceSerial() {
+inline std::string queryDeviceSerial(const std::string &fallbackSn = "OPENPENOS-X3S") {
     std::string vs = detail::readVendorStorageString(detail::kVendorSnId);
     if (!vs.empty()) return vs;
 
@@ -250,20 +267,20 @@ inline std::string queryDeviceSerial() {
     std::string cfgSn = detail::readSysConfigValue("dev_sn");
     if (!cfgSn.empty()) return cfgSn;
 
-    return "OPENPENOS-X3S";
+    return fallbackSn;
 }
 
-inline std::string queryDeviceSku() {
+inline std::string queryDeviceSku(const std::string &fallbackSku = "OVERHEAD_X3S_SKU_CHN_STD") {
     std::string vs = detail::readVendorStorageString(detail::kVendorSkuId);
     if (!vs.empty()) return vs;
 
     std::string cfgSku = detail::readSysConfigValue("sku");
     if (!cfgSku.empty()) return cfgSku;
 
-    return "OVERHEAD_X3S_SKU_CHN_STD";
+    return fallbackSku;
 }
 
-inline std::string queryDeviceWifiMac() {
+inline std::string queryDeviceWifiMac(const std::string &wifiIface = "wlan0") {
     std::vector<uint8_t> raw;
     if (detail::readVendorStorageRaw(detail::kVendorWifiMacId, raw) && raw.size() >= 6) {
         bool nonZero = false;
@@ -277,12 +294,16 @@ inline std::string queryDeviceWifiMac() {
             return buf;
         }
     }
-    std::string sysMac = detail::readFirstLine("/sys/class/net/wlan0/address");
+    std::string iface = wifiIface.empty() ? "wlan0" : wifiIface;
+    std::string sysMacPath = "/sys/class/net/" + iface + "/address";
+    std::string sysMac = detail::readFirstLine(sysMacPath.c_str());
     if (!sysMac.empty()) return sysMac;
     return "00:00:00:00:00:00";
 }
 
-inline void ensureSysConfigFile() {
+inline void ensureSysConfigFile(const std::string &fallbackSn = "OPENPENOS-X3S",
+                                const std::string &fallbackSku = "OVERHEAD_X3S_SKU_CHN_STD",
+                                int defaultBrightness = 65) {
     mkdir("/userdata", 0755);
     mkdir("/userdata/cfg", 0755);
     mkdir("/userdata/pstore", 0755);
@@ -329,13 +350,13 @@ inline void ensureSysConfigFile() {
         dirty = true;
     };
 
-    const std::string sn = queryDeviceSerial();
-    const std::string sku = queryDeviceSku();
+    const std::string sn = queryDeviceSerial(fallbackSn);
+    const std::string sku = queryDeviceSku(fallbackSku);
 
     // Hardware identity keys come from vendor_storage/cmdline and must always be populated
-    upsert("dev_sn", sn, sn != "OPENPENOS-X3S");
+    upsert("dev_sn", sn, !fallbackSn.empty() && sn != fallbackSn);
     upsert("sku", sku, false);
-    upsert("brightness", "65", false);
+    upsert("brightness", std::to_string(defaultBrightness), false);
     upsert("spk-volume", "60", false);
     upsert("bt-volume", "50", false);
     upsert("hp-volume", "50", false);

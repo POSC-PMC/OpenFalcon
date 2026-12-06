@@ -4,7 +4,8 @@
 #include "jquick/jquick_pkg_bridge.h"
 #include "openfalcon/device_identity.h"
 #include "openfalcon/dom_bridge.h"
-#if !defined(OF_PLATFORM_YOUDAO_STOCK)
+#include "openfalcon/platform_config.h"
+#if defined(OF_WITH_BUILTIN_HW_JSAPIS)
 #include "openfalcon/aid_client.h"
 #include "openfalcon/audio_player.h"
 #include "openfalcon/power_manager.h"
@@ -162,7 +163,7 @@ std::string runCmdCapture(const std::string &cmd) {
 }
 
 std::string readDeviceSerial() {
-    return queryDeviceSerial();
+    return queryDeviceSerial(activeDeviceProfile().fallbackSn);
 }
 
 std::string escapeJson(const std::string &s) {
@@ -322,7 +323,7 @@ JSValue js_global_off(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv
     return JS_UNDEFINED;
 }
 
-#if !defined(OF_PLATFORM_YOUDAO_STOCK)
+#if defined(OF_WITH_BUILTIN_HW_JSAPIS)
 JSValue js_global_startTextEdit(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     if (!g_win) return JS_NewString(ctx, "");
 
@@ -442,11 +443,11 @@ JSValue js_global_closeTextEdit(JSContext *ctx, JSValueConst, int argc, JSValueC
 }
 
 JSValue js_global_getBrightness(JSContext *ctx, JSValueConst, int, JSValueConst *) {
-    return JS_NewInt32(ctx, g_pwr ? g_pwr->brightness() : 65);
+    return JS_NewInt32(ctx, g_pwr ? g_pwr->brightness() : activeDeviceProfile().hal.backlightDefault);
 }
 
 JSValue js_global_setBrightness(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    int32_t lvl = 65;
+    int32_t lvl = activeDeviceProfile().hal.backlightDefault;
     if (argc > 0) JS_ToInt32(ctx, &lvl, argv[0]);
     if (g_pwr) g_pwr->setBrightness(lvl);
     return JS_TRUE;
@@ -470,17 +471,19 @@ PenGripHand currentGripHand() {
 }
 
 JSValue buildGripConfigJsObject(JSContext *ctx, PenGripHand hand) {
+    const auto &prof = activeDeviceProfile();
     JSValue obj = JS_NewObject(ctx);
     const char *handStr = gripHandToString(hand);
     const char *ocrDir = ocrStitchDirectionToString(hand);
-    int rotDeg = gripHandScreenRotationDeg(hand);
+    int rotDeg = gripHandScreenRotationDeg(hand, prof.gripRightRotates180, prof.supportsLeftHandMode);
     int axisSign = static_cast<int>(gripHandToOcrStitchDirection(hand));
     JS_SetPropertyStr(ctx, obj, "gripHand", JS_NewString(ctx, handStr));
     JS_SetPropertyStr(ctx, obj, "handMode", JS_NewString(ctx, handStr));
     JS_SetPropertyStr(ctx, obj, "screenRotation", JS_NewInt32(ctx, rotDeg));
+    JS_SetPropertyStr(ctx, obj, "supportsLeftHandMode", JS_NewBool(ctx, prof.supportsLeftHandMode));
     JS_SetPropertyStr(ctx, obj, "ocrStitchDirection", JS_NewString(ctx, ocrDir));
     JS_SetPropertyStr(ctx, obj, "ocrScanAxisSign", JS_NewInt32(ctx, axisSign));
-    JS_SetPropertyStr(ctx, obj, "ocrSensorFlip180", JS_NewBool(ctx, isOcrSensorRotated180(hand)));
+    JS_SetPropertyStr(ctx, obj, "ocrSensorFlip180", JS_NewBool(ctx, isOcrSensorRotated180(hand, prof.gripRightRotates180, prof.supportsLeftHandMode)));
     return obj;
 }
 
@@ -538,6 +541,9 @@ JSValue js_global_setGripHand(JSContext *ctx, JSValueConst, int argc, JSValueCon
         }
     }
 
+    if (!activeDeviceProfile().supportsLeftHandMode) {
+        hand = PenGripHand::Right;
+    }
     saveGripHand(hand);
     if (g_win) {
         g_win->setGripHand(hand);
@@ -588,28 +594,32 @@ JSValue js_global_setGripHand(JSContext *ctx, JSValueConst, int argc, JSValueCon
 
 // ======================= "systemInfo" module =======================
 JSValue js_sysinfo_get(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    const auto &prof = activeDeviceProfile();
     JSValue obj = JS_NewObject(ctx);
-    std::string sn = queryDeviceSerial();
-    std::string sku = queryDeviceSku();
-    std::string mac = queryDeviceWifiMac();
+    std::string sn = queryDeviceSerial(prof.fallbackSn);
+    std::string sku = queryDeviceSku(prof.fallbackSku);
+    std::string mac = queryDeviceWifiMac(prof.hal.wifiIface);
     PenGripHand grip = currentGripHand();
+    int scrW = g_win ? g_win->logicalWidth() : prof.screenWidth;
+    int scrH = g_win ? g_win->logicalHeight() : prof.screenHeight;
     JS_SetPropertyStr(ctx, obj, "sn", JS_NewString(ctx, sn.c_str()));
     JS_SetPropertyStr(ctx, obj, "SN", JS_NewString(ctx, sn.c_str()));
     JS_SetPropertyStr(ctx, obj, "deviceId", JS_NewString(ctx, sn.c_str()));
     JS_SetPropertyStr(ctx, obj, "uuid", JS_NewString(ctx, sn.c_str()));
     JS_SetPropertyStr(ctx, obj, "mac", JS_NewString(ctx, mac.c_str()));
-    JS_SetPropertyStr(ctx, obj, "model", JS_NewString(ctx, "Youdao X3S"));
-    JS_SetPropertyStr(ctx, obj, "deviceName", JS_NewString(ctx, "Youdao Dictionary Pen X3S"));
-    JS_SetPropertyStr(ctx, obj, "deviceType", JS_NewString(ctx, "Youdao Dictionary Pen X3S"));
+    JS_SetPropertyStr(ctx, obj, "model", JS_NewString(ctx, prof.shortModel.c_str()));
+    JS_SetPropertyStr(ctx, obj, "deviceName", JS_NewString(ctx, prof.deviceModel.c_str()));
+    JS_SetPropertyStr(ctx, obj, "deviceType", JS_NewString(ctx, prof.deviceModel.c_str()));
     JS_SetPropertyStr(ctx, obj, "sku", JS_NewString(ctx, sku.c_str()));
     JS_SetPropertyStr(ctx, obj, "SKU", JS_NewString(ctx, sku.c_str()));
-    JS_SetPropertyStr(ctx, obj, "platform", JS_NewString(ctx, "x3s_platform"));
-    JS_SetPropertyStr(ctx, obj, "version", JS_NewString(ctx, "OpenPenOS 1.0"));
-    JS_SetPropertyStr(ctx, obj, "screenWidth", JS_NewInt32(ctx, 800));
-    JS_SetPropertyStr(ctx, obj, "screenHeight", JS_NewInt32(ctx, 254));
+    JS_SetPropertyStr(ctx, obj, "platform", JS_NewString(ctx, prof.platformId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "theme", JS_NewString(ctx, prof.theme.c_str()));
+    JS_SetPropertyStr(ctx, obj, "version", JS_NewString(ctx, prof.osVersion.c_str()));
+    JS_SetPropertyStr(ctx, obj, "screenWidth", JS_NewInt32(ctx, scrW));
+    JS_SetPropertyStr(ctx, obj, "screenHeight", JS_NewInt32(ctx, scrH));
     JS_SetPropertyStr(ctx, obj, "gripHand", JS_NewString(ctx, gripHandToString(grip)));
     JS_SetPropertyStr(ctx, obj, "handMode", JS_NewString(ctx, gripHandToString(grip)));
-    JS_SetPropertyStr(ctx, obj, "screenRotation", JS_NewInt32(ctx, gripHandScreenRotationDeg(grip)));
+    JS_SetPropertyStr(ctx, obj, "screenRotation", JS_NewInt32(ctx, gripHandScreenRotationDeg(grip, prof.gripRightRotates180, prof.supportsLeftHandMode)));
     JS_SetPropertyStr(ctx, obj, "ocrStitchDirection", JS_NewString(ctx, ocrStitchDirectionToString(grip)));
     JS_SetPropertyStr(ctx, obj, "gpuAccelerated", JS_NewBool(ctx, g_win && g_win->isGpuAccelerated()));
     JS_SetPropertyStr(ctx, obj, "renderer", JS_NewString(ctx, g_win ? g_win->rendererName().c_str() : "Cairo-SHM"));
@@ -618,31 +628,31 @@ JSValue js_sysinfo_get(JSContext *ctx, JSValueConst, int argc, JSValueConst *arg
 }
 
 JSValue js_sysinfo_getSNInfo(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    JSValue v = JS_NewString(ctx, queryDeviceSerial().c_str());
+    JSValue v = JS_NewString(ctx, queryDeviceSerial(activeDeviceProfile().fallbackSn).c_str());
     invokeSuccessIfPresent(ctx, argc, argv, v);
     return v;
 }
 
 JSValue js_sysinfo_getSKU(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    JSValue v = JS_NewString(ctx, queryDeviceSku().c_str());
+    JSValue v = JS_NewString(ctx, queryDeviceSku(activeDeviceProfile().fallbackSku).c_str());
     invokeSuccessIfPresent(ctx, argc, argv, v);
     return v;
 }
 
 JSValue js_sysinfo_getMacInfo(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    JSValue v = JS_NewString(ctx, queryDeviceWifiMac().c_str());
+    JSValue v = JS_NewString(ctx, queryDeviceWifiMac(activeDeviceProfile().hal.wifiIface).c_str());
     invokeSuccessIfPresent(ctx, argc, argv, v);
     return v;
 }
 
 JSValue js_sysinfo_getVersion(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    JSValue v = JS_NewString(ctx, "OpenPenOS 1.0");
+    JSValue v = JS_NewString(ctx, activeDeviceProfile().osVersion.c_str());
     invokeSuccessIfPresent(ctx, argc, argv, v);
     return v;
 }
 
 JSValue js_sysinfo_getDeviceName(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    JSValue v = JS_NewString(ctx, "Youdao Dictionary Pen X3S");
+    JSValue v = JS_NewString(ctx, activeDeviceProfile().deviceModel.c_str());
     invokeSuccessIfPresent(ctx, argc, argv, v);
     return v;
 }
@@ -666,12 +676,18 @@ JSValue js_sysinfo_getAvailableSpace(JSContext *ctx, JSValueConst, int argc, JSV
 
 // ======================= "batteryInfo" module =======================
 JSValue js_battery_get(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    std::string capStr = readSysLine("/sys/class/power_supply/battery/capacity", "");
-    if (capStr.empty()) capStr = readSysLine("/sys/class/power_supply/rk817-battery/capacity", "100");
+    const auto &hal = activeDeviceProfile().hal;
+    std::string capStr;
+    std::string status;
+    for (const auto &bp : hal.batteryPaths) {
+        if (bp.empty()) continue;
+        if (capStr.empty()) capStr = readSysLine((bp + "/capacity").c_str(), "");
+        if (status.empty()) status = readSysLine((bp + "/status").c_str(), "");
+        if (!capStr.empty() && !status.empty()) break;
+    }
+    if (capStr.empty()) capStr = "100";
+    if (status.empty()) status = "Discharging";
     int cap = std::atoi(capStr.c_str());
-
-    std::string status = readSysLine("/sys/class/power_supply/battery/status", "");
-    if (status.empty()) status = readSysLine("/sys/class/power_supply/rk817-battery/status", "Discharging");
     bool charging = (status == "Charging" || status == "Full");
 
     JSValue obj = JS_NewObject(ctx);
@@ -685,29 +701,55 @@ JSValue js_battery_get(JSContext *ctx, JSValueConst, int argc, JSValueConst *arg
 }
 
 // ======================= "volume" & "soundPlayer" modules =======================
-// RK817 DAC Playback Volume register spans 0..255 (-95.00 dB .. -1.12 dB, 0.375 dB/step).
-// Linear percentage (e.g. 40% -> raw 102 = -57.4 dB) is virtually inaudible, so we map
-// 1..100% linearly in dB across 148..252 (-40.5 dB .. -2.25 dB), and 0% -> 0 (mute).
-int rk817RawToPercent(int raw) {
+// Codec volume mapping driven by HardwareHalConfig (supports RK817 dB register curve & linear ALSA %)
+int codecRawToPercent(int raw, const HardwareHalConfig &hal) {
     if (raw <= 0) return 0;
-    if (raw < 148) return std::clamp((raw * 10 + 74) / 148, 1, 10);
-    int clamped = std::min(raw, 252);
-    return std::clamp(1 + ((clamped - 148) * 99 + 52) / 104, 1, 100);
+    if (hal.volumeCurve == VolumeCurveKind::LinearPercent) {
+        int hi = std::max(1, hal.volumeRawMax);
+        return std::clamp((raw * 100 + hi / 2) / hi, 1, 100);
+    }
+    int rMin = std::max(1, hal.volumeRawMin);
+    int rMax = std::max(rMin + 1, hal.volumeRawMax);
+    int span = rMax - rMin;
+    if (raw < rMin) return std::clamp((raw * 10 + rMin / 2) / rMin, 1, 10);
+    int clamped = std::min(raw, rMax);
+    return std::clamp(1 + ((clamped - rMin) * 99 + span / 2) / span, 1, 100);
 }
 
-int percentToRk817Raw(int pct) {
+int percentToCodecRaw(int pct, const HardwareHalConfig &hal) {
     pct = std::clamp(pct, 0, 100);
     if (pct == 0) return 0;
-    return 148 + ((pct - 1) * 104 + 49) / 99;
+    if (hal.volumeCurve == VolumeCurveKind::LinearPercent) {
+        return (pct * std::max(1, hal.volumeRawMax) + 50) / 100;
+    }
+    int rMin = std::max(1, hal.volumeRawMin);
+    int span = std::max(1, hal.volumeRawMax - rMin);
+    return rMin + ((pct - 1) * span + 49) / 99;
+}
+
+std::string sanitizeAlsaToken(const std::string &in) {
+    std::string out;
+    for (char c : in) {
+        if (c != '\'' && c != '"' && c != '`' && c != '$') out.push_back(c);
+    }
+    return out;
 }
 
 JSValue js_volume_get(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    const auto &hal = activeDeviceProfile().hal;
     int pct = 65;
-    std::string dacOut = runCmdCapture("amixer -c 0 cget name='DAC Playback Volume' 2>/dev/null");
+    std::string ctrl = sanitizeAlsaToken(hal.alsaVolumeControl);
+    std::string dacOut;
+    if (!ctrl.empty()) {
+        char qcmd[256];
+        snprintf(qcmd, sizeof(qcmd), "amixer -c %d cget name='%s' 2>/dev/null",
+                 hal.alsaCard, ctrl.c_str());
+        dacOut = runCmdCapture(qcmd);
+    }
     size_t valPos = dacOut.find("values=");
     if (valPos != std::string::npos) {
         int raw = std::atoi(dacOut.c_str() + valPos + 7);
-        pct = rk817RawToPercent(raw);
+        pct = codecRawToPercent(raw, hal);
     } else {
         std::string out = runCmdCapture("amixer sget Master 2>/dev/null");
         size_t lb = out.find('[');
@@ -724,6 +766,7 @@ JSValue js_volume_get(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv
 }
 
 JSValue js_volume_set(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    const auto &hal = activeDeviceProfile().hal;
     int32_t pct = 65;
     if (argc > 0) {
         if (JS_IsNumber(argv[0])) {
@@ -745,11 +788,17 @@ JSValue js_volume_set(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv
         }
     }
     pct = std::clamp<int32_t>(pct, 0, 100);
-    int raw = percentToRk817Raw(pct);
-    char cmd[220];
-    snprintf(cmd, sizeof(cmd),
-             "(amixer -c 0 cset name='DAC Playback Volume' %d,%d || amixer -q sset DAC %d || amixer -q sset Master %d%%) >/dev/null 2>&1",
-             raw, raw, raw, static_cast<int>(pct));
+    int raw = percentToCodecRaw(pct, hal);
+    std::string ctrl = sanitizeAlsaToken(hal.alsaVolumeControl);
+    std::string fbCtrl = sanitizeAlsaToken(hal.alsaFallbackControl);
+    char cmd[320];
+    if (!ctrl.empty() && !fbCtrl.empty()) {
+        snprintf(cmd, sizeof(cmd),
+                 "(amixer -c %d cset name='%s' %d,%d || amixer -c %d -q sset '%s' %d || amixer -q sset Master %d%%) >/dev/null 2>&1",
+                 hal.alsaCard, ctrl.c_str(), raw, raw, hal.alsaCard, fbCtrl.c_str(), raw, static_cast<int>(pct));
+    } else {
+        snprintf(cmd, sizeof(cmd), "amixer -q sset Master %d%% >/dev/null 2>&1", static_cast<int>(pct));
+    }
     (void)system(cmd);
 
     JSValue obj = JS_NewObject(ctx);
@@ -1209,8 +1258,20 @@ std::string shellQuoteWpaDoubleQuoted(const std::string &val) {
     return sh;
 }
 
+std::string configuredWifiIface() {
+    std::string raw = activeDeviceProfile().hal.wifiIface;
+    std::string out;
+    for (char c : raw) {
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.') {
+            out.push_back(c);
+        }
+    }
+    return out.empty() ? "wlan0" : out;
+}
+
 std::vector<WifiScanEntry> collectWifiScanEntries() {
-    std::string raw = runCmdCapture("wpa_cli -i wlan0 scan_results 2>/dev/null");
+    const std::string iface = configuredWifiIface();
+    std::string raw = runCmdCapture("wpa_cli -i " + iface + " scan_results 2>/dev/null");
     std::istringstream iss(raw);
     std::string ln;
     bool first = true;
@@ -1287,8 +1348,9 @@ JSValue buildWifiScanJsArray(JSContext *ctx, const std::vector<WifiScanEntry> &e
     return arr;
 }
 
-std::string queryWlan0Ipv4() {
-    std::string out = runCmdCapture("ip -4 -o addr show dev wlan0 2>/dev/null");
+std::string queryWlanIpv4() {
+    const std::string iface = configuredWifiIface();
+    std::string out = runCmdCapture("ip -4 -o addr show dev " + iface + " 2>/dev/null");
     size_t pos = out.find("inet ");
     if (pos == std::string::npos) return {};
     pos += 5;
@@ -1299,7 +1361,8 @@ std::string queryWlan0Ipv4() {
 }
 
 JSValue js_wifi_status(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    std::string st = runCmdCapture("wpa_cli -i wlan0 status 2>/dev/null");
+    const std::string iface = configuredWifiIface();
+    std::string st = runCmdCapture("wpa_cli -i " + iface + " status 2>/dev/null");
     std::string ssid, state = "DISCONNECTED", ip;
     std::istringstream iss(st);
     std::string ln;
@@ -1310,7 +1373,7 @@ JSValue js_wifi_status(JSContext *ctx, JSValueConst, int argc, JSValueConst *arg
         else if (ln.rfind("ip_address=", 0) == 0) ip = ln.substr(11);
     }
     if (ip.empty()) {
-        ip = queryWlan0Ipv4();
+        ip = queryWlanIpv4();
     }
     bool connected = (state == "COMPLETED");
     JSValue obj = JS_NewObject(ctx);
@@ -1350,9 +1413,10 @@ JSValue js_wifi_scan(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv)
         JS_FreeValue(ctx, map);
         JS_FreeValue(ctx, global);
 
-        std::thread([looper, ctx, key]() {
-            (void)system("ip link set wlan0 up >/dev/null 2>&1");
-            (void)system("wpa_cli -i wlan0 scan >/dev/null 2>&1");
+        std::string iface = configuredWifiIface();
+        std::thread([looper, ctx, key, iface]() {
+            (void)system(("ip link set " + iface + " up >/dev/null 2>&1").c_str());
+            (void)system(("wpa_cli -i " + iface + " scan >/dev/null 2>&1").c_str());
             // RTL8723DS 2.4GHz full-channel scan takes ~1.5s-2.2s
             std::this_thread::sleep_for(std::chrono::milliseconds(1700));
             auto results = collectWifiScanEntries();
@@ -1404,8 +1468,9 @@ JSValue js_wifi_scan(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv)
     }
 
     // Synchronous fallback when called as `const list = wifi.scan()`
-    (void)system("ip link set wlan0 up >/dev/null 2>&1");
-    (void)system("wpa_cli -i wlan0 scan >/dev/null 2>&1");
+    const std::string iface = configuredWifiIface();
+    (void)system(("ip link set " + iface + " up >/dev/null 2>&1").c_str());
+    (void)system(("wpa_cli -i " + iface + " scan >/dev/null 2>&1").c_str());
     auto entries = collectWifiScanEntries();
     if (entries.empty()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1600));
@@ -1417,7 +1482,8 @@ JSValue js_wifi_scan(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv)
 }
 
 int findOrCreateWpaNetworkId(const std::string &targetSsid) {
-    std::string raw = runCmdCapture("wpa_cli -i wlan0 list_networks 2>/dev/null");
+    const std::string iface = configuredWifiIface();
+    std::string raw = runCmdCapture("wpa_cli -i " + iface + " list_networks 2>/dev/null");
     std::istringstream iss(raw);
     std::string ln;
     bool first = true;
@@ -1433,7 +1499,7 @@ int findOrCreateWpaNetworkId(const std::string &targetSsid) {
             return std::atoi(idStr.c_str());
         }
     }
-    std::string netId = runCmdCapture("wpa_cli -i wlan0 add_network 2>/dev/null");
+    std::string netId = runCmdCapture("wpa_cli -i " + iface + " add_network 2>/dev/null");
     return netId.empty() ? -1 : std::atoi(netId.c_str());
 }
 
@@ -1471,13 +1537,11 @@ JSValue js_wifi_connect(JSContext *ctx, JSValueConst, int argc, JSValueConst *ar
     int nid = findOrCreateWpaNetworkId(ssid);
     if (nid < 0) return JS_FALSE;
 
+    const std::string iface = configuredWifiIface();
+    const std::string wpaSet = "wpa_cli -i " + iface + " set_network " + std::to_string(nid) + " ";
     std::string hexSsid = toHexAscii(ssid);
-    std::string cmd = "wpa_cli -i wlan0 set_network " + std::to_string(nid) +
-                      " ssid " + hexSsid + " >/dev/null 2>&1";
-    (void)system(cmd.c_str());
-
-    cmd = "wpa_cli -i wlan0 set_network " + std::to_string(nid) + " scan_ssid 1 >/dev/null 2>&1";
-    (void)system(cmd.c_str());
+    (void)system((wpaSet + "ssid " + hexSsid + " >/dev/null 2>&1").c_str());
+    (void)system((wpaSet + "scan_ssid 1 >/dev/null 2>&1").c_str());
 
     if (security == "EAP") {
         // Support "username:password" shorthand if identity was not passed separately
@@ -1488,46 +1552,39 @@ JSValue js_wifi_connect(JSContext *ctx, JSValueConst, int argc, JSValueConst *ar
                 psk = psk.substr(col + 1);
             }
         }
-        (void)system(("wpa_cli -i wlan0 set_network " + std::to_string(nid) +
-                      " key_mgmt WPA-EAP >/dev/null 2>&1").c_str());
-        (void)system(("wpa_cli -i wlan0 set_network " + std::to_string(nid) +
-                      " eap PEAP >/dev/null 2>&1").c_str());
-        (void)system(("wpa_cli -i wlan0 set_network " + std::to_string(nid) +
-                      " phase2 '\"auth=MSCHAPV2\"' >/dev/null 2>&1").c_str());
+        (void)system((wpaSet + "key_mgmt WPA-EAP >/dev/null 2>&1").c_str());
+        (void)system((wpaSet + "eap PEAP >/dev/null 2>&1").c_str());
+        (void)system((wpaSet + "phase2 '\"auth=MSCHAPV2\"' >/dev/null 2>&1").c_str());
         if (!identity.empty()) {
-            (void)system(("wpa_cli -i wlan0 set_network " + std::to_string(nid) +
-                          " identity " + shellQuoteWpaDoubleQuoted(identity) + " >/dev/null 2>&1").c_str());
+            (void)system((wpaSet + "identity " + shellQuoteWpaDoubleQuoted(identity) + " >/dev/null 2>&1").c_str());
         }
         if (!psk.empty()) {
-            (void)system(("wpa_cli -i wlan0 set_network " + std::to_string(nid) +
-                          " password " + shellQuoteWpaDoubleQuoted(psk) + " >/dev/null 2>&1").c_str());
+            (void)system((wpaSet + "password " + shellQuoteWpaDoubleQuoted(psk) + " >/dev/null 2>&1").c_str());
         }
     } else if (security == "OPEN" || psk.empty()) {
-        (void)system(("wpa_cli -i wlan0 set_network " + std::to_string(nid) +
-                      " key_mgmt NONE >/dev/null 2>&1").c_str());
+        (void)system((wpaSet + "key_mgmt NONE >/dev/null 2>&1").c_str());
     } else {
-        (void)system(("wpa_cli -i wlan0 set_network " + std::to_string(nid) +
-                      " key_mgmt WPA-PSK >/dev/null 2>&1").c_str());
-        (void)system(("wpa_cli -i wlan0 set_network " + std::to_string(nid) +
-                      " psk " + shellQuoteWpaDoubleQuoted(psk) + " >/dev/null 2>&1").c_str());
+        (void)system((wpaSet + "key_mgmt WPA-PSK >/dev/null 2>&1").c_str());
+        (void)system((wpaSet + "psk " + shellQuoteWpaDoubleQuoted(psk) + " >/dev/null 2>&1").c_str());
     }
 
     std::string applyCmd =
-        "(wpa_cli -i wlan0 enable_network " + std::to_string(nid) +
-        " && wpa_cli -i wlan0 select_network " + std::to_string(nid) +
-        " && wpa_cli -i wlan0 save_config" +
-        " && networkctl reconfigure wlan0) >/dev/null 2>&1 &";
+        "(wpa_cli -i " + iface + " enable_network " + std::to_string(nid) +
+        " && wpa_cli -i " + iface + " select_network " + std::to_string(nid) +
+        " && wpa_cli -i " + iface + " save_config" +
+        " && networkctl reconfigure " + iface + ") >/dev/null 2>&1 &";
     (void)system(applyCmd.c_str());
     invokeSuccessIfPresent(ctx, argc, argv, JS_TRUE);
     return JS_TRUE;
 }
 
 JSValue js_wifi_disconnect(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    (void)system("wpa_cli -i wlan0 disconnect >/dev/null 2>&1 &");
+    const std::string iface = configuredWifiIface();
+    (void)system(("wpa_cli -i " + iface + " disconnect >/dev/null 2>&1 &").c_str());
     invokeSuccessIfPresent(ctx, argc, argv, JS_TRUE);
     return JS_TRUE;
 }
-#endif // !OF_PLATFORM_YOUDAO_STOCK
+#endif // OF_WITH_BUILTIN_HW_JSAPIS
 
 // ======================= "http" / "$http" / "fetch" module =======================
 struct HttpRequestSpec {
@@ -2140,19 +2197,19 @@ JSValue serializeStockPkgToJs(JSContext *ctx, const JQuick::PackageInfo &p) {
 }
 
 JSValue js_pm_list(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    const auto &prof = activeDeviceProfile();
     JSValue arr = JS_NewArray(ctx);
-#if defined(OF_PLATFORM_YOUDAO_STOCK)
-    auto pkgs = JQuick::PackageManager::instance()->getInstalledPackages();
-    uint32_t idx = 0;
-    for (const auto &p : pkgs) {
-        JS_SetPropertyUint32(ctx, arr, idx++, serializeStockPkgToJs(ctx, p));
-    }
-#else
-    if (g_pkg) {
+    if (prof.quirks.useStockPackageBridge) {
+        auto pkgs = JQuick::PackageManager::instance()->getInstalledPackages();
+        uint32_t idx = 0;
+        for (const auto &p : pkgs) {
+            JS_SetPropertyUint32(ctx, arr, idx++, serializeStockPkgToJs(ctx, p));
+        }
+    } else if (g_pkg) {
         auto apps = g_pkg->listInstalledApps(ctx, false);
         uint32_t idx = 0;
         for (const auto &a : apps) {
-            if (a.appid == "openpen-home") continue;
+            if (a.appid == prof.defaultHomeAppId) continue;
             JSValue item = JS_NewObject(ctx);
             JS_SetPropertyStr(ctx, item, "appid", JS_NewString(ctx, a.appid.c_str()));
             JS_SetPropertyStr(ctx, item, "name", JS_NewString(ctx, a.appName.c_str()));
@@ -2165,7 +2222,6 @@ JSValue js_pm_list(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
             JS_SetPropertyUint32(ctx, arr, idx++, item);
         }
     }
-#endif
     invokeSuccessIfPresent(ctx, argc, argv, arr);
     return arr;
 }
@@ -2231,9 +2287,7 @@ JSValue js_pm_uninstall(JSContext *ctx, JSValueConst, int argc, JSValueConst *ar
     std::string err;
     bool ok = false;
     if (id) {
-#if !defined(OF_PLATFORM_YOUDAO_STOCK)
-        AudioPlayerEngine::instance().stopForApp(id);
-#endif
+        if (g_hooks.stopAudioForApp) g_hooks.stopAudioForApp(id);
         if (g_hooks.stopApp) g_hooks.stopApp(id);
         ok = g_pkg->uninstallApp(ctx, id, err);
         JS_FreeCString(ctx, id);
@@ -2242,12 +2296,13 @@ JSValue js_pm_uninstall(JSContext *ctx, JSValueConst, int argc, JSValueConst *ar
 }
 
 JSValue js_pm_getRunningApps(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    const std::string &homeId = activeDeviceProfile().defaultHomeAppId;
     JSValue arr = JS_NewArray(ctx);
     if (g_hooks.listRunningApps) {
         auto running = g_hooks.listRunningApps();
         uint32_t idx = 0;
         for (const auto &r : running) {
-            if (r.appId == "openpen-home") continue;
+            if (r.appId == homeId) continue;
             JSValue item = JS_NewObject(ctx);
             JS_SetPropertyStr(ctx, item, "appid", JS_NewString(ctx, r.appId.c_str()));
             JS_SetPropertyStr(ctx, item, "foreground", JS_NewBool(ctx, r.foreground));
@@ -2260,9 +2315,9 @@ JSValue js_pm_getRunningApps(JSContext *ctx, JSValueConst, int argc, JSValueCons
 }
 
 JSValue js_pm_getAudioStatus(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    const std::string &homeId = activeDeviceProfile().defaultHomeAppId;
+    SessionAudioSnapshot st = g_hooks.queryAudioStatus ? g_hooks.queryAudioStatus() : SessionAudioSnapshot{};
     JSValue obj = JS_NewObject(ctx);
-#if !defined(OF_PLATFORM_YOUDAO_STOCK)
-    auto st = AudioPlayerEngine::instance().status();
     JS_SetPropertyStr(ctx, obj, "active", JS_NewBool(ctx, st.active));
     JS_SetPropertyStr(ctx, obj, "playing", JS_NewBool(ctx, st.playing));
     JS_SetPropertyStr(ctx, obj, "paused", JS_NewBool(ctx, st.paused));
@@ -2271,23 +2326,13 @@ JSValue js_pm_getAudioStatus(JSContext *ctx, JSValueConst, int argc, JSValueCons
     JS_SetPropertyStr(ctx, obj, "positionMs", JS_NewInt64(ctx, st.positionMs));
     JS_SetPropertyStr(ctx, obj, "rate", JS_NewFloat64(ctx, st.rate));
     std::string appName;
-    if (g_pkg && !st.appId.empty() && st.appId != "openpen-home") {
+    if (g_pkg && !st.appId.empty() && st.appId != homeId) {
         MiniAppInfo info;
         if (g_pkg->findApp(ctx, st.appId, info)) {
             appName = info.appName;
         }
     }
     JS_SetPropertyStr(ctx, obj, "appName", JS_NewString(ctx, appName.c_str()));
-#else
-    JS_SetPropertyStr(ctx, obj, "active", JS_FALSE);
-    JS_SetPropertyStr(ctx, obj, "playing", JS_FALSE);
-    JS_SetPropertyStr(ctx, obj, "paused", JS_FALSE);
-    JS_SetPropertyStr(ctx, obj, "appid", JS_NewString(ctx, ""));
-    JS_SetPropertyStr(ctx, obj, "uuid", JS_NewString(ctx, ""));
-    JS_SetPropertyStr(ctx, obj, "positionMs", JS_NewInt64(ctx, 0));
-    JS_SetPropertyStr(ctx, obj, "rate", JS_NewFloat64(ctx, 1.0));
-    JS_SetPropertyStr(ctx, obj, "appName", JS_NewString(ctx, ""));
-#endif
     invokeSuccessIfPresent(ctx, argc, argv, obj);
     return obj;
 }
@@ -2302,19 +2347,18 @@ JSValue js_pm_stopApp(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv
         appId = extractOptStrProp(ctx, argv[0], "appid", extractOptStrProp(ctx, argv[0], "appID", ""));
     }
     if (appId.empty()) return JS_FALSE;
-#if !defined(OF_PLATFORM_YOUDAO_STOCK)
-    AudioPlayerEngine::instance().stopForApp(appId);
-#endif
+    if (g_hooks.stopAudioForApp) g_hooks.stopAudioForApp(appId);
     bool ok = g_hooks.stopApp ? g_hooks.stopApp(appId) : false;
     return JS_NewBool(ctx, ok);
 }
 
 JSValue js_am_getTopApp(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    const std::string &homeId = activeDeviceProfile().defaultHomeAppId;
     std::string topId;
     if (g_hooks.listRunningApps) {
         auto running = g_hooks.listRunningApps();
         for (const auto &r : running) {
-            if (r.foreground && r.appId != "openpen-home") {
+            if (r.foreground && r.appId != homeId) {
                 topId = r.appId;
                 break;
             }
@@ -2373,14 +2417,14 @@ JSValue js_pm_getPackageInfo(JSContext *ctx, JSValueConst, int argc, JSValueCons
     if (appId.empty()) {
         appId = JQuick::getAppid(ctx);
     }
-#if defined(OF_PLATFORM_YOUDAO_STOCK)
-    JQuick::PackageInfo pInfo;
-    if (JQuick::PackageManager::instance()->getPackageInfo(appId, pInfo)) {
-        JSValue item = serializeStockPkgToJs(ctx, pInfo);
-        invokeSuccessIfPresent(ctx, argc, argv, item);
-        return item;
+    if (activeDeviceProfile().quirks.useStockPackageBridge) {
+        JQuick::PackageInfo pInfo;
+        if (JQuick::PackageManager::instance()->getPackageInfo(appId, pInfo)) {
+            JSValue item = serializeStockPkgToJs(ctx, pInfo);
+            invokeSuccessIfPresent(ctx, argc, argv, item);
+            return item;
+        }
     }
-#endif
     MiniAppInfo info;
     if (!g_pkg || appId.empty() || !g_pkg->findApp(ctx, appId, info)) {
         return JS_NULL;
@@ -2416,7 +2460,7 @@ JSValue js_brightness_setAutoSleepTime(JSContext *, JSValueConst, int, JSValueCo
 }
 
 JSValue js_screen_setAutoOff(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-#if !defined(OF_PLATFORM_YOUDAO_STOCK)
+#if defined(OF_WITH_BUILTIN_HW_JSAPIS)
     bool on = (argc > 0) ? (JS_ToBool(ctx, argv[0]) > 0) : true;
     if (!on && g_pwr) {
         g_pwr->notifyUserActivity();
@@ -3872,7 +3916,7 @@ JSModuleDef *buildSimpleCModule(JSContext *ctx, const char *modName,
     return m;
 }
 
-#if !defined(OF_PLATFORM_YOUDAO_STOCK)
+#if defined(OF_WITH_BUILTIN_HW_JSAPIS)
 JSValue js_ai_getStatus(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv);
 JSValue js_ai_getModels(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv);
 JSValue js_ai_selectModel(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv);
@@ -3985,7 +4029,7 @@ JSModuleDef *loadWifiModule(JSContext *ctx, const char *name) {
     };
     return buildSimpleCModule(ctx, name, kEntries, "Wifi");
 }
-#endif // !OF_PLATFORM_YOUDAO_STOCK
+#endif // OF_WITH_BUILTIN_HW_JSAPIS
 
 JSModuleDef *loadPmModule(JSContext *ctx, const char *name) {
     static const ExportEntry kEntries[] = {
@@ -4095,7 +4139,7 @@ JSModuleDef *loadSqlite3Module(JSContext *ctx, const char *name) {
     return buildSimpleCModule(ctx, name, kEntries, "Database", js_sqlite_db_ctor, 2);
 }
 
-#if !defined(OF_PLATFORM_YOUDAO_STOCK)
+#if defined(OF_WITH_BUILTIN_HW_JSAPIS)
 JSModuleDef *loadBrightnessModule(JSContext *ctx, const char *name) {
     static const ExportEntry kEntries[] = {
         {"getBrightness", js_global_getBrightness, 0},
@@ -4107,7 +4151,7 @@ JSModuleDef *loadBrightnessModule(JSContext *ctx, const char *name) {
     };
     return buildSimpleCModule(ctx, name, kEntries, "Brightness");
 }
-#endif // !OF_PLATFORM_YOUDAO_STOCK
+#endif // OF_WITH_BUILTIN_HW_JSAPIS
 
 JSModuleDef *loadHttpModule(JSContext *ctx, const char *name) {
     static const ExportEntry kEntries[] = {
@@ -4121,7 +4165,7 @@ JSModuleDef *loadHttpModule(JSContext *ctx, const char *name) {
     return buildSimpleCModule(ctx, name, kEntries, "Http");
 }
 
-#if !defined(OF_PLATFORM_YOUDAO_STOCK)
+#if defined(OF_WITH_BUILTIN_HW_JSAPIS)
 // ======================= "ocr" / "scan" / "asr" / "voice" / "ai" modules (openpen-aid) =======================
 static uint64_t g_aidReqSeq = 1;
 
@@ -4351,7 +4395,7 @@ JSValue callAidAsync(JSContext *ctx, const std::string &method, const std::strin
         });
     return promise;
 }
-#endif // !OF_PLATFORM_YOUDAO_STOCK
+#endif // OF_WITH_BUILTIN_HW_JSAPIS
 
 std::string resolveAppLocalPath(JSContext *ctx, const std::string &p) {
     if (p.empty()) return {};
@@ -4407,7 +4451,7 @@ std::string extractOptStrProp(JSContext *ctx, JSValueConst v, const char *prop, 
     return out;
 }
 
-#if !defined(OF_PLATFORM_YOUDAO_STOCK)
+#if defined(OF_WITH_BUILTIN_HW_JSAPIS)
 JSValue js_ocr_on(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     registerAidEventListener(ctx, "__of_ocr_evmap", argc, argv);
     return JS_UNDEFINED;
@@ -4554,7 +4598,7 @@ JSModuleDef *loadAiModule(JSContext *ctx, const char *name) {
     };
     return buildSimpleCModule(ctx, name, kEntries, "Ai");
 }
-#endif // !OF_PLATFORM_YOUDAO_STOCK
+#endif // OF_WITH_BUILTIN_HW_JSAPIS
 
 JSValue js_updater_getUpdateInfo(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     JSValue obj = JS_NewObject(ctx);
@@ -5074,7 +5118,7 @@ void registerAllSystemJsapis(WlCairoWindow *window,
 
     registerCoreSystemJsapis(window, pkgMgr, hooks);
 
-#if !defined(OF_PLATFORM_YOUDAO_STOCK)
+#if defined(OF_WITH_BUILTIN_HW_JSAPIS)
     registerCModuleLoader("global", loadGlobalModule);
     registerCModuleLoader("systemInfo", loadSystemInfoModule);
     registerCModuleLoader("batteryInfo", loadBatteryModule);
@@ -5103,7 +5147,7 @@ void registerAllSystemJsapis(WlCairoWindow *window,
 #endif
 }
 
-#if defined(OF_PLATFORM_YOUDAO_STOCK)
+#if !defined(OF_WITH_BUILTIN_HW_JSAPIS)
 int dispatchAidEventToJs(JSContext *, const std::string &, const std::string &) {
     return 0;
 }
@@ -5175,7 +5219,7 @@ int dispatchAidEventToJs(JSContext *ctx, const std::string &eventType, const std
     }
     return invoked;
 }
-#endif // OF_PLATFORM_YOUDAO_STOCK
+#endif // OF_WITH_BUILTIN_HW_JSAPIS
 
 namespace {
 

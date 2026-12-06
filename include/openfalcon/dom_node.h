@@ -26,7 +26,7 @@ struct CssLength {
     float value = 0.0f;
 
     bool isAuto() const { return unit == UnitType::Auto; }
-    float resolve(float parent_px, float vw_px = 800.0f, float vh_px = 254.0f) const {
+    float resolve(float parent_px, float vw_px, float vh_px) const {
         switch (unit) {
             case UnitType::Px: return value;
             case UnitType::Percent: return parent_px * (value * 0.01f);
@@ -321,7 +321,7 @@ std::string resolveNodeImageSrc(const DomNode *node);
 CssLength parseCssLength(const std::string &str);
 ColorRGBA parseCssColor(const std::string &str);
 void applyStyleProp(ComputedStyle &st, const std::string &key, const std::string &val,
-                    float vw = 800.0f, float vh = 254.0f, float pxScale = 1.0f);
+                    float vw, float vh, float pxScale = 1.0f);
 
 void computeFlexLayout(DomNode *root, float viewportW, float viewportH, cairo_t *measureCr);
 

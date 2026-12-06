@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Thin compatibility wrapper delegating to CMakeLists.txt while preserving
-# legacy CLI variables (CROSS_COMPILE, SYSROOT, BUILD_DIR, DESTDIR) used by OpenPenOS.
+# CLI variables (BOARD, CROSS_COMPILE, SYSROOT, BUILD_DIR, DESTDIR) used by OpenPenOS.
 
+BOARD ?=
 CROSS_COMPILE ?=
 SYSROOT ?=
 OF_PLATFORM ?=
@@ -21,12 +22,24 @@ ifeq ($(strip $(CROSS_COMPILE)),)
   EFFECTIVE_TARGET   := $(if $(strip $(OF_BUILD_TARGET)),$(OF_BUILD_TARGET),miniapp_bin)
   CMAKE_CROSS_ARGS   :=
 else
-  BUILD_DIR ?= build/aarch64
-  MULTIARCH := aarch64-linux-gnu
   EFFECTIVE_PLATFORM := $(if $(strip $(OF_PLATFORM)),$(OF_PLATFORM),openpenos)
   EFFECTIVE_TARGET   := $(if $(strip $(OF_BUILD_TARGET)),$(OF_BUILD_TARGET),miniapp_bin)
+  COMPILER_TRIPLE    := $(shell $(CXX) -dumpmachine 2>/dev/null)
+  ifneq ($(findstring arm,$(COMPILER_TRIPLE)),)
+    ifeq ($(findstring aarch64,$(COMPILER_TRIPLE)),)
+      CMAKE_PROC := arm
+      MULTIARCH  := $(if $(findstring gnueabihf,$(COMPILER_TRIPLE)),arm-linux-gnueabihf,arm-linux-gnu)
+    else
+      CMAKE_PROC := aarch64
+      MULTIARCH  := aarch64-linux-gnu
+    endif
+  else
+    CMAKE_PROC := aarch64
+    MULTIARCH  := aarch64-linux-gnu
+  endif
+  BUILD_DIR ?= $(if $(strip $(BOARD)),build/$(EFFECTIVE_PLATFORM)-$(BOARD),build/$(CMAKE_PROC))
   CMAKE_CROSS_ARGS   := -DCMAKE_SYSTEM_NAME=Linux \
-                        -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+                        -DCMAKE_SYSTEM_PROCESSOR=$(CMAKE_PROC) \
                         -DCMAKE_C_COMPILER=$(CC) \
                         -DCMAKE_CXX_COMPILER=$(CXX) \
                         -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER
@@ -38,7 +51,12 @@ endif
 P5_SYSROOT ?= $(abspath ../build/p5-sysroot)
 P5_BUILD_DIR ?= build/p5-stock
 
-.PHONY: all p5-stock clean install
+R3_TOOLCHAIN_BIN ?= $(abspath ../build/r3-toolchain/bin)
+R3_SYSROOT ?= $(abspath ../build/r3-sysroot)
+R3_DEPS_DIR ?= $(abspath ../build/r3-deps)
+R3_BUILD_DIR ?= build/r3-stock
+
+.PHONY: all p5-stock r3-stock clean install
 
 all:
 	@cmake -S . -B $(BUILD_DIR) $(CMAKE_GEN) \
@@ -64,10 +82,30 @@ p5-stock:
 	@cmake --build $(P5_BUILD_DIR) --parallel
 	@cp -f third_party/vue2/vue.runtime.common.prod.js $(P5_BUILD_DIR)/vue.runtime.common.prod.js
 
+r3-stock:
+	@cmake -S . -B $(R3_BUILD_DIR) $(CMAKE_GEN) \
+		-DCMAKE_SYSTEM_NAME=Linux \
+		-DCMAKE_SYSTEM_PROCESSOR=arm \
+		-DCMAKE_C_COMPILER=$(R3_TOOLCHAIN_BIN)/arm-linux-gcc \
+		-DCMAKE_CXX_COMPILER=$(R3_TOOLCHAIN_BIN)/arm-linux-g++ \
+		-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
+		-DCMAKE_C_FLAGS="-mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard" \
+		-DCMAKE_CXX_FLAGS="-mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard" \
+		-DOF_SYSROOT=$(R3_SYSROOT) \
+		-DOF_DEPS_DIR=$(R3_DEPS_DIR) \
+		-DOF_PLATFORM=youdao_stock \
+		-DOF_BUILD_TARGET=libfalcon_so \
+		-DOF_DISPLAY=kms \
+		-DOF_STATIC_CAIRO=ON \
+		-DOF_GLIBC_COMPAT_229=OFF
+	@cmake --build $(R3_BUILD_DIR) --parallel
+	@cp -f third_party/vue2/vue.runtime.common.prod.js $(R3_BUILD_DIR)/vue.runtime.common.prod.js
+
 install: all
 	install -d $(DESTDIR)/usr/bin
 	install -d $(DESTDIR)/usr/lib/$(MULTIARCH)
 	install -d $(DESTDIR)/usr/share/openfalcon/apps/openpen-home
+	install -d $(DESTDIR)/usr/share/openfalcon/profiles
 	@if [ -f $(BUILD_DIR)/miniapp ]; then \
 		install -m 0755 $(BUILD_DIR)/miniapp $(DESTDIR)/usr/bin/miniapp; \
 	fi
@@ -80,6 +118,9 @@ install: all
 	install -m 0755 $(BUILD_DIR)/libjsapi_proxy.so $(DESTDIR)/usr/lib/$(MULTIARCH)/libjsapi_proxy.so
 	install -m 0644 third_party/vue2/vue.runtime.common.prod.js $(DESTDIR)/usr/share/openfalcon/vue.runtime.common.prod.js
 	install -m 0644 apps/openpen-home/* $(DESTDIR)/usr/share/openfalcon/apps/openpen-home/
+	@if ls profiles/*.json >/dev/null 2>&1; then \
+		install -m 0644 profiles/*.json $(DESTDIR)/usr/share/openfalcon/profiles/; \
+	fi
 
 clean:
-	rm -rf build/host build/aarch64 build/p5-stock
+	rm -rf build

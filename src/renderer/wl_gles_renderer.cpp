@@ -2,6 +2,7 @@
 #define WL_EGL_PLATFORM 1
 
 #include "wl_gles_renderer.h"
+#include "openfalcon/font_manager.h"
 #include "openfalcon/richtext.h"
 
 #include <wayland-client.h>
@@ -645,9 +646,9 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveTextTex(
     cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, texW, texH);
     cairo_t *cr = cairo_create(surf);
 
-    cairo_select_font_face(cr, defaultUiFontFamily(),
-                           st.fontItalic ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL,
-                           st.fontWeight >= 600 ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
+    selectUiFontFace(cr, defaultUiFontFamily(),
+                     st.fontItalic ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL,
+                     st.fontWeight >= 600 ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
     cairo_set_font_size(cr, st.fontSize);
     cairo_font_extents_t fext{};
     cairo_font_extents(cr, &fext);

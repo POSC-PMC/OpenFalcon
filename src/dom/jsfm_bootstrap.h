@@ -23,7 +23,8 @@ static const char *const kPreVueBootstrapJs = R"JS(
     enumerable: true
   });
   if (!g.navigator) {
-    g.navigator = { userAgent: "OpenFalcon/1.0 (Linux; aarch64; X3S)", language: "zh-CN", platform: "Linux aarch64" };
+    var uaModel = g.__of_shortModel || g.__of_deviceModel || "OpenFalcon";
+    g.navigator = { userAgent: "OpenFalcon/1.0 (Linux; " + uaModel + ")", language: "zh-CN", platform: "Linux" };
   }
   if (!g.location) {
     g.location = { href: "falcon://app/index", protocol: "falcon:", host: "app", pathname: "/index", search: "", hash: "" };
@@ -1441,13 +1442,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
   };
 
   var platStr = g.__of_platform || "x3s_platform";
-  var defaultTheme = "theme-x3s";
-  if (platStr.indexOf("almond") === 0) defaultTheme = "theme-almond";
-  else if (platStr.indexOf("y02") === 0) defaultTheme = "theme-y02";
-  else if (platStr.indexOf("apollo") === 0) defaultTheme = "theme-apollo";
-  else if (platStr.indexOf("coco") === 0) defaultTheme = "theme-coco";
-  else if (platStr.indexOf("plum") === 0) defaultTheme = "theme-plum";
-  else if (platStr.indexOf("melon") === 0) defaultTheme = "theme-melon";
+  var defaultTheme = g.__of_theme || ("theme-" + String(platStr).split("_")[0]);
 
   var baseCustomEnv = {
     locale: "cn",
@@ -1520,8 +1515,8 @@ static const char *const kPostVueBootstrapJs = R"JS(
       workspace: g.$workspace || "",
       dataDir: g.$dataDir || "",
       platform: platStr,
-      deviceModel: g.__of_deviceModel || "Youdao Dictionary Pen X3S",
-      osName: "OpenPenOS",
+      deviceModel: g.__of_deviceModel || "OpenFalcon Device",
+      osName: g.__of_osName || "OpenPenOS",
       version: "1.5.0",
       apiVersion: 5,
       jsframeworkVersion: "0.4.5",

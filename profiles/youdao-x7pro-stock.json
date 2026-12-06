@@ -1,0 +1,38 @@
+{
+  "boardId": "youdao-x7pro",
+  "platformId": "plum_platform",
+  "theme": "theme-plum",
+  "deviceModel": "Youdao Dictionary Pen X7 Pro",
+  "shortModel": "Youdao X7 Pro",
+  "osName": "YoudaoOS",
+  "osVersion": "YoudaoOS",
+  "fallbackSn": "YOUDAO-X7PRO",
+  "fallbackSku": "YDPY02",
+  "defaultFontFamily": "Noto Sans SC",
+  "defaultHomeAppId": "8080222437664451",
+  "topPanelAppId": "8080222501178405",
+  "protectedResidentAppIds": ["8080222501178405"],
+  "bootServices": ["falcon://8080252464522508/lookup"],
+  "desktopFallbackPlatforms": ["plum_platform", "almond_platform", "x3s_platform"],
+  "iconFallbackKeys": ["plum_platform", "almond_platform", "x3s_platform", "theme-coco", "default"],
+  "screen": {
+    "width": 1120,
+    "height": 400,
+    "xOffset": 0,
+    "yOffset": 0,
+    "surfaceWidth": 1120,
+    "surfaceHeight": 400,
+    "stripMode": true,
+    "gripRightRotates180": true
+  },
+  "quirks": {
+    "readOnlyStockFs": true,
+    "useStockJsapiExport": true,
+    "useStockPackageBridge": true,
+    "resolveHomeAliasFromRegistry": true,
+    "suppressSliderEcho": true,
+    "interceptStockTextEdit": true,
+    "filterSyntheticKeepAwakeTap": true,
+    "enableStockEdgeGestures": true
+  }
+}
