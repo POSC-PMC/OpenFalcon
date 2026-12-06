@@ -84,7 +84,10 @@ public:
     void storeCachedStyle(const std::string &cacheKey, const ComputedStyle &st);
 
     void setDesignViewportWidth(float width);
+    void setDesignViewportHeight(float height, bool scalePxByHeight = false);
     float designViewportWidth() const { return mDesignViewportWidth; }
+    float designViewportHeight() const { return mDesignViewportHeight; }
+    bool isScaleByHeight() const { return mScaleByHeight; }
     float pxScale() const;
 
     // Per-app persistent KV storage & timer cancellation
@@ -171,6 +174,8 @@ private:
     bool mScrollAxisHorizontal = false;
     bool mTouchCancelledToChild = false;
     float mDesignViewportWidth = 800.0f;
+    float mDesignViewportHeight = 240.0f;
+    bool mScaleByHeight = false;
     int mSeekbarNodeId = 0;
     int mClickTargetId = 0;
     int mLongPressNodeId = 0;

@@ -427,12 +427,13 @@ JSValue js_of_apply_style_batch(JSContext *ctx, JSValueConst, int argc, JSValueC
     uint32_t len = 0;
     if (JS_GetOwnPropertyNames(ctx, &tab, &len, argv[1], JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
         const float pxScale = bridge->pxScale();
+        const float designH = bridge->designViewportHeight();
         for (uint32_t i = 0; i < len; ++i) {
             const char *k = JS_AtomToCString(ctx, tab[i].atom);
             JSValue v = JS_GetProperty(ctx, argv[1], tab[i].atom);
             const char *vs = JS_ToCString(ctx, v);
             if (k && vs) {
-                applyStyleProp(fresh, k, vs, vw, vh, pxScale);
+                applyStyleProp(fresh, k, vs, vw, vh, pxScale, designH);
             }
             if (vs) JS_FreeCString(ctx, vs);
             if (k) JS_FreeCString(ctx, k);
@@ -786,6 +787,13 @@ JSValue js_of_set_viewport(JSContext *ctx, JSValueConst, int argc, JSValueConst 
     if (JS_ToFloat64(ctx, &w, argv[0]) == 0 && w > 0.0) {
         bridge->setDesignViewportWidth(static_cast<float>(w));
     }
+    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
+        double h = 0.0;
+        if (JS_ToFloat64(ctx, &h, argv[1]) == 0 && h > 0.0) {
+            bool scaleByH = (argc >= 3) ? (JS_ToBool(ctx, argv[2]) > 0) : bridge->isScaleByHeight();
+            bridge->setDesignViewportHeight(static_cast<float>(h), scaleByH);
+        }
+    }
     return JS_UNDEFINED;
 }
 
@@ -1034,7 +1042,7 @@ void DomBridge::setForeground(bool fg) {
         mVelTracker.reset();
         cancelScrollAnimation();
     } else if (mWindow) {
-        mWindow->setAppWorkspace(mWorkspaceDir);
+        mWindow->setAppWorkspace(mWorkspaceDir, mDataDir, mAppId);
         if (mActiveRoot) mActiveRoot->markLayoutDirty();
         mWindow->markDirty();
     }
@@ -1184,6 +1192,11 @@ std::vector<std::string> DomBridge::storageKeys() const {
 }
 
 float DomBridge::pxScale() const {
+    if (mScaleByHeight && mDesignViewportHeight > 1.0f) {
+        float defH = static_cast<float>(activeDeviceProfile().screenHeight);
+        float vh = mWindow ? static_cast<float>(mWindow->logicalHeight()) : defH;
+        return vh / mDesignViewportHeight;
+    }
     float defW = static_cast<float>(activeDeviceProfile().screenWidth);
     float vw = mWindow ? static_cast<float>(mWindow->logicalWidth()) : defW;
     float dw = mDesignViewportWidth > 0.0f ? mDesignViewportWidth : vw;
@@ -1192,8 +1205,21 @@ float DomBridge::pxScale() const {
 
 void DomBridge::setDesignViewportWidth(float width) {
     float clamped = std::clamp(width, 200.0f, 3840.0f);
-    if (std::fabs(clamped - mDesignViewportWidth) < 0.01f) return;
+    if (std::fabs(clamped - mDesignViewportWidth) < 0.01f && !mScaleByHeight) return;
     mDesignViewportWidth = clamped;
+    mScaleByHeight = false;
+    mStyleCache.clear();
+    if (mActiveRoot) {
+        mActiveRoot->markLayoutDirty();
+    }
+    markWindowDirty();
+}
+
+void DomBridge::setDesignViewportHeight(float height, bool scalePxByHeight) {
+    float clamped = std::clamp(height, 60.0f, 2160.0f);
+    if (std::fabs(clamped - mDesignViewportHeight) < 0.01f && mScaleByHeight == scalePxByHeight) return;
+    mDesignViewportHeight = clamped;
+    mScaleByHeight = scalePxByHeight;
     mStyleCache.clear();
     if (mActiveRoot) {
         mActiveRoot->markLayoutDirty();
@@ -1233,7 +1259,7 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     mScrollStartedEmitted = false;
     mCancelledTimers.clear();
     registerBridgeContext(ctx, this);
-    if (mIsForeground && mWindow) mWindow->setAppWorkspace(workspaceDir);
+    if (mIsForeground && mWindow) mWindow->setAppWorkspace(workspaceDir, dataDir, appId);
 
     JQuick::registerSeekbarDraggingQuery([](JSContext *c) -> bool {
         DomBridge *dom = DomBridge::fromContext(c);
@@ -1322,6 +1348,9 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     JS_SetPropertyStr(ctx, global, "__of_deviceModel", JS_NewString(ctx, devModel.c_str()));
     JS_SetPropertyStr(ctx, global, "__of_shortModel", JS_NewString(ctx, prof.shortModel.c_str()));
     JS_SetPropertyStr(ctx, global, "__of_osName", JS_NewString(ctx, prof.osName.c_str()));
+    JS_SetPropertyStr(ctx, global, "__of_engineVersion", JS_NewString(ctx, kOpenFalconVersion));
+    JS_SetPropertyStr(ctx, global, "__of_apiLevel", JS_NewInt32(ctx, kOpenFalconApiLevel));
+    JS_SetPropertyStr(ctx, global, "__of_tier", JS_NewString(ctx, runtimeDeviceTier(prof).c_str()));
 
     std::string customEnvJson;
     for (const char *envPath : {"/userdisk/miniapp/resources/env.json", "/etc/miniapp/resources/env.json"}) {
@@ -1364,7 +1393,7 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     regFn("__of_storage_remove", js_of_storage_remove, 1);
     regFn("__of_storage_clear", js_of_storage_clear, 0);
     regFn("__of_storage_keys", js_of_storage_keys, 0);
-    regFn("__of_set_viewport", js_of_set_viewport, 1);
+    regFn("__of_set_viewport", js_of_set_viewport, 3);
     regFn("__of_show_toast", js_of_show_toast, 2);
     regFn("__of_is_ime_active", js_of_is_ime_active, 0);
     regFn("__of_open_element_ime", js_of_open_element_ime, 4);

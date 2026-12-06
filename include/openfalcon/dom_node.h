@@ -18,7 +18,8 @@ enum class UnitType : uint8_t {
     Percent,
     Vw,
     Vh,
-    Rpx
+    Rpx,
+    Spx
 };
 
 struct CssLength {
@@ -33,6 +34,7 @@ struct CssLength {
             case UnitType::Vw: return vw_px * (value * 0.01f);
             case UnitType::Vh: return vh_px * (value * 0.01f);
             case UnitType::Rpx: return vw_px * (value / 750.0f);
+            case UnitType::Spx: return vh_px * (value / 240.0f);
             case UnitType::Auto:
             default: return NAN;
         }
@@ -321,7 +323,7 @@ std::string resolveNodeImageSrc(const DomNode *node);
 CssLength parseCssLength(const std::string &str);
 ColorRGBA parseCssColor(const std::string &str);
 void applyStyleProp(ComputedStyle &st, const std::string &key, const std::string &val,
-                    float vw, float vh, float pxScale = 1.0f);
+                    float vw, float vh, float pxScale = 1.0f, float designHeight = 240.0f);
 
 void computeFlexLayout(DomNode *root, float viewportW, float viewportH, cairo_t *measureCr);
 

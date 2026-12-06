@@ -244,13 +244,18 @@ CssLength parseCssLength(const std::string &raw) {
     if (unit == "rpx" || unit == "upx") {
         return CssLength{UnitType::Rpx, val};
     }
+    if (unit == "spx") {
+        return CssLength{UnitType::Spx, val};
+    }
     return CssLength{UnitType::Px, val};
 }
 
-static CssLength parseCssLengthScaled(const std::string &raw, float pxScale) {
+static CssLength parseCssLengthScaled(const std::string &raw, float pxScale, float designHeight = 240.0f) {
     CssLength len = parseCssLength(raw);
     if (len.unit == UnitType::Px) {
         len.value *= pxScale;
+    } else if (len.unit == UnitType::Spx && designHeight > 1.0f && std::fabs(designHeight - 240.0f) > 0.01f) {
+        len.value *= (240.0f / designHeight);
     }
     return len;
 }
@@ -344,11 +349,15 @@ static Align parseAlign(const std::string &v) {
 }
 
 void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::string &rawVal,
-                    float vw, float vh, float pxScale) {
+                    float vw, float vh, float pxScale, float designHeight) {
     std::string key = kebabToCamel(trimStr(rawKey));
     std::string val = trimStr(rawVal);
     if (key.empty()) return;
     if (pxScale <= 0.0f) pxScale = 1.0f;
+    if (designHeight <= 1.0f) designHeight = 240.0f;
+    auto parseLen = [&](const std::string &s) -> CssLength {
+        return parseCssLengthScaled(s, pxScale, designHeight);
+    };
 
     if (key == "display") {
         st.displayNone = (toLowerCopy(val) == "none");
@@ -388,7 +397,7 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
             st.flexShrink = std::strtof(parts[1].c_str(), nullptr);
             st.flexShrinkExplicit = true;
             if (parts.size() >= 3) {
-                st.flexBasis = parseCssLengthScaled(parts[2], pxScale);
+                st.flexBasis = parseLen(parts[2]);
                 st.flexBasisFromFlexShorthand = false;
             } else if (st.flexGrow > 0.0f) {
                 st.flexBasis = CssLength{UnitType::Px, 0.0f};
@@ -403,7 +412,7 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
         st.flexShrink = std::max(0.0f, std::strtof(val.c_str(), nullptr));
         st.flexShrinkExplicit = true;
     } else if (key == "flexBasis") {
-        st.flexBasis = parseCssLengthScaled(val, pxScale);
+        st.flexBasis = parseLen(val);
         st.flexBasisFromFlexShorthand = false;
     } else if (key == "justifyContent") {
         std::string lv = toLowerCopy(val);
@@ -419,87 +428,87 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
     } else if (key == "alignSelf") {
         st.alignSelf = parseAlign(val);
     } else if (key == "width") {
-        st.width = parseCssLengthScaled(val, pxScale);
+        st.width = parseLen(val);
     } else if (key == "height") {
-        st.height = parseCssLengthScaled(val, pxScale);
+        st.height = parseLen(val);
     } else if (key == "minWidth") {
-        st.minWidth = parseCssLengthScaled(val, pxScale);
+        st.minWidth = parseLen(val);
     } else if (key == "minHeight") {
-        st.minHeight = parseCssLengthScaled(val, pxScale);
+        st.minHeight = parseLen(val);
     } else if (key == "maxWidth") {
-        st.maxWidth = parseCssLengthScaled(val, pxScale);
+        st.maxWidth = parseLen(val);
     } else if (key == "maxHeight") {
-        st.maxHeight = parseCssLengthScaled(val, pxScale);
+        st.maxHeight = parseLen(val);
     } else if (key == "left") {
-        st.left = parseCssLengthScaled(val, pxScale);
+        st.left = parseLen(val);
     } else if (key == "top") {
-        st.top = parseCssLengthScaled(val, pxScale);
+        st.top = parseLen(val);
     } else if (key == "right") {
-        st.right = parseCssLengthScaled(val, pxScale);
+        st.right = parseLen(val);
     } else if (key == "bottom") {
-        st.bottom = parseCssLengthScaled(val, pxScale);
+        st.bottom = parseLen(val);
     } else if (key == "padding") {
         auto p = splitWs(val);
         if (p.size() == 1) {
-            st.paddingTop = st.paddingRight = st.paddingBottom = st.paddingLeft = parseCssLengthScaled(p[0], pxScale);
+            st.paddingTop = st.paddingRight = st.paddingBottom = st.paddingLeft = parseLen(p[0]);
         } else if (p.size() == 2) {
-            st.paddingTop = st.paddingBottom = parseCssLengthScaled(p[0], pxScale);
-            st.paddingRight = st.paddingLeft = parseCssLengthScaled(p[1], pxScale);
+            st.paddingTop = st.paddingBottom = parseLen(p[0]);
+            st.paddingRight = st.paddingLeft = parseLen(p[1]);
         } else if (p.size() == 3) {
-            st.paddingTop = parseCssLengthScaled(p[0], pxScale);
-            st.paddingRight = st.paddingLeft = parseCssLengthScaled(p[1], pxScale);
-            st.paddingBottom = parseCssLengthScaled(p[2], pxScale);
+            st.paddingTop = parseLen(p[0]);
+            st.paddingRight = st.paddingLeft = parseLen(p[1]);
+            st.paddingBottom = parseLen(p[2]);
         } else if (p.size() >= 4) {
-            st.paddingTop = parseCssLengthScaled(p[0], pxScale);
-            st.paddingRight = parseCssLengthScaled(p[1], pxScale);
-            st.paddingBottom = parseCssLengthScaled(p[2], pxScale);
-            st.paddingLeft = parseCssLengthScaled(p[3], pxScale);
+            st.paddingTop = parseLen(p[0]);
+            st.paddingRight = parseLen(p[1]);
+            st.paddingBottom = parseLen(p[2]);
+            st.paddingLeft = parseLen(p[3]);
         }
     } else if (key == "paddingTop") {
-        st.paddingTop = parseCssLengthScaled(val, pxScale);
+        st.paddingTop = parseLen(val);
     } else if (key == "paddingRight") {
-        st.paddingRight = parseCssLengthScaled(val, pxScale);
+        st.paddingRight = parseLen(val);
     } else if (key == "paddingBottom") {
-        st.paddingBottom = parseCssLengthScaled(val, pxScale);
+        st.paddingBottom = parseLen(val);
     } else if (key == "paddingLeft") {
-        st.paddingLeft = parseCssLengthScaled(val, pxScale);
+        st.paddingLeft = parseLen(val);
     } else if (key == "paddingHorizontal") {
-        st.paddingLeft = st.paddingRight = parseCssLengthScaled(val, pxScale);
+        st.paddingLeft = st.paddingRight = parseLen(val);
     } else if (key == "paddingVertical") {
-        st.paddingTop = st.paddingBottom = parseCssLengthScaled(val, pxScale);
+        st.paddingTop = st.paddingBottom = parseLen(val);
     } else if (key == "margin") {
         auto m = splitWs(val);
         if (m.size() == 1) {
-            st.marginTop = st.marginRight = st.marginBottom = st.marginLeft = parseCssLengthScaled(m[0], pxScale);
+            st.marginTop = st.marginRight = st.marginBottom = st.marginLeft = parseLen(m[0]);
         } else if (m.size() == 2) {
-            st.marginTop = st.marginBottom = parseCssLengthScaled(m[0], pxScale);
-            st.marginRight = st.marginLeft = parseCssLengthScaled(m[1], pxScale);
+            st.marginTop = st.marginBottom = parseLen(m[0]);
+            st.marginRight = st.marginLeft = parseLen(m[1]);
         } else if (m.size() == 3) {
-            st.marginTop = parseCssLengthScaled(m[0], pxScale);
-            st.marginRight = st.marginLeft = parseCssLengthScaled(m[1], pxScale);
-            st.marginBottom = parseCssLengthScaled(m[2], pxScale);
+            st.marginTop = parseLen(m[0]);
+            st.marginRight = st.marginLeft = parseLen(m[1]);
+            st.marginBottom = parseLen(m[2]);
         } else if (m.size() >= 4) {
-            st.marginTop = parseCssLengthScaled(m[0], pxScale);
-            st.marginRight = parseCssLengthScaled(m[1], pxScale);
-            st.marginBottom = parseCssLengthScaled(m[2], pxScale);
-            st.marginLeft = parseCssLengthScaled(m[3], pxScale);
+            st.marginTop = parseLen(m[0]);
+            st.marginRight = parseLen(m[1]);
+            st.marginBottom = parseLen(m[2]);
+            st.marginLeft = parseLen(m[3]);
         }
     } else if (key == "marginTop") {
-        st.marginTop = parseCssLengthScaled(val, pxScale);
+        st.marginTop = parseLen(val);
     } else if (key == "marginRight") {
-        st.marginRight = parseCssLengthScaled(val, pxScale);
+        st.marginRight = parseLen(val);
     } else if (key == "marginBottom") {
-        st.marginBottom = parseCssLengthScaled(val, pxScale);
+        st.marginBottom = parseLen(val);
     } else if (key == "marginLeft") {
-        st.marginLeft = parseCssLengthScaled(val, pxScale);
+        st.marginLeft = parseLen(val);
     } else if (key == "marginHorizontal") {
-        st.marginLeft = st.marginRight = parseCssLengthScaled(val, pxScale);
+        st.marginLeft = st.marginRight = parseLen(val);
     } else if (key == "marginVertical") {
-        st.marginTop = st.marginBottom = parseCssLengthScaled(val, pxScale);
+        st.marginTop = st.marginBottom = parseLen(val);
     } else if (key == "rowGap" || key == "row-gap") {
-        st.rowGap = parseCssLengthScaled(val, pxScale);
+        st.rowGap = parseLen(val);
     } else if (key == "columnGap" || key == "column-gap") {
-        st.columnGap = parseCssLengthScaled(val, pxScale);
+        st.columnGap = parseLen(val);
     } else if (key == "gap") {
         std::string a, b;
         size_t i = 0;
@@ -508,24 +517,24 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
         while (i < val.size() && (val[i] == ' ' || val[i] == '\t')) ++i;
         while (i < val.size() && val[i] != ' ' && val[i] != '\t') b.push_back(val[i++]);
         if (!a.empty()) {
-            st.rowGap = parseCssLengthScaled(a, pxScale);
-            st.columnGap = !b.empty() ? parseCssLengthScaled(b, pxScale) : st.rowGap;
+            st.rowGap = parseLen(a);
+            st.columnGap = !b.empty() ? parseLen(b) : st.rowGap;
         }
     } else if (key == "borderWidth") {
-        float bw = std::max(0.0f, parseCssLengthScaled(val, pxScale).resolve(0, vw, vh));
+        float bw = std::max(0.0f, parseLen(val).resolve(0, vw, vh));
         if (std::isnan(bw)) bw = 0.0f;
         st.borderTopWidth = st.borderRightWidth = st.borderBottomWidth = st.borderLeftWidth = bw;
     } else if (key == "borderTopWidth") {
-        float bw = parseCssLengthScaled(val, pxScale).resolve(0, vw, vh);
+        float bw = parseLen(val).resolve(0, vw, vh);
         st.borderTopWidth = std::isnan(bw) ? 0.0f : std::max(0.0f, bw);
     } else if (key == "borderRightWidth") {
-        float bw = parseCssLengthScaled(val, pxScale).resolve(0, vw, vh);
+        float bw = parseLen(val).resolve(0, vw, vh);
         st.borderRightWidth = std::isnan(bw) ? 0.0f : std::max(0.0f, bw);
     } else if (key == "borderBottomWidth") {
-        float bw = parseCssLengthScaled(val, pxScale).resolve(0, vw, vh);
+        float bw = parseLen(val).resolve(0, vw, vh);
         st.borderBottomWidth = std::isnan(bw) ? 0.0f : std::max(0.0f, bw);
     } else if (key == "borderLeftWidth") {
-        float bw = parseCssLengthScaled(val, pxScale).resolve(0, vw, vh);
+        float bw = parseLen(val).resolve(0, vw, vh);
         st.borderLeftWidth = std::isnan(bw) ? 0.0f : std::max(0.0f, bw);
     } else if (key == "borderColor" || key == "borderTopColor" || key == "borderBottomColor") {
         st.borderColor = parseCssColor(val);
@@ -537,7 +546,7 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
             if (lt == "none") {
                 st.borderTopWidth = st.borderRightWidth = st.borderBottomWidth = st.borderLeftWidth = 0.0f;
             } else if (!lt.empty() && (std::isdigit(static_cast<unsigned char>(lt[0])) || lt[0] == '.')) {
-                float bw = parseCssLengthScaled(tok, pxScale).resolve(0, vw, vh);
+                float bw = parseLen(tok).resolve(0, vw, vh);
                 if (!std::isnan(bw)) {
                     st.borderTopWidth = st.borderRightWidth = st.borderBottomWidth = st.borderLeftWidth = bw;
                 }
@@ -547,7 +556,7 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
             }
         }
     } else if (key == "borderRadius" || key == "borderTopLeftRadius" || key == "borderTopRightRadius") {
-        float br = parseCssLengthScaled(val, pxScale).resolve(0, vw, vh);
+        float br = parseLen(val).resolve(0, vw, vh);
         if (!std::isnan(br)) st.borderRadius = std::max(0.0f, br);
     } else if (key == "backgroundColor" || key == "background" || key == "backgroundImage") {
         std::string lv = toLowerCopy(val);
@@ -588,7 +597,7 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
     } else if (key == "overflow" || key == "overflowY" || key == "overflowX") {
         st.overflowHidden = (toLowerCopy(val) == "hidden");
     } else if (key == "fontSize") {
-        float fs = parseCssLengthScaled(val, pxScale).resolve(0, vw, vh);
+        float fs = parseLen(val).resolve(0, vw, vh);
         if (!std::isnan(fs) && fs > 1.0f) {
             st.fontSize = fs;
             st.hasExplicitFontSize = true;
@@ -648,19 +657,19 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
             if (unit.empty() && num > 0.0f && num <= 4.0f) {
                 st.lineHeight = num;
             } else {
-                CssLength lh = parseCssLengthScaled(val, pxScale);
-                if (lh.unit == UnitType::Px) st.lineHeight = lh.value;
+                float lhPx = parseLen(val).resolve(st.fontSize, vw, vh);
+                if (!std::isnan(lhPx) && lhPx > 0.0f) st.lineHeight = lhPx;
             }
         }
     } else if (key == "letterSpacing") {
-        float ls = parseCssLengthScaled(val, pxScale).resolve(0, vw, vh);
+        float ls = parseLen(val).resolve(0, vw, vh);
         if (!std::isnan(ls)) st.letterSpacing = ls;
     } else if (key == "transform") {
         size_t tx = val.find("translateX(");
         if (tx != std::string::npos) {
             size_t end = val.find(')', tx);
             if (end != std::string::npos) {
-                float v = parseCssLengthScaled(val.substr(tx + 11, end - (tx + 11)), pxScale).resolve(vw, vw, vh);
+                float v = parseLen(val.substr(tx + 11, end - (tx + 11))).resolve(vw, vw, vh);
                 if (!std::isnan(v)) st.translateX = v;
             }
         }
@@ -668,7 +677,7 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
         if (ty != std::string::npos) {
             size_t end = val.find(')', ty);
             if (end != std::string::npos) {
-                float v = parseCssLengthScaled(val.substr(ty + 11, end - (ty + 11)), pxScale).resolve(vh, vw, vh);
+                float v = parseLen(val.substr(ty + 11, end - (ty + 11))).resolve(vh, vw, vh);
                 if (!std::isnan(v)) st.translateY = v;
             }
         }

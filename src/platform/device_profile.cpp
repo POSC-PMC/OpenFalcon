@@ -340,6 +340,9 @@ bool applyDeviceProfileJsonText(const std::string &txt, RuntimePlatformProfile &
         if (stor["tempDir"].is_string() && !stor["tempDir"].string_value().empty()) {
             prof.storage.tempDir = stor["tempDir"].string_value();
         }
+        if (stor["sharedDir"].is_string() && !stor["sharedDir"].string_value().empty()) {
+            prof.storage.sharedDir = stor["sharedDir"].string_value();
+        }
         if (stor["fontsXmlPath"].is_string() && !stor["fontsXmlPath"].string_value().empty()) {
             prof.storage.fontsXmlPath = stor["fontsXmlPath"].string_value();
         }
@@ -431,6 +434,235 @@ std::string resolveAppDataDirectory(const std::string &appId, const std::string 
         }
     }
     return root + "/" + appId;
+}
+
+namespace {
+
+std::string trimTrailingSlashesLocal(std::string p) {
+    while (p.size() > 1 && p.back() == '/') p.pop_back();
+    return p;
+}
+
+void mkdirsLocal(const std::string &path) {
+    if (path.empty()) return;
+    std::string cur;
+    if (path[0] == '/') cur = "/";
+    size_t pos = (path[0] == '/') ? 1 : 0;
+    while (pos <= path.size()) {
+        size_t sl = path.find('/', pos);
+        std::string seg = (sl == std::string::npos) ? path.substr(pos) : path.substr(pos, sl - pos);
+        if (!seg.empty()) {
+            if (!cur.empty() && cur.back() != '/') cur.push_back('/');
+            cur += seg;
+            mkdir(cur.c_str(), 0755);
+        }
+        if (sl == std::string::npos) break;
+        pos = sl + 1;
+    }
+}
+
+// Clamps `.` and `..` segments inside the virtual root so `scheme://../../etc` can never escape.
+bool normalizeClampedRelPath(const std::string &rawSub, std::string &outNorm, bool rejectParentEscape = false) {
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (pos <= rawSub.size()) {
+        size_t sl = rawSub.find('/', pos);
+        std::string seg = (sl == std::string::npos) ? rawSub.substr(pos) : rawSub.substr(pos, sl - pos);
+        if (seg == "..") {
+            if (parts.empty()) {
+                if (rejectParentEscape) return false;
+            } else {
+                parts.pop_back();
+            }
+        } else if (!seg.empty() && seg != ".") {
+            parts.push_back(seg);
+        }
+        if (sl == std::string::npos) break;
+        pos = sl + 1;
+    }
+    outNorm.clear();
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) outNorm.push_back('/');
+        outNorm += parts[i];
+    }
+    return true;
+}
+
+std::string sanitizeIdSegment(const std::string &id) {
+    if (id.empty()) return "_default";
+    std::string out;
+    out.reserve(id.size());
+    for (unsigned char c : id) {
+        if (std::isalnum(c) || c == '.' || c == '-' || c == '_') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('_');
+        }
+    }
+    return out.empty() ? "_default" : out;
+}
+
+} // namespace
+
+std::string resolveAppTempDirectory(const std::string &appId, const RuntimePlatformProfile &prof) {
+    std::string baseTmp = trimTrailingSlashesLocal(prof.storage.tempDir.empty() ? "/tmp" : prof.storage.tempDir);
+    std::string dir = baseTmp + "/of_tmp/" + sanitizeIdSegment(appId);
+    mkdirsLocal(dir);
+    return dir;
+}
+
+std::string resolveSharedStorageDirectory(const RuntimePlatformProfile &prof) {
+    if (!prof.storage.sharedDir.empty()) {
+        std::string d = trimTrailingSlashesLocal(prof.storage.sharedDir);
+        mkdirsLocal(d);
+        return d;
+    }
+    if (dirExists("/userdisk")) {
+        std::string d = "/userdisk/shared";
+        mkdirsLocal(d);
+        return d;
+    }
+    std::string baseTmp = trimTrailingSlashesLocal(prof.storage.tempDir.empty() ? "/tmp" : prof.storage.tempDir);
+    std::string fallback = baseTmp + "/openfalcon-shared";
+    mkdirsLocal(fallback);
+    return fallback;
+}
+
+std::string resolveVirtualUriPath(const std::string &uriOrPath,
+                                  const std::string &workspaceDir,
+                                  const std::string &dataDir,
+                                  const std::string &appId,
+                                  bool *outIsVirtual,
+                                  bool *outReadOnly) {
+    if (outIsVirtual) *outIsVirtual = false;
+    if (outReadOnly) *outReadOnly = false;
+    if (uriOrPath.empty()) return {};
+
+    auto joinRootAndSub = [](const std::string &root, const std::string &rawSub) -> std::string {
+        std::string cleanRoot = trimTrailingSlashesLocal(root.empty() ? "." : root);
+        std::string normSub;
+        normalizeClampedRelPath(rawSub, normSub, false);
+        return normSub.empty() ? cleanRoot : (cleanRoot + "/" + normSub);
+    };
+
+    if (uriOrPath.rfind("app://", 0) == 0) {
+        if (outIsVirtual) *outIsVirtual = true;
+        if (outReadOnly) *outReadOnly = true;
+        return joinRootAndSub(workspaceDir, uriOrPath.substr(6));
+    }
+    if (uriOrPath.rfind("data://", 0) == 0) {
+        if (outIsVirtual) *outIsVirtual = true;
+        std::string effData = dataDir.empty() ? resolveAppDataDirectory(appId, workspaceDir) : dataDir;
+        mkdirsLocal(effData);
+        return joinRootAndSub(effData, uriOrPath.substr(7));
+    }
+    if (uriOrPath.rfind("tmp://", 0) == 0) {
+        if (outIsVirtual) *outIsVirtual = true;
+        return joinRootAndSub(resolveAppTempDirectory(appId), uriOrPath.substr(6));
+    }
+    if (uriOrPath.rfind("shared://", 0) == 0) {
+        if (outIsVirtual) *outIsVirtual = true;
+        return joinRootAndSub(resolveSharedStorageDirectory(), uriOrPath.substr(9));
+    }
+    return uriOrPath;
+}
+
+AppOpenFalconManifest parseAppOpenFalconManifest(const std::string &workspaceDir, std::string *outAppName) {
+    AppOpenFalconManifest out;
+    if (workspaceDir.empty()) return out;
+    std::string mPath = trimTrailingSlashesLocal(workspaceDir) + "/manifest.json";
+    std::string txt = readWholeFile(mPath);
+    if (txt.empty()) return out;
+
+    std::string err;
+    JQuick::Json root = JQuick::Json::parse(txt, err, JQuick::COMMENTS);
+    if (!err.empty() || !root.is_object()) return out;
+
+    if (outAppName) {
+        if (root["appName"].is_string() && !root["appName"].string_value().empty()) {
+            *outAppName = root["appName"].string_value();
+        } else if (root["name"].is_string() && !root["name"].string_value().empty()) {
+            *outAppName = root["name"].string_value();
+        }
+    }
+
+    const JQuick::Json &of = root["openfalcon"];
+    if (!of.is_object()) return out;
+    out.present = true;
+
+    if (of["entry"].is_string() && !of["entry"].string_value().empty()) {
+        std::string rawEntry = of["entry"].string_value();
+        if (rawEntry.rfind("./", 0) == 0) rawEntry.erase(0, 2);
+        while (!rawEntry.empty() && rawEntry[0] == '/') rawEntry.erase(0, 1);
+        std::string normEntry;
+        if (normalizeClampedRelPath(rawEntry, normEntry, /*rejectParentEscape=*/true) && !normEntry.empty()) {
+            out.entry = normEntry;
+        }
+    }
+    if (of["minApiLevel"].is_number()) {
+        out.minApiLevel = std::max(0, of["minApiLevel"].int_value());
+    }
+    if (of["designWidth"].is_number() && of["designWidth"].number_value() >= 100.0) {
+        out.designWidth = static_cast<float>(of["designWidth"].number_value());
+    }
+    if (of["designHeight"].is_number() && of["designHeight"].number_value() >= 60.0) {
+        out.designHeight = static_cast<float>(of["designHeight"].number_value());
+    }
+    if (of["scaleMode"].is_string()) {
+        out.scaleMode = of["scaleMode"].string_value();
+    }
+    readJsonStringArray(of["permissions"], out.permissions);
+    readJsonStringArray(of["requires"], out.requiresCapabilities);
+    readJsonStringArray(of["optionalCapabilities"], out.optionalCapabilities);
+    return out;
+}
+
+std::string runtimeDeviceTier(const RuntimePlatformProfile &prof) {
+    if (prof.memory.maxIdleBackgroundApps == 0 ||
+        prof.memory.jsHeapLimitBytes <= 32ULL * 1024ULL * 1024ULL) {
+        return "lite";
+    }
+    return "pro";
+}
+
+bool hasRuntimeCapability(const std::string &cap, bool isGpuAccel, const RuntimePlatformProfile &prof) {
+    if (cap == "openfalcon" || cap == "spx" || cap == "virtual_fs" ||
+        cap == "fs" || cap == "sqlite" || cap == "zip" || cap == "crypto" ||
+        cap == "http" || cap == "kv" || cap == "canvas.2d") {
+        return true;
+    }
+    if (cap == "hand.left" || cap == "grip.flip180") {
+        return prof.supportsLeftHandMode;
+    }
+    if (cap == "gpu.gles2" || cap == "canvas.glesBatch") {
+        return isGpuAccel;
+    }
+    if (cap == "ai.aid") {
+        return !prof.quirks.useStockJsapiExport;
+    }
+    if (cap == "background.multiTask") {
+        return prof.memory.maxIdleBackgroundApps > 0;
+    }
+    if (cap == "display.32bpp") {
+        return prof.display.drmBpp >= 24;
+    }
+    return false;
+}
+
+std::vector<std::string> listRuntimeCapabilities(bool isGpuAccel, const RuntimePlatformProfile &prof) {
+    static const char *const kKnownCaps[] = {
+        "openfalcon", "spx", "virtual_fs", "fs", "sqlite", "zip",
+        "crypto", "http", "kv", "canvas.2d", "hand.left", "grip.flip180",
+        "gpu.gles2", "canvas.glesBatch", "ai.aid", "background.multiTask",
+        "display.32bpp"
+    };
+    std::vector<std::string> out;
+    for (const char *c : kKnownCaps) {
+        if (hasRuntimeCapability(c, isGpuAccel, prof)) {
+            out.emplace_back(c);
+        }
+    }
+    return out;
 }
 
 const RuntimePlatformProfile &activeDeviceProfile() {

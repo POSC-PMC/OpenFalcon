@@ -1207,8 +1207,12 @@ void WlCairoWindow::setScreenPower(bool on) {
 #endif
 }
 
-void WlCairoWindow::setAppWorkspace(const std::string &workspaceDir) {
+void WlCairoWindow::setAppWorkspace(const std::string &workspaceDir,
+                                    const std::string &dataDir,
+                                    const std::string &appId) {
     mWorkspaceDir = workspaceDir;
+    mDataDir = dataDir;
+    mAppId = appId;
 #if defined(OF_DISPLAY_WAYLAND)
     if (mGlRenderer) mGlRenderer->setWorkspaceDir(workspaceDir);
 #endif
@@ -1420,16 +1424,22 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
     std::string resolvedLocalPath;
     std::string cacheKey = src;
     if (!isDataUri && !isHttpUri) {
-        resolvedLocalPath = src;
-        if (resolvedLocalPath.rfind("file://", 0) == 0) {
-            resolvedLocalPath = resolvedLocalPath.substr(7);
-        } else if (resolvedLocalPath.rfind("falcon://", 0) == 0) {
-            std::string rel = resolvedLocalPath.substr(9);
-            while (!rel.empty() && rel[0] == '/') rel.erase(0, 1);
-            resolvedLocalPath = mWorkspaceDir + "/" + rel;
-        } else if (!resolvedLocalPath.empty() && resolvedLocalPath[0] != '/') {
-            if (resolvedLocalPath.rfind("./", 0) == 0) resolvedLocalPath.erase(0, 2);
-            resolvedLocalPath = mWorkspaceDir + "/" + resolvedLocalPath;
+        bool isVirt = false;
+        std::string virtPath = resolveVirtualUriPath(src, mWorkspaceDir, mDataDir, mAppId, &isVirt, nullptr);
+        if (isVirt) {
+            resolvedLocalPath = virtPath;
+        } else {
+            resolvedLocalPath = src;
+            if (resolvedLocalPath.rfind("file://", 0) == 0) {
+                resolvedLocalPath = resolvedLocalPath.substr(7);
+            } else if (resolvedLocalPath.rfind("falcon://", 0) == 0) {
+                std::string rel = resolvedLocalPath.substr(9);
+                while (!rel.empty() && rel[0] == '/') rel.erase(0, 1);
+                resolvedLocalPath = mWorkspaceDir + "/" + rel;
+            } else if (!resolvedLocalPath.empty() && resolvedLocalPath[0] != '/') {
+                if (resolvedLocalPath.rfind("./", 0) == 0) resolvedLocalPath.erase(0, 2);
+                resolvedLocalPath = mWorkspaceDir + "/" + resolvedLocalPath;
+            }
         }
         cacheKey = "file:" + resolvedLocalPath;
     }

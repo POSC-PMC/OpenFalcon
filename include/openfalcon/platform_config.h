@@ -9,6 +9,9 @@
 
 namespace openfalcon {
 
+constexpr int kOpenFalconApiLevel = 1;
+constexpr const char *kOpenFalconVersion = "0.2.0";
+
 enum class VolumeCurveKind : uint8_t {
     LinearPercent = 0,
     Rk817Db = 1,
@@ -77,6 +80,7 @@ struct MemoryPolicyConfig {
 
 struct StoragePathsConfig {
     std::string tempDir = "/tmp";
+    std::string sharedDir;
     std::string fontsXmlPath = "/etc/miniapp/resources/fonts/fonts.xml";
     std::vector<std::string> extraFontsXmlPaths = {
         "/oem/secondary/etc/miniapp/resources/fonts/fonts.xml",
@@ -156,11 +160,41 @@ struct RuntimePlatformProfile {
 
 using DeviceProfile = RuntimePlatformProfile;
 
-std::string deriveThemeFromPlatformId(const std::string &platformId);
-std::string resolveAppDataDirectory(const std::string &appId, const std::string &workspaceDir = "");
+struct AppOpenFalconManifest {
+    bool present = false;
+    std::string entry;           // Normalized relative path, e.g. "of_app/app.js" (empty => default "app.js")
+    int minApiLevel = 0;
+    float designWidth = 0.0f;
+    float designHeight = 240.0f; // Default strip design height for `spx` units
+    std::string scaleMode;       // "" | "fixed-height" | "fit"
+    std::vector<std::string> permissions;
+    std::vector<std::string> requiresCapabilities;
+    std::vector<std::string> optionalCapabilities;
+};
 
 const RuntimePlatformProfile &activeDeviceProfile();
 void setActiveDeviceProfile(const RuntimePlatformProfile &profile);
+
+std::string deriveThemeFromPlatformId(const std::string &platformId);
+std::string resolveAppDataDirectory(const std::string &appId, const std::string &workspaceDir = "");
+std::string resolveAppTempDirectory(const std::string &appId,
+                                    const RuntimePlatformProfile &prof = activeDeviceProfile());
+std::string resolveSharedStorageDirectory(const RuntimePlatformProfile &prof = activeDeviceProfile());
+std::string resolveVirtualUriPath(const std::string &uriOrPath,
+                                  const std::string &workspaceDir,
+                                  const std::string &dataDir,
+                                  const std::string &appId = "",
+                                  bool *outIsVirtual = nullptr,
+                                  bool *outReadOnly = nullptr);
+
+AppOpenFalconManifest parseAppOpenFalconManifest(const std::string &workspaceDir,
+                                                 std::string *outAppName = nullptr);
+std::string runtimeDeviceTier(const RuntimePlatformProfile &prof = activeDeviceProfile());
+bool hasRuntimeCapability(const std::string &cap,
+                          bool isGpuAccel = false,
+                          const RuntimePlatformProfile &prof = activeDeviceProfile());
+std::vector<std::string> listRuntimeCapabilities(bool isGpuAccel = false,
+                                                 const RuntimePlatformProfile &prof = activeDeviceProfile());
 
 RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
                                              const std::string &explicitProfilePath = "",

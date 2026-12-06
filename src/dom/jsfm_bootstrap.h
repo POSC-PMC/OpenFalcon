@@ -931,13 +931,26 @@ static const char *const kPostVueBootstrapJs = R"JS(
     return np;
   }
 
-  function applyViewPort(vpOrW, _h) {
-    var w = (typeof vpOrW === "number")
-      ? vpOrW
-      : (vpOrW && typeof vpOrW === "object" ? Number(vpOrW.width) : Number(vpOrW));
+  function applyViewPort(vpOrW, maybeH) {
+    if (vpOrW && typeof vpOrW === "object") {
+      var ow = Number(vpOrW.width || vpOrW.designWidth || 0);
+      var oh = Number(vpOrW.designHeight || vpOrW.height || 0);
+      var byH = (vpOrW.scaleMode === "fixed-height");
+      if ((ow > 0 && !isNaN(ow)) || (oh > 0 && !isNaN(oh))) {
+        if (ow > 0) g.__of_viewportWidth = ow;
+        if (oh > 0) g.__of_designHeight = oh;
+        if (typeof __of_set_viewport === "function") {
+          __of_set_viewport(ow > 0 ? ow : 0, oh > 0 ? oh : 0, byH);
+        }
+        return true;
+      }
+      return false;
+    }
+    var w = (typeof vpOrW === "number") ? vpOrW : Number(vpOrW);
+    var h = (typeof maybeH === "number") ? maybeH : 0;
     if (w > 0 && !isNaN(w)) {
       g.__of_viewportWidth = w;
-      if (typeof __of_set_viewport === "function") __of_set_viewport(w);
+      if (typeof __of_set_viewport === "function") __of_set_viewport(w, h > 0 ? h : 0, false);
       return true;
     }
     return false;
@@ -1210,6 +1223,13 @@ static const char *const kPostVueBootstrapJs = R"JS(
     var loader = $falcon.__loadModuleDefault;
     if (typeof loader === "function") {
       try { def = await loader(key); } catch (_) { def = null; }
+    }
+    var baseDir = g.__of_entry_base_dir || "./";
+    if (!def && baseDir !== "./") {
+      try {
+        var modSub = await import(baseDir + key + ".js");
+        def = modSub && (modSub.default || modSub);
+      } catch (_) { def = null; }
     }
     if (!def) {
       try {
@@ -1538,11 +1558,50 @@ static const char *const kPostVueBootstrapJs = R"JS(
     writable: true
   });
 
+  var ofNativeMod = null;
+  function getOfNativeMod() {
+    if (!ofNativeMod) ofNativeMod = __of_require_jsapi("openfalcon");
+    return ofNativeMod;
+  }
+  var ofRuntimeObj = {
+    engine: "OpenFalcon",
+    version: g.__of_engineVersion || "0.2.0",
+    apiLevel: Number(g.__of_apiLevel) || 1,
+    tier: g.__of_tier || "pro",
+    platform: platStr,
+    getRuntimeInfo: function() {
+      var m = getOfNativeMod();
+      return (m && typeof m.getRuntimeInfo === "function") ? m.getRuntimeInfo() : {
+        engine: "OpenFalcon",
+        version: g.__of_engineVersion || "0.2.0",
+        apiLevel: Number(g.__of_apiLevel) || 1,
+        tier: g.__of_tier || "pro",
+        platformId: platStr,
+        screenWidth: g.__of_screenWidth || 800,
+        screenHeight: g.__of_screenHeight || 254
+      };
+    },
+    hasCapability: function(cap) {
+      var m = getOfNativeMod();
+      return (m && typeof m.hasCapability === "function") ? !!m.hasCapability(String(cap || "")) : false;
+    },
+    getCapabilities: function() {
+      var m = getOfNativeMod();
+      return (m && typeof m.getCapabilities === "function") ? m.getCapabilities() : [];
+    },
+    resolvePath: function(uri) {
+      var m = getOfNativeMod();
+      return (m && typeof m.resolvePath === "function") ? m.resolvePath(String(uri || "")) : String(uri || "");
+    }
+  };
+  g.__openfalcon__ = ofRuntimeObj;
+
   var $falcon = {
     App: FalconApp,
     Page: FalconPage,
     Service: FalconService,
     ServiceProvider: ServiceProvider,
+    runtime: ofRuntimeObj,
     startService: function() { return true; },
     theme: defaultTheme,
     $_appInfo: { id: g.$appid || "", appid: g.$appid || "" },
@@ -1774,7 +1833,8 @@ static const char *const kPostVueBootstrapJs = R"JS(
     g.__of_boot_failed = false;
     try {
       if (!appInstance) {
-        await import("./app.js");
+        var appEntrySpec = g.__of_app_entry || "./app.js";
+        await import(appEntrySpec);
         var AppCtor = $falcon.__AppClazz || FalconApp;
         if (AppCtor.meta && AppCtor.meta.styles) {
           g.__of_global_styles = AppCtor.meta.styles;
@@ -1811,6 +1871,87 @@ static const char *const kPostVueBootstrapJs = R"JS(
     }
   };
 
+  g.__of_mount_guard_page = function(titleText, detailText, btnLabel) {
+    try {
+      var rootWrap = g.document.createElement("div");
+      rootWrap.style.width = "100%";
+      rootWrap.style.height = "100%";
+      rootWrap.style.backgroundColor = "#000000";
+      rootWrap.style.justifyContent = "center";
+      rootWrap.style.alignItems = "center";
+      rootWrap.style.paddingLeft = "24px";
+      rootWrap.style.paddingRight = "24px";
+
+      var card = g.document.createElement("div");
+      card.style.backgroundColor = "#141418";
+      card.style.borderWidth = "1px";
+      card.style.borderColor = "#383842";
+      card.style.borderRadius = "14px";
+      card.style.paddingTop = "12px";
+      card.style.paddingBottom = "12px";
+      card.style.paddingLeft = "22px";
+      card.style.paddingRight = "22px";
+      card.style.alignItems = "center";
+      card.style.maxWidth = "560px";
+
+      var titleEl = g.document.createElement("text");
+      titleEl.style.fontSize = "19px";
+      titleEl.style.fontWeight = "bold";
+      titleEl.style.color = "#ff9f0a";
+      titleEl.style.textAlign = "center";
+      titleEl.style.maxLines = "1";
+      titleEl.textContent = String(titleText || "无法运行此应用");
+
+      var subEl = g.document.createElement("text");
+      subEl.style.fontSize = "14px";
+      subEl.style.color = "#d1d1d6";
+      subEl.style.textAlign = "center";
+      subEl.style.maxLines = "2";
+      subEl.style.marginTop = "6px";
+      subEl.textContent = String(detailText || "");
+
+      var btn = g.document.createElement("div");
+      btn.style.marginTop = "10px";
+      btn.style.paddingTop = "6px";
+      btn.style.paddingBottom = "6px";
+      btn.style.paddingLeft = "22px";
+      btn.style.paddingRight = "22px";
+      btn.style.borderRadius = "14px";
+      btn.style.backgroundColor = "#2c2c34";
+      btn.style.borderWidth = "1px";
+      btn.style.borderColor = "#52525e";
+      btn.style.alignItems = "center";
+      btn.style.justifyContent = "center";
+      btn.addEventListener("click", function() {
+        __of_exit_app();
+      });
+
+      var btnTxt = g.document.createElement("text");
+      btnTxt.style.fontSize = "14px";
+      btnTxt.style.fontWeight = "bold";
+      btnTxt.style.color = "#f5f5f7";
+      btnTxt.style.textAlign = "center";
+      btnTxt.textContent = String(btnLabel || "返回桌面");
+
+      btn.appendChild(btnTxt);
+      card.appendChild(titleEl);
+      if (detailText) card.appendChild(subEl);
+      card.appendChild(btn);
+      rootWrap.appendChild(card);
+
+      pageStack.length = 0;
+      var guardPage = new FalconPage();
+      guardPage.pageName = "__guard__";
+      guardPage._rootContainer = rootWrap;
+      pageStack.push(guardPage);
+      __of_set_active_root(rootWrap._nid);
+      return true;
+    } catch (e) {
+      g.console.error("[OpenFalcon] Guard page mount error:", e);
+      return false;
+    }
+  };
+
   g.__of_services = Object.create(null);
 
   g.__of_start_service = async function(serviceKey, serviceName, opts) {
@@ -1823,7 +1964,14 @@ static const char *const kPostVueBootstrapJs = R"JS(
         if (typeof __of_service_ready === "function") __of_service_ready(serviceKey);
         return true;
       }
-      var mod = await import("./services/" + serviceName + ".js");
+      var svcBaseDir = g.__of_entry_base_dir || "./";
+      var mod = null;
+      if (svcBaseDir !== "./") {
+        try { mod = await import(svcBaseDir + "services/" + serviceName + ".js"); } catch (_) { mod = null; }
+      }
+      if (!mod) {
+        mod = await import("./services/" + serviceName + ".js");
+      }
       var Def = mod && (mod.default || mod);
       var svc = null;
       if (typeof Def === "function") {

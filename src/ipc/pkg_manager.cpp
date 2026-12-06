@@ -172,8 +172,18 @@ std::string locateUnpackedPkgDir(const std::string &appId, const std::string &hi
     struct stat st{};
     auto hasAppEntry = [&](const std::string &d) -> bool {
         if (d.empty()) return false;
-        return stat((d + "/app.js.bin").c_str(), &st) == 0 ||
-               stat((d + "/app.js").c_str(), &st) == 0;
+        if (stat((d + "/app.js.bin").c_str(), &st) == 0 ||
+            stat((d + "/app.js").c_str(), &st) == 0) {
+            return true;
+        }
+        if (stat((d + "/manifest.json").c_str(), &st) == 0) {
+            AppOpenFalconManifest ofm = parseAppOpenFalconManifest(d);
+            if (!ofm.entry.empty()) {
+                return stat((d + "/" + ofm.entry).c_str(), &st) == 0 ||
+                       stat((d + "/" + ofm.entry + ".bin").c_str(), &st) == 0;
+            }
+        }
+        return false;
     };
     std::string cleanHint = stripTrailingSlashes(hintDir);
     if (hasAppEntry(cleanHint)) return cleanHint;

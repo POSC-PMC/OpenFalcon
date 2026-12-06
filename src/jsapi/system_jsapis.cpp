@@ -683,6 +683,9 @@ JSValue js_sysinfo_get(JSContext *ctx, JSValueConst, int argc, JSValueConst *arg
     JS_SetPropertyStr(ctx, obj, "ocrStitchDirection", JS_NewString(ctx, ocrStitchDirectionToString(grip)));
     JS_SetPropertyStr(ctx, obj, "gpuAccelerated", JS_NewBool(ctx, g_win && g_win->isGpuAccelerated()));
     JS_SetPropertyStr(ctx, obj, "renderer", JS_NewString(ctx, g_win ? g_win->rendererName().c_str() : "Cairo-SHM"));
+    JS_SetPropertyStr(ctx, obj, "engine", JS_NewString(ctx, "OpenFalcon"));
+    JS_SetPropertyStr(ctx, obj, "apiLevel", JS_NewInt32(ctx, kOpenFalconApiLevel));
+    JS_SetPropertyStr(ctx, obj, "tier", JS_NewString(ctx, runtimeDeviceTier(prof).c_str()));
     invokeSuccessIfPresent(ctx, argc, argv, obj);
     return obj;
 }
@@ -3673,10 +3676,22 @@ JSValue js_sqlite_db_open(JSContext *ctx, JSValueConst thisVal, int argc, JSValu
     if (!dw || !api.loaded) return JS_FALSE;
     if (dw->db) { api.close_v2(dw->db); dw->db = nullptr; }
     std::string raw = (argc >= 1) ? extractFsPathArg(ctx, argv[0]) : ":memory:";
-    std::string path = (raw == ":memory:" || raw.empty()) ? raw : resolveFsPath(ctx, raw, true);
-    if (!path.empty() && path != ":memory:") ensureParentDirPosix(path);
     int flags = 6; // SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
-    if (argc >= 2 && JS_IsNumber(argv[1])) JS_ToInt32(ctx, &flags, argv[1]);
+    bool explicitFlags = false;
+    if (argc >= 2 && JS_IsNumber(argv[1])) {
+        JS_ToInt32(ctx, &flags, argv[1]);
+        explicitFlags = true;
+    }
+    const bool isAppReadOnlyUri = (raw.rfind("app://", 0) == 0);
+    if (isAppReadOnlyUri && !explicitFlags) {
+        flags = 1; // SQLITE_OPEN_READONLY
+    }
+    const bool wantWrite = (flags & 6) != 0;
+    std::string path = (raw == ":memory:" || raw.empty()) ? raw : resolveFsPath(ctx, raw, wantWrite);
+    if (raw != ":memory:" && !raw.empty() && path.empty()) {
+        return JS_ThrowInternalError(ctx, "sqlite cannot open read-only virtual URI '%s' for writing", raw.c_str());
+    }
+    if (!path.empty() && path != ":memory:" && wantWrite) ensureParentDirPosix(path);
     int rc = api.open_v2(path.empty() ? ":memory:" : path.c_str(), &dw->db, flags, nullptr);
     if (rc != 0) {
         const char *msg = (dw->db && api.errmsg) ? api.errmsg(dw->db) : "sqlite open failed";
@@ -4565,6 +4580,14 @@ std::string resolveAppLocalPath(JSContext *ctx, const std::string &p) {
     auto *op = static_cast<JQuick::AppContextOpaque *>(JS_GetContextOpaque(ctx));
     std::string base = op ? op->workspace : ".";
     std::string dataBase = (op && !op->dataDir.empty()) ? op->dataDir : base;
+    std::string appId = op ? op->appid : "";
+
+    bool isVirt = false;
+    std::string virtResolved = resolveVirtualUriPath(p, base, dataBase, appId, &isVirt, nullptr);
+    if (isVirt) {
+        return virtResolved;
+    }
+
     if (p.rfind("internal://files/", 0) == 0) {
         return dataBase + "/files/" + p.substr(17);
     }
@@ -4586,7 +4609,19 @@ std::string resolveFsPath(JSContext *ctx, const std::string &p, bool forWrite) {
     auto *op = static_cast<JQuick::AppContextOpaque *>(JS_GetContextOpaque(ctx));
     std::string base = op ? op->workspace : ".";
     std::string dataBase = (op && !op->dataDir.empty()) ? op->dataDir : base;
+    std::string appId = op ? op->appid : "";
     if (p.empty()) return dataBase;
+
+    bool isVirt = false;
+    bool virtReadOnly = false;
+    std::string virtResolved = resolveVirtualUriPath(p, base, dataBase, appId, &isVirt, &virtReadOnly);
+    if (isVirt) {
+        if (forWrite && virtReadOnly) {
+            return {};
+        }
+        return virtResolved;
+    }
+
     if (p[0] == '/' || p.rfind("file://", 0) == 0 ||
         p.rfind("internal://", 0) == 0 || p.rfind("falcon://", 0) == 0) {
         return resolveAppLocalPath(ctx, p);
@@ -5252,6 +5287,78 @@ JSModuleDef *loadImModule(JSContext *ctx, const char *name) {
     return buildSimpleCModule(ctx, name, kEntries, "IM");
 }
 
+JSValue js_openfalcon_getRuntimeInfo(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    const auto &prof = activeDeviceProfile();
+    const bool gpuOk = g_win && g_win->isGpuAccelerated();
+    const int scrW = g_win ? g_win->logicalWidth() : prof.screenWidth;
+    const int scrH = g_win ? g_win->logicalHeight() : prof.screenHeight;
+
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "engine", JS_NewString(ctx, "OpenFalcon"));
+    JS_SetPropertyStr(ctx, obj, "version", JS_NewString(ctx, kOpenFalconVersion));
+    JS_SetPropertyStr(ctx, obj, "apiLevel", JS_NewInt32(ctx, kOpenFalconApiLevel));
+    JS_SetPropertyStr(ctx, obj, "tier", JS_NewString(ctx, runtimeDeviceTier(prof).c_str()));
+    JS_SetPropertyStr(ctx, obj, "boardId", JS_NewString(ctx, prof.boardId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "platformId", JS_NewString(ctx, prof.platformId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "shortModel", JS_NewString(ctx, prof.shortModel.c_str()));
+    JS_SetPropertyStr(ctx, obj, "deviceModel", JS_NewString(ctx, prof.deviceModel.c_str()));
+    JS_SetPropertyStr(ctx, obj, "osName", JS_NewString(ctx, prof.osName.c_str()));
+    JS_SetPropertyStr(ctx, obj, "screenWidth", JS_NewInt32(ctx, scrW));
+    JS_SetPropertyStr(ctx, obj, "screenHeight", JS_NewInt32(ctx, scrH));
+    JS_SetPropertyStr(ctx, obj, "displayBpp", JS_NewInt32(ctx, prof.display.drmBpp));
+    JS_SetPropertyStr(ctx, obj, "supportsLeftHandMode", JS_NewBool(ctx, prof.supportsLeftHandMode));
+    JS_SetPropertyStr(ctx, obj, "gpuAccelerated", JS_NewBool(ctx, gpuOk));
+    JS_SetPropertyStr(ctx, obj, "renderer", JS_NewString(ctx, g_win ? g_win->rendererName().c_str() : "Cairo-SHM"));
+    JS_SetPropertyStr(ctx, obj, "maxIdleBackgroundApps",
+                      JS_NewInt32(ctx, static_cast<int32_t>(prof.memory.maxIdleBackgroundApps)));
+    JS_SetPropertyStr(ctx, obj, "jsHeapLimitBytes",
+                      JS_NewFloat64(ctx, static_cast<double>(prof.memory.jsHeapLimitBytes)));
+    JS_SetPropertyStr(ctx, obj, "imageCacheMaxBytes",
+                      JS_NewFloat64(ctx, static_cast<double>(prof.memory.imageCacheMaxBytes)));
+    invokeSuccessIfPresent(ctx, argc, argv, obj);
+    return obj;
+}
+
+JSValue js_openfalcon_hasCapability(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_FALSE;
+    const char *cs = JS_ToCString(ctx, argv[0]);
+    if (!cs) return JS_FALSE;
+    std::string cap(cs);
+    JS_FreeCString(ctx, cs);
+    const bool gpuOk = g_win && g_win->isGpuAccelerated();
+    return JS_NewBool(ctx, hasRuntimeCapability(cap, gpuOk, activeDeviceProfile()));
+}
+
+JSValue js_openfalcon_getCapabilities(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    const bool gpuOk = g_win && g_win->isGpuAccelerated();
+    std::vector<std::string> caps = listRuntimeCapabilities(gpuOk, activeDeviceProfile());
+    JSValue arr = JS_NewArray(ctx);
+    for (uint32_t i = 0; i < caps.size(); ++i) {
+        JS_SetPropertyUint32(ctx, arr, i, JS_NewString(ctx, caps[i].c_str()));
+    }
+    invokeSuccessIfPresent(ctx, argc, argv, arr);
+    return arr;
+}
+
+JSValue js_openfalcon_resolvePath(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_NewString(ctx, "");
+    std::string raw = extractFsPathArg(ctx, argv[0]);
+    std::string resolved = resolveAppLocalPath(ctx, raw);
+    return JS_NewString(ctx, resolved.c_str());
+}
+
+JSModuleDef *loadOpenFalconModule(JSContext *ctx, const char *name) {
+    static const ExportEntry kEntries[] = {
+        {"getRuntimeInfo", js_openfalcon_getRuntimeInfo, 1},
+        {"hasCapability", js_openfalcon_hasCapability, 1},
+        {"getCapabilities", js_openfalcon_getCapabilities, 1},
+        {"resolvePath", js_openfalcon_resolvePath, 1},
+        {"on", js_global_on, 2},
+        {"off", js_global_off, 2},
+    };
+    return buildSimpleCModule(ctx, name, kEntries, "OpenFalcon");
+}
+
 } // namespace
 
 void registerCoreSystemJsapis(WlCairoWindow *window,
@@ -5261,6 +5368,8 @@ void registerCoreSystemJsapis(WlCairoWindow *window,
     g_pkg = pkgMgr;
     g_hooks = hooks;
 
+    registerCModuleLoader("openfalcon", loadOpenFalconModule);
+    registerCModuleLoader("@openfalcon/runtime", loadOpenFalconModule);
     registerCModuleLoader("pm", loadPmModule);
     registerCModuleLoader("$am", loadAmModule);
     registerCModuleLoader("am", loadAmModule);

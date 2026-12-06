@@ -522,7 +522,8 @@ const Gles2Renderer::GlTexEntry *Gles2Renderer::resolveImageTex(
     if (src.empty()) return nullptr;
     std::string cacheKey = src;
     if (src.rfind("http://", 0) != 0 && src.rfind("https://", 0) != 0 &&
-        src.rfind("data:", 0) != 0 && src.rfind("file://", 0) != 0 && src[0] != '/') {
+        src.rfind("data:", 0) != 0 && src.rfind("file://", 0) != 0 &&
+        src.rfind("shared://", 0) != 0 && src[0] != '/') {
         if (!mWorkspaceDir.empty()) {
             cacheKey = mWorkspaceDir + "::" + src;
         }

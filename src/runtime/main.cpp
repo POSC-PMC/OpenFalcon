@@ -803,6 +803,10 @@ public:
         }
         reapRetiredSessions(false);
 
+        std::string appNameForUi = appId;
+        openfalcon::AppOpenFalconManifest ofManifest =
+            openfalcon::parseAppOpenFalconManifest(workspaceDir, &appNameForUi);
+
         mCurrentAppId = appId;
         mCurrentWorkspace = workspaceDir;
         std::string dataDir = openfalcon::resolveAppDataDirectory(appId, workspaceDir);
@@ -811,8 +815,17 @@ public:
         mSession->appId = appId;
         mSession->workspaceDir = workspaceDir;
         mSession->dataDir = dataDir;
+        mSession->ofManifest = ofManifest;
         mSession->lastActiveMs = monotonicNowMs();
         mSession->domBridge = std::make_unique<openfalcon::DomBridge>(&mWindow);
+        if (ofManifest.designWidth > 0.0f) {
+            mSession->domBridge->setDesignViewportWidth(ofManifest.designWidth);
+        }
+        if (ofManifest.present) {
+            mSession->domBridge->setDesignViewportHeight(
+                ofManifest.designHeight,
+                ofManifest.scaleMode == "fixed-height");
+        }
 
         mRt = JS_NewRuntime();
         mSession->rt = mRt;
@@ -861,6 +874,39 @@ public:
 
         mSession->domBridge->attachContext(mCtx, mVueRuntimeJs, appId, workspaceDir, dataDir);
         openfalcon::registerServiceRuntimeGlobals(mCtx);
+        configureSessionEntryGlobals(mCtx, ofManifest);
+
+        // Enforce openfalcon.minApiLevel & openfalcon.requires before executing app bundle
+        std::string guardTitle, guardDetail;
+        if (ofManifest.minApiLevel > openfalcon::kOpenFalconApiLevel) {
+            guardTitle = "请升级 OpenFalcon";
+            guardDetail = "「" + appNameForUi + "」需要 OpenFalcon API Level " +
+                          std::to_string(ofManifest.minApiLevel) + "（当前为 Level " +
+                          std::to_string(openfalcon::kOpenFalconApiLevel) + "）";
+        } else {
+            const bool gpuOk = mWindow.isGpuAccelerated();
+            for (const std::string &reqCap : ofManifest.requiresCapabilities) {
+                if (!openfalcon::hasRuntimeCapability(reqCap, gpuOk, mProfile)) {
+                    guardTitle = "当前机型不支持此应用";
+                    guardDetail = "「" + appNameForUi + "」依赖能力 [" + reqCap + "]，无法在 " +
+                                  mProfile.shortModel + " 上运行";
+                    break;
+                }
+            }
+        }
+
+        if (!guardTitle.empty()) {
+            fprintf(stderr, "[OpenFalcon] Blocked '%s': %s — %s\n",
+                    appId.c_str(), guardTitle.c_str(), guardDetail.c_str());
+            std::string guardCall =
+                "__of_mount_guard_page('" + jsonEscapeStr(guardTitle) + "', '" +
+                jsonEscapeStr(guardDetail) + "', '返回桌面');";
+            JSValue gr = JS_Eval(mCtx, guardCall.c_str(), guardCall.size(), "<guard>", JS_EVAL_TYPE_GLOBAL);
+            JS_FreeValue(mCtx, gr);
+            drainAllLoopersAndJobs();
+            mWindow.markDirty();
+            return true;
+        }
 
         // Boot app entry
         bool bootExc = false;
@@ -1067,6 +1113,7 @@ private:
         std::string appId;
         std::string workspaceDir;
         std::string dataDir;
+        openfalcon::AppOpenFalconManifest ofManifest;
         JSRuntime *rt = nullptr;
         JSContext *ctx = nullptr;
         JQuick::RuntimeOpaque rtOpaque;
@@ -1080,6 +1127,24 @@ private:
         bool hasActiveServices = false;
         std::set<std::string> activeServices;
     };
+
+    static void configureSessionEntryGlobals(JSContext *ctx,
+                                             const openfalcon::AppOpenFalconManifest &ofManifest) {
+        if (!ctx) return;
+        std::string entrySpec = "./app.js";
+        std::string baseDir = "./";
+        if (!ofManifest.entry.empty()) {
+            entrySpec = "./" + ofManifest.entry;
+            size_t sl = ofManifest.entry.rfind('/');
+            if (sl != std::string::npos) {
+                baseDir = "./" + ofManifest.entry.substr(0, sl + 1);
+            }
+        }
+        JSValue g = JS_GetGlobalObject(ctx);
+        JS_SetPropertyStr(ctx, g, "__of_app_entry", JS_NewString(ctx, entrySpec.c_str()));
+        JS_SetPropertyStr(ctx, g, "__of_entry_base_dir", JS_NewString(ctx, baseDir.c_str()));
+        JS_FreeValue(ctx, g);
+    }
 
     static bool isProcessAlsaPlaybackRunning() {
         const pid_t selfPid = getpid();
@@ -1275,10 +1340,26 @@ private:
             workspaceDir = info.pkgDir;
         }
 
+        openfalcon::AppOpenFalconManifest ofManifest =
+            openfalcon::parseAppOpenFalconManifest(workspaceDir);
+        std::string entryDirPrefix;
+        if (!ofManifest.entry.empty()) {
+            size_t sl = ofManifest.entry.rfind('/');
+            if (sl != std::string::npos) {
+                entryDirPrefix = ofManifest.entry.substr(0, sl + 1);
+            }
+        }
+
         struct stat st{};
         std::string svcBin = workspaceDir + "/services/" + serviceName + ".js.bin";
         std::string svcJs = workspaceDir + "/services/" + serviceName + ".js";
-        if (stat(svcBin.c_str(), &st) != 0 && stat(svcJs.c_str(), &st) != 0) {
+        bool hasEntryDirSvc = false;
+        if (!entryDirPrefix.empty()) {
+            std::string subBin = workspaceDir + "/" + entryDirPrefix + "services/" + serviceName + ".js.bin";
+            std::string subJs = workspaceDir + "/" + entryDirPrefix + "services/" + serviceName + ".js";
+            hasEntryDirSvc = (stat(subBin.c_str(), &st) == 0 || stat(subJs.c_str(), &st) == 0);
+        }
+        if (!hasEntryDirSvc && stat(svcBin.c_str(), &st) != 0 && stat(svcJs.c_str(), &st) != 0) {
             static std::set<std::string> sWarnedMissing;
             std::string mk = appId + "/" + serviceName;
             if (sWarnedMissing.insert(mk).second) {
@@ -1301,6 +1382,7 @@ private:
         sess->appId = appId;
         sess->workspaceDir = workspaceDir;
         sess->dataDir = openfalcon::resolveAppDataDirectory(appId, workspaceDir);
+        sess->ofManifest = ofManifest;
         sess->lastActiveMs = monotonicNowMs();
         sess->hasActiveServices = true;
         sess->domBridge = std::make_unique<openfalcon::DomBridge>(&mWindow);
@@ -1342,6 +1424,7 @@ private:
         sess->domBridge->attachContext(sess->ctx, mVueRuntimeJs, appId, workspaceDir, sess->dataDir,
                                        /*foreground=*/false);
         openfalcon::registerServiceRuntimeGlobals(sess->ctx);
+        configureSessionEntryGlobals(sess->ctx, ofManifest);
 
         const char *bootOnly = "__of_boot_app_only('');";
         JSValue r = JS_Eval(sess->ctx, bootOnly, strlen(bootOnly), "<boot_svc>", JS_EVAL_TYPE_GLOBAL);

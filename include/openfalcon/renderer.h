@@ -105,7 +105,9 @@ public:
     void processPollEvents(const std::vector<struct pollfd> &pfds, size_t startIdx);
     void setScreenPower(bool on);
 
-    void setAppWorkspace(const std::string &workspaceDir);
+    void setAppWorkspace(const std::string &workspaceDir,
+                         const std::string &dataDir = "",
+                         const std::string &appId = "");
     void setPreTouchCallback(PreTouchCallback cb) { mPreTouchCb = std::move(cb); }
     void setTouchCallback(TouchCallback cb) { mTouchCb = std::move(cb); }
     void setAsyncWakeCallback(AsyncWakeCallback cb) { mAsyncWakeCb = std::move(cb); }
@@ -264,6 +266,8 @@ private:
     cairo_t *mMeasureCr = nullptr;
 
     std::string mWorkspaceDir;
+    std::string mDataDir;
+    std::string mAppId;
     uint64_t mImageUseSeq = 0;
     size_t mImageCacheBytes = 0;
     std::unordered_map<std::string, CachedImageEntry> mImageCache;
