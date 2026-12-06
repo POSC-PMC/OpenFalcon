@@ -592,6 +592,66 @@ JSValue js_global_setGripHand(JSContext *ctx, JSValueConst, int argc, JSValueCon
     return JS_NewString(ctx, gripHandToString(hand));
 }
 
+JSValue js_global_themeName(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    return JS_NewString(ctx, activeDeviceProfile().theme.c_str());
+}
+
+JSValue js_global_subThemeName(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    return JS_NewString(ctx, "");
+}
+
+JSValue js_global_getIsRightHandMode(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    return JS_NewBool(ctx, currentGripHand() == PenGripHand::Right);
+}
+
+JSValue js_global_setIsRightHandMode(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    bool isRight = true;
+    if (argc > 0) {
+        if (JS_IsBool(argv[0])) isRight = (JS_ToBool(ctx, argv[0]) != 0);
+        else if (JS_IsNumber(argv[0])) {
+            int32_t v = 1;
+            JS_ToInt32(ctx, &v, argv[0]);
+            isRight = (v != 0);
+        }
+    }
+    JSValue handStr = JS_NewString(ctx, isRight ? "right" : "left");
+    JSValue r = js_global_setGripHand(ctx, thisVal, 1, &handStr);
+    JS_FreeValue(ctx, r);
+    JS_FreeValue(ctx, handStr);
+    JQuick::setCustomEnvBool("IsRightHandMode", isRight);
+    return JS_TRUE;
+}
+
+JSValue js_global_trueStub(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    return JS_TRUE;
+}
+
+JSValue js_global_falseStub(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    return JS_FALSE;
+}
+
+JSValue js_sysinfo_getHandedness(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    return JS_NewBool(ctx, currentGripHand() == PenGripHand::Right);
+}
+
+JSValue js_sysinfo_setHandedness(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    bool isRight = true;
+    if (argc > 0) {
+        if (JS_IsNumber(argv[0])) {
+            int32_t v = 1;
+            JS_ToInt32(ctx, &v, argv[0]);
+            isRight = (v == 1);
+        } else if (JS_IsBool(argv[0])) {
+            isRight = (JS_ToBool(ctx, argv[0]) != 0);
+        }
+    }
+    JSValue bval = JS_NewBool(ctx, isRight);
+    JSValue r = js_global_setIsRightHandMode(ctx, thisVal, 1, &bval);
+    JS_FreeValue(ctx, r);
+    JS_FreeValue(ctx, bval);
+    return JS_UNDEFINED;
+}
+
 // ======================= "systemInfo" module =======================
 JSValue js_sysinfo_get(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     const auto &prof = activeDeviceProfile();
@@ -658,7 +718,12 @@ JSValue js_sysinfo_getDeviceName(JSContext *ctx, JSValueConst, int argc, JSValue
 }
 
 JSValue js_sysinfo_getSystemTime(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    JSValue v = JS_NewInt64(ctx, static_cast<int64_t>(std::time(nullptr)) * 1000LL);
+    std::time_t now = std::time(nullptr);
+    struct tm lt{};
+    localtime_r(&now, &lt);
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%02d:%02d", lt.tm_hour, lt.tm_min);
+    JSValue v = JS_NewString(ctx, buf);
     invokeSuccessIfPresent(ctx, argc, argv, v);
     return v;
 }
@@ -2808,15 +2873,19 @@ JSValue js_storage_get(JSContext *ctx, JSValueConst, int argc, JSValueConst *arg
         bool found = false;
         std::string val = (dom && !key.empty()) ? dom->storageGet(key, found) : "";
         JSValue dataVal = JS_UNDEFINED;
+        bool hasDefault = false;
         if (found) {
             dataVal = JS_NewString(ctx, val.c_str());
         } else {
             JSValue defProp = JS_GetPropertyStr(ctx, argv[0], "default");
-            dataVal = JS_IsUndefined(defProp) ? JS_NewString(ctx, "") : defProp;
+            hasDefault = !JS_IsUndefined(defProp);
+            dataVal = hasDefault ? defProp : JS_NewString(ctx, "");
         }
+        bool ok = found || hasDefault;
         JSValue res = JS_NewObject(ctx);
-        JS_SetPropertyStr(ctx, res, "success", JS_TRUE);
-        JS_SetPropertyStr(ctx, res, "code", JS_NewInt32(ctx, 0));
+        JS_SetPropertyStr(ctx, res, "success", JS_NewBool(ctx, ok));
+        JS_SetPropertyStr(ctx, res, "error", JS_NewInt32(ctx, ok ? 0 : 1));
+        JS_SetPropertyStr(ctx, res, "code", JS_NewInt32(ctx, ok ? 0 : -1));
         JS_SetPropertyStr(ctx, res, "data", dataVal);
         invokeSuccessIfPresent(ctx, argc, argv, res);
         return makeResolvedPromise(ctx, res);
@@ -3740,6 +3809,7 @@ struct ModSpec {
     const char *alias = nullptr;
     JSCFunction *customCtor = nullptr;
     int ctorNargs = 1;
+    const char *alias2 = nullptr;
 };
 static std::unordered_map<std::string, ModSpec> g_modSpecs;
 
@@ -3801,7 +3871,69 @@ JSValue createJqSignalObject(JSContext *ctx, const char *eventName) {
 
 JSValue js_cmod_alias_ctor(JSContext *ctx, JSValueConst /*thisVal*/, int /*argc*/,
                            JSValueConst * /*argv*/, int /*magic*/, JSValue *funcData) {
-    return JS_NewObjectProto(ctx, funcData[0]);
+    JSValue base = JS_NewObjectProto(ctx, funcData[0]);
+#if defined(OF_WITH_BUILTIN_HW_JSAPIS)
+    static const char kProxyHelperSrc[] =
+        "(function(base){"
+        "  function makeStubMember(name){"
+        "    var fn=function(){"
+        "      for(var i=0;i<arguments.length;i++){"
+        "        var a=arguments[i];"
+        "        if(a&&typeof a==='object'&&typeof a.success==='function'){"
+        "          try{a.success({});}catch(_){}"
+        "          if(typeof a.complete==='function'){try{a.complete({});}catch(_){}}"
+        "          break;"
+        "        }"
+        "      }"
+        "      if(/^(is|has|can|need|check|support|enable)/i.test(name))return false;"
+        "      if(/List|Items|Devices|Array|History|Keys$/i.test(name))return [];"
+        "      if(/Count|State|Status|Mode|Type|Level|Index|Code|Num|Size|Time$/i.test(name))return 0;"
+        "      if(/Name|Path|Url|Text|Id|Version|Str|Info$/i.test(name))return '';"
+        "      return undefined;"
+        "    };"
+        "    fn.on=function(){return 1;};"
+        "    fn.off=function(){};"
+        "    fn.connect=fn.on;"
+        "    fn.disconnect=fn.off;"
+        "    return fn;"
+        "  }"
+        "  return new Proxy(base,{"
+        "    get:function(t,p,r){"
+        "      if(p in t)return Reflect.get(t,p,r);"
+        "      if(typeof p!=='string'||p==='then'||p==='__esModule'||"
+        "         p==='toJSON'||p==='valueOf'||p==='toString'||p==='_isVue'){"
+        "        return Reflect.get(t,p,r);"
+        "      }"
+        "      var s=makeStubMember(p);"
+        "      t[p]=s;"
+        "      return s;"
+        "    }"
+        "  });"
+        "})";
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue wrapFn = JS_GetPropertyStr(ctx, global, "__of_wrap_cmod_inst");
+    if (!JS_IsFunction(ctx, wrapFn)) {
+        JS_FreeValue(ctx, wrapFn);
+        wrapFn = JS_Eval(ctx, kProxyHelperSrc, sizeof(kProxyHelperSrc) - 1,
+                         "<cmod_stub_proxy>", JS_EVAL_TYPE_GLOBAL);
+        if (JS_IsFunction(ctx, wrapFn)) {
+            JS_SetPropertyStr(ctx, global, "__of_wrap_cmod_inst", JS_DupValue(ctx, wrapFn));
+        }
+    }
+    JS_FreeValue(ctx, global);
+    if (JS_IsFunction(ctx, wrapFn)) {
+        JSValue proxied = JS_Call(ctx, wrapFn, JS_UNDEFINED, 1, &base);
+        JS_FreeValue(ctx, wrapFn);
+        if (!JS_IsException(proxied)) {
+            JS_FreeValue(ctx, base);
+            return proxied;
+        }
+        JS_FreeValue(ctx, proxied);
+    } else {
+        JS_FreeValue(ctx, wrapFn);
+    }
+#endif
+    return base;
 }
 
 int genericCModuleInit(JSContext *c, JSModuleDef *m) {
@@ -3855,6 +3987,10 @@ int genericCModuleInit(JSContext *c, JSModuleDef *m) {
             JS_SetConstructor(c, ctor, proto);
             JS_FreeValue(c, proto);
             JS_SetPropertyStr(c, defObj, spec.alias, JS_DupValue(c, ctor));
+            if (spec.alias2) {
+                JS_SetPropertyStr(c, defObj, spec.alias2, JS_DupValue(c, ctor));
+                JS_SetModuleExport(c, m, spec.alias2, JS_DupValue(c, ctor));
+            }
             JS_SetModuleExport(c, m, spec.alias, ctor);
             JS_SetModuleExport(c, m, "default", defObj);
             return 0;
@@ -3881,6 +4017,11 @@ int genericCModuleInit(JSContext *c, JSModuleDef *m) {
             }
             JS_SetPropertyStr(c, defObj, spec.alias, JS_DupValue(c, ctor));
             JS_SetPropertyStr(c, ctor, spec.alias, JS_DupValue(c, ctor));
+            if (spec.alias2) {
+                JS_SetPropertyStr(c, defObj, spec.alias2, JS_DupValue(c, ctor));
+                JS_SetPropertyStr(c, ctor, spec.alias2, JS_DupValue(c, ctor));
+                JS_SetModuleExport(c, m, spec.alias2, JS_DupValue(c, ctor));
+            }
             JS_SetModuleExport(c, m, spec.alias, JS_DupValue(c, ctor));
             JS_SetModuleExport(c, m, "default", ctor);
             JS_FreeValue(c, defObj);
@@ -3894,8 +4035,9 @@ int genericCModuleInit(JSContext *c, JSModuleDef *m) {
 template <size_t N>
 JSModuleDef *buildSimpleCModule(JSContext *ctx, const char *modName,
                                 const ExportEntry (&entries)[N], const char *extraAlias = nullptr,
-                                JSCFunction *customCtor = nullptr, int ctorNargs = 1) {
-    g_modSpecs[modName] = ModSpec{entries, N, extraAlias, customCtor, ctorNargs};
+                                JSCFunction *customCtor = nullptr, int ctorNargs = 1,
+                                const char *extraAlias2 = nullptr) {
+    g_modSpecs[modName] = ModSpec{entries, N, extraAlias, customCtor, ctorNargs, extraAlias2};
     JSModuleDef *m = JS_NewCModule(ctx, modName, genericCModuleInit);
     if (!m) return nullptr;
     for (size_t i = 0; i < N; ++i) {
@@ -3912,6 +4054,7 @@ JSModuleDef *buildSimpleCModule(JSContext *ctx, const char *modName,
         JS_AddModuleExport(ctx, m, "OPEN_CREATE");
     }
     if (extraAlias) JS_AddModuleExport(ctx, m, extraAlias);
+    if (extraAlias2) JS_AddModuleExport(ctx, m, extraAlias2);
     JS_AddModuleExport(ctx, m, "default");
     return m;
 }
@@ -3937,6 +4080,15 @@ JSModuleDef *loadGlobalModule(JSContext *ctx, const char *name) {
         {"getHandMode", js_global_getGripHand, 1},
         {"setHandMode", js_global_setGripHand, 1},
         {"getOcrStitchDirection", js_global_getOcrStitchDirection, 1},
+        {"themeName", js_global_themeName, 0},
+        {"subThemeName", js_global_subThemeName, 0},
+        {"getIsRightHandMode", js_global_getIsRightHandMode, 0},
+        {"setIsRightHandMode", js_global_setIsRightHandMode, 1},
+        {"setHomeAppInitFinished", js_global_trueStub, 0},
+        {"closeBootLogo", js_global_trueStub, 0},
+        {"isOnline", js_global_trueStub, 0},
+        {"getUseLLM", js_global_falseStub, 0},
+        {"setUseLLM", js_global_trueStub, 1},
         {"getAiStatus", js_ai_getStatus, 1},
         {"getAiModels", js_ai_getModels, 1},
         {"selectAiModel", js_ai_selectModel, 2},
@@ -3954,6 +4106,7 @@ JSModuleDef *loadSystemInfoModule(JSContext *ctx, const char *name) {
         {"getSNInfo", js_sysinfo_getSNInfo, 1},
         {"getUUIDInfo", js_sysinfo_getSNInfo, 1},
         {"getSKU", js_sysinfo_getSKU, 1},
+        {"getDeviceSKUInfo", js_sysinfo_getSKU, 1},
         {"getSKUSerial", js_sysinfo_getSKU, 1},
         {"getSKUCfg", js_sysinfo_getSKU, 1},
         {"getMacInfo", js_sysinfo_getMacInfo, 1},
@@ -3965,6 +4118,10 @@ JSModuleDef *loadSystemInfoModule(JSContext *ctx, const char *name) {
         {"getGripHand", js_global_getGripHand, 1},
         {"getHandMode", js_global_getGripHand, 1},
         {"getGripConfig", js_global_getGripConfig, 1},
+        {"getHandedness", js_sysinfo_getHandedness, 0},
+        {"setHandedness", js_sysinfo_setHandedness, 1},
+        {"getAdbEnable", js_global_trueStub, 0},
+        {"setAdbEnable", js_global_trueStub, 1},
     };
     return buildSimpleCModule(ctx, name, kEntries, "SystemInfo");
 }
@@ -5043,14 +5200,28 @@ JSModuleDef *loadStubModule(JSContext *ctx, const char *name) {
         {"subscribe", js_global_on, 2},
         {"unsubscribe", js_global_off, 2},
     };
-    const char *alias = nullptr;
-    if (strcmp(name, "bluetooth") == 0) alias = "Bluetooth";
+    const char *alias = "StubModule";
+    const char *alias2 = nullptr;
+    if (strcmp(name, "bluetooth") == 0) { alias = "Bluetooth"; alias2 = "BlueTooth"; }
     else if (strcmp(name, "headSetInfo") == 0) alias = "HeadSetInfo";
     else if (strcmp(name, "buttonEvent") == 0) alias = "ButtonEvent";
-    else if (strcmp(name, "gsensor") == 0) alias = "GSensor";
+    else if (strcmp(name, "gsensor") == 0) { alias = "GSensor"; alias2 = "Gsensor"; }
     else if (strcmp(name, "updater") == 0) alias = "Updater";
     else if (strcmp(name, "ota") == 0) alias = "Ota";
-    return buildSimpleCModule(ctx, name, kEntries, alias);
+    else if (strcmp(name, "logmanager") == 0) alias = "LogManager";
+    else if (strcmp(name, "dictpenHome") == 0) alias = "DictpenHome";
+    else if (strcmp(name, "resource") == 0) alias = "Resource";
+    else if (strcmp(name, "lte") == 0) alias = "Lte";
+    else if (strcmp(name, "pin") == 0) alias = "Pin";
+    else if (strcmp(name, "tel") == 0) alias = "Tel";
+    else if (strcmp(name, "settings") == 0) alias = "Settings";
+    else if (strcmp(name, "textbook") == 0) alias = "Textbook";
+    else if (strcmp(name, "lookup_word") == 0) alias = "LookupWord";
+    else if (strcmp(name, "streamTTS") == 0) alias = "StreamTTS";
+    else if (strcmp(name, "userCenter") == 0 || strcmp(name, "usercenter") == 0) alias = "UserCenter";
+    else if (strcmp(name, "uploadapplog") == 0) alias = "UploadAppLog";
+    else if (strcmp(name, "dlink") == 0) alias = "DLink";
+    return buildSimpleCModule(ctx, name, kEntries, alias, nullptr, 1, alias2);
 }
 
 JSValue js_im_empty_str(JSContext *ctx, JSValueConst, int, JSValueConst *) {
@@ -5120,7 +5291,9 @@ void registerAllSystemJsapis(WlCairoWindow *window,
 
 #if defined(OF_WITH_BUILTIN_HW_JSAPIS)
     registerCModuleLoader("global", loadGlobalModule);
+    registerCModuleLoader("Global", loadGlobalModule);
     registerCModuleLoader("systemInfo", loadSystemInfoModule);
+    registerCModuleLoader("SystemInfo", loadSystemInfoModule);
     registerCModuleLoader("batteryInfo", loadBatteryModule);
     registerCModuleLoader("volume", loadVolumeModule);
     registerCModuleLoader("soundPlayer", loadSoundModule);
@@ -5140,8 +5313,10 @@ void registerAllSystemJsapis(WlCairoWindow *window,
     registerCModuleLoader("aiModel", loadAiModule);
 
     for (const char *stub : {"bluetooth", "headSetInfo", "buttonEvent", "gsensor",
-                             "logmanager", "ota", "uploadapplog",
-                             "dictpenHome"}) {
+                             "logmanager", "ota", "uploadapplog", "dictpenHome",
+                             "resource", "lte", "pin", "tel", "settings",
+                             "textbook", "lookup_word", "streamTTS",
+                             "userCenter", "usercenter"}) {
         registerCModuleLoader(stub, loadStubModule);
     }
 #endif

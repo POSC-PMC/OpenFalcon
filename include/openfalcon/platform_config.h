@@ -59,6 +59,7 @@ struct DisplayHalConfig {
     int drmConnectorId = -1;
     int drmBpp = 32;
     int panelRotation = 0;
+    bool useTslib = false;
     std::string touchDevice;
     int tpDirection = 0;
     int tpXOffset = 0;
@@ -77,10 +78,15 @@ struct MemoryPolicyConfig {
 struct StoragePathsConfig {
     std::string tempDir = "/tmp";
     std::string fontsXmlPath = "/etc/miniapp/resources/fonts/fonts.xml";
+    std::vector<std::string> extraFontsXmlPaths = {
+        "/oem/secondary/etc/miniapp/resources/fonts/fonts.xml",
+    };
     std::vector<std::string> packageRegistryFiles = {
         "/etc/miniapp/resources/local_packages.json",
+        "/oem/secondary/etc/miniapp/resources/local_packages.json",
         "/etc/miniapp/resources/local_packages_thirdparty.json",
         "/userdata/miniapp/data/mini_app/pkg/packages.json",
+        "/userdisk/secondary/miniapp/data/mini_app/pkg/packages.json",
         "/userdisk/miniapp/data/mini_app/pkg/packages.json",
     };
     std::vector<std::string> packageSearchRoots = {
@@ -88,7 +94,15 @@ struct StoragePathsConfig {
         "/userdata/miniapp/data/mini_app/pkg",
         "/userdisk/secondary/miniapp/data/mini_app/pkg",
     };
+    std::vector<std::string> presetPackageDirs = {
+        "/etc/miniapp/resources/presetpkgs",
+        "/oem/secondary/etc/miniapp/resources/presetpkgs",
+    };
     std::string appDataRoot = "/userdisk/miniapp/data/mini_app/data";
+    std::vector<std::string> extraAppDataRoots = {
+        "/userdata/miniapp/data/mini_app/data",
+        "/userdisk/secondary/miniapp/data/mini_app/data",
+    };
     std::vector<std::string> stockJsapiLibs = {
         "/etc/miniapp/jsapis/libjsapi_export_core.so",
         "/oem/secondary/etc/miniapp/jsapis/libjsapi_export.so",

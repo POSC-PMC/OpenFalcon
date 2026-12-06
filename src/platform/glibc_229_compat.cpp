@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Compatibility shims when cross-compiling with modern GCC/glibc headers
-// against Buildroot glibc <= 2.29 and libstdc++ <= 3.4.27 (e.g. Youdao P5).
+// against Buildroot glibc <= 2.29 / GLIBCXX <= 3.4.27 (OF_GLIBC_COMPAT_229, e.g. Youdao P5)
+// or Buildroot glibc <= 2.36 / GLIBCXX <= 3.4.29 (OF_GLIBC_COMPAT_236, e.g. Youdao X7 Pro).
 
-#if defined(OF_GLIBC_COMPAT_229)
+#if defined(OF_GLIBC_COMPAT_229) || defined(OF_GLIBC_COMPAT_236)
 
 #include <cerrno>
 #include <cstdarg>
@@ -16,6 +17,7 @@
 
 extern "C" {
 
+#if defined(OF_GLIBC_COMPAT_229)
 // AArch64 _STAT_VER_LINUX is 0 in glibc <= 2.32
 #ifndef _STAT_VER_LINUX
 #define _STAT_VER_LINUX 0
@@ -56,6 +58,7 @@ __attribute__((visibility("hidden"))) int fstat64(int fd, struct stat64 *buf) no
 __attribute__((visibility("hidden"))) int lstat64(const char *path, struct stat64 *buf) noexcept {
     return __lxstat64(_STAT_VER_LINUX, path, buf);
 }
+#endif // OF_GLIBC_COMPAT_229
 
 // Redirect C23 strto* / *scanf wrappers introduced in glibc 2.38 headers to glibc 2.17 base symbols
 extern long __real_strtol(const char *nptr, char **endptr, int base) __asm__("strtol");
@@ -97,6 +100,7 @@ __attribute__((visibility("hidden"))) int __isoc23_fscanf(FILE *stream, const ch
     return r;
 }
 
+#if defined(OF_GLIBC_COMPAT_229)
 // GCC 12+ <ext/atomicity.h> checks __libc_single_threaded (glibc 2.32+).
 // Keeping it 0 forces thread-safe atomic reference counting everywhere.
 __attribute__((visibility("hidden"))) char __libc_single_threaded = 0;
@@ -136,14 +140,17 @@ __attribute__((visibility("hidden"))) int pthread_cond_clockwait(
     target.tv_nsec = static_cast<long>(nsec);
     return pthread_cond_timedwait(cond, mutex, &target);
 }
+#endif // OF_GLIBC_COMPAT_229
 
 } // extern "C"
 
 namespace std {
 
+#if defined(OF_GLIBC_COMPAT_229)
 __attribute__((visibility("hidden"), noreturn)) void __throw_bad_array_new_length() {
     throw bad_array_new_length();
 }
+#endif
 
 [[noreturn]] void __glibcxx_assert_fail(
     const char *file, int line, const char *function, const char *condition) noexcept {
@@ -154,4 +161,4 @@ __attribute__((visibility("hidden"), noreturn)) void __throw_bad_array_new_lengt
 
 } // namespace std
 
-#endif // OF_GLIBC_COMPAT_229
+#endif // OF_GLIBC_COMPAT_229 || OF_GLIBC_COMPAT_236

@@ -17,7 +17,7 @@ It executes `.amr` MiniApp packages (including community stores such as `PStore`
 
 ## Building
 
-OpenFalcon uses CMake (`CMakeLists.txt`) with a compatibility `Makefile` wrapper supporting four target profiles:
+OpenFalcon uses CMake (`CMakeLists.txt`) with a compatibility `Makefile` wrapper supporting five target profiles:
 
 ### 1. Host (`x86_64` Wayland desktop window & multi-device simulation)
 ```bash
@@ -45,6 +45,13 @@ make p5-stock -j$(nproc) \
 ```bash
 ../scripts/setup-r3-sdk.sh
 make r3-stock -j$(nproc)
+```
+
+### 5. Stock Youdao X7 Pro (`aarch64` RK3562 `glibc 2.36` / `GLIBCXX 3.4.29` + Direct DRM/KMS + Static Cairo/FreeType)
+```bash
+../scripts/setup-x7p-sdk.sh
+make x7p-stock -j$(nproc)
+../scripts/deploy-x7p-stock.sh deploy   # reversible staging under /userdisk/openfalcon ('restore' returns to stock)
 ```
 
 ## License

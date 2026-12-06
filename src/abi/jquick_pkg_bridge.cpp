@@ -138,6 +138,36 @@ public:
         mFuncObservers.erase(observerId);
     }
 
+    void reloadAndNotify() {
+        std::vector<PackageInfo> added;
+        std::vector<PackageObserver *> obsCopy;
+        std::vector<std::function<void(ObserverType, const PackageInfo &)>> fnCopy;
+        {
+            std::lock_guard<std::mutex> lk(mMtx);
+            std::map<std::string, PackageInfo> prev = std::move(mPackages);
+            reloadFromDiskLocked();
+            for (const auto &kv : mPackages) {
+                if (prev.find(kv.first) == prev.end() && (kv.second.flag & 0x1000) == 0) {
+                    added.push_back(kv.second);
+                }
+            }
+            if (!added.empty()) {
+                obsCopy = mObservers;
+                for (const auto &fnKv : mFuncObservers) {
+                    if (fnKv.second) fnCopy.push_back(fnKv.second);
+                }
+            }
+        }
+        for (const auto &pkg : added) {
+            for (auto *obs : obsCopy) {
+                if (obs) obs->packageInstalled(pkg);
+            }
+            for (const auto &fn : fnCopy) {
+                fn(OBS_INSTALLED, pkg);
+            }
+        }
+    }
+
 private:
     void reloadFromDiskLocked() {
         mPackages.clear();
@@ -176,15 +206,18 @@ private:
                 info.name = item["name"].is_string() ? item["name"].string_value()
                           : (item["appName"].is_string() ? item["appName"].string_value()
                           : item["Name"].string_value());
-                info.version = item["version"].is_string() ? item["version"].string_value()
-                             : item["Version"].string_value();
-                if (info.version.empty()) info.version = "1.0.0";
+                std::string regVer = item["version"].is_string() ? item["version"].string_value()
+                                   : item["Version"].string_value();
                 info.props = item["props"];
                 info.category = item["category"].is_string() ? item["category"].string_value()
                               : item["Category"].string_value();
                 info.icon = item["icon"].string_value();
                 info.installPath = item["installPath"].is_string() ? item["installPath"].string_value()
                                  : item["pkgDir"].string_value();
+                if (!info.installPath.empty() && !pathExists(info.installPath + "/manifest.json") &&
+                    !pathExists(info.installPath + "/app.js.bin") && !pathExists(info.installPath + "/app.js")) {
+                    info.installPath.clear();
+                }
                 if (info.installPath.empty()) {
                     bool useB = item["b"].bool_value();
                     for (const std::string &rawRoot : prof.storage.packageSearchRoots) {
@@ -195,7 +228,43 @@ private:
                         if (pathExists(base)) { info.installPath = base; break; }
                     }
                 }
-                info.dataDir = openfalcon::resolveAppDataDirectory(id, info.installPath);
+                if (info.installPath.empty() && !prof.storage.tempDir.empty()) {
+                    std::string presetDir = prof.storage.tempDir + "/openfalcon-preset/" + id;
+                    if (pathExists(presetDir)) info.installPath = presetDir;
+                }
+                if (info.installPath.empty()) {
+                    continue;
+                }
+                std::string cleanInstallDir = info.installPath;
+                while (cleanInstallDir.size() > 1 && cleanInstallDir.back() == '/') {
+                    cleanInstallDir.pop_back();
+                }
+
+                // Populate missing metadata (props.Icons, icon, version, appName) from <installPath>/manifest.json
+                if (info.props.is_null() || info.icon.empty() || regVer.empty() || info.name.empty()) {
+                    std::string mRaw = readTextFile(cleanInstallDir + "/manifest.json");
+                    if (!mRaw.empty()) {
+                        std::string mErr;
+                        Json mRoot = Json::parse(mRaw, mErr, JsonParse::STANDARD);
+                        if (mErr.empty() && mRoot.is_object()) {
+                            if (info.name.empty() && mRoot["appName"].is_string()) {
+                                info.name = mRoot["appName"].string_value();
+                            }
+                            if (regVer.empty() && mRoot["version"].is_string()) {
+                                regVer = mRoot["version"].string_value();
+                            }
+                            if (info.icon.empty() && mRoot["icon"].is_string()) {
+                                info.icon = mRoot["icon"].string_value();
+                            }
+                            if (info.props.is_null() && mRoot["props"].is_object()) {
+                                info.props = mRoot["props"];
+                            }
+                        }
+                    }
+                }
+                info.installPath = cleanInstallDir + "/";
+                info.version = regVer.empty() ? "1.0.0" : regVer;
+                info.dataDir = openfalcon::resolveAppDataDirectory(id, cleanInstallDir);
                 info.flag = item["flag"].int_value();
                 mPackages.emplace(id, std::move(info));
             }
@@ -209,13 +278,17 @@ private:
     int mNextObsId = 1;
 };
 
+OpenFalconJQuickPackageManager &stockPkgBridgeImpl() {
+    static OpenFalconJQuickPackageManager sInstance;
+    return sInstance;
+}
+
 } // namespace
 
 PackageManager::~PackageManager() = default;
 
 PackageManager *PackageManager::instance() {
-    static OpenFalconJQuickPackageManager sInstance;
-    return &sInstance;
+    return &stockPkgBridgeImpl();
 }
 
 namespace Updater {
@@ -259,6 +332,14 @@ void AppUpdateManager::installUpdate(
 } // namespace Updater
 
 } // namespace JQuick
+
+namespace openfalcon {
+
+void reloadStockPackageBridge() {
+    JQuick::stockPkgBridgeImpl().reloadAndNotify();
+}
+
+} // namespace openfalcon
 
 namespace FileUtil {
 
@@ -385,6 +466,10 @@ bool SecondaryStartup::sSecondaryStartValid = false;
 void SecondaryStartup::setSecondaryStartIsValid(bool valid) {
     sSecondaryStartValid = valid;
     JQuick::setIsSecondaryStartUp(valid);
+    if (valid) {
+        std::ofstream ofs("/tmp/SecondaryStartupFlag", std::ios::out | std::ios::trunc);
+        (void)ofs;
+    }
 }
 
 } // namespace falcon

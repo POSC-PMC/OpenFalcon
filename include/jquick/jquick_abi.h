@@ -482,6 +482,8 @@ int setCustomEnvString(const std::string &key, const std::string &val);
 int setCustomEnvJson(const std::string &key, const std::string &val);
 int addCustomEnvChangeListener(void (*cb)(const std::string &));
 int removeCustomEnvChangeListener(void (*cb)(const std::string &));
+std::string exportCustomEnvJson();
+bool formatCustomEnvJsValue(const std::string &key, std::string &outJsLiteral);
 
 JQuickCModuleLoaderFn findCModuleLoader(const char *module_name);
 std::map<std::string, JQuickCModuleLoaderFn> snapshotCModuleLoaders();

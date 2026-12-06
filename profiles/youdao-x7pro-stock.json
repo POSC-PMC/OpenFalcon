@@ -1,29 +1,95 @@
 {
   "boardId": "youdao-x7pro",
-  "platformId": "plum_platform",
-  "theme": "theme-plum",
+  "platformId": "popcorn_platform",
+  "theme": "theme-popcorn",
   "deviceModel": "Youdao Dictionary Pen X7 Pro",
   "shortModel": "Youdao X7 Pro",
   "osName": "YoudaoOS",
   "osVersion": "YoudaoOS",
   "fallbackSn": "YOUDAO-X7PRO",
-  "fallbackSku": "YDPY02",
-  "defaultFontFamily": "Noto Sans SC",
+  "fallbackSku": "OVERHEAD_Y02_SKU_CHN_PLUS",
+  "defaultFontFamily": "HarmonyOS Sans SC",
   "defaultHomeAppId": "8080222437664451",
   "topPanelAppId": "8080222501178405",
   "protectedResidentAppIds": ["8080222501178405"],
   "bootServices": ["falcon://8080252464522508/lookup"],
-  "desktopFallbackPlatforms": ["plum_platform", "almond_platform", "x3s_platform"],
-  "iconFallbackKeys": ["plum_platform", "almond_platform", "x3s_platform", "theme-coco", "default"],
+  "desktopFallbackPlatforms": [
+    "popcorn_platform",
+    "y02_1_platform",
+    "coco_platform",
+    "almond_platform",
+    "x3s_platform"
+  ],
+  "iconFallbackKeys": [
+    "popcorn_platform",
+    "theme-popcorn",
+    "y02_1_platform",
+    "theme-y02-1",
+    "coco_platform",
+    "theme-coco",
+    "almond_platform",
+    "x3s_platform",
+    "default"
+  ],
   "screen": {
-    "width": 1120,
-    "height": 400,
+    "width": 936,
+    "height": 280,
     "xOffset": 0,
     "yOffset": 0,
-    "surfaceWidth": 1120,
-    "surfaceHeight": 400,
+    "surfaceWidth": 936,
+    "surfaceHeight": 280,
     "stripMode": true,
+    "supportsLeftHandMode": true,
     "gripRightRotates180": true
+  },
+  "display": {
+    "drmDevice": "/dev/dri/card0",
+    "fbDevice": "/dev/fb0",
+    "drmConnectorId": -1,
+    "bpp": 32,
+    "rotation": 270,
+    "useTslib": false,
+    "touchDevice": "/dev/input/by-path/sitronix_ts_spi",
+    "tpDirection": 270,
+    "tpXOffset": 0,
+    "tpYOffset": 0
+  },
+  "memory": {
+    "maxIdleBackgroundApps": 12,
+    "imageCacheMaxBytes": 41943040
+  },
+  "storage": {
+    "tempDir": "/tmp",
+    "fontsXmlPath": "/etc/miniapp/resources/fonts/fonts.xml",
+    "extraFontsXmlPaths": [
+      "/oem/secondary/etc/miniapp/resources/fonts/fonts.xml"
+    ],
+    "packageRegistryFiles": [
+      "/etc/miniapp/resources/local_packages.json",
+      "/oem/secondary/etc/miniapp/resources/local_packages.json",
+      "/etc/miniapp/resources/local_packages_thirdparty.json",
+      "/userdata/miniapp/data/mini_app/pkg/packages.json",
+      "/userdisk/secondary/miniapp/data/mini_app/pkg/packages.json",
+      "/userdisk/miniapp/data/mini_app/pkg/packages.json"
+    ],
+    "packageSearchRoots": [
+      "/userdata/miniapp/data/mini_app/pkg",
+      "/userdisk/secondary/miniapp/data/mini_app/pkg",
+      "/userdisk/miniapp/data/mini_app/pkg"
+    ],
+    "presetPackageDirs": [
+      "/etc/miniapp/resources/presetpkgs",
+      "/oem/secondary/etc/miniapp/resources/presetpkgs"
+    ],
+    "appDataRoot": "/userdata/miniapp/data/mini_app/data",
+    "extraAppDataRoots": [
+      "/userdisk/secondary/miniapp/data/mini_app/data",
+      "/userdisk/miniapp/data/mini_app/data"
+    ],
+    "stockJsapiLibs": [
+      "/etc/miniapp/jsapis/libjsapi_export_core.so",
+      "/oem/secondary/etc/miniapp/jsapis/libjsapi_export.so"
+    ]
   },
   "quirks": {
     "readOnlyStockFs": true,

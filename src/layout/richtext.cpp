@@ -58,6 +58,11 @@ const char *pickFallbackFamilyForCodepoint(cairo_t *cr,
     }
     static const char *const kFallbackFamilies[] = {
         "Noto Sans",
+        "HarmonyOS Sans SC",
+        "PuHuiTi",
+        "Noto Sans SC",
+        "STXihei",
+        "falcon-icons",
         "DejaVu Sans",
         "Noto Sans Math",
         "Noto Sans Symbols",

@@ -55,7 +55,11 @@ bool testBit(const unsigned long *bits, int bit) {
 }
 
 std::string findTouchEvdevPath() {
-    for (const char *cand : {"/dev/input/by-path/axs_ts", "/dev/input/touchscreen0"}) {
+    for (const char *cand : {
+             "/dev/input/by-path/sitronix_ts_spi",
+             "/dev/input/by-path/platform-ffa00000.i2c-event",
+             "/dev/input/by-path/axs_ts",
+             "/dev/input/touchscreen0"}) {
         if (access(cand, R_OK) == 0) return cand;
     }
     DIR *dir = opendir("/dev/input");
@@ -390,15 +394,17 @@ bool KmsDisplayBackend::initTouch(const RuntimePlatformProfile &profile) {
     }
 
 #if defined(OF_HAVE_TSLIB)
-    setenv("TSLIB_TSDEVICE", dev.c_str(), 0);
-    mTs = ts_setup(dev.c_str(), 1 /* nonblock */);
-    if (mTs) {
-        mTouchFd = ts_fd(mTs);
-        fprintf(stderr, "[OpenFalcon/KMS] Touch via tslib: %s (fd=%d, tpDir=%d, offset=(%d,%d))\n",
-                dev.c_str(), mTouchFd, mTpDirection, mTpXOffset, mTpYOffset);
-        return true;
+    if (profile.display.useTslib) {
+        setenv("TSLIB_TSDEVICE", dev.c_str(), 0);
+        mTs = ts_setup(dev.c_str(), 1 /* nonblock */);
+        if (mTs) {
+            mTouchFd = ts_fd(mTs);
+            fprintf(stderr, "[OpenFalcon/KMS] Touch via tslib: %s (fd=%d, tpDir=%d, offset=(%d,%d))\n",
+                    dev.c_str(), mTouchFd, mTpDirection, mTpXOffset, mTpYOffset);
+            return true;
+        }
+        fprintf(stderr, "[OpenFalcon/KMS] ts_setup(%s) returned null, falling back to raw evdev\n", dev.c_str());
     }
-    fprintf(stderr, "[OpenFalcon/KMS] ts_setup(%s) returned null, falling back to raw evdev\n", dev.c_str());
 #endif
 
     mTouchFd = open(dev.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -455,6 +461,8 @@ bool KmsDisplayBackend::init(const RuntimePlatformProfile &profile, int logicalW
     mTpDirection = ((profile.display.tpDirection % 360) + 360) % 360;
     mTpXOffset = profile.display.tpXOffset;
     mTpYOffset = profile.display.tpYOffset;
+    mFilterSyntheticTap = profile.quirks.filterSyntheticKeepAwakeTap;
+    mEvdevSyntheticFrame = false;
 
     if (!initDrm(profile) && !initFbdev(profile)) {
         return false;
@@ -817,10 +825,19 @@ void KmsDisplayBackend::drainEvdevEvents() {
     if (mTouchFd < 0) return;
 
     auto scaleAxis = [](int val, int minV, int maxV, int span) -> int {
-        if (maxV <= minV) return val;
-        if (maxV + 1 == span && minV == 0) return val;
+        if (maxV <= minV || span <= 1) return val;
+        if (minV == 0 && (maxV == span || maxV + 1 == span)) return val;
         double norm = static_cast<double>(val - minV) / static_cast<double>(maxV - minV);
         return static_cast<int>(norm * static_cast<double>(span - 1) + 0.5);
+    };
+
+    const int xTargetSpan = (mTpDirection == 90 || mTpDirection == 270) ? mLogicalH : mLogicalW;
+    const int yTargetSpan = (mTpDirection == 90 || mTpDirection == 270) ? mLogicalW : mLogicalH;
+
+    auto isSyntheticTapCoord = [&](int rawVal, int maxV, int span) -> bool {
+        if (!mFilterSyntheticTap) return false;
+        int limit = (maxV > 0) ? maxV : span;
+        return limit > 0 && limit < 1000 && rawVal >= 1000;
     };
 
     bool syncPendingDown = false;
@@ -841,15 +858,19 @@ void KmsDisplayBackend::drainEvdevEvents() {
                 if (e.code == ABS_MT_SLOT) {
                     mEvdevSlot = e.value;
                 } else if (mEvdevSlot == 0 && (e.code == ABS_MT_POSITION_X || e.code == ABS_X)) {
-                    mLastRawX = (mTpDirection == 90 || mTpDirection == 270)
-                                    ? scaleAxis(e.value, mEvdevMinX, mEvdevMaxX, mLogicalH)
-                                    : scaleAxis(e.value, mEvdevMinX, mEvdevMaxX, mLogicalW);
-                    mEvdevHasCoords = true;
+                    if (isSyntheticTapCoord(e.value, mEvdevMaxX, xTargetSpan)) {
+                        mEvdevSyntheticFrame = true;
+                    } else {
+                        mLastRawX = scaleAxis(e.value, mEvdevMinX, mEvdevMaxX, xTargetSpan);
+                        mEvdevHasCoords = true;
+                    }
                 } else if (mEvdevSlot == 0 && (e.code == ABS_MT_POSITION_Y || e.code == ABS_Y)) {
-                    mLastRawY = (mTpDirection == 90 || mTpDirection == 270)
-                                    ? scaleAxis(e.value, mEvdevMinY, mEvdevMaxY, mLogicalW)
-                                    : scaleAxis(e.value, mEvdevMinY, mEvdevMaxY, mLogicalH);
-                    mEvdevHasCoords = true;
+                    if (isSyntheticTapCoord(e.value, mEvdevMaxY, yTargetSpan)) {
+                        mEvdevSyntheticFrame = true;
+                    } else {
+                        mLastRawY = scaleAxis(e.value, mEvdevMinY, mEvdevMaxY, yTargetSpan);
+                        mEvdevHasCoords = true;
+                    }
                 } else if (mEvdevSlot == 0 && e.code == ABS_MT_TRACKING_ID) {
                     if (e.value >= 0) syncPendingDown = true;
                     else syncPendingUp = true;
@@ -858,6 +879,18 @@ void KmsDisplayBackend::drainEvdevEvents() {
                 if (e.value != 0) syncPendingDown = true;
                 else syncPendingUp = true;
             } else if (e.type == EV_SYN && e.code == SYN_REPORT) {
+                if (mEvdevSyntheticFrame) {
+                    // Drop synthetic yd_hal_tap() keep-awake pulses (e.g. (1024,1024) / (1025,1025))
+                    if (syncPendingUp && !mTouchDown) {
+                        mEvdevSyntheticFrame = false;
+                    } else if (!syncPendingDown) {
+                        mEvdevSyntheticFrame = false;
+                    }
+                    mEvdevHasCoords = false;
+                    syncPendingDown = false;
+                    syncPendingUp = false;
+                    continue;
+                }
                 int64_t evMs = kmsMonotonicMs();
                 if (syncPendingDown && !mTouchDown) {
                     mTouchDown = true;

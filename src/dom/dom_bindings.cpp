@@ -940,6 +940,46 @@ JSValue js_of_close_app(JSContext *ctx, JSValueConst, int argc, JSValueConst *ar
     return JS_UNDEFINED;
 }
 
+JSValue js_of_sync_custom_env(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 2 || !JS_IsString(argv[0])) return JS_UNDEFINED;
+    const char *ks = JS_ToCString(ctx, argv[0]);
+    if (!ks || !ks[0]) {
+        if (ks) JS_FreeCString(ctx, ks);
+        return JS_UNDEFINED;
+    }
+    std::string key(ks);
+    JS_FreeCString(ctx, ks);
+
+    if (JS_IsBool(argv[1])) {
+        JQuick::setCustomEnvBool(key, JS_ToBool(ctx, argv[1]) != 0);
+    } else if (JS_IsNumber(argv[1])) {
+        double dv = 0.0;
+        if (JS_ToFloat64(ctx, &dv, argv[1]) == 0) {
+            int32_t iv = 0;
+            if (JS_ToInt32(ctx, &iv, argv[1]) == 0 && static_cast<double>(iv) == dv) {
+                JQuick::setCustomEnvInt(key, iv);
+            } else {
+                JQuick::setCustomEnvDouble(key, dv);
+            }
+        }
+    } else if (JS_IsString(argv[1])) {
+        const char *vs = JS_ToCString(ctx, argv[1]);
+        if (vs) {
+            JQuick::setCustomEnvString(key, vs);
+            JS_FreeCString(ctx, vs);
+        }
+    } else if (JS_IsObject(argv[1])) {
+        JSValue jv = JS_JSONStringify(ctx, argv[1], JS_UNDEFINED, JS_UNDEFINED);
+        const char *js = JS_ToCString(ctx, jv);
+        if (js) {
+            JQuick::setCustomEnvJson(key, js);
+            JS_FreeCString(ctx, js);
+        }
+        JS_FreeValue(ctx, jv);
+    }
+    return JS_UNDEFINED;
+}
+
 } // namespace
 
 DomBridge *DomBridge::fromContext(JSContext *ctx) {
@@ -990,6 +1030,14 @@ void DomBridge::markWindowDirty() {
 
 void DomBridge::setCModuleLoaders(std::map<std::string, JQuickCModuleLoaderFn> loaders) {
     mCModLoaders = std::move(loaders);
+}
+
+void DomBridge::mergeCModuleLoaders(const std::map<std::string, JQuickCModuleLoaderFn> &loaders) {
+    for (const auto &kv : loaders) {
+        if (!kv.first.empty() && kv.second && mCModLoaders.find(kv.first) == mCModLoaders.end()) {
+            mCModLoaders.emplace(kv.first, kv.second);
+        }
+    }
 }
 
 JQuickCModuleLoaderFn DomBridge::findCModuleLoader(const std::string &name) const {
@@ -1269,6 +1317,8 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
         }
     }
     JS_SetPropertyStr(ctx, global, "__of_customEnvJson", JS_NewString(ctx, customEnvJson.c_str()));
+    std::string runtimeCustomEnvJson = JQuick::exportCustomEnvJson();
+    JS_SetPropertyStr(ctx, global, "__of_runtimeCustomEnvJson", JS_NewString(ctx, runtimeCustomEnvJson.c_str()));
 
     auto regFn = [&](const char *name, JSCFunction *fn, int nargs) {
         JS_SetPropertyStr(ctx, global, name, JS_NewCFunction(ctx, fn, name, nargs));
@@ -1303,6 +1353,7 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     regFn("__of_launch_app", js_of_launch_app, 2);
     regFn("__of_exit_app", js_of_exit_app, 0);
     regFn("__of_close_app", js_of_close_app, 1);
+    regFn("__of_sync_custom_env", js_of_sync_custom_env, 2);
     JS_FreeValue(ctx, global);
 
     auto evalChecked = [&](const char *src, size_t len, const char *fname) {

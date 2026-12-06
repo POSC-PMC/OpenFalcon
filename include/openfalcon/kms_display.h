@@ -117,6 +117,8 @@ private:
     struct tsdev *mTs = nullptr;
     int mTouchFd = -1;
     bool mTouchDown = false;
+    bool mFilterSyntheticTap = false;
+    bool mEvdevSyntheticFrame = false;
     int mLastRawX = 0;
     int mLastRawY = 0;
     bool mEvdevMtActive = false;

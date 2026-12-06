@@ -10,10 +10,12 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <dirent.h>
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <sys/stat.h>
 #include <utility>
@@ -27,6 +29,7 @@ namespace {
 
 struct XmlFontVariant {
     int weight = 400;
+    bool italic = false;
     std::string path;
 };
 
@@ -38,7 +41,7 @@ struct CachedFontFace {
 std::mutex g_fontMtx;
 FT_Library g_ftLib = nullptr;
 bool g_xmlLoaded = false;
-std::string g_loadedXmlPath;
+std::string g_loadedXmlSig;
 std::vector<std::string> g_familyOrder;
 std::map<std::string, std::vector<XmlFontVariant>> g_xmlFamilies;
 std::vector<std::string> g_scannedFontFiles;
@@ -65,25 +68,73 @@ bool fileReadable(const std::string &p) {
     return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 
-void ensureFontsIndexedLocked() {
-    const std::string xmlPath = activeDeviceProfile().storage.fontsXmlPath.empty()
-                                    ? std::string("/etc/miniapp/resources/fonts/fonts.xml")
-                                    : activeDeviceProfile().storage.fontsXmlPath;
-    if (g_xmlLoaded && g_loadedXmlPath == xmlPath) return;
-    g_xmlLoaded = true;
-    g_loadedXmlPath = xmlPath;
-    g_familyOrder.clear();
-    g_xmlFamilies.clear();
-    g_scannedFontFiles.clear();
+std::string inferFamilyFromFontFile(const std::string &fullPath, bool *outItalic = nullptr) {
+    size_t sl = fullPath.rfind('/');
+    std::string base = (sl == std::string::npos) ? fullPath : fullPath.substr(sl + 1);
+    size_t dot = base.rfind('.');
+    if (dot != std::string::npos) base.erase(dot);
+    std::string low = toLowerAscii(base);
+    if (outItalic) {
+        *outItalic = (low.find("italic") != std::string::npos || low.find("oblique") != std::string::npos);
+    }
 
-    if (!g_ftLib) {
-        if (FT_Init_FreeType(&g_ftLib) != 0) {
-            fprintf(stderr, "[OpenFalcon/Font] Failed to initialize FreeType\n");
-            g_ftLib = nullptr;
+    if (low.find("harmonyos_sans_sc") != std::string::npos || low.find("harmonyossanssc") != std::string::npos) {
+        return "harmonyos sans sc";
+    }
+    if (low.find("puhuiti") != std::string::npos) {
+        return "puhuiti";
+    }
+    if (low.find("notosanssc") != std::string::npos || low.find("noto_sans_sc") != std::string::npos) {
+        return "noto sans sc";
+    }
+    if (low.find("notosansjp") != std::string::npos) {
+        return "noto sans jp";
+    }
+    if (low.find("notosanskr") != std::string::npos) {
+        return "noto sans kr";
+    }
+    if (low.rfind("notosans-", 0) == 0 || low == "notosans") {
+        return "noto sans";
+    }
+    if (low.find("falcon-icons") != std::string::npos || low.find("falcon_icons") != std::string::npos) {
+        return "falcon-icons";
+    }
+    if (low.find("stxihei") != std::string::npos) {
+        return "stxihei";
+    }
+    if (low.rfind("castoro", 0) == 0) {
+        return "castoro";
+    }
+
+    for (const char *suf : {"-bolditalic", "_bolditalic", "-regular", "_regular", "-medium", "_medium",
+                            "-bold", "_bold", "-italic", "_italic", "_cp"}) {
+        size_t slen = std::strlen(suf);
+        if (low.size() > slen && low.compare(low.size() - slen, slen, suf) == 0) {
+            low.erase(low.size() - slen);
+            break;
+        }
+    }
+    for (char &c : low) {
+        if (c == '_') c = ' ';
+    }
+    return trimWs(low);
+}
+
+void registerFamilyVariantLocked(const std::string &familyKey, const XmlFontVariant &var) {
+    if (familyKey.empty() || var.path.empty()) return;
+    if (std::find(g_familyOrder.begin(), g_familyOrder.end(), familyKey) == g_familyOrder.end()) {
+        g_familyOrder.push_back(familyKey);
+    }
+    auto &vec = g_xmlFamilies[familyKey];
+    for (const auto &existing : vec) {
+        if (existing.path == var.path && existing.weight == var.weight && existing.italic == var.italic) {
             return;
         }
     }
+    vec.push_back(var);
+}
 
+void parseSingleFontsXmlLocked(const std::string &xmlPath, std::set<std::string> &scannedDirs) {
     size_t slash = xmlPath.rfind('/');
     std::string fontDir = (slash != std::string::npos) ? xmlPath.substr(0, slash) : "/etc/miniapp/resources/fonts";
 
@@ -106,6 +157,7 @@ void ensureFontsIndexedLocked() {
             pos = gt + 1;
 
             if (tag.rfind("family", 0) == 0) {
+                curFamily.clear();
                 size_t np = tag.find("name=");
                 if (np != std::string::npos) {
                     size_t q1 = tag.find_first_of("\"'", np + 5);
@@ -114,10 +166,6 @@ void ensureFontsIndexedLocked() {
                         size_t q2 = tag.find(qc, q1 + 1);
                         if (q2 != std::string::npos) {
                             curFamily = toLowerAscii(trimWs(tag.substr(q1 + 1, q2 - q1 - 1)));
-                            if (!curFamily.empty() &&
-                                std::find(g_familyOrder.begin(), g_familyOrder.end(), curFamily) == g_familyOrder.end()) {
-                                g_familyOrder.push_back(curFamily);
-                            }
                         }
                     }
                 }
@@ -141,73 +189,148 @@ void ensureFontsIndexedLocked() {
                         if (weight <= 0) weight = 400;
                     }
                 }
+                bool italic = false;
+                size_t sp = tag.find("style=");
+                if (sp != std::string::npos) {
+                    size_t q1 = tag.find_first_of("\"'", sp + 6);
+                    if (q1 != std::string::npos) {
+                        char qc = tag[q1];
+                        size_t q2 = tag.find(qc, q1 + 1);
+                        if (q2 != std::string::npos) {
+                            std::string sv = toLowerAscii(tag.substr(q1 + 1, q2 - q1 - 1));
+                            italic = (sv == "italic" || sv == "oblique");
+                        }
+                    }
+                }
+                bool fileItalic = false;
+                std::string inferredFam = inferFamilyFromFontFile(fullPath, &fileItalic);
+                if (fileItalic) italic = true;
+
+                XmlFontVariant var{weight, italic, fullPath};
                 if (!curFamily.empty()) {
-                    g_xmlFamilies[curFamily].push_back(XmlFontVariant{weight, fullPath});
+                    registerFamilyVariantLocked(curFamily, var);
+                }
+                if (!inferredFam.empty() && inferredFam != curFamily) {
+                    registerFamilyVariantLocked(inferredFam, var);
                 }
             }
         }
     }
 
-    if (DIR *d = opendir(fontDir.c_str())) {
-        struct dirent *ent;
-        while ((ent = readdir(d)) != nullptr) {
-            std::string fn = ent->d_name;
-            std::string lfn = toLowerAscii(fn);
-            if ((lfn.size() > 4 && (lfn.rfind(".ttf") == lfn.size() - 4 ||
-                                    lfn.rfind(".otf") == lfn.size() - 4 ||
-                                    lfn.rfind(".ttc") == lfn.size() - 4))) {
-                std::string full = fontDir + "/" + fn;
-                if (fileReadable(full)) {
-                    g_scannedFontFiles.push_back(full);
+    if (scannedDirs.insert(fontDir).second) {
+        if (DIR *d = opendir(fontDir.c_str())) {
+            struct dirent *ent;
+            while ((ent = readdir(d)) != nullptr) {
+                std::string fn = ent->d_name;
+                std::string lfn = toLowerAscii(fn);
+                if (lfn.size() > 4 && (lfn.rfind(".ttf") == lfn.size() - 4 ||
+                                       lfn.rfind(".otf") == lfn.size() - 4 ||
+                                       lfn.rfind(".ttc") == lfn.size() - 4)) {
+                    std::string full = fontDir + "/" + fn;
+                    if (fileReadable(full)) {
+                        g_scannedFontFiles.push_back(full);
+                        bool fileItalic = false;
+                        std::string inferredFam = inferFamilyFromFontFile(full, &fileItalic);
+                        int w = (lfn.find("bold") != std::string::npos) ? 700
+                                : (lfn.find("medium") != std::string::npos ? 500 : 400);
+                        if (!inferredFam.empty()) {
+                            registerFamilyVariantLocked(inferredFam, XmlFontVariant{w, fileItalic, full});
+                        }
+                    }
                 }
             }
+            closedir(d);
         }
-        closedir(d);
-        std::sort(g_scannedFontFiles.begin(), g_scannedFontFiles.end());
     }
-    fprintf(stderr, "[OpenFalcon/Font] Indexed %zu families from %s (%zu font files)\n",
-            g_xmlFamilies.size(), xmlPath.c_str(), g_scannedFontFiles.size());
 }
 
-std::string pickVariantPath(const std::vector<XmlFontVariant> &vars, int desiredWeight) {
+void ensureFontsIndexedLocked() {
+    const auto &stor = activeDeviceProfile().storage;
+    std::vector<std::string> xmlPaths;
+    xmlPaths.push_back(stor.fontsXmlPath.empty() ? std::string("/etc/miniapp/resources/fonts/fonts.xml")
+                                                 : stor.fontsXmlPath);
+    for (const auto &xp : stor.extraFontsXmlPaths) {
+        if (!xp.empty() && std::find(xmlPaths.begin(), xmlPaths.end(), xp) == xmlPaths.end()) {
+            xmlPaths.push_back(xp);
+        }
+    }
+
+    std::string sig;
+    for (const auto &xp : xmlPaths) {
+        sig += xp + (fileReadable(xp) ? ":1;" : ":0;");
+    }
+    if (g_xmlLoaded && g_loadedXmlSig == sig) return;
+    g_xmlLoaded = true;
+    g_loadedXmlSig = sig;
+    g_familyOrder.clear();
+    g_xmlFamilies.clear();
+    g_scannedFontFiles.clear();
+
+    if (!g_ftLib) {
+        if (FT_Init_FreeType(&g_ftLib) != 0) {
+            fprintf(stderr, "[OpenFalcon/Font] Failed to initialize FreeType\n");
+            g_ftLib = nullptr;
+            return;
+        }
+    }
+
+    std::set<std::string> scannedDirs;
+    for (const auto &xp : xmlPaths) {
+        parseSingleFontsXmlLocked(xp, scannedDirs);
+    }
+    std::sort(g_scannedFontFiles.begin(), g_scannedFontFiles.end());
+    g_scannedFontFiles.erase(std::unique(g_scannedFontFiles.begin(), g_scannedFontFiles.end()),
+                             g_scannedFontFiles.end());
+
+    fprintf(stderr, "[OpenFalcon/Font] Indexed %zu families across %zu font dirs (%zu font files)\n",
+            g_xmlFamilies.size(), scannedDirs.size(), g_scannedFontFiles.size());
+}
+
+std::string pickVariantPath(const std::vector<XmlFontVariant> &vars, int desiredWeight, bool wantItalic) {
     if (vars.empty()) return {};
     const XmlFontVariant *best = &vars[0];
-    int bestDiff = std::abs(best->weight - desiredWeight);
+    int bestScore = std::abs(best->weight - desiredWeight) + ((best->italic != wantItalic) ? 350 : 0);
     for (const auto &v : vars) {
-        int diff = std::abs(v.weight - desiredWeight);
-        if (diff < bestDiff) {
+        int score = std::abs(v.weight - desiredWeight) + ((v.italic != wantItalic) ? 350 : 0);
+        if (score < bestScore) {
             best = &v;
-            bestDiff = diff;
+            bestScore = score;
         }
     }
     return best->path;
 }
 
-std::string resolveFontPathLocked(const char *family, cairo_font_weight_t weight) {
+std::string resolveFontPathLocked(const char *family, cairo_font_slant_t slant, cairo_font_weight_t weight) {
     const int wantW = (weight == CAIRO_FONT_WEIGHT_BOLD) ? 700 : 400;
-    std::string key = toLowerAscii(family ? family : "");
+    const bool wantItalic = (slant != CAIRO_FONT_SLANT_NORMAL);
+    std::string key = toLowerAscii(trimWs(family ? family : ""));
 
     if (!key.empty()) {
         auto it = g_xmlFamilies.find(key);
         if (it != g_xmlFamilies.end() && !it->second.empty()) {
-            return pickVariantPath(it->second, wantW);
+            return pickVariantPath(it->second, wantW, wantItalic);
         }
-        // Fallback mappings for common sans / symbol aliases across platforms
+        if (key == "falcon-icons") {
+            return {};
+        }
+        // Fallback mappings for common sans / CJK aliases across platforms
         if (key.find("noto sans") != std::string::npos || key.find("harmony") != std::string::npos ||
             key.find("wenquanyi") != std::string::npos || key.find("sans") != std::string::npos) {
-            for (const char *alt : {"nunito sans", "poppins", "opposans", "noto sans sc", "puhuiti"}) {
+            for (const char *alt : {"harmonyos sans sc", "puhuiti", "noto sans sc",
+                                    "noto sans", "nunito sans", "poppins", "opposans"}) {
                 auto ait = g_xmlFamilies.find(alt);
                 if (ait != g_xmlFamilies.end() && !ait->second.empty()) {
-                    return pickVariantPath(ait->second, wantW);
+                    return pickVariantPath(ait->second, wantW, wantItalic);
                 }
             }
         }
     }
 
     for (const auto &fam : g_familyOrder) {
+        if (fam == "falcon-icons") continue;
         auto it = g_xmlFamilies.find(fam);
         if (it != g_xmlFamilies.end() && !it->second.empty()) {
-            return pickVariantPath(it->second, wantW);
+            return pickVariantPath(it->second, wantW, wantItalic);
         }
     }
     if (!g_scannedFontFiles.empty()) {
@@ -247,13 +370,21 @@ void selectUiFontFace(cairo_t *cr,
 #if defined(OF_USE_FREETYPE_FONTS)
     std::lock_guard<std::mutex> lk(g_fontMtx);
     ensureFontsIndexedLocked();
-    std::string path = resolveFontPathLocked(family, weight);
+    std::string path = resolveFontPathLocked(family, slant, weight);
     if (cairo_font_face_t *cface = getOrCreateCairoFaceLocked(path)) {
         cairo_set_font_face(cr, cface);
         return;
     }
 #endif
     cairo_select_font_face(cr, family ? family : "sans-serif", slant, weight);
+}
+
+void reloadFontManager() {
+#if defined(OF_USE_FREETYPE_FONTS)
+    std::lock_guard<std::mutex> lk(g_fontMtx);
+    g_xmlLoaded = false;
+    g_loadedXmlSig.clear();
+#endif
 }
 
 void shutdownFontManager() {
@@ -268,7 +399,7 @@ void shutdownFontManager() {
     g_familyOrder.clear();
     g_scannedFontFiles.clear();
     g_xmlLoaded = false;
-    g_loadedXmlPath.clear();
+    g_loadedXmlSig.clear();
     if (g_ftLib) {
         FT_Done_FreeType(g_ftLib);
         g_ftLib = nullptr;

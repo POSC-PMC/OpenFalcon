@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/platform_backend.h"
+#include "openfalcon/font_manager.h"
+#include "jquick/jquick_pkg_bridge.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
+#include <fstream>
 #include <limits.h>
 #include <map>
 #include <memory>
 #include <set>
+#include <string>
 #include <sys/stat.h>
 
 namespace openfalcon {
@@ -17,6 +21,15 @@ namespace {
 bool fileExists(const char *path) {
     struct stat st{};
     return path && stat(path, &st) == 0;
+}
+
+bool dirExists(const char *path) {
+    struct stat st{};
+    return path && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool isSecondaryPath(const std::string &p) {
+    return p.rfind("/oem/secondary/", 0) == 0 || p.rfind("/userdisk/secondary/", 0) == 0;
 }
 
 WlCairoWindow *g_stockWin = nullptr;
@@ -30,6 +43,13 @@ public:
         mProfile = profile;
         mWindow = window;
         mHostCbs = hostCbs;
+        mDeferredSecondaryLibs.clear();
+        mLoadedRealPaths.clear();
+        mSecondaryInitialized = false;
+        mLastPollCheckMs = 0;
+        mWestonSpinMtimeSec = -1;
+        mWestonSpinMtimeNsec = -1;
+        mWestonSpinSize = -1;
 
         // Ensure fontconfig/libc have zh_CN UTF-8 locale even when launched from minimal daemon env
         setenv("LC_ALL", "zh_CN.utf8", 0);
@@ -58,7 +78,17 @@ public:
         // Stock Linux `input-event-daemon` monitors touch evdev directly to reset the idle timer;
         // calling keepScreenOn() invokes yd_hal_tap() which injects synthetic (1025, 1025) events.
 
+        bool hasSecondaryExportOnFs = false;
+        for (const std::string &soPath : mProfile.storage.stockJsapiLibs) {
+            if (isSecondaryPath(soPath) && fileExists(soPath.c_str())) {
+                hasSecondaryExportOnFs = true;
+                break;
+            }
+        }
+        const bool secondaryReadyNow = !hasSecondaryExportOnFs || isSecondaryMountedNow();
+
         mSystemLoaders.clear();
+        void *exportHandle = nullptr;
         if (mProfile.quirks.useStockJsapiExport) {
 #if defined(__arm__)
             // uClibc ld.so does not expose main binary DT_NEEDED libs into RTLD_GLOBAL for plugin dlopen()
@@ -69,26 +99,21 @@ public:
 #endif
             JQuick::clearCModuleLoaders();
             bool loadedAny = false;
-            void *exportHandle = nullptr;
-            std::set<std::string> loadedRealPaths;
             for (const std::string &soPath : mProfile.storage.stockJsapiLibs) {
                 if (soPath.empty() || !fileExists(soPath.c_str())) continue;
-                char resolvedBuf[PATH_MAX];
-                std::string canon = realpath(soPath.c_str(), resolvedBuf) ? std::string(resolvedBuf) : soPath;
-                if (!loadedRealPaths.insert(canon).second) continue;
-
-                void *h = nullptr;
-                if (JQuick::loadSystemJsapiPlugin(soPath.c_str(), &h)) {
-                    fprintf(stderr, "[OpenFalcon/Stock] Loaded stock hardware JSAPI plugin: %s\n", soPath.c_str());
-                    if (h) exportHandle = h;
+                if (!secondaryReadyNow && isSecondaryPath(soPath)) {
+                    mDeferredSecondaryLibs.push_back(soPath);
+                    continue;
+                }
+                void *h = loadOneStockPlugin(soPath);
+                if (h) {
+                    exportHandle = h;
                     loadedAny = true;
-                } else {
-                    fprintf(stderr, "[OpenFalcon/Stock] Warning: failed loading %s\n", soPath.c_str());
                 }
             }
             mSystemLoaders = JQuick::snapshotCModuleLoaders();
-            fprintf(stderr, "[OpenFalcon/Stock] Captured %zu stock hardware JSAPI modules (loaded=%d)\n",
-                    mSystemLoaders.size(), loadedAny ? 1 : 0);
+            fprintf(stderr, "[OpenFalcon/Stock] Captured %zu stock hardware JSAPI modules (loaded=%d, secondaryReady=%d)\n",
+                    mSystemLoaders.size(), loadedAny ? 1 : 0, secondaryReadyNow ? 1 : 0);
 
             if (fileExists("/usr/bin/hal-screen")) {
                 (void)system("/usr/bin/hal-screen on >/dev/null 2>&1");
@@ -101,6 +126,19 @@ public:
                 }
             }
         }
+
+        if (secondaryReadyNow) {
+            mSecondaryInitialized = true;
+            JQuick::setIsSecondaryStartUp(true);
+            JQuick::setCustomEnvBool("secondary_section_initialed", true);
+        } else {
+            mSecondaryInitialized = false;
+            JQuick::setIsSecondaryStartUp(false);
+            JQuick::setCustomEnvBool("secondary_section_initialed", false);
+            fprintf(stderr, "[OpenFalcon/Stock] Waiting for /tmp/SecondaryStartupFlag or /userdisk/secondary mount...\n");
+        }
+
+        syncInitialHandedness(exportHandle);
         return true;
     }
 
@@ -113,6 +151,8 @@ public:
         g_stockWin = nullptr;
         mWindow = nullptr;
         mSystemLoaders.clear();
+        mDeferredSecondaryLibs.clear();
+        mLoadedRealPaths.clear();
     }
 
     void onActiveDomChanged(DomBridge * /*dom*/) override {}
@@ -138,7 +178,25 @@ public:
                                      currentAppId, homeAppId, dom, mHostCbs);
     }
 
-    int64_t checkTimers(int64_t /*nowMs*/) override { return -1; }
+    int64_t checkTimers(int64_t nowMs) override {
+        const int64_t pollIntervalMs = mSecondaryInitialized ? 250 : 100;
+        if (mLastPollCheckMs > 0 && (nowMs - mLastPollCheckMs) < pollIntervalMs) {
+            return pollIntervalMs - (nowMs - mLastPollCheckMs);
+        }
+        mLastPollCheckMs = nowMs;
+
+        if (!mSecondaryInitialized && isSecondaryMountedNow()) {
+            completeSecondaryStartup();
+        }
+        if (mProfile.supportsLeftHandMode && mWindow) {
+            pollWestonSpinConfig();
+        }
+
+        if (!mSecondaryInitialized) return 100;
+        if (mProfile.supportsLeftHandMode) return 250;
+        return -1;
+    }
+
     bool isScreenOff() const override { return false; }
     void setScreenOff(bool /*off*/) override {}
     void notifyUserActivity() override {}
@@ -154,10 +212,123 @@ public:
     }
 
 private:
+    static bool isSecondaryMountedNow() {
+        return JQuick::isSecondaryStartUp() ||
+               fileExists("/tmp/SecondaryStartupFlag") ||
+               dirExists("/userdisk/secondary/miniapp");
+    }
+
+    void *loadOneStockPlugin(const std::string &soPath) {
+        if (soPath.empty() || !fileExists(soPath.c_str())) return nullptr;
+        char resolvedBuf[PATH_MAX];
+        std::string canon = realpath(soPath.c_str(), resolvedBuf) ? std::string(resolvedBuf) : soPath;
+        if (!mLoadedRealPaths.insert(canon).second) return nullptr;
+
+        void *h = nullptr;
+        if (JQuick::loadSystemJsapiPlugin(soPath.c_str(), &h)) {
+            fprintf(stderr, "[OpenFalcon/Stock] Loaded stock hardware JSAPI plugin: %s\n", soPath.c_str());
+            return h ? h : reinterpret_cast<void *>(1);
+        }
+        fprintf(stderr, "[OpenFalcon/Stock] Warning: failed loading %s\n", soPath.c_str());
+        return nullptr;
+    }
+
+    void completeSecondaryStartup() {
+        mSecondaryInitialized = true;
+        fprintf(stderr, "[OpenFalcon/Stock] Secondary section mounted; loading secondary JSAPIs & fonts\n");
+
+        if (!mDeferredSecondaryLibs.empty()) {
+            auto savedLoaders = JQuick::snapshotCModuleLoaders();
+            JQuick::clearCModuleLoaders();
+            JQuick::restoreCModuleLoaders(mSystemLoaders);
+            for (const std::string &soPath : mDeferredSecondaryLibs) {
+                (void)loadOneStockPlugin(soPath);
+            }
+            mDeferredSecondaryLibs.clear();
+            mSystemLoaders = JQuick::snapshotCModuleLoaders();
+            JQuick::clearCModuleLoaders();
+            JQuick::restoreCModuleLoaders(savedLoaders);
+            if (mHostCbs.onSystemJsapisUpdated) {
+                mHostCbs.onSystemJsapisUpdated(mSystemLoaders);
+            }
+        }
+
+        reloadFontManager();
+        reloadStockPackageBridge();
+        JQuick::setIsSecondaryStartUp(true);
+        JQuick::setCustomEnvBool("secondary_section_initialed", true);
+        if (mWindow) mWindow->markDirty();
+    }
+
+    bool pollWestonSpinConfig() {
+        constexpr const char *kSpinConf = "/tmp/.weston_spin_drm.conf";
+        struct stat st{};
+        if (stat(kSpinConf, &st) != 0) return false;
+        const int64_t msec = static_cast<int64_t>(st.st_mtim.tv_sec);
+        const int64_t mnsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+        const int64_t sz = static_cast<int64_t>(st.st_size);
+        if (msec == mWestonSpinMtimeSec && mnsec == mWestonSpinMtimeNsec && sz == mWestonSpinSize) {
+            return true;
+        }
+        mWestonSpinMtimeSec = msec;
+        mWestonSpinMtimeNsec = mnsec;
+        mWestonSpinSize = sz;
+
+        std::ifstream ifs(kSpinConf);
+        if (!ifs) return false;
+        std::string line;
+        std::getline(ifs, line);
+        if (line.find("rotate180") != std::string::npos) {
+            mWindow->setGripHand(PenGripHand::Right);
+            JQuick::setCustomEnvBool("IsRightHandMode", true);
+            return true;
+        }
+        if (line.find("rotate0") != std::string::npos) {
+            mWindow->setGripHand(PenGripHand::Left);
+            JQuick::setCustomEnvBool("IsRightHandMode", false);
+            return true;
+        }
+        return false;
+    }
+
+    void syncInitialHandedness(void *exportHandle) {
+        if (!mProfile.supportsLeftHandMode || !mWindow) return;
+        if (pollWestonSpinConfig()) return;
+
+        // Query persisted handedness from YSystemInfoModule::Instance()->getScreenFliped() when available (e.g. X7P)
+        void *lookupHandle = exportHandle ? exportHandle : RTLD_DEFAULT;
+        using SysInfoInstFn = void *(*)();
+        using GetScreenFlipedFn = bool (*)(void *);
+        auto instFn = reinterpret_cast<SysInfoInstFn>(
+            dlsym(lookupHandle, "_ZN7YDALAPI17YSystemInfoModule8InstanceEv"));
+        auto flipFn = reinterpret_cast<GetScreenFlipedFn>(
+            dlsym(lookupHandle, "_ZN7YDALAPI17YSystemInfoModule15getScreenFlipedEv"));
+        if (!instFn || !flipFn) {
+            instFn = reinterpret_cast<SysInfoInstFn>(
+                dlsym(RTLD_DEFAULT, "_ZN7YDALAPI17YSystemInfoModule8InstanceEv"));
+            flipFn = reinterpret_cast<GetScreenFlipedFn>(
+                dlsym(RTLD_DEFAULT, "_ZN7YDALAPI17YSystemInfoModule15getScreenFlipedEv"));
+        }
+        if (instFn && flipFn) {
+            if (void *inst = instFn()) {
+                bool flipped = flipFn(inst);
+                mWindow->setGripHand(flipped ? PenGripHand::Right : PenGripHand::Left);
+                JQuick::setCustomEnvBool("IsRightHandMode", flipped);
+            }
+        }
+    }
+
     RuntimePlatformProfile mProfile;
     WlCairoWindow *mWindow = nullptr;
     PlatformHostCallbacks mHostCbs;
     std::map<std::string, JQuickCModuleLoaderFn> mSystemLoaders;
+    std::vector<std::string> mDeferredSecondaryLibs;
+    std::set<std::string> mLoadedRealPaths;
+    bool mSecondaryInitialized = false;
+    int64_t mLastPollCheckMs = 0;
+    int64_t mWestonSpinMtimeSec = -1;
+    int64_t mWestonSpinMtimeNsec = -1;
+    int64_t mWestonSpinSize = -1;
     EdgeGestureRecognizer mEdgeGestures;
 };
 

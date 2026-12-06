@@ -14,6 +14,7 @@
 
 namespace openfalcon {
 class PackageManager;
+void reloadStockPackageBridge();
 }
 
 namespace JQuick {

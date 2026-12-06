@@ -36,6 +36,7 @@ public:
     void markWindowDirty();
 
     void setCModuleLoaders(std::map<std::string, JQuickCModuleLoaderFn> loaders);
+    void mergeCModuleLoaders(const std::map<std::string, JQuickCModuleLoaderFn> &loaders);
     JQuickCModuleLoaderFn findCModuleLoader(const std::string &name) const;
 
     DomNode *activeRoot() const { return mActiveRoot; }

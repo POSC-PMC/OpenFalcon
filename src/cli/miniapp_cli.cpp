@@ -87,13 +87,22 @@ void printUsage() {
 } // namespace
 
 int main(int argc, char **argv) {
-    if (argc < 2) {
+    const char *envSock = getenv("OPENFALCON_SOCKET");
+    std::string sockPath = (envSock && envSock[0]) ? envSock : "";
+    int argStart = 1;
+    while (argStart < argc && argv[argStart]) {
+        std::string opt = argv[argStart];
+        if ((opt == "--socket" || opt == "-s") && argStart + 1 < argc) {
+            sockPath = argv[argStart + 1];
+            argStart += 2;
+        } else {
+            break;
+        }
+    }
+    if (argc - argStart < 1) {
         printUsage();
         return 1;
     }
-
-    const char *envSock = getenv("OPENFALCON_SOCKET");
-    std::string sockPath = (envSock && envSock[0]) ? envSock : "";
     if (sockPath.empty()) {
         for (const char *cand : {"/userdisk/openfalcon/miniapp-dbg.socket",
                                  "/userdisk/openfalcon/tmp/miniapp-dbg.socket",
@@ -106,12 +115,13 @@ int main(int argc, char **argv) {
         if (sockPath.empty()) sockPath = "/var/run/miniapp-dbg.socket";
     }
 
-    std::string cmd = argv[1];
+    std::string cmd = argv[argStart];
     std::string method = "POST";
     std::string uri = "/" + cmd;
     std::string body = "{}";
 
-    auto pickArg = [&](int startIdx) -> std::string {
+    auto pickArg = [&](int relIdx) -> std::string {
+        int startIdx = argStart - 1 + relIdx;
         for (int i = startIdx; i < argc; ++i) {
             std::string a = argv[i];
             if ((a == "-p" || a == "--path" || a == "--id" || a == "--appid") && i + 1 < argc) {
@@ -141,7 +151,7 @@ int main(int argc, char **argv) {
     } else if (cmd == "start" || cmd == "launch") {
         uri = "/start";
         std::string id = pickArg(2);
-        std::string page = (argc >= 4 && argv[3][0] != '-') ? argv[3] : "index";
+        std::string page = (argc >= argStart + 3 && argv[argStart + 2][0] != '-') ? argv[argStart + 2] : "index";
         if (id.empty()) {
             puts("{\"ret\":-1,\"code\":-1,\"message\":\"missing appID\"}");
             return 1;
@@ -151,7 +161,7 @@ int main(int argc, char **argv) {
         uri = "/stop";
         std::string id = pickArg(2);
         bool killFlag = false;
-        for (int i = 2; i < argc; ++i) {
+        for (int i = argStart + 1; i < argc; ++i) {
             if (strcmp(argv[i], "--kill") == 0 || strcmp(argv[i], "-k") == 0 || strcmp(argv[i], "--force") == 0) {
                 killFlag = true;
             }
@@ -181,13 +191,13 @@ int main(int argc, char **argv) {
         std::string out = pickArg(2);
         if (out.empty()) out = "/tmp/miniapp_capture.png";
         body = "{\"path\":\"" + jsonEsc(out) + "\"}";
-    } else if (cmd == "tap" && argc >= 4) {
+    } else if (cmd == "tap" && argc >= argStart + 3) {
         uri = "/touch";
-        body = std::string("{\"action\":\"tap\",\"x\":") + argv[2] + ",\"y\":" + argv[3] + "}";
-    } else if (cmd == "swipe" && argc >= 6) {
+        body = std::string("{\"action\":\"tap\",\"x\":") + argv[argStart + 1] + ",\"y\":" + argv[argStart + 2] + "}";
+    } else if (cmd == "swipe" && argc >= argStart + 5) {
         uri = "/touch";
-        body = std::string("{\"action\":\"swipe\",\"x1\":") + argv[2] + ",\"y1\":" + argv[3] +
-               ",\"x2\":" + argv[4] + ",\"y2\":" + argv[5] + "}";
+        body = std::string("{\"action\":\"swipe\",\"x1\":") + argv[argStart + 1] + ",\"y1\":" + argv[argStart + 2] +
+               ",\"x2\":" + argv[argStart + 3] + ",\"y2\":" + argv[argStart + 4] + "}";
     } else if (cmd == "grip") {
         uri = "/grip";
         std::string h = pickArg(2);
@@ -210,7 +220,7 @@ int main(int argc, char **argv) {
 
     std::string respBody;
     if (sendHttpUnix(sockPath, method, uri, body, respBody) != 0) {
-        puts("{\"ret\":-1,\"code\":-1,\"message\":\"failed to connect to /var/run/miniapp-dbg.socket\"}");
+        fprintf(stderr, "{\"ret\":-1,\"code\":-1,\"message\":\"failed to connect to %s\"}\n", sockPath.c_str());
         return 1;
     }
 

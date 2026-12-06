@@ -277,6 +277,7 @@ public:
         std::string modDir = runtimeModuleDir();
         std::string vuePath = findFirstExisting({
             modDir + "/vue.runtime.common.prod.js",
+            "/userdisk/openfalcon/vue.runtime.common.prod.js",
             "/usr/share/openfalcon/vue.runtime.common.prod.js",
             "/etc/miniapp/resources/vue.runtime.common.prod.js",
             exe + "/../third_party/vue2/vue.runtime.common.prod.js",
@@ -392,6 +393,7 @@ public:
             if (!g_activeHost || appid.empty()) return;
             g_activeHost->requestCloseFromPlugin(appid, force);
         });
+        JQuick::addCustomEnvChangeListener(&RuntimeHost::onNativeCustomEnvChanged);
 
         openfalcon::PlatformHostCallbacks hostCbs;
         hostCbs.goHome = [this]() {
@@ -414,6 +416,16 @@ public:
                 mPendingAidEvents.emplace_back(evType, rawJson);
             }
             wakeMainLooper();
+        };
+        hostCbs.onSystemJsapisUpdated = [this](const std::map<std::string, JQuickCModuleLoaderFn> &loaders) {
+            if (mSession && mSession->domBridge) {
+                mSession->domBridge->mergeCModuleLoaders(loaders);
+            }
+            for (const auto &bg : mBackgroundSessions) {
+                if (bg && bg->domBridge) {
+                    bg->domBridge->mergeCModuleLoaders(loaders);
+                }
+            }
         };
         if (mBackend) {
             mBackend->init(mProfile, &mWindow, &mPkgMgr, hostCbs);
@@ -526,6 +538,7 @@ public:
     }
 
     void shutdown() {
+        JQuick::removeCustomEnvChangeListener(&RuntimeHost::onNativeCustomEnvChanged);
         g_activeHost = nullptr;
         JQuick::registerStartAppFunc(nullptr);
         JQuick::registerStartAppServiceFunc(nullptr);
@@ -851,6 +864,7 @@ public:
     void runLoop() {
         while (!g_quitSignal) {
             int64_t nextReapMs = reapRetiredSessions(false);
+            drainCustomEnvUpdates();
             drainAidEvents();
             drainJobs();
             checkPendingServicesAndCommands();
@@ -858,6 +872,7 @@ public:
 
             int64_t now = monotonicNowMs();
             int64_t nextLooperMs = drainAllLoopersAndJobs();
+            drainCustomEnvUpdates();
             drainAidEvents();
             drainJobs();
             checkPendingServicesAndCommands();
@@ -865,6 +880,7 @@ public:
 
             int64_t nextToastMs = mWindow.checkTimers(now);
             int64_t nextPowerMs = mBackend ? mBackend->checkTimers(now) : -1;
+            drainCustomEnvUpdates();
             const bool screenOff = mBackend && mBackend->isScreenOff();
 
             openfalcon::DomBridge *fgDom = activeDom();
@@ -1608,6 +1624,59 @@ private:
         return nextWakeMs;
     }
 
+    static void onNativeCustomEnvChanged(const std::string &key) {
+        if (!g_activeHost || key.empty()) return;
+        g_activeHost->enqueueCustomEnvUpdate(key);
+    }
+
+    void enqueueCustomEnvUpdate(const std::string &key) {
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            if (std::find(mPendingCustomEnvKeys.begin(), mPendingCustomEnvKeys.end(), key) ==
+                mPendingCustomEnvKeys.end()) {
+                mPendingCustomEnvKeys.push_back(key);
+            }
+        }
+        wakeMainLooper();
+    }
+
+    void drainCustomEnvUpdates() {
+        std::vector<std::string> keys;
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            if (mPendingCustomEnvKeys.empty()) return;
+            keys.swap(mPendingCustomEnvKeys);
+        }
+
+        for (const std::string &key : keys) {
+            if (key == "IsRightHandMode" && mProfile.supportsLeftHandMode) {
+                bool isRight = true;
+                if (JQuick::getCustomEnvBool(key, isRight) == 0) {
+                    mWindow.setGripHand(isRight ? openfalcon::PenGripHand::Right
+                                                : openfalcon::PenGripHand::Left);
+                }
+            }
+            std::string jsLit;
+            if (!JQuick::formatCustomEnvJsValue(key, jsLit)) continue;
+            std::string callJs = "if (typeof __of_on_native_custom_env === 'function') "
+                                 "__of_on_native_custom_env('" + jsonEscapeStr(key) + "'," + jsLit + ");";
+
+            auto pushToSession = [&](JsSession *sess) {
+                if (!sess || !sess->ctx) return;
+                withSessionLooperScope(sess, [&]() {
+                    JSValue r = JS_Eval(sess->ctx, callJs.c_str(), callJs.size(),
+                                        "<custom_env>", JS_EVAL_TYPE_GLOBAL);
+                    JS_FreeValue(sess->ctx, r);
+                    if (sess->rt) drainRuntimeJobs(sess->rt);
+                });
+            };
+            pushToSession(mSession.get());
+            for (const auto &bg : mBackgroundSessions) {
+                pushToSession(bg.get());
+            }
+        }
+    }
+
     void drainAidEvents() {
         std::vector<std::pair<std::string, std::string>> batch;
         {
@@ -1949,7 +2018,8 @@ private:
         const size_t kMaxIdleMiniApps = mProfile.memory.maxIdleBackgroundApps;
         for (;;) {
             size_t idleCount = 0;
-            size_t oldestIdleIdx = mBackgroundSessions.size();
+            size_t oldestPureJsIdx = mBackgroundSessions.size();
+            size_t oldestAnyIdx = mBackgroundSessions.size();
             for (size_t i = 0; i < mBackgroundSessions.size(); ++i) {
                 const auto &s = mBackgroundSessions[i];
                 if (!s) continue;
@@ -1957,10 +2027,16 @@ private:
                 if (s->hasActiveServices) continue;
                 if (isAppPlayingAudio(s->appId)) continue;
                 ++idleCount;
-                if (oldestIdleIdx == mBackgroundSessions.size()) {
-                    oldestIdleIdx = i;
+                if (oldestAnyIdx == mBackgroundSessions.size()) {
+                    oldestAnyIdx = i;
+                }
+                if (!s->hasNativeJsapi && oldestPureJsIdx == mBackgroundSessions.size()) {
+                    oldestPureJsIdx = i;
                 }
             }
+            size_t oldestIdleIdx = (oldestPureJsIdx < mBackgroundSessions.size())
+                                       ? oldestPureJsIdx
+                                       : oldestAnyIdx;
             if (idleCount <= kMaxIdleMiniApps || oldestIdleIdx >= mBackgroundSessions.size()) {
                 break;
             }
@@ -1990,6 +2066,7 @@ private:
         if (s->rtOpaque.mainLooper.get()) {
             s->rtOpaque.mainLooper->stop();
         }
+        const bool hasExternalNativeRefs = mProfile.quirks.useStockJsapiExport || s->hasNativeJsapi;
         if (s->ctx) {
             openfalcon::cleanupServiceProxiesForContext(s->ctx);
             for (const std::string &sk : s->activeServices) {
@@ -1997,6 +2074,22 @@ private:
             }
             s->activeServices.clear();
             if (mCtx == s->ctx) mCtx = nullptr;
+            if (hasExternalNativeRefs) {
+                // Stock/native C++ singletons & worker threads (YWifiModule, YHttpManager,
+                // YUserCenterManager, YLittlePManager) retain raw (JSContext*, JSValue) pointers
+                // without thread locks. Drop heavy JS app globals after DOM teardown, and park
+                // (ctx, rt) without running non-thread-safe JS_FreeContext / JS_RunGC.
+                JSValue g = JS_GetGlobalObject(s->ctx);
+                JS_SetPropertyStr(s->ctx, g, "$app", JS_UNDEFINED);
+                JS_SetPropertyStr(s->ctx, g, "__of_services", JS_UNDEFINED);
+                JS_FreeValue(s->ctx, g);
+                if (mRt == s->rt) mRt = nullptr;
+                s->reapAttempts = 99;
+                s->nextReapMs = INT64_MAX;
+                mRetiredSessions.push_back(std::move(s));
+                mWindow.trimImageCache();
+                return;
+            }
             JS_FreeContext(s->ctx);
             s->ctx = nullptr;
         }
@@ -2076,6 +2169,15 @@ private:
     bool loadAppNativeLibraries(const std::string &libsDir) {
         std::vector<std::string> searchDirs;
 #if defined(__aarch64__)
+        {
+            std::string platStem = mProfile.platformId;
+            if (platStem.size() > 9 && platStem.compare(platStem.size() - 9, 9, "_platform") == 0) {
+                platStem.erase(platStem.size() - 9);
+            }
+            if (!platStem.empty()) {
+                searchDirs.push_back(libsDir + "/arm64-" + platStem);
+            }
+        }
         searchDirs.push_back(libsDir + "/arm64");
         searchDirs.push_back(libsDir + "/arm64-v8a");
         if (DIR *ld = opendir(libsDir.c_str())) {
@@ -2084,7 +2186,10 @@ private:
             while ((ent = readdir(ld)) != nullptr) {
                 std::string dn = ent->d_name;
                 if (dn.rfind("arm64-", 0) == 0 && dn != "arm64-v8a") {
-                    extraArmDirs.push_back(libsDir + "/" + dn);
+                    std::string full = libsDir + "/" + dn;
+                    if (std::find(searchDirs.begin(), searchDirs.end(), full) == searchDirs.end()) {
+                        extraArmDirs.push_back(full);
+                    }
                 }
             }
             closedir(ld);
@@ -2833,6 +2938,7 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     bool mPendingBackKey = false;
     std::vector<std::pair<std::string, bool>> mPendingCloseApps;
     std::vector<std::pair<std::string, std::string>> mPendingAidEvents;
+    std::vector<std::string> mPendingCustomEnvKeys;
     struct PendingSvcCmd {
         std::string serviceKey;
         int32_t reqId = 0;

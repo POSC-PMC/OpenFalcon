@@ -494,36 +494,141 @@ int getCustomEnvJson(const std::string &key, std::string &out) {
     return getCustomEnvString(key, out);
 }
 
+static std::string escapeJsonString(const std::string &s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    for (unsigned char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 0x20) {
+            char hex[8];
+            snprintf(hex, sizeof(hex), "\\u%04x", static_cast<unsigned int>(c));
+            out += hex;
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
 int setCustomEnvInt(const std::string &key, int val) {
-    std::lock_guard<std::mutex> lk(g_env_mutex);
-    g_custom_env_int[key] = val;
-    notifyEnvListenersLocked(key);
+    {
+        std::lock_guard<std::mutex> lk(g_env_mutex);
+        auto it = g_custom_env_int.find(key);
+        if (it != g_custom_env_int.end() && it->second == val) return 0;
+        g_custom_env_bool.erase(key);
+        g_custom_env_double.erase(key);
+        g_custom_env_str.erase(key);
+        g_custom_env_int[key] = val;
+        notifyEnvListenersLocked(key);
+    }
     return 0;
 }
 
 int setCustomEnvBool(const std::string &key, bool val) {
-    std::lock_guard<std::mutex> lk(g_env_mutex);
-    g_custom_env_bool[key] = val;
-    notifyEnvListenersLocked(key);
+    {
+        std::lock_guard<std::mutex> lk(g_env_mutex);
+        auto it = g_custom_env_bool.find(key);
+        if (it != g_custom_env_bool.end() && it->second == val) return 0;
+        g_custom_env_int.erase(key);
+        g_custom_env_double.erase(key);
+        g_custom_env_str.erase(key);
+        g_custom_env_bool[key] = val;
+        notifyEnvListenersLocked(key);
+    }
     return 0;
 }
 
 int setCustomEnvDouble(const std::string &key, double val) {
-    std::lock_guard<std::mutex> lk(g_env_mutex);
-    g_custom_env_double[key] = val;
-    notifyEnvListenersLocked(key);
+    {
+        std::lock_guard<std::mutex> lk(g_env_mutex);
+        auto it = g_custom_env_double.find(key);
+        if (it != g_custom_env_double.end() && it->second == val) return 0;
+        g_custom_env_bool.erase(key);
+        g_custom_env_int.erase(key);
+        g_custom_env_str.erase(key);
+        g_custom_env_double[key] = val;
+        notifyEnvListenersLocked(key);
+    }
     return 0;
 }
 
 int setCustomEnvString(const std::string &key, const std::string &val) {
-    std::lock_guard<std::mutex> lk(g_env_mutex);
-    g_custom_env_str[key] = val;
-    notifyEnvListenersLocked(key);
+    {
+        std::lock_guard<std::mutex> lk(g_env_mutex);
+        auto it = g_custom_env_str.find(key);
+        if (it != g_custom_env_str.end() && it->second == val) return 0;
+        g_custom_env_bool.erase(key);
+        g_custom_env_int.erase(key);
+        g_custom_env_double.erase(key);
+        g_custom_env_str[key] = val;
+        notifyEnvListenersLocked(key);
+    }
     return 0;
 }
 
 int setCustomEnvJson(const std::string &key, const std::string &val) {
     return setCustomEnvString(key, val);
+}
+
+std::string exportCustomEnvJson() {
+    std::lock_guard<std::mutex> lk(g_env_mutex);
+    std::string out = "{";
+    bool first = true;
+    auto sep = [&]() {
+        if (!first) out += ",";
+        first = false;
+    };
+    for (const auto &kv : g_custom_env_bool) {
+        sep();
+        out += "\"" + escapeJsonString(kv.first) + "\":" + (kv.second ? "true" : "false");
+    }
+    for (const auto &kv : g_custom_env_int) {
+        sep();
+        out += "\"" + escapeJsonString(kv.first) + "\":" + std::to_string(kv.second);
+    }
+    for (const auto &kv : g_custom_env_double) {
+        char numBuf[64];
+        snprintf(numBuf, sizeof(numBuf), "%.12g", kv.second);
+        sep();
+        out += "\"" + escapeJsonString(kv.first) + "\":" + numBuf;
+    }
+    for (const auto &kv : g_custom_env_str) {
+        sep();
+        out += "\"" + escapeJsonString(kv.first) + "\":\"" + escapeJsonString(kv.second) + "\"";
+    }
+    out += "}";
+    return out;
+}
+
+bool formatCustomEnvJsValue(const std::string &key, std::string &outJsLiteral) {
+    std::lock_guard<std::mutex> lk(g_env_mutex);
+    auto bit = g_custom_env_bool.find(key);
+    if (bit != g_custom_env_bool.end()) {
+        outJsLiteral = bit->second ? "true" : "false";
+        return true;
+    }
+    auto iit = g_custom_env_int.find(key);
+    if (iit != g_custom_env_int.end()) {
+        outJsLiteral = std::to_string(iit->second);
+        return true;
+    }
+    auto dit = g_custom_env_double.find(key);
+    if (dit != g_custom_env_double.end()) {
+        char numBuf[64];
+        snprintf(numBuf, sizeof(numBuf), "%.12g", dit->second);
+        outJsLiteral = numBuf;
+        return true;
+    }
+    auto sit = g_custom_env_str.find(key);
+    if (sit != g_custom_env_str.end()) {
+        outJsLiteral = "\"" + escapeJsonString(sit->second) + "\"";
+        return true;
+    }
+    return false;
 }
 
 int addCustomEnvChangeListener(void (*cb)(const std::string &)) {

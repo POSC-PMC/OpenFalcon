@@ -9,6 +9,7 @@ OF_PLATFORM ?=
 OF_BUILD_TARGET ?=
 OF_DISPLAY ?= wayland
 OF_GLIBC_COMPAT_229 ?= OFF
+OF_GLIBC_COMPAT_236 ?= OFF
 
 CC  := $(CROSS_COMPILE)gcc
 CXX := $(CROSS_COMPILE)g++
@@ -56,7 +57,11 @@ R3_SYSROOT ?= $(abspath ../build/r3-sysroot)
 R3_DEPS_DIR ?= $(abspath ../build/r3-deps)
 R3_BUILD_DIR ?= build/r3-stock
 
-.PHONY: all p5-stock r3-stock clean install
+X7P_SYSROOT ?= $(abspath ../build/x7p-sysroot)
+X7P_DEPS_DIR ?= $(abspath ../build/x7p-deps)
+X7P_BUILD_DIR ?= build/x7p-stock
+
+.PHONY: all p5-stock r3-stock x7p-stock clean install
 
 all:
 	@cmake -S . -B $(BUILD_DIR) $(CMAKE_GEN) \
@@ -64,7 +69,8 @@ all:
 		-DOF_PLATFORM=$(EFFECTIVE_PLATFORM) \
 		-DOF_BUILD_TARGET=$(EFFECTIVE_TARGET) \
 		-DOF_DISPLAY=$(OF_DISPLAY) \
-		-DOF_GLIBC_COMPAT_229=$(OF_GLIBC_COMPAT_229)
+		-DOF_GLIBC_COMPAT_229=$(OF_GLIBC_COMPAT_229) \
+		-DOF_GLIBC_COMPAT_236=$(OF_GLIBC_COMPAT_236)
 	@cmake --build $(BUILD_DIR) --parallel
 
 p5-stock:
@@ -100,6 +106,25 @@ r3-stock:
 		-DOF_GLIBC_COMPAT_229=OFF
 	@cmake --build $(R3_BUILD_DIR) --parallel
 	@cp -f third_party/vue2/vue.runtime.common.prod.js $(R3_BUILD_DIR)/vue.runtime.common.prod.js
+
+x7p-stock:
+	@cmake -S . -B $(X7P_BUILD_DIR) $(CMAKE_GEN) \
+		-DCMAKE_SYSTEM_NAME=Linux \
+		-DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+		-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+		-DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+		-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
+		-DCMAKE_C_FLAGS="-mcpu=cortex-a53" \
+		-DCMAKE_CXX_FLAGS="-mcpu=cortex-a53" \
+		-DOF_SYSROOT=$(X7P_SYSROOT) \
+		-DOF_DEPS_DIR=$(X7P_DEPS_DIR) \
+		-DOF_PLATFORM=youdao_stock \
+		-DOF_BUILD_TARGET=libfalcon_so \
+		-DOF_DISPLAY=kms \
+		-DOF_STATIC_CAIRO=ON \
+		-DOF_GLIBC_COMPAT_236=ON
+	@cmake --build $(X7P_BUILD_DIR) --parallel
+	@cp -f third_party/vue2/vue.runtime.common.prod.js $(X7P_BUILD_DIR)/vue.runtime.common.prod.js
 
 install: all
 	install -d $(DESTDIR)/usr/bin

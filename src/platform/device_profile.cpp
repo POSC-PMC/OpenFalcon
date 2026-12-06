@@ -71,12 +71,15 @@ struct StockModelPreset {
 };
 
 constexpr StockModelPreset kKnownYoudaoModels[] = {
-    {"Y11",    640,  "youdao-r3",    "y11_platform",    "Youdao Dictionary Pen R3",     "Youdao R3",     false, false},
-    {"P5",     960,  "youdao-p5",    "almond_platform", "Youdao Dictionary Pen P5",     "Youdao P5",     true,  true},
-    {"YDPY02", 1120, "youdao-x7pro", "plum_platform",   "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
-    {"X7",     1120, "youdao-x7pro", "plum_platform",   "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
-    {"P6",     0,    "youdao-p6",    "coco_platform",   "Youdao Dictionary Pen P6",     "Youdao P6",     true,  true},
-    {"X3S",    800,  "youdao-x3s",   "x3s_platform",    "Youdao Dictionary Pen X3S",    "Youdao X3S",    true,  true},
+    {"Y11",     640,  "youdao-r3",    "y11_platform",     "Youdao Dictionary Pen R3",     "Youdao R3",     false, false},
+    {"P5",      960,  "youdao-p5",    "almond_platform",  "Youdao Dictionary Pen P5",     "Youdao P5",     true,  true},
+    {"Y02-1",   0,    "youdao-x7pro", "y02_1_platform",   "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
+    {"YDPY02",  936,  "youdao-x7pro", "popcorn_platform", "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
+    {"Y02",     936,  "youdao-x7pro", "popcorn_platform", "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
+    {"POPCORN", 936,  "youdao-x7pro", "popcorn_platform", "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
+    {"X7",      936,  "youdao-x7pro", "popcorn_platform", "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
+    {"P6",      0,    "youdao-p6",    "coco_platform",    "Youdao Dictionary Pen P6",     "Youdao P6",     true,  true},
+    {"X3S",     800,  "youdao-x3s",   "x3s_platform",     "Youdao Dictionary Pen X3S",    "Youdao X3S",    true,  true},
 };
 
 void applyStockCfgJson(const JQuick::Json &cfg, RuntimePlatformProfile &prof) {
@@ -294,6 +297,7 @@ bool applyDeviceProfileJsonText(const std::string &txt, RuntimePlatformProfile &
         if (disp["drmBpp"].is_number()) prof.display.drmBpp = disp["drmBpp"].int_value();
         if (disp["rotation"].is_number()) prof.display.panelRotation = disp["rotation"].int_value();
         if (disp["panelRotation"].is_number()) prof.display.panelRotation = disp["panelRotation"].int_value();
+        if (disp["useTslib"].is_bool()) prof.display.useTslib = disp["useTslib"].bool_value();
         if (disp["touchDevice"].is_string()) prof.display.touchDevice = disp["touchDevice"].string_value();
         if (disp["tpDirection"].is_number()) prof.display.tpDirection = disp["tpDirection"].int_value();
         if (disp["tpXOffset"].is_number()) prof.display.tpXOffset = disp["tpXOffset"].int_value();
@@ -339,11 +343,14 @@ bool applyDeviceProfileJsonText(const std::string &txt, RuntimePlatformProfile &
         if (stor["fontsXmlPath"].is_string() && !stor["fontsXmlPath"].string_value().empty()) {
             prof.storage.fontsXmlPath = stor["fontsXmlPath"].string_value();
         }
+        readJsonStringArray(stor["extraFontsXmlPaths"], prof.storage.extraFontsXmlPaths);
         readJsonStringArray(stor["packageRegistryFiles"], prof.storage.packageRegistryFiles);
         readJsonStringArray(stor["packageSearchRoots"], prof.storage.packageSearchRoots);
+        readJsonStringArray(stor["presetPackageDirs"], prof.storage.presetPackageDirs);
         if (stor["appDataRoot"].is_string() && !stor["appDataRoot"].string_value().empty()) {
             prof.storage.appDataRoot = stor["appDataRoot"].string_value();
         }
+        readJsonStringArray(stor["extraAppDataRoots"], prof.storage.extraAppDataRoots);
         readJsonStringArray(stor["stockJsapiLibs"], prof.storage.stockJsapiLibs);
     }
 
@@ -358,10 +365,20 @@ bool applyDeviceProfileJsonText(const std::string &txt, RuntimePlatformProfile &
 std::string deriveThemeFromPlatformId(const std::string &platformId) {
     if (platformId.empty()) return "theme-x3s";
     if (platformId.rfind("theme-", 0) == 0) return platformId;
-    size_t sep = platformId.find('_');
-    std::string prefix = (sep == std::string::npos) ? platformId : platformId.substr(0, sep);
-    if (prefix.empty()) return "theme-x3s";
-    return "theme-" + prefix;
+    std::string stem = platformId;
+    constexpr const char *kSuffix = "_platform";
+    constexpr size_t kSuffixLen = 9;
+    if (stem.size() > kSuffixLen && stem.compare(stem.size() - kSuffixLen, kSuffixLen, kSuffix) == 0) {
+        stem.erase(stem.size() - kSuffixLen);
+    } else {
+        size_t sep = stem.find('_');
+        if (sep != std::string::npos) stem.erase(sep);
+    }
+    if (stem.empty()) return "theme-x3s";
+    for (char &c : stem) {
+        if (c == '_') c = '-';
+    }
+    return "theme-" + stem;
 }
 
 std::string resolveAppDataDirectory(const std::string &appId, const std::string &workspaceDir) {
@@ -378,10 +395,41 @@ std::string resolveAppDataDirectory(const std::string &appId, const std::string 
     }
     if (appId.empty()) return {};
     const auto &prof = activeDeviceProfile();
+
+    // Prefer sibling .../mini_app/data/<appId> matching the partition of workspaceDir when present
+    if (!ws.empty()) {
+        size_t pkgPos = ws.find("/mini_app/pkg/");
+        if (pkgPos != std::string::npos) {
+            std::string partDataBase = ws.substr(0, pkgPos) + "/mini_app/data";
+            if (dirExists(partDataBase)) {
+                return partDataBase + "/" + appId;
+            }
+        }
+    }
+
+    for (const auto &extraRoot : prof.storage.extraAppDataRoots) {
+        if (extraRoot.empty()) continue;
+        std::string r = extraRoot;
+        while (r.size() > 1 && r.back() == '/') r.pop_back();
+        if (dirExists(r + "/" + appId)) {
+            return r + "/" + appId;
+        }
+    }
+
     std::string root = prof.storage.appDataRoot.empty()
                            ? std::string("/userdisk/miniapp/data/mini_app/data")
                            : prof.storage.appDataRoot;
     while (root.size() > 1 && root.back() == '/') root.pop_back();
+    if (prof.quirks.readOnlyStockFs && !dirExists(root)) {
+        for (const auto &extraRoot : prof.storage.extraAppDataRoots) {
+            if (extraRoot.empty()) continue;
+            std::string r = extraRoot;
+            while (r.size() > 1 && r.back() == '/') r.pop_back();
+            if (dirExists(r)) {
+                return r + "/" + appId;
+            }
+        }
+    }
     return root + "/" + appId;
 }
 
@@ -466,11 +514,25 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
     if (prof.platformId == "y11_platform") {
         prof.supportsLeftHandMode = false;
         prof.gripRightRotates180 = false;
+        prof.display.useTslib = true;
+    } else if (prof.platformId == "popcorn_platform" || prof.platformId == "y02_1_platform") {
+        prof.defaultFontFamily = "HarmonyOS Sans SC";
+        prof.desktopFallbackPlatforms = {
+            prof.platformId, "popcorn_platform", "y02_1_platform",
+            "coco_platform", "almond_platform", "x3s_platform"
+        };
+        prof.iconFallbackKeys = {
+            prof.platformId, prof.theme, "popcorn_platform", "theme-popcorn",
+            "y02_1_platform", "theme-y02-1", "coco_platform", "theme-coco",
+            "almond_platform", "x3s_platform", "default"
+        };
     }
 
-    // 3. Apply board-level /etc/openfalcon/device_profile.json if installed
+    // 3. Apply board-level /etc/openfalcon/device_profile.json (or /userdisk/openfalcon/device_profile.json on read-only stock OS)
     if (fileExists(kDefaultDeviceProfilePath)) {
         applyDeviceProfileJsonText(readWholeFile(kDefaultDeviceProfilePath), prof);
+    } else if (fileExists("/userdisk/openfalcon/device_profile.json")) {
+        applyDeviceProfileJsonText(readWholeFile("/userdisk/openfalcon/device_profile.json"), prof);
     }
 
     // 4. Apply explicit CLI --profile or OPENFALCON_PROFILE override

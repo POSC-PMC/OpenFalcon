@@ -32,6 +32,7 @@
     "drmConnectorId": -1,
     "bpp": 16,
     "rotation": 270,
+    "useTslib": true,
     "touchDevice": "/dev/input/by-path/axs_ts",
     "tpDirection": 0,
     "tpXOffset": 0,

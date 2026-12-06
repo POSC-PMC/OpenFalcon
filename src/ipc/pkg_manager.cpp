@@ -194,6 +194,11 @@ std::string locateUnpackedPkgDir(const std::string &appId, const std::string &hi
                 if (hasAppEntry(cand)) return cand;
             }
         }
+        std::string tmpDir = stripTrailingSlashes(activeDeviceProfile().storage.tempDir);
+        if (!tmpDir.empty()) {
+            std::string presetTmp = tmpDir + "/openfalcon-preset/" + appId;
+            if (hasAppEntry(presetTmp)) return presetTmp;
+        }
     }
     return {};
 }
@@ -604,7 +609,7 @@ std::vector<MiniAppInfo> PackageManager::listInstalledApps(JSContext *parseCtx, 
     if (!regFiles.empty()) {
         for (const auto &path : regFiles) {
             if (path.empty()) continue;
-            bool isSys = (path.rfind("/etc/", 0) == 0);
+            bool isSys = (path.rfind("/etc/", 0) == 0 || path.rfind("/oem/", 0) == 0);
             scanRegistry(path, isSys);
         }
     } else {
@@ -645,6 +650,57 @@ bool PackageManager::findApp(JSContext *parseCtx, const std::string &appId, Mini
     std::string dir = locateUnpackedPkgDir(appId, "");
     if (!dir.empty() && readManifestFile(parseCtx, dir, outInfo)) {
         return true;
+    }
+
+    // On-demand fallback: if a preset .amr exists in presetPackageDirs (e.g. fresh wipe or Host simulation),
+    // resolve category/alias from local_packages.json if needed and unpack once into tempDir/openfalcon-preset/<id>.
+    const auto &prof = activeDeviceProfile();
+    std::string targetId = appId;
+    if (parseCtx) {
+        for (const auto &regPath : prof.storage.packageRegistryFiles) {
+            std::string txt = readFileText(regPath);
+            if (txt.empty()) continue;
+            JSValue root = JS_ParseJSON(parseCtx, txt.c_str(), txt.size(), regPath.c_str());
+            JSValue arr = JS_IsObject(root) ? JS_GetPropertyStr(parseCtx, root, "PackageList") : JS_UNDEFINED;
+            if (JS_IsArray(parseCtx, arr)) {
+                uint32_t len = 0;
+                JSValue lv = JS_GetPropertyStr(parseCtx, arr, "length");
+                JS_ToUint32(parseCtx, &len, lv);
+                JS_FreeValue(parseCtx, lv);
+                for (uint32_t i = 0; i < len; ++i) {
+                    JSValue item = JS_GetPropertyUint32(parseCtx, arr, i);
+                    std::string id = jsPropStr(parseCtx, item, "id");
+                    if (id.empty()) id = jsPropStr(parseCtx, item, "appid");
+                    std::string cat = jsPropStr(parseCtx, item, "Category");
+                    if (cat.empty()) cat = jsPropStr(parseCtx, item, "category");
+                    JS_FreeValue(parseCtx, item);
+                    if (!id.empty() && (id == appId || (!cat.empty() && cat == appId))) {
+                        targetId = id;
+                        break;
+                    }
+                }
+            }
+            JS_FreeValue(parseCtx, arr);
+            JS_FreeValue(parseCtx, root);
+            if (targetId != appId) break;
+        }
+    }
+    if (!targetId.empty() && isSafeRelativePath(targetId)) {
+        for (const auto &pdir : prof.storage.presetPackageDirs) {
+            if (pdir.empty()) continue;
+            std::string amrPath = stripTrailingSlashes(pdir) + "/" + targetId + ".amr";
+            struct stat st{};
+            if (stat(amrPath.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                std::string tmpBase = stripTrailingSlashes(prof.storage.tempDir.empty() ? "/tmp" : prof.storage.tempDir);
+                std::string unpackDest = tmpBase + "/openfalcon-preset/" + targetId;
+                std::string err;
+                if (extractZipArchive(amrPath, unpackDest, err) && readManifestFile(parseCtx, unpackDest, outInfo)) {
+                    fprintf(stderr, "[OpenFalcon/Pkg] Unpacked preset archive %s -> %s\n",
+                            amrPath.c_str(), unpackDest.c_str());
+                    return true;
+                }
+            }
+        }
     }
     return false;
 }

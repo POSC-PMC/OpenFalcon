@@ -577,6 +577,16 @@ static const char *const kPreVueBootstrapJs = R"JS(
   DomNodeJS.prototype.resetLoadmore = function() {
     __of_set_attr(this._nid, "__resetLoadmore", "1");
   };
+  DomNodeJS.prototype.reload = function() {
+    var cur = (this._attrs && this._attrs.src) || "";
+    if (cur) __of_set_attr(this._nid, "src", cur);
+  };
+  DomNodeJS.prototype.start = function() {
+    __of_set_attr(this._nid, "autoPlay", "true");
+  };
+  DomNodeJS.prototype.stop = function() {
+    __of_set_attr(this._nid, "autoPlay", "false");
+  };
 
   DomNodeJS.prototype.getBoundingClientRect = function() {
     return __of_get_rect(this._nid);
@@ -827,10 +837,17 @@ static const char *const kPostVueBootstrapJs = R"JS(
     getStorage: function(opts, cb) {
       var k = typeof opts === "string" ? opts : (opts && opts.key != null ? String(opts.key) : "");
       var v = __of_storage_get(k);
-      var defVal = (opts && typeof opts === "object" && opts.default !== undefined) ? opts.default : "";
-      var res = { success: true, code: 0, data: v != null ? v : defVal };
-      if (opts && typeof opts.success === "function") opts.success(res);
-      if (opts && typeof opts.complete === "function") opts.complete(res);
+      var hasDef = (opts && typeof opts === "object" && opts.default !== undefined);
+      var ok = (v != null) || hasDef;
+      var res = ok
+        ? { success: true, error: 0, code: 0, data: v != null ? v : opts.default }
+        : { success: false, error: 1, code: -1, data: "" };
+      if (opts && typeof opts === "object") {
+        if (ok && typeof opts.success === "function") opts.success(res);
+        else if (!ok && typeof opts.fail === "function") opts.fail(res);
+        else if (!ok && typeof opts.success === "function") opts.success(res);
+        if (typeof opts.complete === "function") opts.complete(res);
+      }
       if (typeof cb === "function") cb(res);
       return Promise.resolve(res);
     },
@@ -928,7 +945,13 @@ static const char *const kPostVueBootstrapJs = R"JS(
 
   function FalconApp() {
     this.$options = {};
+    this.$workspace = g.$workspace || "";
+    this.$dataDir = g.$dataDir || "";
+    this.$appid = g.$appid || "";
   }
+  FalconApp.prototype.$workspace = g.$workspace || "";
+  FalconApp.prototype.$dataDir = g.$dataDir || "";
+  FalconApp.prototype.$appid = g.$appid || "";
   FalconApp.prototype.onLaunch = function() {};
   FalconApp.prototype.onShow = function() {};
   FalconApp.prototype.onHide = function() {};
@@ -982,6 +1005,10 @@ static const char *const kPostVueBootstrapJs = R"JS(
   };
   FalconPage.prototype.setRootComponent = function(comp) {
     if (!comp) return;
+    if (comp._isVue) {
+      this.$root = comp;
+      return;
+    }
     this._comp = comp;
     this._component = comp;
     this.vueOptions = comp;
@@ -1103,6 +1130,9 @@ static const char *const kPostVueBootstrapJs = R"JS(
         this.$npage = this.$page.$npage;
       }
       this.$falcon = g.$falcon;
+      this.$workspace = g.$workspace || "";
+      this.$dataDir = g.$dataDir || "";
+      this.$appid = g.$appid || "";
       if (opts) {
         var hookNames = ["onLoad", "onReady", "onShow", "onHide", "onUnload",
                          "onNewOptions", "onPageShow", "onPageHide", "onBackPress"];
@@ -1461,6 +1491,14 @@ static const char *const kPostVueBootstrapJs = R"JS(
       }
     } catch (_) {}
   }
+  if (typeof g.__of_runtimeCustomEnvJson === "string" && g.__of_runtimeCustomEnvJson.length > 1) {
+    try {
+      var parsedRtEnv = JSON.parse(g.__of_runtimeCustomEnvJson);
+      if (parsedRtEnv && typeof parsedRtEnv === "object") {
+        Object.assign(baseCustomEnv, parsedRtEnv);
+      }
+    } catch (_) {}
+  }
   if (!baseCustomEnv.theme) baseCustomEnv.theme = defaultTheme;
   defaultTheme = baseCustomEnv.theme;
 
@@ -1472,6 +1510,9 @@ static const char *const kPostVueBootstrapJs = R"JS(
       if (typeof Vue.set === "function") Vue.set(customEnv, k, v);
       else customEnv[k] = v;
       if (k === "theme" && $falcon) $falcon.theme = v;
+      if (typeof __of_sync_custom_env === "function") {
+        try { __of_sync_custom_env(String(k), v); } catch (_) {}
+      }
       if ($falcon && typeof $falcon.trigger === "function") {
         $falcon.trigger("system_env_custom_" + k, v);
       }
@@ -1481,6 +1522,15 @@ static const char *const kPostVueBootstrapJs = R"JS(
     configurable: true,
     writable: true
   });
+  g.__of_on_native_custom_env = function(k, v) {
+    if (customEnv[k] === v) return;
+    if (typeof Vue.set === "function") Vue.set(customEnv, k, v);
+    else customEnv[k] = v;
+    if (k === "theme" && $falcon) $falcon.theme = v;
+    if ($falcon && typeof $falcon.trigger === "function") {
+      $falcon.trigger("system_env_custom_" + k, v);
+    }
+  };
   Object.defineProperty(customEnv, "$get", {
     value: function(k) { return customEnv[k]; },
     enumerable: false,
@@ -1496,6 +1546,9 @@ static const char *const kPostVueBootstrapJs = R"JS(
     startService: function() { return true; },
     theme: defaultTheme,
     $_appInfo: { id: g.$appid || "", appid: g.$appid || "" },
+    $workspace: g.$workspace || "",
+    $dataDir: g.$dataDir || "",
+    $appid: g.$appid || "",
     get $app() { return appInstance; },
     setBasePage: function(cls) {
       if (typeof cls === "function") $falcon.Page = cls;
@@ -1513,6 +1566,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
     env: {
       appid: g.$appid || "",
       workspace: g.$workspace || "",
+      $workspace: g.$workspace || "",
       dataDir: g.$dataDir || "",
       platform: platStr,
       deviceModel: g.__of_deviceModel || "OpenFalcon Device",
