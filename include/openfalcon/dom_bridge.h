@@ -50,6 +50,8 @@ public:
     bool isDraggingHorizontalScroller() const { return mDragging && mScrollNodeId > 0 && mScrollAxisHorizontal; }
     bool isDraggingVerticalScroller() const { return mDragging && mScrollNodeId > 0 && !mScrollAxisHorizontal; }
     bool isDraggingSeekbar() const { return mSeekbarNodeId > 0; }
+    int activeSeekbarNodeId() const { return mSeekbarNodeId; }
+    bool isSeekbarDragging() const { return mSeekbarNodeId > 0 && mSeekbarDragging; }
     bool canHorizontalScrollRightAt(float lx, float ly);
 
     // Frame-driven scroll/snap fling animations and long-press timer

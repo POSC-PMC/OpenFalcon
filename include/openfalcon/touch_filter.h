@@ -279,6 +279,121 @@ public:
         }
     }
 
+    // Stabilizes the release coordinate of an active horizontal drag (e.g. seekbar):
+    // guards against hold-then-lift peel jumps and thumb-roll reversals in the final <= 28ms,
+    // while preserving the leading edge of clean forward fast flicks into touchUp.
+    void stabilizeDragRelease(float rawUpX, float rawUpY, int64_t &ioUpTimeMs,
+                              float fallbackFiltX, float fallbackFiltY,
+                              float &outX, float &outY) {
+        if (ioUpTimeMs < mLastTimeMs) {
+            ioUpTimeMs = mLastTimeMs;
+        }
+        float hx = rawUpX, hy = rawUpY;
+        mHysteresis.filter(rawUpX, rawUpY, hx, hy);
+        outX = fallbackFiltX;
+        outY = fallbackFiltY;
+
+        if (mHistoryCount == 0) {
+            outX = hx;
+            outY = hy;
+            return;
+        }
+
+        const int64_t kPeelWindowMs = 28;
+        bool hasAnchor = false;
+        Sample sAnchor{};
+        bool hasPrev = false;
+        Sample sPrev{};
+
+        size_t oldestIdx = (mHistoryHead + kMaxHistory - mHistoryCount) % kMaxHistory;
+        for (size_t i = 0; i < mHistoryCount; ++i) {
+            const Sample &s = mHistory[(oldestIdx + i) % kMaxHistory];
+            int64_t timeBeforeUp = ioUpTimeMs - s.tMs;
+            if (timeBeforeUp >= kPeelWindowMs) {
+                hasAnchor = true;
+                sAnchor = s;
+            }
+        }
+
+        if (hasAnchor) {
+            for (size_t i = 0; i < mHistoryCount; ++i) {
+                const Sample &s = mHistory[(oldestIdx + i) % kMaxHistory];
+                if (sAnchor.tMs - s.tMs >= 22) {
+                    hasPrev = true;
+                    sPrev = s;
+                }
+            }
+        }
+
+        // Case 1: Short fast flick (< 28ms total duration) where no pre-window anchor exists after Down
+        if (!hasAnchor || sAnchor.tMs == mDownTimeMs) {
+            float netRawDx = hx - mDownX;
+            const Sample &lastMove = mHistory[(oldestIdx + mHistoryCount - 1) % kMaxHistory];
+            float lastMoveRawDx = lastMove.rawX - mDownX;
+            if (std::fabs(lastMoveRawDx) >= 4.0f && (hx - lastMove.rawX) * lastMoveRawDx < -2.5f) {
+                // Final packet reversed against the flick direction on lift
+                outX = fallbackFiltX;
+                outY = fallbackFiltY;
+            } else if (std::fabs(netRawDx) >= std::fabs(fallbackFiltX - mDownX)) {
+                // Fast forward flick continued cleanly into touchUp: avoid trailing lag
+                outX = hx;
+                outY = hy;
+            }
+            return;
+        }
+
+        if ((ioUpTimeMs - sAnchor.tMs) <= 140 && hasPrev) {
+            float dtSec = std::max(0.008f, static_cast<float>(sAnchor.tMs - sPrev.tMs) * 0.001f);
+            float preDx = sAnchor.filtX - sPrev.filtX;
+            float preVx = preDx / dtSec;
+            float tailRawDx = hx - sAnchor.rawX;
+            float absTailDx = std::fabs(tailRawDx);
+
+            // Hold-then-lift peel: user paused before lifting, then capacitive centroid jumped in final <= 28ms
+            if (std::fabs(preVx) <= 75.0f && std::fabs(preDx) <= 3.5f) {
+                if (absTailDx >= 3.5f && absTailDx <= 45.0f) {
+                    outX = sAnchor.filtX;
+                    outY = sAnchor.filtY;
+                }
+                return;
+            }
+
+            // Active swipe with established direction prior to the 28ms lift window
+            if (std::fabs(preDx) >= 3.0f) {
+                int dir = (preDx > 0.0f) ? 1 : -1;
+                // Find peak position reached in swipe direction from sAnchor through final Move samples
+                float peakRawX = sAnchor.rawX;
+                float peakFiltX = sAnchor.filtX;
+                float peakFiltY = sAnchor.filtY;
+                for (size_t i = 0; i < mHistoryCount; ++i) {
+                    const Sample &s = mHistory[(oldestIdx + i) % kMaxHistory];
+                    if (s.tMs >= sAnchor.tMs && (s.rawX - peakRawX) * dir > 0.0f) {
+                        peakRawX = s.rawX;
+                        peakFiltX = s.filtX;
+                        peakFiltY = s.filtY;
+                    }
+                }
+
+                float revFromPeak = (hx - peakRawX) * dir;
+                if (revFromPeak <= -2.5f && std::fabs(revFromPeak) <= 45.0f) {
+                    // Thumb-roll opposite-direction peel in final <= 28ms: hold peak reached
+                    outX = peakFiltX;
+                    outY = peakFiltY;
+                    return;
+                }
+                if ((hx - peakRawX) * dir > 0.0f) {
+                    // Clean forward continuation right into touchUp (including coalesced motion+up): zero trailing lag
+                    outX = hx;
+                    outY = hy;
+                    return;
+                }
+                outX = (dir > 0) ? std::max(peakFiltX, fallbackFiltX) : std::min(peakFiltX, fallbackFiltX);
+                outY = peakFiltY;
+                return;
+            }
+        }
+    }
+
     int movePackets() const { return mMovePackets; }
     int consistentSteps(bool horiz) const { return horiz ? mConsistentStepsX : mConsistentStepsY; }
     float pathLength(bool horiz) const { return horiz ? mPathLenX : mPathLenY; }

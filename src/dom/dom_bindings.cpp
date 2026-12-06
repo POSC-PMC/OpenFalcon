@@ -317,6 +317,12 @@ JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
             }
             bridge->markWindowDirty();
         } else {
+            if (n->tag == "seekbar" && ks == "value" &&
+                bridge->activeSeekbarNodeId() == id && bridge->isSeekbarDragging()) {
+                if (k) JS_FreeCString(ctx, k);
+                if (v) JS_FreeCString(ctx, v);
+                return JS_UNDEFINED;
+            }
             auto existing = n->attrs.find(ks);
             bool unchanged = vs.empty() ? (existing == n->attrs.end())
                                         : (existing != n->attrs.end() && existing->second == vs);
@@ -2460,8 +2466,9 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
         mLastRawX = lx;
         mLastRawY = ly;
 
-        if (firstMove && !mDragging && mSeekbarNodeId == 0 &&
-            (nowMs - mDownTimeMs) <= 45 && std::hypot(lx - mDownX, ly - mDownY) > 95.0f) {
+        if (firstMove && !mDragging && !mSeekbarDragging &&
+            (nowMs - mDownTimeMs) <= 45 &&
+            std::hypot(lx - mDownX, ly - mDownY) > (mSeekbarNodeId == 0 ? 95.0f : 110.0f)) {
             // Re-anchor touch-down if the controller emitted a stale slot position just before the real coordinate
             if (mDownNodeId > 0 && mDownHasTouchListener && !mTouchCancelledToChild) {
                 emitDomEvent(mDownNodeId, "touchcancel", lx, ly, true);
@@ -2524,10 +2531,12 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                 }
             }
             if (mSeekbarNodeId > 0) {
+                mLastX = fx;
+                mLastY = fy;
                 double val = updateSeekbarFromTouch(sb, fx, vw, vh);
                 markWindowDirty();
                 if (sb->hasEventChanging) {
-                    int64_t intervalMs = 50;
+                    int64_t intervalMs = 100;
                     if (auto itInt = sb->attrs.find("changingInterval"); itInt != sb->attrs.end() && !itInt->second.empty()) {
                         intervalMs = std::max<int64_t>(16, std::strtoll(itInt->second.c_str(), nullptr, 10));
                     }
@@ -2742,17 +2751,20 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
 
         if (mSeekbarNodeId > 0) {
             int sbId = mSeekbarNodeId;
-            float sbX = mSeekbarDragging ? mLastX : ux;
+            float sbX = ux;
+            float sbY = uy;
+            if (mSeekbarDragging) {
+                mTouchCond.stabilizeDragRelease(lx, ly, nowMs, mLastX, mLastY, sbX, sbY);
+            }
             if (DomNode *sb = getNode(sbId)) {
                 double val = updateSeekbarFromTouch(sb, sbX, vw, vh);
                 markWindowDirty();
-                if (sb->hasEventChanging && std::fabs(val - mLastSeekbarVal) > 1e-4) {
+                if (sb->hasEventInput) {
                     mLastSeekbarVal = val;
-                    emitDomEvent(sb->id, "changing", sbX, uy, false, makeValueExtra(mCtx, val));
-                    sb = getNode(sbId);
-                }
-                if (sb && sb->hasEventInput) {
-                    emitDomEvent(sb->id, "change", sbX, uy, false, makeValueExtra(mCtx, val));
+                    emitDomEvent(sb->id, "change", sbX, sbY, false, makeValueExtra(mCtx, val));
+                } else if (sb->hasEventChanging && std::fabs(val - mLastSeekbarVal) > 1e-4) {
+                    mLastSeekbarVal = val;
+                    emitDomEvent(sb->id, "changing", sbX, sbY, false, makeValueExtra(mCtx, val));
                 }
             }
             resetGestureState();
@@ -2915,10 +2927,14 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
         if (mSeekbarNodeId > 0) {
             if (mSeekbarDragging) {
                 if (DomNode *sb = getNode(mSeekbarNodeId)) {
-                    double val = updateSeekbarFromTouch(sb, lx, vw, vh);
+                    double val = updateSeekbarFromTouch(sb, mLastX, vw, vh);
                     markWindowDirty();
                     if (sb->hasEventInput) {
-                        emitDomEvent(sb->id, "change", lx, ly, false, makeValueExtra(mCtx, val));
+                        mLastSeekbarVal = val;
+                        emitDomEvent(sb->id, "change", mLastX, mLastY, false, makeValueExtra(mCtx, val));
+                    } else if (sb->hasEventChanging && std::fabs(val - mLastSeekbarVal) > 1e-4) {
+                        mLastSeekbarVal = val;
+                        emitDomEvent(sb->id, "changing", mLastX, mLastY, false, makeValueExtra(mCtx, val));
                     }
                 }
             }
