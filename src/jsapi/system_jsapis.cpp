@@ -2,6 +2,7 @@
 #include "openfalcon/system_jsapis.h"
 #include "jquick/jquick_abi.h"
 #include "jquick/jquick_pkg_bridge.h"
+#include "openfalcon/compat_audit.h"
 #include "openfalcon/device_identity.h"
 #include "openfalcon/dom_bridge.h"
 #include "openfalcon/platform_config.h"
@@ -3954,6 +3955,99 @@ JSValue js_cmod_alias_ctor(JSContext *ctx, JSValueConst /*thisVal*/, int /*argc*
     return base;
 }
 
+struct TracedCModSlot {
+    std::string modName;
+    const ExportEntry *entry = nullptr;
+};
+std::mutex g_tracedSlotMutex;
+std::vector<std::unique_ptr<TracedCModSlot>> g_tracedSlots;
+std::map<std::pair<std::string, const char *>, int> g_tracedSlotIndex;
+
+int getOrCreateTracedSlot(const std::string &modName, const ExportEntry *entry) {
+    std::lock_guard<std::mutex> lk(g_tracedSlotMutex);
+    auto key = std::make_pair(modName, entry->name);
+    auto it = g_tracedSlotIndex.find(key);
+    if (it != g_tracedSlotIndex.end()) return it->second;
+    int idx = static_cast<int>(g_tracedSlots.size());
+    auto slot = std::make_unique<TracedCModSlot>();
+    slot->modName = modName;
+    slot->entry = entry;
+    g_tracedSlots.push_back(std::move(slot));
+    g_tracedSlotIndex[key] = idx;
+    return idx;
+}
+
+JSValue js_traced_cmod_dispatch(JSContext *ctx, JSValueConst this_val,
+                                int argc, JSValueConst *argv, int magic) {
+    const TracedCModSlot *slot = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_tracedSlotMutex);
+        if (magic >= 0 && static_cast<size_t>(magic) < g_tracedSlots.size()) {
+            slot = g_tracedSlots[static_cast<size_t>(magic)].get();
+        }
+    }
+    if (!slot || !slot->entry || !slot->entry->fn) return JS_UNDEFINED;
+    if (!JQuick::isJsapiTraceActive()) {
+        return slot->entry->fn(ctx, this_val, argc, argv);
+    }
+
+    const char *mod = slot->modName.c_str();
+    const char *mem = slot->entry->name;
+    if (JQuick::isJsapiReplayActive()) {
+        std::string asyncPayload;
+        if (JQuick::tryReplayJsapiAsyncCall(mod, mem, asyncPayload)) {
+            JSValue parsed = asyncPayload.empty()
+                                 ? JS_NewObject(ctx)
+                                 : JS_ParseJSON(ctx, asyncPayload.c_str(), asyncPayload.size(), "<replay_async>");
+            if (JS_IsException(parsed)) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+                parsed = JS_NewStringLen(ctx, asyncPayload.data(), asyncPayload.size());
+            }
+            if (argc > 1 && JS_IsFunction(ctx, argv[1])) {
+                JSValue dup = JS_DupValue(ctx, parsed);
+                JSValue r = JS_Call(ctx, argv[1], JS_UNDEFINED, 1, &dup);
+                JS_FreeValue(ctx, r);
+                JS_FreeValue(ctx, dup);
+            } else if (argc > 0 && JS_IsObject(argv[0])) {
+                JSValue succ = JS_GetPropertyStr(ctx, argv[0], "success");
+                if (JS_IsFunction(ctx, succ)) {
+                    JSValue dup = JS_DupValue(ctx, parsed);
+                    JSValue r = JS_Call(ctx, succ, argv[0], 1, &dup);
+                    JS_FreeValue(ctx, r);
+                    JS_FreeValue(ctx, dup);
+                }
+                JS_FreeValue(ctx, succ);
+                JSValue comp = JS_GetPropertyStr(ctx, argv[0], "complete");
+                if (JS_IsFunction(ctx, comp)) {
+                    JSValue dup = JS_DupValue(ctx, parsed);
+                    JSValue r = JS_Call(ctx, comp, argv[0], 1, &dup);
+                    JS_FreeValue(ctx, r);
+                    JS_FreeValue(ctx, dup);
+                }
+                JS_FreeValue(ctx, comp);
+            }
+            if (JQuick::isJsapiRecordActive()) {
+                JQuick::recordJsapiSyncCall(ctx, mod, mem, false, argc, argv, parsed);
+            }
+            return makeResolvedPromise(ctx, parsed);
+        }
+
+        JSValue syncReplayed = JS_UNDEFINED;
+        if (JQuick::tryReplayJsapiSyncCall(ctx, mod, mem, argc, argv, syncReplayed)) {
+            if (JQuick::isJsapiRecordActive()) {
+                JQuick::recordJsapiSyncCall(ctx, mod, mem, false, argc, argv, syncReplayed);
+            }
+            return syncReplayed;
+        }
+    }
+
+    JSValue ret = slot->entry->fn(ctx, this_val, argc, argv);
+    if (JQuick::isJsapiRecordActive() && !JS_IsException(ret)) {
+        JQuick::recordJsapiSyncCall(ctx, mod, mem, false, argc, argv, ret);
+    }
+    return ret;
+}
+
 int genericCModuleInit(JSContext *c, JSModuleDef *m) {
     JSAtom nameAtom = JS_GetModuleName(c, m);
     const char *mname = JS_AtomToCString(c, nameAtom);
@@ -3967,7 +4061,10 @@ int genericCModuleInit(JSContext *c, JSModuleDef *m) {
     const ModSpec &spec = it->second;
     JSValue defObj = JS_NewObject(c);
     for (size_t i = 0; i < spec.count; ++i) {
-        JSValue fnVal = JS_NewCFunction(c, spec.list[i].fn, spec.list[i].name, spec.list[i].nargs);
+        int slotIdx = getOrCreateTracedSlot(modNameStr, &spec.list[i]);
+        JSValue fnVal = JS_NewCFunctionMagic(
+            c, js_traced_cmod_dispatch, spec.list[i].name, spec.list[i].nargs,
+            JS_CFUNC_generic_magic, slotIdx);
         JS_SetPropertyStr(c, defObj, spec.list[i].name, JS_DupValue(c, fnVal));
         JS_SetModuleExport(c, m, spec.list[i].name, fnVal);
     }
@@ -3997,6 +4094,7 @@ int genericCModuleInit(JSContext *c, JSModuleDef *m) {
         JS_SetModuleExport(c, m, "OPEN_CREATE", JS_NewInt32(c, 4));
     }
 
+    attachCompatAuditProto(c, defObj, ("cmod:" + modNameStr).c_str());
     if (spec.alias) {
         JSValue ctor = JS_UNDEFINED;
         if (spec.customCtor) {

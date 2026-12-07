@@ -30,6 +30,7 @@ JQuick::StartTextEditHook g_start_text_edit_hook;
 JQuick::CloseTextEditHook g_close_text_edit_hook;
 std::atomic<bool> g_slider_echo_suppression{false};
 std::atomic<JQuick::SeekbarDraggingQueryFn> g_seekbar_dragging_fn{nullptr};
+std::atomic<JQuick::CompatAuditObjectHookFn> g_compat_audit_obj_hook{nullptr};
 bool (*g_inject_key_func)(JQuick::KeyAction, KeyCode, int) = nullptr;
 std::string (*g_get_app_data_dir_func)(const std::string &) = nullptr;
 std::string (*g_exchange_appid_func)(const std::string &) = nullptr;
@@ -220,6 +221,17 @@ void registerSeekbarDraggingQuery(SeekbarDraggingQueryFn fn) {
 bool isContextDraggingSeekbar(JSContext *ctx) {
     SeekbarDraggingQueryFn fn = g_seekbar_dragging_fn.load(std::memory_order_acquire);
     return (fn && ctx) ? fn(ctx) : false;
+}
+
+void registerCompatAuditObjectHook(CompatAuditObjectHookFn fn) {
+    g_compat_audit_obj_hook.store(fn, std::memory_order_release);
+}
+
+void invokeCompatAuditObjectHook(JSContext *ctx, JSValueConst obj, const char *scopeLabel) {
+    CompatAuditObjectHookFn fn = g_compat_audit_obj_hook.load(std::memory_order_relaxed);
+    if (fn && ctx) {
+        fn(ctx, obj, scopeLabel);
+    }
 }
 
 void closeAppForce(const std::string &appid, bool force) {

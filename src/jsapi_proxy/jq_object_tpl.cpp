@@ -279,6 +279,9 @@ uint32_t JQBaseObject::_AddCallback(JSContext *ctx, JSValue cb) {
 
 void JQBaseObject::_OnCallbackJSON(uint32_t callbackId, const std::string &json) {
     if (!mCtx || JS_IsUndefined(mJsObj)) return;
+    if (JQuick::isJsapiRecordActive()) {
+        JQuick::recordJsapiAsyncCallback(mCtx, callbackId, json);
+    }
     auto it = mCallbacks.find(callbackId);
     if (it == mCallbacks.end()) return;
 
@@ -366,6 +369,15 @@ JSValue JQBaseObject::_SignalSubscribe(JSContext *ctx, JSValueConst, int argc,
     }
     int token = static_cast<int>(++cppObj->mNextCallbackId);
     cppObj->mSignalListeners[static_cast<uint32_t>(magic)].emplace_back(token, JS_DupValue(ctx, argv[0]));
+    if (JQuick::isJsapiRecordActive()) {
+        auto *tpl = static_cast<JQObjectTemplate *>(JQBaseRef::FromJSObject(func_data[0]));
+        const char *sigName = JS_AtomToCString(ctx, static_cast<JSAtom>(magic));
+        if (sigName) {
+            JQuick::recordJsapiSignalEvent(
+                ctx, "signal_sub", tpl ? tpl->mModuleName.c_str() : "", sigName, 0, nullptr);
+            JS_FreeCString(ctx, sigName);
+        }
+    }
     return JS_NewInt32(ctx, token);
 }
 
@@ -435,6 +447,16 @@ void JQBaseObject::_SignalDoPublish(JQBaseObject *obj, unsigned int prop,
                     return;
                 }
             }
+            JS_FreeCString(ctx, sigName);
+        }
+    }
+    if (JQuick::isJsapiRecordActive()) {
+        const char *sigName = JS_AtomToCString(ctx, static_cast<JSAtom>(prop));
+        if (sigName) {
+            JQuick::recordJsapiSignalEvent(
+                ctx, "signal_pub", "", sigName,
+                static_cast<int>(args.size()),
+                args.empty() ? nullptr : args.data());
             JS_FreeCString(ctx, sigName);
         }
     }
@@ -764,27 +786,65 @@ JSValue JQObjectTemplate::Caller(JSContext *ctx, JSValueConst this_val, int argc
         }
     }
 
+    const bool traceActive = JQuick::isJsapiTraceActive();
+    const char *tracePropName = traceActive ? JS_AtomToCString(ctx, static_cast<JSAtom>(propAtom)) : nullptr;
+    struct TracePropNameGuard {
+        JSContext *c;
+        const char *s;
+        ~TracePropNameGuard() { if (s) JS_FreeCString(c, s); }
+    } traceGuard{ctx, tracePropName};
+
+    auto runSyncWithTrace = [&](auto &&invokeFn) -> JSValue {
+        if (traceActive && !isSetter && tracePropName && JQuick::isJsapiReplayActive()) {
+            JSValue replayed = JS_UNDEFINED;
+            if (JQuick::tryReplayJsapiSyncCall(ctx, tpl->mModuleName.c_str(), tracePropName,
+                                               argc, argv, replayed)) {
+                if (JQuick::isJsapiRecordActive()) {
+                    JQuick::recordJsapiSyncCall(ctx, tpl->mModuleName.c_str(), tracePropName,
+                                                false, argc, argv, replayed);
+                }
+                return replayed;
+            }
+        }
+        JSValue ret = invokeFn();
+        if (traceActive && tracePropName && JQuick::isJsapiRecordActive() && !JS_IsException(ret)) {
+            JQuick::recordJsapiSyncCall(ctx, tpl->mModuleName.c_str(), tracePropName,
+                                        isSetter != 0, argc, argv, ret);
+        }
+        return ret;
+    };
+
     switch (prop.type) {
         case JQObjectProperty::PROP_CFUNC_GETSET: {
-            JSCFunction *fn = isSetter ? prop.c_setter : prop.c_getter;
-            return fn ? fn(ctx, this_val, argc, argv) : JS_UNDEFINED;
+            return runSyncWithTrace([&]() -> JSValue {
+                JSCFunction *fn = isSetter ? prop.c_setter : prop.c_getter;
+                return fn ? fn(ctx, this_val, argc, argv) : JS_UNDEFINED;
+            });
         }
         case JQObjectProperty::PROP_CFUNC: {
-            return prop.c_getter ? prop.c_getter(ctx, this_val, argc, argv) : JS_UNDEFINED;
+            return runSyncWithTrace([&]() -> JSValue {
+                return prop.c_getter ? prop.c_getter(ctx, this_val, argc, argv) : JS_UNDEFINED;
+            });
         }
         case JQObjectProperty::PROP_FN_GETSET: {
-            const auto &fn = isSetter ? prop.fn_setter : prop.fn_getter;
-            if (fn) fn(info);
-            return info.mReturnValue.Get();
+            return runSyncWithTrace([&]() -> JSValue {
+                const auto &fn = isSetter ? prop.fn_setter : prop.fn_getter;
+                if (fn) fn(info);
+                return info.mReturnValue.Get();
+            });
         }
         case JQObjectProperty::PROP_FN_CB: {
-            if (prop.fn_getter) prop.fn_getter(info);
-            return info.mReturnValue.Get();
+            return runSyncWithTrace([&]() -> JSValue {
+                if (prop.fn_getter) prop.fn_getter(info);
+                return info.mReturnValue.Get();
+            });
         }
         case JQObjectProperty::PROP_PROP_SIGNAL: {
-            const auto &fn = isSetter ? prop.fn_prop_sig_setter : prop.fn_prop_sig_getter;
-            if (fn) fn(info);
-            return info.mReturnValue.Get();
+            return runSyncWithTrace([&]() -> JSValue {
+                const auto &fn = isSetter ? prop.fn_prop_sig_setter : prop.fn_prop_sig_getter;
+                if (fn) fn(info);
+                return info.mReturnValue.Get();
+            });
         }
         case JQObjectProperty::PROP_ASYNC: {
             JQAsyncCallbackInfo asyncInfo;
@@ -824,6 +884,20 @@ JSValue JQObjectTemplate::Caller(JSContext *ctx, JSValueConst this_val, int argc
             if (holderRef && holderRef->mRefs) {
                 asyncInfo.mHolderWeak = holderRef->mRefs;
                 jquick_atomic_inc(&asyncInfo.mHolderWeak->mWeak);
+            }
+
+            if (traceActive && tracePropName) {
+                if (JQuick::isJsapiRecordActive()) {
+                    JQuick::recordJsapiAsyncCall(ctx, tpl->mModuleName.c_str(), tracePropName,
+                                                 asyncInfo.mCallbackId, asyncInfo.mParamsJson);
+                }
+                if (JQuick::isJsapiReplayActive()) {
+                    std::string replayPayload;
+                    if (JQuick::tryReplayJsapiAsyncCall(tpl->mModuleName.c_str(), tracePropName, replayPayload)) {
+                        asyncInfo.postCallbackJSON(replayPayload);
+                        return JS_UNDEFINED;
+                    }
+                }
             }
 
             auto asyncFn = prop.fn_async;
@@ -952,6 +1026,8 @@ void JQObjectTemplate::injectProperties(JSValue targetObj, int dataLen,
                 break;
         }
     }
+    JQuick::invokeCompatAuditObjectHook(
+        ctx, targetObj, mModuleName.empty() ? "jq_object" : mModuleName.c_str());
 }
 
 JSValue JQObjectTemplate::NewInstance(bool forceBaseObj) {

@@ -1197,6 +1197,10 @@ void QJS_ResetAllMVVMHooks(JSContext *ctx);
 const char *QJSMVVMActionToStr(int action);
 const char *QJSMVVMTypeToStr(int type);
 
+/* OpenFalcon bytecode introspection & targeted disassembly helpers */
+JSValue JS_DumpFunctionBytecodeToString(JSContext *ctx, JSValueConst func_val, JS_BOOL recursive);
+JSValue JS_InspectBytecodeMetadata(JSContext *ctx, JSValueConst bc_obj);
+
 #undef js_unlikely
 #undef js_force_inline
 

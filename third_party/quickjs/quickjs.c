@@ -56435,3 +56435,534 @@ void QJS_PauseAllMVVMHooks(JSContext *ctx) { (void)ctx; }
 void QJS_ResetAllMVVMHooks(JSContext *ctx) { (void)ctx; }
 const char *QJSMVVMActionToStr(int action) { (void)action; return "mvvm_action"; }
 const char *QJSMVVMTypeToStr(int type) { (void)type; return "mvvm_type"; }
+
+/* ============================================================================
+ * OpenFalcon targeted function disassembler & static bytecode metadata scanner
+ * ============================================================================ */
+
+static const char *const qjs_disasm_opcode_names[OP_COUNT + (OP_TEMP_END - OP_TEMP_START)] = {
+#define FMT(f)
+#define DEF(id, size, n_pop, n_push, f) #id,
+#include "quickjs-opcode.h"
+#undef DEF
+#undef FMT
+};
+
+static const char *qjs_short_opcode_name(int op)
+{
+#if SHORT_OPCODES
+    int idx = (op >= OP_TEMP_START) ? (op + (OP_TEMP_END - OP_TEMP_START)) : op;
+#else
+    int idx = op;
+#endif
+    if (idx < 0 || idx >= (int)countof(qjs_disasm_opcode_names))
+        return "invalid_op";
+    return qjs_disasm_opcode_names[idx];
+}
+
+static void qjs_dbuf_print_value_cb(void *opaque, const char *buf, size_t len)
+{
+    dbuf_put((DynBuf *)opaque, (const uint8_t *)buf, len);
+}
+
+static void qjs_dbuf_put_atom(JSContext *ctx, DynBuf *s, JSAtom atom)
+{
+    char buf[ATOM_GET_STR_BUF_SIZE];
+    const char *str;
+    if (atom == JS_ATOM_NULL) {
+        dbuf_putstr(s, "<null>");
+        return;
+    }
+    str = JS_AtomGetStr(ctx, buf, sizeof(buf), atom);
+    dbuf_putstr(s, str ? str : "<atom>");
+}
+
+static JSFunctionBytecode *qjs_unwrap_function_bytecode(JSContext *ctx, JSValueConst val,
+                                                        DynBuf *note_buf)
+{
+    JSValueConst cur = val;
+    int guard = 0;
+    while (JS_VALUE_GET_TAG(cur) == JS_TAG_OBJECT && guard++ < 8) {
+        JSObject *p = JS_VALUE_GET_OBJ(cur);
+        if (p->class_id == JS_CLASS_BOUND_FUNCTION && p->u.bound_function) {
+            if (note_buf)
+                dbuf_putstr(note_buf, ";; [Unwrapped bound function]\n");
+            cur = p->u.bound_function->func_obj;
+            continue;
+        }
+        if (js_class_has_bytecode(p->class_id))
+            return p->u.func.function_bytecode;
+        if (note_buf && JS_IsFunction(ctx, cur)) {
+            JSValue nm = JS_GetProperty(ctx, cur, JS_ATOM_name);
+            const char *ns = JS_ToCString(ctx, nm);
+            dbuf_printf(note_buf, "[Native C Function: %s]\n", (ns && ns[0]) ? ns : "<anonymous>");
+            if (ns) JS_FreeCString(ctx, ns);
+            JS_FreeValue(ctx, nm);
+        }
+        return NULL;
+    }
+    if (JS_VALUE_GET_TAG(cur) == JS_TAG_FUNCTION_BYTECODE)
+        return (JSFunctionBytecode *)JS_VALUE_GET_PTR(cur);
+    if (JS_VALUE_GET_TAG(cur) == JS_TAG_MODULE) {
+        JSModuleDef *m = (JSModuleDef *)JS_VALUE_GET_PTR(cur);
+        if (m && !m->init_func)
+            return qjs_unwrap_function_bytecode(ctx, m->func_obj, note_buf);
+    }
+    return NULL;
+}
+
+static void qjs_dump_single_bytecode_dbuf(JSContext *ctx, DynBuf *s, JSFunctionBytecode *b,
+                                          BOOL recursive, int depth)
+{
+    int i, pos, pos_next, op, size, idx, addr;
+    const uint8_t *tab;
+    int len;
+    uint8_t *bits;
+    const JSOpCode *oi;
+    JSPrintValueOptions pv_opts;
+
+    if (!b || depth > 8)
+        return;
+
+    if (b->has_debug && b->debug.filename != JS_ATOM_NULL) {
+        int line_num, col_num = 0;
+        qjs_dbuf_put_atom(ctx, s, b->debug.filename);
+        line_num = find_line_num(ctx, b, -1, &col_num);
+        dbuf_printf(s, ":%d:%d: ", line_num, col_num);
+    }
+    dbuf_printf(s, "function %s", (b->func_kind == JS_FUNC_GENERATOR) ? "*" : "");
+    qjs_dbuf_put_atom(ctx, s, b->func_name);
+    dbuf_printf(s, " (%s, bc_len=%d, stack=%d)\n",
+                b->is_v1_bc ? "BC_VERSION=1" : "BC_VERSION=5",
+                b->byte_code_len, b->stack_size);
+
+    if (b->arg_count && b->vardefs) {
+        dbuf_putstr(s, "  args:");
+        for (i = 0; i < b->arg_count; i++) {
+            dbuf_putc(s, ' ');
+            qjs_dbuf_put_atom(ctx, s, b->vardefs[i].var_name);
+        }
+        dbuf_putc(s, '\n');
+    }
+    if (b->var_count && b->vardefs) {
+        dbuf_putstr(s, "  locals:");
+        for (i = 0; i < b->var_count; i++) {
+            dbuf_printf(s, " [%d]=", i);
+            qjs_dbuf_put_atom(ctx, s, b->vardefs[b->arg_count + i].var_name);
+        }
+        dbuf_putc(s, '\n');
+    }
+    if (b->closure_var_count && b->closure_var) {
+        dbuf_putstr(s, "  closures:");
+        for (i = 0; i < b->closure_var_count; i++) {
+            JSClosureVar *cv = &b->closure_var[i];
+            dbuf_printf(s, " [%d]=", i);
+            qjs_dbuf_put_atom(ctx, s, cv->var_name);
+            dbuf_printf(s, "(%s:%s%d)",
+                        cv->is_local ? "local" : "parent",
+                        cv->is_arg ? "arg" : "loc", cv->var_idx);
+        }
+        dbuf_putc(s, '\n');
+    }
+
+    tab = b->byte_code_buf;
+    len = b->byte_code_len;
+    if (!tab || len <= 0)
+        return;
+
+    bits = js_mallocz(ctx, (size_t)len);
+    if (!bits)
+        return;
+
+    for (pos = 0; pos < len; pos = pos_next) {
+        op = tab[pos];
+        if (op >= OP_COUNT) {
+            pos_next = pos + 1;
+            continue;
+        }
+        oi = &short_opcode_info(op);
+        pos_next = pos + oi->size;
+        if (pos_next > len)
+            break;
+        switch (oi->fmt) {
+#if SHORT_OPCODES
+        case OP_FMT_label8:
+            addr = (pos + 1) + (int8_t)tab[pos + 1];
+            if (addr >= 0 && addr < len) bits[addr] |= 1;
+            break;
+        case OP_FMT_label16:
+            addr = (pos + 1) + (int16_t)get_u16(tab + pos + 1);
+            if (addr >= 0 && addr < len) bits[addr] |= 1;
+            break;
+#endif
+        case OP_FMT_atom_label_u8:
+        case OP_FMT_atom_label_u16:
+            addr = (pos + 5) + (int32_t)get_u32(tab + pos + 5);
+            if (addr >= 0 && addr < len) bits[addr] |= 1;
+            break;
+        case OP_FMT_label:
+        case OP_FMT_label_u16:
+            addr = (pos + 1) + (int32_t)get_u32(tab + pos + 1);
+            if (addr >= 0 && addr < len) bits[addr] |= 1;
+            break;
+        default:
+            break;
+        }
+    }
+
+    JS_PrintValueSetDefaultOptions(&pv_opts);
+    pv_opts.max_depth = 2;
+    pv_opts.max_string_length = 96;
+    pv_opts.max_item_count = 12;
+
+    dbuf_putstr(s, "  opcodes:\n");
+    pos = 0;
+    while (pos < len) {
+        op = tab[pos];
+        if (op >= OP_COUNT) {
+            dbuf_printf(s, "  %5d:  invalid_opcode(0x%02x)\n", pos, op);
+            pos++;
+            continue;
+        }
+        oi = &short_opcode_info(op);
+        size = oi->size;
+        if (pos + size > len) {
+            dbuf_printf(s, "  %5d:  truncated_opcode(0x%02x)\n", pos, op);
+            break;
+        }
+        if (bits[pos])
+            dbuf_printf(s, "  L%04d:  %s", pos, qjs_short_opcode_name(op));
+        else
+            dbuf_printf(s, "  %5d:  %s", pos, qjs_short_opcode_name(op));
+        pos++;
+        switch (oi->fmt) {
+        case OP_FMT_none_int:
+            dbuf_printf(s, " %d", op - OP_push_0);
+            break;
+        case OP_FMT_npopx:
+            dbuf_printf(s, " %d", op - OP_call0);
+            break;
+        case OP_FMT_u8:
+            dbuf_printf(s, " %u", get_u8(tab + pos));
+            break;
+        case OP_FMT_i8:
+            dbuf_printf(s, " %d", get_i8(tab + pos));
+            break;
+        case OP_FMT_u16:
+        case OP_FMT_npop:
+            dbuf_printf(s, " %u", get_u16(tab + pos));
+            break;
+        case OP_FMT_npop_u16:
+            dbuf_printf(s, " %u,%u", get_u16(tab + pos), get_u16(tab + pos + 2));
+            break;
+        case OP_FMT_i16:
+            dbuf_printf(s, " %d", get_i16(tab + pos));
+            break;
+        case OP_FMT_i32:
+            dbuf_printf(s, " %d", get_i32(tab + pos));
+            break;
+        case OP_FMT_u32:
+            dbuf_printf(s, " %u", get_u32(tab + pos));
+            break;
+#if SHORT_OPCODES
+        case OP_FMT_label8:
+            dbuf_printf(s, " -> L%04d", pos + get_i8(tab + pos));
+            break;
+        case OP_FMT_label16:
+            dbuf_printf(s, " -> L%04d", pos + get_i16(tab + pos));
+            break;
+#endif
+        case OP_FMT_label:
+            dbuf_printf(s, " -> L%04d", pos + (int32_t)get_u32(tab + pos));
+            break;
+        case OP_FMT_label_u16:
+            dbuf_printf(s, " -> L%04d,%u", pos + (int32_t)get_u32(tab + pos), get_u16(tab + pos + 4));
+            break;
+#if SHORT_OPCODES
+        case OP_FMT_const8:
+            idx = get_u8(tab + pos);
+            goto dump_cpool_entry;
+#endif
+        case OP_FMT_const:
+            idx = (int)get_u32(tab + pos);
+        dump_cpool_entry:
+            dbuf_printf(s, " cpool[%d]=", idx);
+            if (idx >= 0 && idx < b->cpool_count) {
+                if (JS_VALUE_GET_TAG(b->cpool[idx]) == JS_TAG_FUNCTION_BYTECODE) {
+                    JSFunctionBytecode *cb = (JSFunctionBytecode *)JS_VALUE_GET_PTR(b->cpool[idx]);
+                    dbuf_putstr(s, "<Function ");
+                    qjs_dbuf_put_atom(ctx, s, cb->func_name);
+                    dbuf_putc(s, '>');
+                } else {
+                    JS_PrintValue(ctx, qjs_dbuf_print_value_cb, s, b->cpool[idx], &pv_opts);
+                }
+            }
+            break;
+        case OP_FMT_atom:
+            dbuf_putc(s, ' ');
+            qjs_dbuf_put_atom(ctx, s, get_u32(tab + pos));
+            break;
+        case OP_FMT_atom_u8:
+            dbuf_putc(s, ' ');
+            qjs_dbuf_put_atom(ctx, s, get_u32(tab + pos));
+            dbuf_printf(s, ",%d", get_u8(tab + pos + 4));
+            break;
+        case OP_FMT_atom_u16:
+            dbuf_putc(s, ' ');
+            qjs_dbuf_put_atom(ctx, s, get_u32(tab + pos));
+            dbuf_printf(s, ",%d", get_u16(tab + pos + 4));
+            break;
+        case OP_FMT_atom_label_u8:
+        case OP_FMT_atom_label_u16:
+            dbuf_putc(s, ' ');
+            qjs_dbuf_put_atom(ctx, s, get_u32(tab + pos));
+            dbuf_printf(s, " -> L%04d,%u",
+                        (pos + 4) + (int32_t)get_u32(tab + pos + 4),
+                        (oi->fmt == OP_FMT_atom_label_u8) ? get_u8(tab + pos + 8) : get_u16(tab + pos + 8));
+            break;
+        case OP_FMT_none_loc:
+            idx = (op - OP_get_loc0) % 4;
+            goto dump_loc_entry;
+        case OP_FMT_loc8:
+            idx = get_u8(tab + pos);
+            goto dump_loc_entry;
+        case OP_FMT_loc:
+            idx = get_u16(tab + pos);
+        dump_loc_entry:
+            dbuf_printf(s, " loc[%d]", idx);
+            if (b->vardefs && idx >= 0 && idx < b->var_count) {
+                dbuf_putc(s, '(');
+                qjs_dbuf_put_atom(ctx, s, b->vardefs[b->arg_count + idx].var_name);
+                dbuf_putc(s, ')');
+            }
+            break;
+        case OP_FMT_none_arg:
+            idx = (op - OP_get_arg0) % 4;
+            goto dump_arg_entry;
+        case OP_FMT_arg:
+            idx = get_u16(tab + pos);
+        dump_arg_entry:
+            dbuf_printf(s, " arg[%d]", idx);
+            if (b->vardefs && idx >= 0 && idx < b->arg_count) {
+                dbuf_putc(s, '(');
+                qjs_dbuf_put_atom(ctx, s, b->vardefs[idx].var_name);
+                dbuf_putc(s, ')');
+            }
+            break;
+        case OP_FMT_none_var_ref:
+            idx = (op - OP_get_var_ref0) % 4;
+            goto dump_vref_entry;
+        case OP_FMT_var_ref:
+            idx = get_u16(tab + pos);
+        dump_vref_entry:
+            dbuf_printf(s, " closure[%d]", idx);
+            if (b->closure_var && idx >= 0 && idx < b->closure_var_count) {
+                dbuf_putc(s, '(');
+                qjs_dbuf_put_atom(ctx, s, b->closure_var[idx].var_name);
+                dbuf_putc(s, ')');
+            }
+            break;
+        default:
+            break;
+        }
+        dbuf_putc(s, '\n');
+        pos += size - 1;
+    }
+    js_free(ctx, bits);
+
+    if (recursive) {
+        for (i = 0; i < b->cpool_count; i++) {
+            if (JS_VALUE_GET_TAG(b->cpool[i]) == JS_TAG_FUNCTION_BYTECODE) {
+                dbuf_printf(s, "\n--- nested cpool[%d] ---\n", i);
+                qjs_dump_single_bytecode_dbuf(
+                    ctx, s, (JSFunctionBytecode *)JS_VALUE_GET_PTR(b->cpool[i]), TRUE, depth + 1);
+            }
+        }
+    }
+}
+
+JSValue JS_DumpFunctionBytecodeToString(JSContext *ctx, JSValueConst func_val, JS_BOOL recursive)
+{
+    DynBuf dbuf;
+    JSFunctionBytecode *b;
+    JSValue res;
+
+    if (!ctx)
+        return JS_UNDEFINED;
+    js_dbuf_init(ctx, &dbuf);
+    b = qjs_unwrap_function_bytecode(ctx, func_val, &dbuf);
+    if (b) {
+        qjs_dump_single_bytecode_dbuf(ctx, &dbuf, b, recursive ? TRUE : FALSE, 0);
+    } else if (dbuf.size == 0) {
+        dbuf_putstr(&dbuf, "[Not a QuickJS bytecode function]");
+    }
+    res = JS_NewStringLen(ctx, (const char *)dbuf.buf, dbuf.size);
+    dbuf_free(&dbuf);
+    return res;
+}
+
+typedef struct {
+    JSValue called_methods;
+    JSValue read_props;
+    JSValue written_props;
+    JSValue global_vars;
+    JSValue string_literals;
+    int func_count;
+    int64_t total_bc_bytes;
+    BOOL any_v1_bc;
+} QJSBytecodeScanAcc;
+
+static void qjs_scan_record_atom(JSContext *ctx, JSValue map_obj, JSAtom atom)
+{
+    JSValue cur;
+    int32_t n = 0;
+    if (atom == JS_ATOM_NULL)
+        return;
+    cur = JS_GetProperty(ctx, map_obj, atom);
+    if (JS_IsNumber(cur))
+        JS_ToInt32(ctx, &n, cur);
+    JS_FreeValue(ctx, cur);
+    JS_SetProperty(ctx, map_obj, atom, JS_NewInt32(ctx, n + 1));
+}
+
+static void qjs_scan_bytecode_rec(JSContext *ctx, JSFunctionBytecode *b,
+                                  QJSBytecodeScanAcc *acc, int depth)
+{
+    int pos, op, size, i;
+    const uint8_t *tab;
+    int len;
+    const JSOpCode *oi;
+
+    if (!b || depth > 32)
+        return;
+    acc->func_count++;
+    acc->total_bc_bytes += b->byte_code_len;
+    if (b->is_v1_bc)
+        acc->any_v1_bc = TRUE;
+
+    tab = b->byte_code_buf;
+    len = b->byte_code_len;
+    pos = 0;
+    while (tab && pos < len) {
+        JSAtom atom;
+        op = tab[pos];
+        if (op >= OP_COUNT) {
+            pos++;
+            continue;
+        }
+        oi = &short_opcode_info(op);
+        size = oi->size;
+        if (pos + size > len)
+            break;
+        if (oi->fmt == OP_FMT_atom || oi->fmt == OP_FMT_atom_u8 ||
+            oi->fmt == OP_FMT_atom_u16 || oi->fmt == OP_FMT_atom_label_u8 ||
+            oi->fmt == OP_FMT_atom_label_u16) {
+            atom = get_u32(tab + pos + 1);
+            if (op == OP_get_field2) {
+                qjs_scan_record_atom(ctx, acc->called_methods, atom);
+            } else if (op == OP_get_field) {
+                qjs_scan_record_atom(ctx, acc->read_props, atom);
+            } else if (op == OP_put_field || op == OP_define_field || op == OP_define_method) {
+                qjs_scan_record_atom(ctx, acc->written_props, atom);
+            } else if (op == OP_get_var || op == OP_get_var_undef || op == OP_check_var ||
+                       op == OP_put_var || op == OP_put_var_init || op == OP_put_var_strict) {
+                qjs_scan_record_atom(ctx, acc->global_vars, atom);
+            }
+        }
+        pos += size;
+    }
+
+    for (i = 0; i < b->cpool_count; i++) {
+        JSValue cv = b->cpool[i];
+        int tag = JS_VALUE_GET_TAG(cv);
+        if (tag == JS_TAG_FUNCTION_BYTECODE) {
+            qjs_scan_bytecode_rec(ctx, (JSFunctionBytecode *)JS_VALUE_GET_PTR(cv), acc, depth + 1);
+        } else if (tag == JS_TAG_STRING) {
+            const char *cstr = JS_ToCString(ctx, cv);
+            if (cstr) {
+                size_t slen = strlen(cstr);
+                if (slen > 0 && slen <= 128) {
+                    JSAtom sa = JS_NewAtomLen(ctx, cstr, slen);
+                    if (sa != JS_ATOM_NULL) {
+                        qjs_scan_record_atom(ctx, acc->string_literals, sa);
+                        JS_FreeAtom(ctx, sa);
+                    }
+                }
+                JS_FreeCString(ctx, cstr);
+            }
+        }
+    }
+}
+
+JSValue JS_InspectBytecodeMetadata(JSContext *ctx, JSValueConst bc_obj)
+{
+    JSValue out;
+    QJSBytecodeScanAcc acc;
+    JSFunctionBytecode *root_bc = NULL;
+
+    if (!ctx)
+        return JS_UNDEFINED;
+
+    out = JS_NewObject(ctx);
+    acc.called_methods = JS_NewObjectProto(ctx, JS_NULL);
+    acc.read_props = JS_NewObjectProto(ctx, JS_NULL);
+    acc.written_props = JS_NewObjectProto(ctx, JS_NULL);
+    acc.global_vars = JS_NewObjectProto(ctx, JS_NULL);
+    acc.string_literals = JS_NewObjectProto(ctx, JS_NULL);
+    acc.func_count = 0;
+    acc.total_bc_bytes = 0;
+    acc.any_v1_bc = FALSE;
+
+    if (JS_VALUE_GET_TAG(bc_obj) == JS_TAG_MODULE) {
+        JSModuleDef *m = (JSModuleDef *)JS_VALUE_GET_PTR(bc_obj);
+        JSValue req_arr = JS_NewArray(ctx);
+        JSValue imp_arr = JS_NewArray(ctx);
+        JSValue exp_arr = JS_NewArray(ctx);
+        int i;
+
+        JS_SetPropertyStr(ctx, out, "isModule", JS_TRUE);
+        JS_SetPropertyStr(ctx, out, "moduleName", JS_AtomToString(ctx, m->module_name));
+
+        for (i = 0; i < m->req_module_entries_count; i++) {
+            JS_SetPropertyUint32(ctx, req_arr, (uint32_t)i,
+                                 JS_AtomToString(ctx, m->req_module_entries[i].module_name));
+        }
+        for (i = 0; i < m->import_entries_count; i++) {
+            JSImportEntry *ie = &m->import_entries[i];
+            JSValue item = JS_NewObject(ctx);
+            if (ie->req_module_idx >= 0 && ie->req_module_idx < m->req_module_entries_count) {
+                JS_SetPropertyStr(ctx, item, "module",
+                    JS_AtomToString(ctx, m->req_module_entries[ie->req_module_idx].module_name));
+            }
+            JS_SetPropertyStr(ctx, item, "name", JS_AtomToString(ctx, ie->import_name));
+            JS_SetPropertyStr(ctx, item, "isStar", JS_NewBool(ctx, ie->is_star));
+            JS_SetPropertyUint32(ctx, imp_arr, (uint32_t)i, item);
+        }
+        for (i = 0; i < m->export_entries_count; i++) {
+            JS_SetPropertyUint32(ctx, exp_arr, (uint32_t)i,
+                                 JS_AtomToString(ctx, m->export_entries[i].export_name));
+        }
+        JS_SetPropertyStr(ctx, out, "reqModules", req_arr);
+        JS_SetPropertyStr(ctx, out, "imports", imp_arr);
+        JS_SetPropertyStr(ctx, out, "exports", exp_arr);
+
+        root_bc = qjs_unwrap_function_bytecode(ctx, m->func_obj, NULL);
+    } else {
+        JS_SetPropertyStr(ctx, out, "isModule", JS_FALSE);
+        root_bc = qjs_unwrap_function_bytecode(ctx, bc_obj, NULL);
+    }
+
+    if (root_bc) {
+        qjs_scan_bytecode_rec(ctx, root_bc, &acc, 0);
+    }
+
+    JS_SetPropertyStr(ctx, out, "isBcVersion1", JS_NewBool(ctx, acc.any_v1_bc));
+    JS_SetPropertyStr(ctx, out, "functionCount", JS_NewInt32(ctx, acc.func_count));
+    JS_SetPropertyStr(ctx, out, "totalBytecodeBytes", JS_NewInt64(ctx, acc.total_bc_bytes));
+    JS_SetPropertyStr(ctx, out, "calledMethods", acc.called_methods);
+    JS_SetPropertyStr(ctx, out, "readProps", acc.read_props);
+    JS_SetPropertyStr(ctx, out, "writtenProps", acc.written_props);
+    JS_SetPropertyStr(ctx, out, "globalVars", acc.global_vars);
+    JS_SetPropertyStr(ctx, out, "stringLiterals", acc.string_literals);
+    return out;
+}

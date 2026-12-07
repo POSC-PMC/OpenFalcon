@@ -740,6 +740,160 @@ static const char *const kPreVueBootstrapJs = R"JS(
   registerAttachedSubtree(docBody);
   g.document.body = docBody;
   g.document.documentElement = docBody;
+
+  // Compatibility boundary audit prototypes & auto-mock factory
+  var kIgnoredAuditProps = {
+    then:1, toJSON:1, valueOf:1, toString:1, toLocaleString:1, constructor:1,
+    hasOwnProperty:1, isPrototypeOf:1, propertyIsEnumerable:1, __proto__:1,
+    default:1, __esModule:1, splice:1, nodeType:1, tagName:1, localName:1,
+    _isVue:1, __ob__:1, __v_skip:1, _isVNode:1, _isDestroyed:1, _beingDestroyed:1,
+    render:1, staticRenderFns:1, _compiled:1, $el:1, _nid:1, length:1, name:1,
+    prototype:1, arguments:1, caller:1, Symbol:1
+  };
+  var auditProtoCache = Object.create(null);
+  var mockMemberCache = Object.create(null);
+
+  function captureJsStack() {
+    try {
+      return (new Error()).stack || "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function formatAuditArgs(args) {
+    var parts = [];
+    var lim = Math.min(args.length, 4);
+    for (var i = 0; i < lim; i++) {
+      var a = args[i];
+      if (typeof a === "function") parts.push("[Function]");
+      else if (a === undefined) parts.push("undefined");
+      else {
+        try {
+          var s = JSON.stringify(a);
+          parts.push(s && s.length > 80 ? s.slice(0, 80) + "..." : String(s));
+        } catch (_) {
+          parts.push(String(a));
+        }
+      }
+    }
+    if (args.length > lim) parts.push("...");
+    return parts.join(", ");
+  }
+
+  function makeMockCallable(fullKey, category) {
+    if (mockMemberCache[fullKey]) return mockMemberCache[fullKey];
+    var stub = function() {
+      if (typeof __of_report_compat_issue === "function") {
+        __of_report_compat_issue(category + "_call", fullKey,
+                                 "args=(" + formatAuditArgs(arguments) + ")",
+                                 captureJsStack());
+      }
+      var mockRes = { ret: 0, code: 0, success: true, result: true, data: {} };
+      for (var i = 0; i < arguments.length; i++) {
+        var arg = arguments[i];
+        if (typeof arg === "function") {
+          try { g.setTimeout(function(cb) { try { cb(mockRes); } catch (_) {} }, 0, arg); } catch (_) {}
+        } else if (arg && typeof arg === "object") {
+          if (typeof arg.success === "function") {
+            try { g.setTimeout(function(o) { try { o.success(mockRes); if (typeof o.complete === "function") o.complete(mockRes); } catch (_) {} }, 0, arg); } catch (_) {}
+          }
+        }
+      }
+      return Promise.resolve(mockRes);
+    };
+    stub.on = function(_cb) {
+      if (typeof __of_report_compat_issue === "function") {
+        __of_report_compat_issue("missing_jsapi_signal", fullKey + ".on", "", captureJsStack());
+      }
+      return 1;
+    };
+    stub.off = function() {};
+    mockMemberCache[fullKey] = stub;
+    return stub;
+  }
+
+  function getOrCreateAuditProto(scopeLabel, isDomProto) {
+    var key = (isDomProto ? "dom:" : "api:") + scopeLabel;
+    if (auditProtoCache[key]) return auditProtoCache[key];
+    var baseTarget = {};
+    var p = new Proxy(baseTarget, {
+      get: function(target, prop, receiver) {
+        if (prop in Object.prototype) {
+          return Reflect.get(target, prop, receiver);
+        }
+        var mode = (typeof __of_compat_audit_mode === "function") ? __of_compat_audit_mode() : 0;
+        if (!mode || typeof prop !== "string" || !prop || kIgnoredAuditProps[prop]) {
+          return undefined;
+        }
+        if (prop.charCodeAt(0) === 95) {
+          // Ignore internal '_' / '__' expandos probed by Vue 2 patch/transition/reactivity
+          if (isDomProto || prop.charCodeAt(1) === 95) return undefined;
+        }
+        var cat = isDomProto ? "missing_dom_member" : "missing_jsapi_member";
+        var itemName;
+        if (isDomProto && receiver && typeof receiver.localName === "string") {
+          itemName = "<" + receiver.localName + ">." + prop;
+        } else {
+          itemName = scopeLabel + "." + prop;
+        }
+        if (typeof __of_report_compat_issue === "function") {
+          __of_report_compat_issue(cat, itemName, "", captureJsStack());
+        }
+        if (mode === 2) {
+          return makeMockCallable(itemName, cat);
+        }
+        return undefined;
+      }
+    });
+    auditProtoCache[key] = p;
+    return p;
+  }
+
+  g.__of_attach_audit_proto = function(obj, scopeLabel) {
+    if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return obj;
+    try {
+      var curProto = Object.getPrototypeOf(obj);
+      if (curProto === Object.prototype) {
+        Object.setPrototypeOf(obj, getOrCreateAuditProto(String(scopeLabel || "object"), false));
+      }
+    } catch (_) {}
+    return obj;
+  };
+
+  var mockModuleCache = Object.create(null);
+  g.__of_make_audit_mock_module = function(modName) {
+    var mn = String(modName || "unknown");
+    if (mockModuleCache[mn]) return mockModuleCache[mn];
+    var modTarget = function() {
+      return g.__of_make_audit_mock_module(mn + "()");
+    };
+    var proxy = new Proxy(modTarget, {
+      get: function(_t, prop) {
+        if (prop === "default") return proxy;
+        if (prop === "__esModule") return true;
+        if (typeof prop !== "string" || !prop || kIgnoredAuditProps[prop]) return undefined;
+        var fullKey = "mock_mod:" + mn + "." + prop;
+        if (typeof __of_report_compat_issue === "function") {
+          __of_report_compat_issue("missing_jsapi_member", fullKey, "on mocked module", captureJsStack());
+        }
+        return makeMockCallable(fullKey, "missing_jsapi_member");
+      },
+      construct: function(_t, args) {
+        if (typeof __of_report_compat_issue === "function") {
+          __of_report_compat_issue("missing_jsapi_ctor", "new " + mn,
+                                   "args=(" + formatAuditArgs(args || []) + ")",
+                                   captureJsStack());
+        }
+        return g.__of_make_audit_mock_module(mn + "#instance");
+      }
+    });
+    mockModuleCache[mn] = proxy;
+    return proxy;
+  };
+
+  Object.setPrototypeOf(DomNodeJS.prototype, getOrCreateAuditProto("DomNode", true));
+  g.__of_attach_audit_proto(g.document, "document");
 })(globalThis);
 )JS";
 
@@ -753,6 +907,25 @@ static const char *const kPostVueBootstrapJs = R"JS(
   Vue.config.silent = true;
   Vue.config.productionTip = false;
   Vue.config.devtools = false;
+  Vue.config.errorHandler = function(err, vm, info) {
+    var compName = (vm && vm.$options && (vm.$options.name || vm.$options._componentTag)) || "VueVM";
+    var msg = (err && (err.message || String(err))) || "VueError";
+    var stk = (err && err.stack) || "";
+    g.console.error("[Vue error in " + compName + " (" + (info || "hook") + ")]:", err);
+    if (typeof __of_compat_audit_mode === "function" && __of_compat_audit_mode() > 0 &&
+        typeof __of_report_compat_issue === "function") {
+      __of_report_compat_issue("vue_error", compName + ":" + (info || "hook"), msg, stk);
+    }
+  };
+  g.addEventListener("unhandledrejection", function(evt) {
+    if (typeof __of_compat_audit_mode === "function" && __of_compat_audit_mode() > 0 &&
+        typeof __of_report_compat_issue === "function") {
+      var reason = evt && (evt.reason !== undefined ? evt.reason : evt);
+      var msg = (reason && (reason.message || String(reason))) || "UnhandledRejection";
+      var stk = (reason && reason.stack) || "";
+      __of_report_compat_issue("unhandled_rejection", msg, "", stk);
+    }
+  });
   var kReserved = {
     div:1, text:1, image:1, img:1, scroller:1, list:1, cell:1, header:1,
     textarea:1, input:1, richtext:1, canvas:1, span:1, p:1, a:1, button:1,
@@ -980,6 +1153,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
         return handled;
       }
     };
+    if (typeof g.__of_attach_audit_proto === "function") g.__of_attach_audit_proto(np, "$npage");
     return np;
   }
 
@@ -2147,6 +2321,209 @@ static const char *const kPostVueBootstrapJs = R"JS(
       try { if (appInstance) appInstance.onHide(); } catch (_) {}
       $falcon.trigger("appHide", {});
     }
+  };
+
+  if (typeof g.__of_attach_audit_proto === "function") {
+    g.__of_attach_audit_proto($falcon, "$falcon");
+    g.__of_attach_audit_proto($falcon.env, "$falcon.env");
+    g.__of_attach_audit_proto(domModuleApi, "$dom");
+    g.__of_attach_audit_proto(storageApi, "storage");
+  }
+
+  // Live Vue 2 instance & DOM introspection helpers for /dumpVue and /eval
+  g.__of_get_node = function(nid) {
+    return (g.__of_node_registry && g.__of_node_registry[Number(nid)]) || null;
+  };
+  g.__of_top_page = function() {
+    return pageStack.length ? pageStack[pageStack.length - 1] : null;
+  };
+  g.__of_top_vm = function() {
+    var p = g.__of_top_page();
+    return (p && p.$vm) || null;
+  };
+  g.__of_all_vms = function() {
+    var out = [];
+    function walk(vm) {
+      if (!vm) return;
+      out.push(vm);
+      var ch = vm.$children || [];
+      for (var i = 0; i < ch.length; i++) walk(ch[i]);
+    }
+    for (var i = 0; i < pageStack.length; i++) {
+      if (pageStack[i] && pageStack[i].$vm) walk(pageStack[i].$vm);
+    }
+    return out;
+  };
+  g.__of_vm = function(uidOrName) {
+    var all = g.__of_all_vms();
+    for (var i = 0; i < all.length; i++) {
+      var vm = all[i];
+      if (vm._uid === uidOrName || String(vm._uid) === String(uidOrName)) return vm;
+      var nm = vm.$options && (vm.$options.name || vm.$options._componentTag);
+      if (nm && nm === uidOrName) return vm;
+    }
+    return null;
+  };
+
+  function safePreviewValue(val, depth, seen) {
+    if (val === null || val === undefined) return val;
+    var t = typeof val;
+    if (t === "boolean" || t === "number") {
+      return (t === "number" && !isFinite(val)) ? String(val) : val;
+    }
+    if (t === "string") {
+      return val.length > 160 ? (val.slice(0, 160) + "...(" + val.length + " chars)") : val;
+    }
+    if (t === "function") {
+      return "[Function " + (val.name || "anonymous") + "]";
+    }
+    if (t !== "object") return String(val);
+    if (val._isVue) return "[VueVM uid=" + val._uid + "]";
+    if (typeof val._nid === "number") return "[DomNode <" + (val.localName || "node") + "> nid=" + val._nid + "]";
+    if (depth <= 0) {
+      return Array.isArray(val) ? ("[Array(" + val.length + ")]") : "[Object]";
+    }
+    if (seen.indexOf(val) >= 0) return "[Circular]";
+    seen.push(val);
+    if (Array.isArray(val)) {
+      var arrOut = [];
+      var lim = Math.min(val.length, 20);
+      for (var i = 0; i < lim; i++) {
+        arrOut.push(safePreviewValue(val[i], depth - 1, seen));
+      }
+      if (val.length > lim) arrOut.push("...+" + (val.length - lim) + " more");
+      seen.pop();
+      return arrOut;
+    }
+    var objOut = {};
+    var keys = Object.keys(val);
+    var klim = Math.min(keys.length, 40);
+    for (var k = 0; k < klim; k++) {
+      var key = keys[k];
+      if (key === "__ob__" || key === "_watchers") continue;
+      try {
+        objOut[key] = safePreviewValue(val[key], depth - 1, seen);
+      } catch (e) {
+        objOut[key] = "[GetterError: " + (e && e.message ? e.message : String(e)) + "]";
+      }
+    }
+    if (keys.length > klim) objOut.__truncatedKeys = keys.length - klim;
+    seen.pop();
+    return objOut;
+  }
+
+  function serializeVmNode(vm, maxDepth, curDepth) {
+    if (!vm || curDepth > maxDepth) return null;
+    var opts = vm.$options || {};
+    var name = opts.name || opts._componentTag ||
+               (vm.$vnode && vm.$vnode.tag) ||
+               (opts.$isRootPageComp ? "PageRoot" : "AnonymousComponent");
+    var el = vm.$el;
+    var elInfo = null;
+    if (el && typeof el._nid === "number") {
+      elInfo = {
+        nid: el._nid,
+        tag: el.localName || el.tagName,
+        className: el._rawClass || "",
+        listeners: el._listeners ? Object.keys(el._listeners) : []
+      };
+    }
+    var dataSnap = {};
+    if (vm._data && typeof vm._data === "object") {
+      dataSnap = safePreviewValue(vm._data, 2, []);
+    }
+    var propsSnap = {};
+    if (vm._props && typeof vm._props === "object") {
+      propsSnap = safePreviewValue(vm._props, 2, []);
+    }
+    var computedSnap = {};
+    if (vm._computedWatchers && typeof vm._computedWatchers === "object") {
+      var ckeys = Object.keys(vm._computedWatchers);
+      for (var i = 0; i < ckeys.length && i < 32; i++) {
+        var ck = ckeys[i];
+        try {
+          computedSnap[ck] = safePreviewValue(vm[ck], 2, []);
+        } catch (e) {
+          computedSnap[ck] = "[Error: " + (e && e.message ? e.message : String(e)) + "]";
+        }
+      }
+    }
+    var methodsList = opts.methods ? Object.keys(opts.methods) : [];
+    var styleClasses = opts.style ? Object.keys(opts.style) : [];
+    var refsSnap = {};
+    if (vm.$refs && typeof vm.$refs === "object") {
+      var rkeys = Object.keys(vm.$refs);
+      for (var r = 0; r < rkeys.length; r++) {
+        var rk = rkeys[r];
+        var rv = vm.$refs[rk];
+        refsSnap[rk] = safePreviewValue(rv, 1, []);
+      }
+    }
+    var childrenOut = [];
+    var ch = vm.$children || [];
+    for (var c = 0; c < ch.length; c++) {
+      var childSnap = serializeVmNode(ch[c], maxDepth, curDepth + 1);
+      if (childSnap) childrenOut.push(childSnap);
+    }
+    return {
+      uid: vm._uid,
+      name: name,
+      el: elInfo,
+      props: propsSnap,
+      data: dataSnap,
+      computed: computedSnap,
+      methods: methodsList,
+      refs: refsSnap,
+      styleClassCount: styleClasses.length,
+      children: childrenOut
+    };
+  }
+
+  function collectInteractiveDomListeners(rootEl, outArr) {
+    if (!rootEl || outArr.length >= 200) return;
+    var ls = rootEl._listeners ? Object.keys(rootEl._listeners) : [];
+    if (ls.length > 0) {
+      outArr.push({
+        nid: rootEl._nid,
+        tag: rootEl.localName || rootEl.tagName,
+        className: rootEl._rawClass || "",
+        events: ls,
+        text: (rootEl._text || "").slice(0, 40)
+      });
+    }
+    var ch = rootEl.childNodes || [];
+    for (var i = 0; i < ch.length; i++) {
+      collectInteractiveDomListeners(ch[i], outArr);
+    }
+  }
+
+  g.__of_dump_vue_tree = function(maxDepth) {
+    var md = (typeof maxDepth === "number" && maxDepth > 0) ? maxDepth : 12;
+    var pagesOut = [];
+    for (var i = 0; i < pageStack.length; i++) {
+      var p = pageStack[i];
+      if (!p) continue;
+      var listeners = [];
+      if (p._rootContainer) collectInteractiveDomListeners(p._rootContainer, listeners);
+      pagesOut.push({
+        pageId: p.$pageId,
+        pageName: p.pageName || p.$pageName || "",
+        isTop: i === pageStack.length - 1,
+        options: safePreviewValue(p.options || {}, 2, []),
+        rootVm: p.$vm ? serializeVmNode(p.$vm, md, 0) : null,
+        interactiveNodes: listeners
+      });
+    }
+    var servicesOut = Object.keys(g.__of_services || {});
+    return JSON.stringify({
+      ret: 0,
+      code: 0,
+      app: g.$appid || "",
+      theme: $falcon.theme || "",
+      pageCount: pagesOut.length,
+      activeServices: servicesOut,
+      pages: pagesOut
+    });
   };
 })(globalThis);
 )JS";

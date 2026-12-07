@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "jquick/jquick_abi.h"
+#include "openfalcon/compat_audit.h"
 #include "openfalcon/dom_bridge.h"
 #include "openfalcon/font_manager.h"
 #include "openfalcon/pkg_manager.h"
@@ -288,6 +289,8 @@ public:
               int stripOverride = -1,
               const std::string &initialAppOverride = "",
               const std::string &initialPageOverride = "index") {
+        openfalcon::initCompatAuditFromEnv();
+        JQuick::initJsapiTraceFromEnv();
         mProfile = openfalcon::detectPlatformProfile(stripMode, profilePath, stripOverride);
         mHomeAppId = (initialAppOverride == "openpen-home") ? std::string("openpen-home")
                                                             : mProfile.defaultHomeAppId;
@@ -3160,6 +3163,185 @@ private:
             return resp;
         }
 
+        if (uri == "/compat") {
+            std::string act = parseField("action");
+            std::string modeStr = parseField("mode");
+            std::string filterApp = parseField("appID", "appid");
+            if (act == "clear") {
+                openfalcon::clearCompatIssues();
+            }
+            if (!modeStr.empty()) {
+                openfalcon::setCompatAuditMode(openfalcon::parseCompatAuditModeStr(modeStr));
+            } else if (act == "on" || act == "warn") {
+                openfalcon::setCompatAuditMode(openfalcon::CompatAuditMode::Warn);
+            } else if (act == "mock") {
+                openfalcon::setCompatAuditMode(openfalcon::CompatAuditMode::Mock);
+            } else if (act == "off") {
+                openfalcon::setCompatAuditMode(openfalcon::CompatAuditMode::Off);
+            }
+            return openfalcon::exportCompatReportJson(filterApp);
+        }
+
+        auto resolveInspectDom = [&](const std::string &reqAppId) -> openfalcon::DomBridge * {
+            if (!reqAppId.empty()) {
+                if (mSession && mSession->appId == reqAppId && mSession->domBridge) {
+                    return mSession->domBridge.get();
+                }
+                for (const auto &bg : mBackgroundSessions) {
+                    if (bg && bg->appId == reqAppId && bg->domBridge) {
+                        return bg->domBridge.get();
+                    }
+                }
+                return nullptr;
+            }
+            return activeDom();
+        };
+
+        if (uri == "/dumpVue") {
+            std::string targetApp = parseField("appID", "appid");
+            int maxDepth = std::clamp(static_cast<int>(parseNumField("maxDepth", 12.0)), 1, 32);
+            std::string resp;
+            bool ran = runOnMainThreadTimed([&]() {
+                openfalcon::DomBridge *dom = resolveInspectDom(targetApp);
+                JSContext *ctx = dom ? dom->context() : nullptr;
+                if (!ctx) {
+                    resp = "{\"ret\":-1,\"code\":-1,\"message\":\"no active JSContext\"}";
+                    return;
+                }
+                JSValue global = JS_GetGlobalObject(ctx);
+                JSValue fn = JS_GetPropertyStr(ctx, global, "__of_dump_vue_tree");
+                if (JS_IsFunction(ctx, fn)) {
+                    JSValue arg = JS_NewInt32(ctx, maxDepth);
+                    JSValue r = JS_Call(ctx, fn, global, 1, &arg);
+                    JS_FreeValue(ctx, arg);
+                    if (JS_IsException(r)) {
+                        JSValue exc = JS_GetException(ctx);
+                        const char *es = JS_ToCString(ctx, exc);
+                        resp = "{\"ret\":-1,\"code\":-1,\"message\":\"" + jsonEscapeStr(es ? es : "dumpVue error") + "\"}";
+                        if (es) JS_FreeCString(ctx, es);
+                        JS_FreeValue(ctx, exc);
+                    } else {
+                        const char *s = JS_ToCString(ctx, r);
+                        resp = s ? s : "{\"ret\":-1,\"code\":-1,\"message\":\"empty dumpVue\"}";
+                        if (s) JS_FreeCString(ctx, s);
+                    }
+                    JS_FreeValue(ctx, r);
+                } else {
+                    resp = "{\"ret\":-1,\"code\":-1,\"message\":\"__of_dump_vue_tree unavailable\"}";
+                }
+                JS_FreeValue(ctx, fn);
+                JS_FreeValue(ctx, global);
+            });
+            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            return resp;
+        }
+
+        if (uri == "/eval" || uri == "/disasm") {
+            const bool isDisasm = (uri == "/disasm");
+            std::string expr = parseField("expr", "code");
+            std::string targetApp = parseField("appID", "appid");
+            bool recursive = jsonExtractFieldBool(body, "recursive", false);
+            if (expr.empty()) {
+                return "{\"ret\":-1,\"code\":-1,\"message\":\"missing expr\"}";
+            }
+            std::string resp;
+            bool ran = runOnMainThreadTimed([&]() {
+                openfalcon::DomBridge *dom = resolveInspectDom(targetApp);
+                JSContext *ctx = dom ? dom->context() : nullptr;
+                if (!ctx) {
+                    resp = "{\"ret\":-1,\"code\":-1,\"message\":\"no active JSContext\"}";
+                    return;
+                }
+                JSValue val = JS_Eval(ctx, expr.c_str(), expr.size(), "<cli_eval>", JS_EVAL_TYPE_GLOBAL);
+                drainJobs();
+                if (dom) dom->markWindowDirty();
+                if (JS_IsException(val)) {
+                    JSValue exc = JS_GetException(ctx);
+                    const char *es = JS_ToCString(ctx, exc);
+                    std::string stackStr;
+                    if (JS_IsObject(exc)) {
+                        JSValue st = JS_GetPropertyStr(ctx, exc, "stack");
+                        const char *ss = JS_IsUndefined(st) ? nullptr : JS_ToCString(ctx, st);
+                        if (ss) {
+                            stackStr = ss;
+                            JS_FreeCString(ctx, ss);
+                        }
+                        JS_FreeValue(ctx, st);
+                    }
+                    resp = "{\"ret\":-1,\"code\":-1,\"error\":\"" +
+                           jsonEscapeStr(es ? es : "EvalError") + "\",\"stack\":\"" +
+                           jsonEscapeStr(stackStr) + "\"}";
+                    if (es) JS_FreeCString(ctx, es);
+                    JS_FreeValue(ctx, exc);
+                    return;
+                }
+                if (isDisasm) {
+                    JSValue bcStr = JS_DumpFunctionBytecodeToString(ctx, val, recursive ? 1 : 0);
+                    const char *bs = JS_ToCString(ctx, bcStr);
+                    resp = "{\"ret\":0,\"code\":0,\"app\":\"" + jsonEscapeStr(dom->appId()) +
+                           "\",\"expr\":\"" + jsonEscapeStr(expr) +
+                           "\",\"bytecode\":\"" + jsonEscapeStr(bs ? bs : "") + "\"}";
+                    if (bs) JS_FreeCString(ctx, bs);
+                    JS_FreeValue(ctx, bcStr);
+                    JS_FreeValue(ctx, val);
+                    return;
+                }
+                std::string resultField = "null";
+                if (JS_IsUndefined(val)) {
+                    resultField = "\"[undefined]\"";
+                } else if (JS_IsFunction(ctx, val)) {
+                    const char *fs = JS_ToCString(ctx, val);
+                    resultField = "\"" + jsonEscapeStr(fs ? fs : "[Function]") + "\"";
+                    if (fs) JS_FreeCString(ctx, fs);
+                } else {
+                    JSValue jstr = JS_JSONStringify(ctx, val, JS_UNDEFINED, JS_UNDEFINED);
+                    if (!JS_IsException(jstr) && JS_IsString(jstr)) {
+                        const char *js = JS_ToCString(ctx, jstr);
+                        if (js) {
+                            resultField = js;
+                            JS_FreeCString(ctx, js);
+                        }
+                    } else {
+                        if (JS_IsException(jstr)) JS_FreeValue(ctx, JS_GetException(ctx));
+                        const char * fb = JS_ToCString(ctx, val);
+                        resultField = "\"" + jsonEscapeStr(fb ? fb : "") + "\"";
+                        if (fb) JS_FreeCString(ctx, fb);
+                    }
+                    JS_FreeValue(ctx, jstr);
+                }
+                resp = "{\"ret\":0,\"code\":0,\"app\":\"" + jsonEscapeStr(dom->appId()) +
+                       "\",\"result\":" + resultField + "}";
+                JS_FreeValue(ctx, val);
+            });
+            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            return resp;
+        }
+
+        if (uri == "/trace") {
+            std::string act = parseField("action");
+            std::string path = parseField("path", "file");
+            if (act == "record") {
+                if (path.empty()) {
+                    const std::string &tmpDir = mProfile.storage.tempDir.empty()
+                                                    ? std::string("/tmp")
+                                                    : mProfile.storage.tempDir;
+                    path = tmpDir + "/openfalcon_jsapi_trace.jsonl";
+                }
+                if (!JQuick::startJsapiRecord(path)) {
+                    return "{\"ret\":-1,\"code\":-1,\"message\":\"failed to open trace file\"}";
+                }
+            } else if (act == "replay") {
+                std::string err;
+                if (path.empty() || !JQuick::startJsapiReplay(parser.ctx, path, err)) {
+                    return "{\"ret\":-1,\"code\":-1,\"message\":\"" +
+                           jsonEscapeStr(err.empty() ? "missing replay path" : err) + "\"}";
+                }
+            } else if (act == "off" || act == "stop") {
+                JQuick::stopJsapiTrace();
+            }
+            return JQuick::exportJsapiTraceStatusJson();
+        }
+
         return "{\"ret\":-1,\"code\":-1,\"message\":\"unknown endpoint\"}";
     }
 
@@ -3351,6 +3533,29 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
         });
 
         if (foundPath.empty()) {
+            const bool isBareSpec = (module_name && module_name[0] != '.' && module_name[0] != '/');
+            if (openfalcon::isCompatAuditEnabled()) {
+                openfalcon::recordCompatIssue(
+                    isBareSpec ? "missing_module" : "missing_relative_module",
+                    module_name ? module_name : "<null>",
+                    "workspace=" + ws,
+                    dom ? dom->appId() : self->mCurrentAppId);
+                if (isBareSpec && openfalcon::isCompatAuditMockEnabled()) {
+                    std::string escName = jsonEscapeStr(module_name);
+                    std::string mockSrc =
+                        "const __m = (typeof globalThis.__of_make_audit_mock_module === 'function') "
+                        "? globalThis.__of_make_audit_mock_module(\"" + escName + "\") : {};\n"
+                        "export default __m;\n";
+                    JSValue funcVal = JS_Eval(ctx, mockSrc.c_str(), mockSrc.size(),
+                                              module_name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+                    if (!JS_IsException(funcVal)) {
+                        auto *m = static_cast<JSModuleDef *>(JS_VALUE_GET_PTR(funcVal));
+                        JS_FreeValue(ctx, funcVal);
+                        return m;
+                    }
+                    JS_FreeValue(ctx, JS_GetException(ctx));
+                }
+            }
             JS_ThrowReferenceError(ctx, "OpenFalcon could not find module '%s' in %s",
                                    module_name, ws.c_str());
             return nullptr;

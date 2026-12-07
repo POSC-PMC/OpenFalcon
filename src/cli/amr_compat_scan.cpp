@@ -1,0 +1,1076 @@
+// SPDX-License-Identifier: MIT
+// Offline zero-execution .amr / .js.bin / ELF native plugin compatibility scanner for OpenFalcon.
+#include <elf.h>
+#include <zlib.h>
+
+extern "C" {
+#include "quickjs.h"
+}
+
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fstream>
+#include <map>
+#include <set>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+uint16_t rdLe16(const uint8_t *p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+uint32_t rdLe32(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint64_t rdLe64(const uint8_t *p) {
+    return static_cast<uint64_t>(rdLe32(p)) |
+           (static_cast<uint64_t>(rdLe32(p + 4)) << 32);
+}
+
+std::string jsonEsc(const std::string &s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+bool endsWith(const std::string &s, const std::string &suf) {
+    return s.size() >= suf.size() &&
+           s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+}
+
+bool startsWith(const std::string &s, const std::string &pfx) {
+    return s.size() >= pfx.size() &&
+           s.compare(0, pfx.size(), pfx) == 0;
+}
+
+std::string baseNameOf(const std::string &path) {
+    size_t sl = path.rfind('/');
+    return (sl == std::string::npos) ? path : path.substr(sl + 1);
+}
+
+std::string dirNameOf(const std::string &path) {
+    size_t sl = path.rfind('/');
+    return (sl == std::string::npos) ? "." : path.substr(0, sl);
+}
+
+std::string executableDir() {
+    char buf[4096];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n <= 0) return ".";
+    buf[n] = '\0';
+    return dirNameOf(buf);
+}
+
+bool readBinaryFile(const std::string &path, std::vector<uint8_t> &out) {
+    FILE *fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    std::fseek(fp, 0, SEEK_END);
+    long sz = std::ftell(fp);
+    std::fseek(fp, 0, SEEK_SET);
+    if (sz < 0 || sz > 256L * 1024L * 1024L) {
+        std::fclose(fp);
+        return false;
+    }
+    out.resize(static_cast<size_t>(sz));
+    if (sz > 0 && std::fread(out.data(), 1, out.size(), fp) != out.size()) {
+        std::fclose(fp);
+        return false;
+    }
+    std::fclose(fp);
+    return true;
+}
+
+struct VirtualFileMap {
+    std::string sourceLabel;
+    std::map<std::string, std::vector<uint8_t>> files;
+};
+
+bool loadZipInMemory(const std::string &zipPath, VirtualFileMap &outMap, std::string &outErr) {
+    std::vector<uint8_t> data;
+    if (!readBinaryFile(zipPath, data) || data.size() < 22) {
+        outErr = "cannot read archive: " + zipPath;
+        return false;
+    }
+
+    long fileSize = static_cast<long>(data.size());
+    long eocdPos = -1;
+    long minSearch = std::max(0L, fileSize - 65558L);
+    for (long p = fileSize - 22; p >= minSearch; --p) {
+        if (rdLe32(&data[static_cast<size_t>(p)]) == 0x06054b50u) {
+            eocdPos = p;
+            break;
+        }
+    }
+    if (eocdPos < 0) {
+        outErr = "missing ZIP EOCD in " + zipPath;
+        return false;
+    }
+
+    uint16_t totalEntries = rdLe16(&data[static_cast<size_t>(eocdPos + 10)]);
+    uint32_t cdSize = rdLe32(&data[static_cast<size_t>(eocdPos + 12)]);
+    uint32_t cdOffset = rdLe32(&data[static_cast<size_t>(eocdPos + 16)]);
+    if (static_cast<uint64_t>(cdOffset) + cdSize > data.size()) {
+        outErr = "corrupt ZIP central directory in " + zipPath;
+        return false;
+    }
+
+    outMap.sourceLabel = zipPath;
+    size_t pos = cdOffset;
+    for (uint16_t i = 0; i < totalEntries && pos + 46 <= data.size(); ++i) {
+        if (rdLe32(&data[pos]) != 0x02014b50u) break;
+        uint16_t method = rdLe16(&data[pos + 10]);
+        uint32_t compSize = rdLe32(&data[pos + 20]);
+        uint32_t uncompSize = rdLe32(&data[pos + 24]);
+        uint16_t nameLen = rdLe16(&data[pos + 28]);
+        uint16_t extraLen = rdLe16(&data[pos + 30]);
+        uint16_t commentLen = rdLe16(&data[pos + 32]);
+        uint32_t localHdrOff = rdLe32(&data[pos + 42]);
+
+        if (pos + 46 + nameLen + extraLen + commentLen > data.size()) break;
+        std::string entryName(reinterpret_cast<const char *>(&data[pos + 46]), nameLen);
+        pos += 46 + nameLen + extraLen + commentLen;
+
+        while (!entryName.empty() && entryName[0] == '/') entryName.erase(0, 1);
+        if (entryName.empty() || entryName.back() == '/') continue;
+
+        // Only decompress manifest.json, .js, .js.bin, .bin, and .so files to keep batch scanning blazingly fast!
+        const bool isTarget = (entryName == "manifest.json" ||
+                               endsWith(entryName, "/manifest.json") ||
+                               endsWith(entryName, ".js.bin") ||
+                               endsWith(entryName, ".js") ||
+                               endsWith(entryName, ".so"));
+        if (!isTarget) continue;
+
+        if (localHdrOff + 30 > data.size() || rdLe32(&data[localHdrOff]) != 0x04034b50u) continue;
+        uint16_t lnLen = rdLe16(&data[localHdrOff + 26]);
+        uint16_t leLen = rdLe16(&data[localHdrOff + 28]);
+        size_t payloadOff = static_cast<size_t>(localHdrOff) + 30 + lnLen + leLen;
+        if (payloadOff + compSize > data.size()) continue;
+
+        std::vector<uint8_t> content;
+        if (method == 0) {
+            content.assign(data.begin() + static_cast<std::ptrdiff_t>(payloadOff),
+                           data.begin() + static_cast<std::ptrdiff_t>(payloadOff + compSize));
+        } else if (method == 8) {
+            if (uncompSize > 128u * 1024u * 1024u) continue;
+            content.resize(uncompSize);
+            z_stream zs{};
+            zs.next_in = const_cast<Bytef *>(&data[payloadOff]);
+            zs.avail_in = compSize;
+            zs.next_out = content.data();
+            zs.avail_out = uncompSize;
+            if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) continue;
+            int zret = inflate(&zs, Z_FINISH);
+            size_t totalOut = zs.total_out;
+            inflateEnd(&zs);
+            if (zret != Z_STREAM_END && zret != Z_OK) continue;
+            content.resize(totalOut);
+        } else {
+            continue;
+        }
+        outMap.files[entryName] = std::move(content);
+    }
+    return true;
+}
+
+void collectDirFilesRec(const std::string &rootDir, const std::string &relDir, VirtualFileMap &outMap) {
+    std::string fullDir = relDir.empty() ? rootDir : (rootDir + "/" + relDir);
+    DIR *d = opendir(fullDir.c_str());
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != nullptr) {
+        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
+        if (std::strcmp(ent->d_name, "node_modules") == 0 || std::strcmp(ent->d_name, ".git") == 0) continue;
+        std::string rel = relDir.empty() ? std::string(ent->d_name) : (relDir + "/" + ent->d_name);
+        std::string full = rootDir + "/" + rel;
+        struct stat st{};
+        if (lstat(full.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) {
+            collectDirFilesRec(rootDir, rel, outMap);
+        } else if (S_ISREG(st.st_mode)) {
+            if (rel == "manifest.json" || endsWith(rel, "/manifest.json") ||
+                endsWith(rel, ".js.bin") || endsWith(rel, ".js") || endsWith(rel, ".so")) {
+                std::vector<uint8_t> buf;
+                if (readBinaryFile(full, buf)) {
+                    outMap.files[rel] = std::move(buf);
+                }
+            }
+        }
+    }
+    closedir(d);
+}
+
+// ============================================================================
+// ELF32 & ELF64 Dynamic Symbol / DT_NEEDED Analyzer
+// ============================================================================
+
+struct ElfAnalysis {
+    std::string relPath;
+    std::string arch;
+    bool is64Bit = false;
+    std::vector<std::string> dtNeeded;
+    std::set<std::string> exportedSymbols;
+    std::set<std::string> undefinedHostSymbols;
+};
+
+bool isOpenFalconHostAbiSymbol(const std::string &sym) {
+    return startsWith(sym, "JS_") ||
+           startsWith(sym, "QJS_") ||
+           startsWith(sym, "__JS_") ||
+           startsWith(sym, "js_") ||
+           startsWith(sym, "jquick_") ||
+           startsWith(sym, "jq_") ||
+           startsWith(sym, "registerCModuleLoader") ||
+           startsWith(sym, "postJSMessage") ||
+           startsWith(sym, "dumpQJS") ||
+           startsWith(sym, "_ZN6JQuick") ||
+           startsWith(sym, "_ZNK6JQuick") ||
+           startsWith(sym, "_ZN6falcon") ||
+           startsWith(sym, "_ZNK6falcon") ||
+           startsWith(sym, "_ZN9JQBaseRef") ||
+           startsWith(sym, "_ZN12JQBaseObject") ||
+           startsWith(sym, "_ZN10JQTemplate") ||
+           startsWith(sym, "_ZN16JQObjectProperty") ||
+           startsWith(sym, "_ZN16JQObjectTemplate") ||
+           startsWith(sym, "_ZN18JQFunctionTemplate") ||
+           startsWith(sym, "_ZN15JQPublishObject") ||
+           startsWith(sym, "_ZN7JQValue") ||
+           startsWith(sym, "_ZN8JQObject") ||
+           startsWith(sym, "_ZN21JQAsyncCallbackInfo") ||
+           startsWith(sym, "_ZN22JQFunctionCallbackInfo");
+}
+
+bool parseElfDynamic(const std::string &relPath, const std::vector<uint8_t> &buf,
+                     bool collectAllExports, ElfAnalysis &out) {
+    if (buf.size() < 64 || buf[0] != 0x7f || buf[1] != 'E' || buf[2] != 'L' || buf[3] != 'F') {
+        return false;
+    }
+    if (buf[5] != ELFDATA2LSB) return false; // little-endian ARM / AArch64 / x86_64
+    out.relPath = relPath;
+    const uint8_t elfClass = buf[4];
+
+    if (elfClass == ELFCLASS64) {
+        out.is64Bit = true;
+        uint16_t machine = rdLe16(&buf[18]);
+        out.arch = (machine == EM_AARCH64) ? "aarch64"
+                 : (machine == EM_X86_64)  ? "x86_64"
+                 : ("elf64-" + std::to_string(machine));
+        uint64_t shoff = rdLe64(&buf[40]);
+        uint16_t shentsize = rdLe16(&buf[58]);
+        uint16_t shnum = rdLe16(&buf[60]);
+        if (shoff == 0 || shentsize < 64 || shoff + static_cast<uint64_t>(shentsize) * shnum > buf.size()) {
+            return true;
+        }
+        auto shPtr = [&](uint16_t idx) -> const uint8_t * {
+            return (idx < shnum) ? &buf[static_cast<size_t>(shoff) + static_cast<size_t>(idx) * shentsize] : nullptr;
+        };
+        for (uint16_t i = 0; i < shnum; ++i) {
+            const uint8_t *sh = shPtr(i);
+            uint32_t shType = rdLe32(sh + 4);
+            uint32_t shLink = rdLe32(sh + 40);
+            uint64_t secOff = rdLe64(sh + 24);
+            uint64_t secSz = rdLe64(sh + 32);
+            uint64_t entSz = rdLe64(sh + 56);
+            if (secOff + secSz > buf.size()) continue;
+
+            const uint8_t *strSh = shPtr(static_cast<uint16_t>(shLink));
+            if (!strSh) continue;
+            uint64_t strOff = rdLe64(strSh + 24);
+            uint64_t strSz = rdLe64(strSh + 32);
+            if (strOff + strSz > buf.size()) continue;
+            const char *strTab = reinterpret_cast<const char *>(&buf[static_cast<size_t>(strOff)]);
+
+            auto safeStr = [&](uint32_t off) -> std::string {
+                if (off >= strSz) return {};
+                size_t maxLen = static_cast<size_t>(strSz - off);
+                size_t len = strnlen(strTab + off, maxLen);
+                return std::string(strTab + off, len);
+            };
+
+            if (shType == SHT_DYNAMIC) {
+                size_t step = (entSz >= 16) ? static_cast<size_t>(entSz) : 16;
+                for (size_t p = 0; p + 16 <= secSz; p += step) {
+                    int64_t tag = static_cast<int64_t>(rdLe64(&buf[static_cast<size_t>(secOff) + p]));
+                    uint64_t val = rdLe64(&buf[static_cast<size_t>(secOff) + p + 8]);
+                    if (tag == DT_NULL) break;
+                    if (tag == DT_NEEDED) {
+                        std::string lib = safeStr(static_cast<uint32_t>(val));
+                        if (!lib.empty()) out.dtNeeded.push_back(std::move(lib));
+                    }
+                }
+            } else if (shType == SHT_DYNSYM) {
+                size_t step = (entSz >= 24) ? static_cast<size_t>(entSz) : 24;
+                for (size_t p = 0; p + 24 <= secSz; p += step) {
+                    const uint8_t *sym = &buf[static_cast<size_t>(secOff) + p];
+                    uint32_t stName = rdLe32(sym);
+                    uint8_t stInfo = sym[4];
+                    uint16_t stShndx = rdLe16(sym + 6);
+                    uint8_t bind = ELF64_ST_BIND(stInfo);
+                    if (bind != STB_GLOBAL && bind != STB_WEAK) continue;
+                    std::string name = safeStr(stName);
+                    if (name.empty()) continue;
+                    if (stShndx == SHN_UNDEF) {
+                        if (bind == STB_GLOBAL && isOpenFalconHostAbiSymbol(name)) {
+                            out.undefinedHostSymbols.insert(std::move(name));
+                        }
+                    } else if (collectAllExports || startsWith(name, "custom_init_js")) {
+                        out.exportedSymbols.insert(std::move(name));
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    if (elfClass == ELFCLASS32) {
+        out.is64Bit = false;
+        uint16_t machine = rdLe16(&buf[18]);
+        out.arch = (machine == EM_ARM) ? "armv7"
+                 : ("elf32-" + std::to_string(machine));
+        uint32_t shoff = rdLe32(&buf[32]);
+        uint16_t shentsize = rdLe16(&buf[46]);
+        uint16_t shnum = rdLe16(&buf[48]);
+        if (shoff == 0 || shentsize < 40 || static_cast<uint64_t>(shoff) + static_cast<uint64_t>(shentsize) * shnum > buf.size()) {
+            return true;
+        }
+        auto shPtr = [&](uint16_t idx) -> const uint8_t * {
+            return (idx < shnum) ? &buf[static_cast<size_t>(shoff) + static_cast<size_t>(idx) * shentsize] : nullptr;
+        };
+        for (uint16_t i = 0; i < shnum; ++i) {
+            const uint8_t *sh = shPtr(i);
+            uint32_t shType = rdLe32(sh + 4);
+            uint32_t secOff = rdLe32(sh + 16);
+            uint32_t secSz = rdLe32(sh + 20);
+            uint32_t shLink = rdLe32(sh + 24);
+            uint32_t entSz = rdLe32(sh + 36);
+            if (static_cast<uint64_t>(secOff) + secSz > buf.size()) continue;
+
+            const uint8_t *strSh = shPtr(static_cast<uint16_t>(shLink));
+            if (!strSh) continue;
+            uint32_t strOff = rdLe32(strSh + 16);
+            uint32_t strSz = rdLe32(strSh + 20);
+            if (static_cast<uint64_t>(strOff) + strSz > buf.size()) continue;
+            const char *strTab = reinterpret_cast<const char *>(&buf[strOff]);
+
+            auto safeStr = [&](uint32_t off) -> std::string {
+                if (off >= strSz) return {};
+                size_t maxLen = strSz - off;
+                size_t len = strnlen(strTab + off, maxLen);
+                return std::string(strTab + off, len);
+            };
+
+            if (shType == SHT_DYNAMIC) {
+                size_t step = (entSz >= 8) ? entSz : 8;
+                for (size_t p = 0; p + 8 <= secSz; p += step) {
+                    int32_t tag = static_cast<int32_t>(rdLe32(&buf[secOff + p]));
+                    uint32_t val = rdLe32(&buf[secOff + p + 4]);
+                    if (tag == DT_NULL) break;
+                    if (tag == DT_NEEDED) {
+                        std::string lib = safeStr(val);
+                        if (!lib.empty()) out.dtNeeded.push_back(std::move(lib));
+                    }
+                }
+            } else if (shType == SHT_DYNSYM) {
+                size_t step = (entSz >= 16) ? entSz : 16;
+                for (size_t p = 0; p + 16 <= secSz; p += step) {
+                    const uint8_t *sym = &buf[secOff + p];
+                    uint32_t stName = rdLe32(sym);
+                    uint8_t stInfo = sym[12];
+                    uint16_t stShndx = rdLe16(sym + 14);
+                    uint8_t bind = ELF32_ST_BIND(stInfo);
+                    if (bind != STB_GLOBAL && bind != STB_WEAK) continue;
+                    std::string name = safeStr(stName);
+                    if (name.empty()) continue;
+                    if (stShndx == SHN_UNDEF) {
+                        if (bind == STB_GLOBAL && isOpenFalconHostAbiSymbol(name)) {
+                            out.undefinedHostSymbols.insert(std::move(name));
+                        }
+                    } else if (collectAllExports || startsWith(name, "custom_init_js")) {
+                        out.exportedSymbols.insert(std::move(name));
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+struct HostExportSets {
+    std::unordered_set<std::string> exports64;
+    std::unordered_set<std::string> exports32;
+};
+
+void loadHostExportsFromDir(const std::string &dir, HostExportSets &out) {
+    const char *kHostBins[] = {
+        "libquickjs.so", "libJQuickBase.so", "libjsapi_proxy.so", "libfalcon.so", "miniapp"
+    };
+    for (const char *fn : kHostBins) {
+        std::vector<uint8_t> buf;
+        if (!readBinaryFile(dir + "/" + fn, buf)) continue;
+        ElfAnalysis ea;
+        if (parseElfDynamic(fn, buf, /*collectAllExports=*/true, ea)) {
+            auto &dest = ea.is64Bit ? out.exports64 : out.exports32;
+            dest.insert(ea.exportedSymbols.begin(), ea.exportedSymbols.end());
+        }
+    }
+}
+
+// ============================================================================
+// OpenFalcon Capability Knowledge Base (Modules, Tags, CSS)
+// ============================================================================
+
+const std::unordered_set<std::string> &implementedCModules() {
+    static const std::unordered_set<std::string> kSet = {
+        "openfalcon", "@openfalcon/runtime", "pm", "$am", "am", "ams", "fs",
+        "storage", "system_kv", "kv", "crypto", "zip", "sqlite3", "http", "$http",
+        "fetch", "updater", "$service_proxy", "$service", "service", "im",
+        "events", "util", "global", "Global", "systemInfo", "SystemInfo",
+        "batteryInfo", "volume", "soundPlayer", "sound_player", "audioPlayer",
+        "mediaPlayer", "wifi", "brightness", "screen", "ocr", "scan", "asr",
+        "voice", "speech", "recorder", "ai", "aiModel", "bridge", "custom"
+    };
+    return kSet;
+}
+
+const std::unordered_set<std::string> &stubbedCModules() {
+    static const std::unordered_set<std::string> kSet = {
+        "dlink", "bluetooth", "headSetInfo", "buttonEvent", "gsensor",
+        "logmanager", "ota", "uploadapplog", "dictpenHome", "resource",
+        "lte", "pin", "tel", "settings", "textbook", "lookup_word",
+        "streamTTS", "userCenter", "usercenter"
+    };
+    return kSet;
+}
+
+const std::unordered_set<std::string> &unimplementedKnownTags() {
+    static const std::unordered_set<std::string> kSet = {
+        "lottie", "qrcode", "hole", "waterfall", "recycle-list", "video",
+        "audio", "webview", "web", "marquee", "svg"
+    };
+    return kSet;
+}
+
+const std::unordered_set<std::string> &knownUnsupportedCssProps() {
+    static const std::unordered_set<std::string> kSet = {
+        "boxShadow", "box-shadow", "textShadow", "text-shadow",
+        "aspectRatio", "aspect-ratio", "objectFit", "object-fit",
+        "whiteSpace", "white-space", "wordBreak", "word-break",
+        "overflowWrap", "overflow-wrap", "backdropFilter",
+        "backdrop-filter", "borderBottomLeftRadius", "borderBottomRightRadius",
+        "borderLeftColor", "borderRightColor", "alignContent", "align-content",
+        "gridTemplateColumns", "gridTemplateRows",
+        "transitionProperty", "transitionDuration", "animationName"
+    };
+    return kSet;
+}
+
+const std::unordered_set<std::string> &safeSystemLibs() {
+    static const std::unordered_set<std::string> kSet = {
+        "libc.so.6", "libc.so.0", "libc.so", "libm.so.6", "libm.so.0",
+        "libpthread.so.0", "libdl.so.2", "libdl.so.0", "librt.so.1",
+        "libgcc_s.so.1", "libstdc++.so.6", "ld-linux-aarch64.so.1",
+        "ld-linux-armhf.so.3", "ld-uClibc.so.1", "ld-uClibc.so.0",
+        "libquickjs.so", "libJQuickBase.so", "libjsapi_proxy.so", "libfalcon.so"
+    };
+    return kSet;
+}
+
+struct PackageReport {
+    std::string sourcePath;
+    std::string appId;
+    std::string appName;
+    std::string version;
+    std::string ofEntry;
+    int jsModuleCount = 0;
+    int bcV1FileCount = 0;
+    int totalFunctions = 0;
+    int64_t totalBytecodeBytes = 0;
+
+    std::set<std::string> usedImplementedMods;
+    std::set<std::string> usedStubbedMods;
+    std::set<std::string> usedBundledMods;
+    std::set<std::string> missingExternalMods;
+    std::set<std::string> unimplementedDomTags;
+    std::set<std::string> unsupportedCssProps;
+    std::set<std::string> parseErrors;
+    std::map<std::string, int> topCalledMethods;
+
+    std::vector<ElfAnalysis> nativePlugins;
+    std::set<std::string> riskySystemLibs;
+    std::set<std::string> unresolvedAbiSymbols;
+};
+
+std::string jsGetStr(JSContext *ctx, JSValueConst obj, const char *prop) {
+    if (!JS_IsObject(obj)) return {};
+    JSValue v = JS_GetPropertyStr(ctx, obj, prop);
+    std::string out;
+    if (JS_IsString(v)) {
+        const char *s = JS_ToCString(ctx, v);
+        if (s) {
+            out = s;
+            JS_FreeCString(ctx, s);
+        }
+    }
+    JS_FreeValue(ctx, v);
+    return out;
+}
+
+int64_t jsGetInt64(JSContext *ctx, JSValueConst obj, const char *prop) {
+    if (!JS_IsObject(obj)) return 0;
+    JSValue v = JS_GetPropertyStr(ctx, obj, prop);
+    int64_t out = 0;
+    if (JS_IsNumber(v)) JS_ToInt64(ctx, &out, v);
+    JS_FreeValue(ctx, v);
+    return out;
+}
+
+void collectMapKeysAndCounts(JSContext *ctx, JSValueConst mapObj, std::map<std::string, int> &dest) {
+    if (!JS_IsObject(mapObj)) return;
+    JSPropertyEnum *tab = nullptr;
+    uint32_t len = 0;
+    if (JS_GetOwnPropertyNames(ctx, &tab, &len, mapObj, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+        for (uint32_t i = 0; i < len; ++i) {
+            const char *k = JS_AtomToCString(ctx, tab[i].atom);
+            JSValue v = JS_GetProperty(ctx, mapObj, tab[i].atom);
+            int32_t cnt = 1;
+            JS_ToInt32(ctx, &cnt, v);
+            if (k && k[0]) {
+                dest[k] += cnt;
+            }
+            if (k) JS_FreeCString(ctx, k);
+            JS_FreeValue(ctx, v);
+            JS_FreeAtom(ctx, tab[i].atom);
+        }
+        js_free(ctx, tab);
+    }
+}
+
+PackageReport analyzeVirtualPackage(JSContext *ctx, const VirtualFileMap &vmap,
+                                    const HostExportSets &hostExports) {
+    PackageReport rep;
+    rep.sourcePath = vmap.sourceLabel;
+    rep.appId = baseNameOf(vmap.sourceLabel);
+
+    // 1. Parse manifest.json if present
+    for (const auto &kv : vmap.files) {
+        if (kv.first == "manifest.json" || endsWith(kv.first, "/manifest.json")) {
+            JSValue mf = JS_ParseJSON(ctx, reinterpret_cast<const char *>(kv.second.data()),
+                                      kv.second.size(), kv.first.c_str());
+            if (!JS_IsException(mf) && JS_IsObject(mf)) {
+                std::string id = jsGetStr(ctx, mf, "appid");
+                if (id.empty()) id = jsGetStr(ctx, mf, "id");
+                if (!id.empty()) rep.appId = id;
+                rep.appName = jsGetStr(ctx, mf, "appName");
+                if (rep.appName.empty()) rep.appName = jsGetStr(ctx, mf, "name");
+                rep.version = jsGetStr(ctx, mf, "version");
+                JSValue ofObj = JS_GetPropertyStr(ctx, mf, "openfalcon");
+                if (JS_IsObject(ofObj)) {
+                    rep.ofEntry = jsGetStr(ctx, ofObj, "entry");
+                }
+                JS_FreeValue(ctx, ofObj);
+            } else if (JS_IsException(mf)) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            }
+            JS_FreeValue(ctx, mf);
+            break;
+        }
+    }
+
+    // 2. Analyze bundled native libjsapi_*.so ELF binaries first to discover bundled C modules
+    std::set<std::string> bundledPluginNames;
+    for (const auto &kv : vmap.files) {
+        if (!endsWith(kv.first, ".so")) continue;
+        ElfAnalysis ea;
+        if (!parseElfDynamic(kv.first, kv.second, /*collectAllExports=*/false, ea)) continue;
+
+        std::string fn = baseNameOf(kv.first);
+        if (startsWith(fn, "libjsapi_") && endsWith(fn, ".so") && fn.size() > 12) {
+            bundledPluginNames.insert(fn.substr(9, fn.size() - 12));
+        } else if (startsWith(fn, "lib") && endsWith(fn, ".so") && fn.size() > 6) {
+            bundledPluginNames.insert(fn.substr(3, fn.size() - 6));
+        }
+
+        for (const auto &lib : ea.dtNeeded) {
+            if (!safeSystemLibs().count(lib)) {
+                rep.riskySystemLibs.insert(lib + " (in " + kv.first + ")");
+            }
+        }
+
+        const auto &refExports = ea.is64Bit ? hostExports.exports64 : hostExports.exports32;
+        for (const auto &sym : ea.undefinedHostSymbols) {
+            if (!refExports.empty()) {
+                if (!refExports.count(sym)) {
+                    rep.unresolvedAbiSymbols.insert(sym + " [" + ea.arch + "]");
+                }
+            } else if (!hostExports.exports64.empty() && startsWith(sym, "JS_")) {
+                // C symbols have identical names across 32-bit and 64-bit targets
+                if (!hostExports.exports64.count(sym)) {
+                    rep.unresolvedAbiSymbols.insert(sym + " [" + ea.arch + "]");
+                }
+            }
+        }
+        rep.nativePlugins.push_back(std::move(ea));
+    }
+
+    // 3. Zero-execution scan of all .js.bin / .js modules
+    // If both foo.js and foo.js.bin exist in the same folder, scan foo.js.bin once to avoid double-counting
+    std::set<std::string> binStems;
+    for (const auto &kv : vmap.files) {
+        if (endsWith(kv.first, ".js.bin")) {
+            binStems.insert(kv.first.substr(0, kv.first.size() - 4));
+        }
+    }
+
+    std::map<std::string, int> writtenProps;
+    std::map<std::string, int> strLiterals;
+
+    for (const auto &kv : vmap.files) {
+        const std::string &path = kv.first;
+        const bool isJsBin = endsWith(path, ".js.bin");
+        const bool isJsSrc = !isJsBin && endsWith(path, ".js");
+        if (!isJsBin && !isJsSrc) continue;
+        if (isJsSrc && binStems.count(path)) continue;
+
+        const auto &buf = kv.second;
+        if (buf.empty()) continue;
+
+        bool isBytecode = isJsBin || buf[0] == 0x01 || buf[0] == 0x81 || buf[0] == 0x0c;
+        JSValue compiled = JS_UNDEFINED;
+        if (isBytecode) {
+            compiled = JS_ReadObject(ctx, buf.data(), buf.size(), JS_READ_OBJ_BYTECODE);
+        } else {
+            std::vector<char> nulTerm(buf.begin(), buf.end());
+            nulTerm.push_back('\0');
+            compiled = JS_Eval(ctx, nulTerm.data(), buf.size(), path.c_str(),
+                               JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+            if (JS_IsException(compiled)) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+                compiled = JS_Eval(ctx, nulTerm.data(), buf.size(), path.c_str(),
+                                   JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+            }
+        }
+
+        if (JS_IsException(compiled)) {
+            JSValue exc = JS_GetException(ctx);
+            const char *es = JS_ToCString(ctx, exc);
+            rep.parseErrors.insert(path + ": " + (es ? es : "compile/deserialize failed"));
+            if (es) JS_FreeCString(ctx, es);
+            JS_FreeValue(ctx, exc);
+            continue;
+        }
+
+        rep.jsModuleCount++;
+        JSValue meta = JS_InspectBytecodeMetadata(ctx, compiled);
+        if (JS_IsObject(meta)) {
+            JSValue v1Val = JS_GetPropertyStr(ctx, meta, "isBcVersion1");
+            if (JS_ToBool(ctx, v1Val) > 0) rep.bcV1FileCount++;
+            JS_FreeValue(ctx, v1Val);
+
+            rep.totalFunctions += static_cast<int>(jsGetInt64(ctx, meta, "functionCount"));
+            rep.totalBytecodeBytes += jsGetInt64(ctx, meta, "totalBytecodeBytes");
+
+            JSValue reqArr = JS_GetPropertyStr(ctx, meta, "reqModules");
+            if (JS_IsArray(ctx, reqArr)) {
+                uint32_t rlen = 0;
+                JSValue lv = JS_GetPropertyStr(ctx, reqArr, "length");
+                JS_ToUint32(ctx, &rlen, lv);
+                JS_FreeValue(ctx, lv);
+                for (uint32_t i = 0; i < rlen; ++i) {
+                    JSValue mv = JS_GetPropertyUint32(ctx, reqArr, i);
+                    const char *ms = JS_ToCString(ctx, mv);
+                    if (ms && ms[0] && ms[0] != '.' && ms[0] != '/') {
+                        std::string mod(ms);
+                        // Check if it resolves to an internal relative file inside package
+                        if (!vmap.files.count(mod) &&
+                            !vmap.files.count(mod + ".js") &&
+                            !vmap.files.count(mod + ".js.bin")) {
+                            if (implementedCModules().count(mod) || startsWith(mod, "@openfalcon/")) {
+                                rep.usedImplementedMods.insert(mod);
+                            } else if (stubbedCModules().count(mod)) {
+                                rep.usedStubbedMods.insert(mod);
+                            } else if (bundledPluginNames.count(mod)) {
+                                rep.usedBundledMods.insert(mod);
+                            } else {
+                                rep.missingExternalMods.insert(mod);
+                            }
+                        }
+                    }
+                    if (ms) JS_FreeCString(ctx, ms);
+                    JS_FreeValue(ctx, mv);
+                }
+            }
+            JS_FreeValue(ctx, reqArr);
+
+            JSValue cmObj = JS_GetPropertyStr(ctx, meta, "calledMethods");
+            collectMapKeysAndCounts(ctx, cmObj, rep.topCalledMethods);
+            JS_FreeValue(ctx, cmObj);
+
+            JSValue wpObj = JS_GetPropertyStr(ctx, meta, "writtenProps");
+            collectMapKeysAndCounts(ctx, wpObj, writtenProps);
+            JS_FreeValue(ctx, wpObj);
+
+            JSValue slObj = JS_GetPropertyStr(ctx, meta, "stringLiterals");
+            collectMapKeysAndCounts(ctx, slObj, strLiterals);
+            JS_FreeValue(ctx, slObj);
+        }
+        JS_FreeValue(ctx, meta);
+        JS_FreeValue(ctx, compiled);
+    }
+
+    for (const auto &kv : writtenProps) {
+        if (knownUnsupportedCssProps().count(kv.first)) {
+            rep.unsupportedCssProps.insert(kv.first);
+        }
+    }
+    for (const auto &kv : strLiterals) {
+        if (unimplementedKnownTags().count(kv.first)) {
+            rep.unimplementedDomTags.insert("<" + kv.first + ">");
+        }
+        if (knownUnsupportedCssProps().count(kv.first)) {
+            rep.unsupportedCssProps.insert(kv.first);
+        }
+    }
+
+    return rep;
+}
+
+void discoverTargets(const std::string &path, std::vector<std::pair<std::string, bool>> &outTargets) {
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0) return;
+    if (S_ISREG(st.st_mode)) {
+        if (endsWith(path, ".amr") || endsWith(path, ".zip") ||
+            endsWith(path, ".js.bin") || endsWith(path, ".js")) {
+            outTargets.emplace_back(path, endsWith(path, ".amr") || endsWith(path, ".zip"));
+        }
+        return;
+    }
+    if (!S_ISDIR(st.st_mode)) return;
+
+    // Check if this directory itself is an unpacked MiniApp directory
+    struct stat mfSt{};
+    if (stat((path + "/manifest.json").c_str(), &mfSt) == 0 ||
+        stat((path + "/app.js.bin").c_str(), &mfSt) == 0 ||
+        stat((path + "/b/manifest.json").c_str(), &mfSt) == 0 ||
+        stat((path + "/a/manifest.json").c_str(), &mfSt) == 0) {
+        outTargets.emplace_back(path, false);
+        return;
+    }
+
+    DIR *d = opendir(path.c_str());
+    if (!d) return;
+    std::vector<std::string> children;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != nullptr) {
+        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
+        children.emplace_back(ent->d_name);
+    }
+    closedir(d);
+    std::sort(children.begin(), children.end());
+    for (const auto &ch : children) {
+        discoverTargets(path + "/" + ch, outTargets);
+    }
+}
+
+int dummyScanCModuleInit(JSContext *, JSModuleDef *) {
+    return 0;
+}
+
+JSModuleDef *dummyScanModuleLoader(JSContext *ctx, const char *module_name, void *) {
+    return JS_NewCModule(ctx, module_name ? module_name : "stub", dummyScanCModuleInit);
+}
+
+void printUsage() {
+    std::fprintf(stderr,
+        "Usage: amr_compat_scan [options] <pkg.amr | app_dir | folder_of_amrs | file.js.bin> ...\n"
+        "Options:\n"
+        "  --json                   Output structured JSON compatibility report\n"
+        "  --disasm <file.js.bin>   Disassemble a .js.bin (BC_VERSION=1/5) or .js file offline and exit\n"
+        "  --exports-dir <dir>      Additional OpenFalcon build dir (e.g. build/r3-stock, build/p5-stock)\n"
+        "                           to verify 32-bit/64-bit ELF native plugin symbols against\n");
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    bool jsonMode = false;
+    std::string disasmFile;
+    std::vector<std::string> exportDirs = {executableDir()};
+    std::vector<std::string> inputPaths;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "-h" || a == "--help") {
+            printUsage();
+            return 0;
+        } else if (a == "--json") {
+            jsonMode = true;
+        } else if (a == "--disasm" && i + 1 < argc) {
+            disasmFile = argv[++i];
+        } else if (a == "--exports-dir" && i + 1 < argc) {
+            exportDirs.emplace_back(argv[++i]);
+        } else {
+            inputPaths.push_back(a);
+        }
+    }
+
+    JSRuntime *rt = JS_NewRuntime();
+    if (rt) {
+        JS_SetModuleLoaderFunc(rt, nullptr, dummyScanModuleLoader, nullptr);
+    }
+    JSContext *ctx = rt ? JS_NewContext(rt) : nullptr;
+    if (!ctx) {
+        std::fprintf(stderr, "Failed to initialize QuickJS context\n");
+        return 1;
+    }
+
+    if (!disasmFile.empty()) {
+        std::vector<uint8_t> buf;
+        if (!readBinaryFile(disasmFile, buf) || buf.empty()) {
+            std::fprintf(stderr, "Cannot read file: %s\n", disasmFile.c_str());
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+            return 1;
+        }
+        bool isBc = endsWith(disasmFile, ".bin") || buf[0] == 0x01 || buf[0] == 0x81 || buf[0] == 0x0c;
+        JSValue obj = JS_UNDEFINED;
+        if (isBc) {
+            obj = JS_ReadObject(ctx, buf.data(), buf.size(), JS_READ_OBJ_BYTECODE);
+        } else {
+            std::vector<char> src(buf.begin(), buf.end());
+            src.push_back('\0');
+            obj = JS_Eval(ctx, src.data(), buf.size(), disasmFile.c_str(),
+                          JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+        }
+        if (JS_IsException(obj)) {
+            JSValue exc = JS_GetException(ctx);
+            const char *es = JS_ToCString(ctx, exc);
+            std::fprintf(stderr, "Failed loading %s: %s\n", disasmFile.c_str(), es ? es : "?");
+            if (es) JS_FreeCString(ctx, es);
+            JS_FreeValue(ctx, exc);
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+            return 1;
+        }
+        JSValue txt = JS_DumpFunctionBytecodeToString(ctx, obj, /*recursive=*/1);
+        const char *cs = JS_ToCString(ctx, txt);
+        if (cs) {
+            std::printf("%s", cs);
+            JS_FreeCString(ctx, cs);
+        }
+        JS_FreeValue(ctx, txt);
+        JS_FreeValue(ctx, obj);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        return 0;
+    }
+
+    if (inputPaths.empty()) {
+        printUsage();
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        return 1;
+    }
+
+    HostExportSets hostExports;
+    for (const auto &ed : exportDirs) {
+        loadHostExportsFromDir(ed, hostExports);
+    }
+
+    std::vector<std::pair<std::string, bool>> targets;
+    for (const auto &ip : inputPaths) {
+        discoverTargets(ip, targets);
+    }
+
+    std::vector<PackageReport> reports;
+    for (const auto &t : targets) {
+        VirtualFileMap vmap;
+        vmap.sourceLabel = t.first;
+        if (t.second) {
+            std::string err;
+            if (!loadZipInMemory(t.first, vmap, err)) {
+                PackageReport errRep;
+                errRep.sourcePath = t.first;
+                errRep.appId = baseNameOf(t.first);
+                errRep.parseErrors.insert(err);
+                reports.push_back(std::move(errRep));
+                continue;
+            }
+        } else {
+            struct stat st{};
+            if (stat(t.first.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                std::vector<uint8_t> buf;
+                if (readBinaryFile(t.first, buf)) {
+                    vmap.files[baseNameOf(t.first)] = std::move(buf);
+                }
+            } else {
+                collectDirFilesRec(t.first, "", vmap);
+            }
+        }
+        reports.push_back(analyzeVirtualPackage(ctx, vmap, hostExports));
+    }
+
+    // Aggregate ecosystem statistics across all scanned packages
+    std::map<std::string, int> aggMissingMods;
+    std::map<std::string, int> aggStubbedMods;
+    std::map<std::string, int> aggUnimplTags;
+    std::map<std::string, int> aggUnsupportedCss;
+    std::map<std::string, int> aggUnresolvedSyms;
+
+    for (const auto &r : reports) {
+        for (const auto &s : r.missingExternalMods) aggMissingMods[s]++;
+        for (const auto &s : r.usedStubbedMods) aggStubbedMods[s]++;
+        for (const auto &s : r.unimplementedDomTags) aggUnimplTags[s]++;
+        for (const auto &s : r.unsupportedCssProps) aggUnsupportedCss[s]++;
+        for (const auto &s : r.unresolvedAbiSymbols) aggUnresolvedSyms[s]++;
+    }
+
+    if (jsonMode) {
+        auto emitSet = [](const std::set<std::string> &s) -> std::string {
+            std::string o = "[";
+            bool first = true;
+            for (const auto &v : s) {
+                if (!first) o += ",";
+                first = false;
+                o += "\"" + jsonEsc(v) + "\"";
+            }
+            o += "]";
+            return o;
+        };
+        auto emitFreqMap = [](const std::map<std::string, int> &m) -> std::string {
+            std::string o = "{";
+            bool first = true;
+            for (const auto &kv : m) {
+                if (!first) o += ",";
+                first = false;
+                o += "\"" + jsonEsc(kv.first) + "\":" + std::to_string(kv.second);
+            }
+            o += "}";
+            return o;
+        };
+
+        std::string out = "{\"scannedPackages\":" + std::to_string(reports.size());
+        out += ",\"hostExportsLoaded\":{\"lp64\":" + std::to_string(hostExports.exports64.size()) +
+               ",\"ilp32\":" + std::to_string(hostExports.exports32.size()) + "}";
+        out += ",\"aggregateGaps\":{";
+        out += "\"missingModules\":" + emitFreqMap(aggMissingMods) + ",";
+        out += "\"stubbedModulesUsed\":" + emitFreqMap(aggStubbedMods) + ",";
+        out += "\"unimplementedDomTags\":" + emitFreqMap(aggUnimplTags) + ",";
+        out += "\"unsupportedCssProps\":" + emitFreqMap(aggUnsupportedCss) + ",";
+        out += "\"unresolvedAbiSymbols\":" + emitFreqMap(aggUnresolvedSyms) + "}";
+        out += ",\"packages\":[";
+        for (size_t i = 0; i < reports.size(); ++i) {
+            if (i > 0) out += ",";
+            const auto &r = reports[i];
+            out += "{\"source\":\"" + jsonEsc(r.sourcePath) +
+                   "\",\"appId\":\"" + jsonEsc(r.appId) +
+                   "\",\"appName\":\"" + jsonEsc(r.appName) +
+                   "\",\"version\":\"" + jsonEsc(r.version) +
+                   "\",\"openfalconEntry\":\"" + jsonEsc(r.ofEntry) +
+                   "\",\"jsModules\":" + std::to_string(r.jsModuleCount) +
+                   ",\"bcVersion1Files\":" + std::to_string(r.bcV1FileCount) +
+                   ",\"functions\":" + std::to_string(r.totalFunctions) +
+                   ",\"bytecodeBytes\":" + std::to_string(r.totalBytecodeBytes) +
+                   ",\"nativePlugins\":" + std::to_string(r.nativePlugins.size()) +
+                   ",\"implementedModules\":" + emitSet(r.usedImplementedMods) +
+                   ",\"bundledModules\":" + emitSet(r.usedBundledMods) +
+                   ",\"stubbedModules\":" + emitSet(r.usedStubbedMods) +
+                   ",\"missingModules\":" + emitSet(r.missingExternalMods) +
+                   ",\"unimplementedDomTags\":" + emitSet(r.unimplementedDomTags) +
+                   ",\"unsupportedCssProps\":" + emitSet(r.unsupportedCssProps) +
+                   ",\"riskySystemLibs\":" + emitSet(r.riskySystemLibs) +
+                   ",\"unresolvedAbiSymbols\":" + emitSet(r.unresolvedAbiSymbols) +
+                   ",\"parseErrors\":" + emitSet(r.parseErrors) + "}";
+        }
+        out += "]}\n";
+        std::fwrite(out.data(), 1, out.size(), stdout);
+    } else {
+        std::printf("=== OpenFalcon Static Compatibility Scan (%zu target(s), LP64 exports=%zu, ILP32 exports=%zu) ===\n",
+                    reports.size(), hostExports.exports64.size(), hostExports.exports32.size());
+        for (const auto &r : reports) {
+            std::printf("\n[%s] %s%s (source: %s)\n",
+                        r.appId.c_str(),
+                        r.appName.empty() ? "" : (r.appName + " ").c_str(),
+                        r.version.empty() ? "" : ("v" + r.version + " ").c_str(),
+                        r.sourcePath.c_str());
+            std::printf("  Modules: %d JS/bytecode (%d BC_VERSION=1), %d functions, %lld bytes bytecode, %zu ELF .so\n",
+                        r.jsModuleCount, r.bcV1FileCount, r.totalFunctions,
+                        static_cast<long long>(r.totalBytecodeBytes), r.nativePlugins.size());
+            auto printSetLine = [](const char *label, const std::set<std::string> &s) {
+                if (s.empty()) return;
+                std::printf("  %s:", label);
+                for (const auto &v : s) std::printf(" %s", v.c_str());
+                std::printf("\n");
+            };
+            printSetLine("Supported C modules", r.usedImplementedMods);
+            printSetLine("Bundled .so modules", r.usedBundledMods);
+            printSetLine("[WARN] Stub-only C modules", r.usedStubbedMods);
+            printSetLine("[GAP]  Missing external modules", r.missingExternalMods);
+            printSetLine("[GAP]  Unimplemented DOM tags", r.unimplementedDomTags);
+            printSetLine("[WARN] Unsupported CSS props", r.unsupportedCssProps);
+            printSetLine("[WARN] Non-standard DT_NEEDED", r.riskySystemLibs);
+            printSetLine("[GAP]  Unresolved JQuick/QJS ABI symbols", r.unresolvedAbiSymbols);
+            printSetLine("[ERR]  Parse/Read errors", r.parseErrors);
+        }
+
+        if (reports.size() > 1 || !aggMissingMods.empty() || !aggStubbedMods.empty() ||
+            !aggUnimplTags.empty() || !aggUnsupportedCss.empty() || !aggUnresolvedSyms.empty()) {
+            std::printf("\n=== Ecosystem Gap Summary ===\n");
+            auto printFreq = [](const char *title, const std::map<std::string, int> &m) {
+                if (m.empty()) return;
+                std::printf("  %s:\n", title);
+                for (const auto &kv : m) {
+                    std::printf("    - %-32s (%d pkg(s))\n", kv.first.c_str(), kv.second);
+                }
+            };
+            printFreq("Missing External Modules", aggMissingMods);
+            printFreq("Stub-Only Modules Referenced", aggStubbedMods);
+            printFreq("Unimplemented DOM Tags", aggUnimplTags);
+            printFreq("Unsupported CSS Properties", aggUnsupportedCss);
+            printFreq("Unresolved Native ABI Symbols", aggUnresolvedSyms);
+            if (aggMissingMods.empty() && aggStubbedMods.empty() && aggUnimplTags.empty() &&
+                aggUnsupportedCss.empty() && aggUnresolvedSyms.empty()) {
+                std::printf("  No missing modules, unimplemented tags, unsupported CSS, or unresolved ABI symbols detected.\n");
+            }
+        }
+    }
+
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return 0;
+}

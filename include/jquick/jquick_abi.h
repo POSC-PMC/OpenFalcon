@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -413,6 +414,7 @@ using StartTextEditHook = std::function<bool(
     std::function<void(const std::string &id, const std::string &jsonPayload)> onFinish)>;
 using CloseTextEditHook = std::function<bool(JSContext *ctx, const std::string &uuid)>;
 using SeekbarDraggingQueryFn = bool (*)(JSContext *ctx);
+using CompatAuditObjectHookFn = void (*)(JSContext *ctx, JSValueConst obj, const char *scopeLabel);
 void registerTextEditHooks(StartTextEditHook startFn, CloseTextEditHook closeFn);
 StartTextEditHook getStartTextEditHook();
 CloseTextEditHook getCloseTextEditHook();
@@ -420,6 +422,36 @@ void setSliderEchoSuppression(bool enabled);
 bool isSliderEchoSuppressionEnabled();
 void registerSeekbarDraggingQuery(SeekbarDraggingQueryFn fn);
 bool isContextDraggingSeekbar(JSContext *ctx);
+void registerCompatAuditObjectHook(CompatAuditObjectHookFn fn);
+void invokeCompatAuditObjectHook(JSContext *ctx, JSValueConst obj, const char *scopeLabel);
+
+// JSAPI JSONL Flight Recorder & Host Replayer
+extern std::atomic<uint8_t> g_jsapiTraceFlags;
+inline bool isJsapiTraceActive() {
+    return g_jsapiTraceFlags.load(std::memory_order_relaxed) != 0;
+}
+inline bool isJsapiRecordActive() {
+    return (g_jsapiTraceFlags.load(std::memory_order_relaxed) & 1u) != 0;
+}
+inline bool isJsapiReplayActive() {
+    return (g_jsapiTraceFlags.load(std::memory_order_relaxed) & 2u) != 0;
+}
+void initJsapiTraceFromEnv();
+bool startJsapiRecord(const std::string &jsonlPath);
+bool startJsapiReplay(JSContext *parseCtx, const std::string &jsonlPath, std::string &outErr);
+void stopJsapiTrace();
+std::string exportJsapiTraceStatusJson();
+void recordJsapiSyncCall(JSContext *ctx, const char *modName, const char *memberName,
+                         bool isSetter, int argc, JSValueConst *argv, JSValueConst retVal);
+bool tryReplayJsapiSyncCall(JSContext *ctx, const char *modName, const char *memberName,
+                            int argc, JSValueConst *argv, JSValue &outRet);
+void recordJsapiAsyncCall(JSContext *ctx, const char *modName, const char *memberName,
+                          uint32_t cbId, const std::string &paramsJson);
+void recordJsapiAsyncCallback(JSContext *ctx, uint32_t cbId, const std::string &payloadJson);
+bool tryReplayJsapiAsyncCall(const char *modName, const char *memberName,
+                             std::string &outPayloadJson);
+void recordJsapiSignalEvent(JSContext *ctx, const char *kind, const char *modName,
+                            const char *sigName, int argc, JSValueConst *argv);
 void registerStartAppFunc(StartAppFunc fn);
 void registerStartAppServiceFunc(StartAppFunc fn);
 void startApp(const std::string &appid, const std::string &page, const std::map<std::string, std::string> &params);

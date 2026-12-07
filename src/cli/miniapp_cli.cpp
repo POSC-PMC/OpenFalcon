@@ -81,7 +81,39 @@ void printUsage() {
         "  swipe <x1> <y1> <x2> <y2> Inject logical viewport swipe\n"
         "  grip [left|right]         Query or set pen grip hand (180-deg screen + OCR stitch)\n"
         "  memoryUsage               Query QuickJS and process memory statistics\n"
-        "  trimImageCache            Trim decoded image cache and run GC\n");
+        "  trimImageCache            Trim decoded image cache and run GC\n"
+        "  dumpDom                   Dump active Flexbox DOM layout tree as JSON\n"
+        "  dumpVue [--app <id>]      Inspect live Vue 2 component tree ($data/$props/computed/methods)\n"
+        "  eval <jsExpr> [--app <id>] Evaluate JS expression in live app context\n"
+        "  disasm <jsExpr> [-r]      Disassemble a single live JS function (e.g. __of_top_vm().onTap)\n"
+        "  compat [on|mock|off|clear|report] Query or control runtime boundary compatibility auditor\n"
+        "  trace [status|record <path>|replay <path>|off] Control JSAPI JSONL flight recorder/replayer\n");
+}
+
+bool extractJsonStringValue(const std::string &json, const std::string &key, std::string &out) {
+    std::string needle = "\"" + key + "\":\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string::npos) return false;
+    pos += needle.size();
+    out.clear();
+    while (pos < json.size()) {
+        char c = json[pos++];
+        if (c == '"') return true;
+        if (c == '\\' && pos < json.size()) {
+            char esc = json[pos++];
+            switch (esc) {
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                default: out.push_back(esc); break;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -219,6 +251,71 @@ int main(int argc, char **argv) {
         body.clear();
     } else if (cmd == "trimImageCache") {
         uri = "/trimImageCache";
+    } else if (cmd == "dumpDom") {
+        method = "GET";
+        uri = "/dumpDom";
+        body.clear();
+    } else if (cmd == "dumpVue") {
+        uri = "/dumpVue";
+        std::string targetApp;
+        for (int i = argStart + 1; i < argc; ++i) {
+            std::string a = argv[i];
+            if ((a == "--app" || a == "--appid" || a == "--id") && i + 1 < argc) {
+                targetApp = argv[++i];
+            }
+        }
+        if (!targetApp.empty()) {
+            body = "{\"appID\":\"" + jsonEsc(targetApp) + "\"}";
+        }
+    } else if (cmd == "eval" || cmd == "disasm") {
+        uri = "/" + cmd;
+        std::string expr;
+        std::string targetApp;
+        bool recursive = false;
+        for (int i = argStart + 1; i < argc; ++i) {
+            std::string a = argv[i];
+            if ((a == "--app" || a == "--appid" || a == "--id") && i + 1 < argc) {
+                targetApp = argv[++i];
+            } else if (a == "-r" || a == "--recursive") {
+                recursive = true;
+            } else if (a == "--json") {
+                // handled on output
+            } else if (expr.empty()) {
+                expr = a;
+            }
+        }
+        if (expr.empty()) {
+            puts("{\"ret\":-1,\"code\":-1,\"message\":\"missing JS expression\"}");
+            return 1;
+        }
+        body = "{\"expr\":\"" + jsonEsc(expr) + "\"";
+        if (!targetApp.empty()) body += ",\"appID\":\"" + jsonEsc(targetApp) + "\"";
+        if (recursive) body += ",\"recursive\":true";
+        body += "}";
+    } else if (cmd == "compat") {
+        uri = "/compat";
+        std::string sub = (argStart + 1 < argc && argv[argStart + 1][0] != '-') ? argv[argStart + 1] : "report";
+        std::string targetApp;
+        for (int i = argStart + 1; i < argc; ++i) {
+            std::string a = argv[i];
+            if ((a == "--app" || a == "--appid" || a == "--id") && i + 1 < argc) {
+                targetApp = argv[++i];
+            }
+        }
+        body = "{\"action\":\"" + jsonEsc(sub) + "\"";
+        if (!targetApp.empty()) body += ",\"appID\":\"" + jsonEsc(targetApp) + "\"";
+        body += "}";
+    } else if (cmd == "trace") {
+        uri = "/trace";
+        std::string sub = (argStart + 1 < argc && argv[argStart + 1][0] != '-') ? argv[argStart + 1] : "status";
+        std::string p = (argStart + 2 < argc && argv[argStart + 2][0] != '-') ? argv[argStart + 2] : "";
+        if (!p.empty()) {
+            char realBuf[4096];
+            if (sub == "replay" && realpath(p.c_str(), realBuf)) p = realBuf;
+        }
+        body = "{\"action\":\"" + jsonEsc(sub) + "\"";
+        if (!p.empty()) body += ",\"path\":\"" + jsonEsc(p) + "\"";
+        body += "}";
     } else if (cmd == "-h" || cmd == "--help" || cmd == "help") {
         printUsage();
         return 0;
@@ -228,6 +325,21 @@ int main(int argc, char **argv) {
     if (sendHttpUnix(sockPath, method, uri, body, respBody) != 0) {
         fprintf(stderr, "{\"ret\":-1,\"code\":-1,\"message\":\"failed to connect to %s\"}\n", sockPath.c_str());
         return 1;
+    }
+
+    if (cmd == "disasm") {
+        bool rawJson = false;
+        for (int i = argStart + 1; i < argc; ++i) {
+            if (strcmp(argv[i], "--json") == 0) rawJson = true;
+        }
+        std::string bcText;
+        if (!rawJson &&
+            respBody.find("\"ret\":0") != std::string::npos &&
+            extractJsonStringValue(respBody, "bytecode", bcText)) {
+            printf("%s", bcText.c_str());
+            if (!bcText.empty() && bcText.back() != '\n') putchar('\n');
+            return 0;
+        }
     }
 
     printf("%s\n", respBody.c_str());

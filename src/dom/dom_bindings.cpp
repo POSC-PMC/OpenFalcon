@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "openfalcon/compat_audit.h"
 #include "openfalcon/dom_bridge.h"
 #include "openfalcon/font_manager.h"
 #include "openfalcon/platform_config.h"
@@ -251,11 +252,25 @@ void enforceModalStyle(const DomNode *n, ComputedStyle &st, float vw, float vh) 
     if (st.zIndex < 999) st.zIndex = 999;
 }
 
+bool isKnownRenderedDomTag(const std::string &t) {
+    static const std::unordered_set<std::string> kKnownTags = {
+        "div", "text", "image", "img", "image-frame", "scroller", "list", "cell",
+        "header", "textarea", "input", "richtext", "canvas", "span", "p", "a",
+        "button", "switch", "slider", "seekbar", "modal", "indicator", "loading",
+        "refresh", "#text", "#comment"
+    };
+    return kKnownTags.count(t) > 0;
+}
+
 JSValue js_of_create_node(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
     DomBridge *bridge = DomBridge::fromContext(ctx);
     if (!bridge) return JS_NewInt32(ctx, 0);
     const char *tag = JS_ToCString(ctx, argv[0]);
-    int id = bridge->createNode(tag ? tag : "div");
+    std::string tagStr(tag ? tag : "div");
+    if (isCompatAuditEnabled() && !isKnownRenderedDomTag(tagStr)) {
+        recordCompatIssue("unhandled_dom_tag", "<" + tagStr + ">", "", bridge->appId());
+    }
+    int id = bridge->createNode(tagStr);
     if (DomNode *n = bridge->getNode(id)) {
         const auto &prof = activeDeviceProfile();
         float vw = bridge->window() ? static_cast<float>(bridge->window()->logicalWidth()) : static_cast<float>(prof.screenWidth);
@@ -556,6 +571,8 @@ JSValue js_of_set_event_flag(JSContext *ctx, JSValueConst, int, JSValueConst *ar
             if (en) bridge->markWindowDirty();
         } else if (strcmp(t, "loadmore") == 0) {
             n->hasEventLoadmore = en;
+        } else if (en && isCompatAuditEnabled()) {
+            recordCompatIssue("unhandled_dom_event", "<" + n->tag + "> @" + t, "", bridge->appId());
         }
         JS_FreeCString(ctx, t);
     }
@@ -976,6 +993,27 @@ JSValue js_of_require_jsapi(JSContext *ctx, JSValueConst, int, JSValueConst *arg
     JQuickCModuleLoaderFn loader = bridge ? bridge->findCModuleLoader(modName) : nullptr;
     if (!loader) loader = JQuick::findCModuleLoader(modName.c_str());
     if (!loader) {
+        if (isCompatAuditEnabled()) {
+            recordCompatIssue("missing_jsapi_module", modName,
+                              "require/$falcon.jsapi", bridge ? bridge->appId() : "");
+            if (isCompatAuditMockEnabled()) {
+                JSValue global = JS_GetGlobalObject(ctx);
+                JSValue mockFn = JS_GetPropertyStr(ctx, global, "__of_make_audit_mock_module");
+                JSValue mockObj = JS_UNDEFINED;
+                if (JS_IsFunction(ctx, mockFn)) {
+                    JSValue arg = JS_NewString(ctx, modName.c_str());
+                    mockObj = JS_Call(ctx, mockFn, global, 1, &arg);
+                    JS_FreeValue(ctx, arg);
+                    if (JS_IsException(mockObj)) {
+                        JS_FreeValue(ctx, JS_GetException(ctx));
+                        mockObj = JS_UNDEFINED;
+                    }
+                }
+                JS_FreeValue(ctx, mockFn);
+                JS_FreeValue(ctx, global);
+                return mockObj;
+            }
+        }
         return JS_UNDEFINED;
     }
 
@@ -1006,9 +1044,45 @@ JSValue js_of_require_jsapi(JSContext *ctx, JSValueConst, int, JSValueConst *arg
     drainPendingMicrotasks(ctx);
 
     JSValue out = JS_GetPropertyStr(ctx, cache, modName.c_str());
+    if (isCompatAuditEnabled() && JS_IsObject(out)) {
+        attachCompatAuditProto(ctx, out, ("jsapi:" + modName).c_str());
+    }
     JS_FreeValue(ctx, cache);
     JS_FreeValue(ctx, global);
     return out;
+}
+
+JSValue js_of_compat_audit_mode(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    return JS_NewInt32(ctx, static_cast<int32_t>(compatAuditMode()));
+}
+
+JSValue js_of_disasm(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!ctx || argc < 1) return JS_NewString(ctx, "");
+    bool rec = (argc >= 2) ? (JS_ToBool(ctx, argv[1]) > 0) : false;
+    return JS_DumpFunctionBytecodeToString(ctx, argv[0], rec ? 1 : 0);
+}
+
+JSValue js_of_report_compat_issue(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!isCompatAuditEnabled() || argc < 2) return JS_UNDEFINED;
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    const char *cat = JS_ToCString(ctx, argv[0]);
+    const char *item = JS_ToCString(ctx, argv[1]);
+    const char *detail = (argc >= 3 && !JS_IsUndefined(argv[2]) && !JS_IsNull(argv[2]))
+                             ? JS_ToCString(ctx, argv[2])
+                             : nullptr;
+    const char *stack = (argc >= 4 && !JS_IsUndefined(argv[3]) && !JS_IsNull(argv[3]))
+                            ? JS_ToCString(ctx, argv[3])
+                            : nullptr;
+    if (cat && item) {
+        recordCompatIssue(cat, item, detail ? detail : "",
+                          bridge ? bridge->appId() : "",
+                          stack ? stack : "");
+    }
+    if (cat) JS_FreeCString(ctx, cat);
+    if (item) JS_FreeCString(ctx, item);
+    if (detail) JS_FreeCString(ctx, detail);
+    if (stack) JS_FreeCString(ctx, stack);
+    return JS_UNDEFINED;
 }
 
 JSValue js_of_launch_app(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
@@ -1382,7 +1456,13 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     mCancelledTimers.clear();
     ensureDomNodeGcClass(JS_GetRuntime(ctx));
     registerBridgeContext(ctx, this);
-    if (mIsForeground && mWindow) mWindow->setAppWorkspace(workspaceDir, dataDir, appId);
+    if (mIsForeground) {
+        setCompatAuditCurrentApp(appId);
+        if (mWindow) mWindow->setAppWorkspace(workspaceDir, dataDir, appId);
+    }
+    JQuick::registerCompatAuditObjectHook([](JSContext *c, JSValueConst obj, const char *label) {
+        attachCompatAuditProto(c, obj, label);
+    });
 
     JQuick::registerSeekbarDraggingQuery([](JSContext *c) -> bool {
         DomBridge *dom = DomBridge::fromContext(c);
@@ -1528,6 +1608,9 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     regFn("__of_exit_app", js_of_exit_app, 0);
     regFn("__of_close_app", js_of_close_app, 1);
     regFn("__of_sync_custom_env", js_of_sync_custom_env, 2);
+    regFn("__of_compat_audit_mode", js_of_compat_audit_mode, 0);
+    regFn("__of_report_compat_issue", js_of_report_compat_issue, 4);
+    regFn("__of_disasm", js_of_disasm, 2);
     JS_FreeValue(ctx, global);
 
     auto evalChecked = [&](const char *src, size_t len, const char *fname) {

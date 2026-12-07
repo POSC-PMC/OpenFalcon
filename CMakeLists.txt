@@ -274,6 +274,7 @@ target_link_libraries(JQuickBase PRIVATE quickjs pthread dl)
 add_library(jsapi_proxy SHARED
     src/jsapi_proxy/jsapi_proxy.cpp
     src/jsapi_proxy/jq_object_tpl.cpp
+    src/jsapi_proxy/jsapi_trace.cpp
     ${OF_COMPAT_SRCS}
 )
 set_target_properties(jsapi_proxy PROPERTIES OUTPUT_NAME "jsapi_proxy")
@@ -290,6 +291,7 @@ set(OF_RUNTIME_SRCS
     src/jsapi/system_jsapis.cpp
     src/platform/device_profile.cpp
     src/renderer/font_manager.cpp
+    src/runtime/compat_audit.cpp
     src/runtime/main.cpp
     ${OF_COMPAT_SRCS}
 )
@@ -367,3 +369,14 @@ add_executable(miniapp_cli
     ${OF_COMPAT_SRCS}
 )
 target_link_libraries(miniapp_cli PRIVATE pthread)
+
+# 6. amr_compat_scan offline zero-execution .amr & ELF compatibility scanner (host tool)
+if(NOT CMAKE_CROSSCOMPILING)
+    add_executable(amr_compat_scan
+        src/cli/amr_compat_scan.cpp
+    )
+    target_link_options(amr_compat_scan PRIVATE
+        "-Wl,-rpath,\$ORIGIN"
+    )
+    target_link_libraries(amr_compat_scan PRIVATE quickjs z dl pthread m)
+endif()

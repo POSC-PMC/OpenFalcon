@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "openfalcon/compat_audit.h"
 #include "openfalcon/dom_node.h"
 #include "openfalcon/font_manager.h"
 #include "openfalcon/platform_config.h"
@@ -260,6 +261,9 @@ CssLength parseCssLength(const std::string &raw) {
     if (unit == "spx") {
         return CssLength{UnitType::Spx, val};
     }
+    if (isCompatAuditEnabled()) {
+        recordCompatIssue("unhandled_css_unit", unit, raw);
+    }
     return CssLength{UnitType::Px, val};
 }
 
@@ -349,6 +353,9 @@ ColorRGBA parseCssColor(const std::string &raw) {
     if (s == "yellow") return ColorRGBA{0.98f, 0.80f, 0.08f, 1.0f};
     if (s == "orange") return ColorRGBA{0.98f, 0.45f, 0.09f, 1.0f};
     if (s == "cyan") return ColorRGBA{0.02f, 0.71f, 0.83f, 1.0f};
+    if (isCompatAuditEnabled()) {
+        recordCompatIssue("unhandled_css_color", s, raw);
+    }
     return ColorRGBA{0, 0, 0, 0};
 }
 
@@ -693,6 +700,17 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
                 float v = parseLen(val.substr(ty + 11, end - (ty + 11))).resolve(vh, vw, vh);
                 if (!std::isnan(v)) st.translateY = v;
             }
+        }
+        if (isCompatAuditEnabled() && tx == std::string::npos && ty == std::string::npos &&
+            !val.empty() && toLowerCopy(val) != "none") {
+            recordCompatIssue("unhandled_css_transform", val, rawKey);
+        }
+    } else if (isCompatAuditEnabled()) {
+        // Ignore benign defaults that match OpenFalcon's implicit layout/border model
+        if (!((key == "boxSizing" && toLowerCopy(val) == "border-box") ||
+              (key == "borderStyle" && toLowerCopy(val) == "solid") ||
+              key == "fontFamily")) {
+            recordCompatIssue("unhandled_css_prop", key, val);
         }
     }
 }
