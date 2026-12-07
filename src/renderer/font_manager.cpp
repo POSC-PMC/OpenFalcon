@@ -2,6 +2,8 @@
 #include "openfalcon/font_manager.h"
 #include "openfalcon/platform_config.h"
 
+#include <atomic>
+
 #if defined(OF_USE_FREETYPE_FONTS)
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -23,6 +25,10 @@
 #endif
 
 namespace openfalcon {
+
+namespace {
+std::atomic<uint64_t> g_fontMgrEpoch{1};
+} // namespace
 
 #if defined(OF_USE_FREETYPE_FONTS)
 namespace {
@@ -379,7 +385,37 @@ void selectUiFontFace(cairo_t *cr,
     cairo_select_font_face(cr, family ? family : "sans-serif", slant, weight);
 }
 
+std::vector<std::string> listRegisteredFontFamilies(cairo_font_slant_t slant,
+                                                    cairo_font_weight_t weight) {
+#if defined(OF_USE_FREETYPE_FONTS)
+    std::lock_guard<std::mutex> lk(g_fontMtx);
+    ensureFontsIndexedLocked();
+    const int wantW = (weight == CAIRO_FONT_WEIGHT_BOLD) ? 700 : 400;
+    const bool wantItalic = (slant != CAIRO_FONT_SLANT_NORMAL);
+    std::vector<std::string> out;
+    std::set<std::string> seenPaths;
+    for (const auto &fam : g_familyOrder) {
+        auto it = g_xmlFamilies.find(fam);
+        if (it == g_xmlFamilies.end() || it->second.empty()) continue;
+        std::string p = pickVariantPath(it->second, wantW, wantItalic);
+        if (!p.empty() && seenPaths.insert(p).second) {
+            out.push_back(fam);
+        }
+    }
+    return out;
+#else
+    (void)slant;
+    (void)weight;
+    return {};
+#endif
+}
+
+uint64_t fontManagerEpoch() {
+    return g_fontMgrEpoch.load(std::memory_order_acquire);
+}
+
 void reloadFontManager() {
+    g_fontMgrEpoch.fetch_add(1, std::memory_order_acq_rel);
 #if defined(OF_USE_FREETYPE_FONTS)
     std::lock_guard<std::mutex> lk(g_fontMtx);
     g_xmlLoaded = false;

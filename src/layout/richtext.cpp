@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <vector>
 
 namespace openfalcon {
 
@@ -41,19 +43,60 @@ bool scaledFontHasAllGlyphs(cairo_t *cr, const char *s, size_t len) {
     return ok;
 }
 
+const std::vector<const char *> &registeredFallbackFamilies(cairo_font_slant_t slant,
+                                                            cairo_font_weight_t weight) {
+    const int idx = ((slant != CAIRO_FONT_SLANT_NORMAL) ? 2 : 0) +
+                    ((weight == CAIRO_FONT_WEIGHT_BOLD) ? 1 : 0);
+    static std::vector<std::unique_ptr<std::string>> sPool;
+    static std::vector<const char *> sLists[4];
+    static uint64_t sEpochs[4] = {0, 0, 0, 0};
+
+    const uint64_t ep = fontManagerEpoch();
+    if (sEpochs[idx] != ep) {
+        sLists[idx].clear();
+        for (const std::string &fam : listRegisteredFontFamilies(slant, weight)) {
+            const char *interned = nullptr;
+            for (const auto &p : sPool) {
+                if (*p == fam) {
+                    interned = p->c_str();
+                    break;
+                }
+            }
+            if (!interned) {
+                sPool.push_back(std::make_unique<std::string>(fam));
+                interned = sPool.back()->c_str();
+            }
+            sLists[idx].push_back(interned);
+        }
+        sEpochs[idx] = ep;
+    }
+    return sLists[idx];
+}
+
 const char *pickFallbackFamilyForCodepoint(cairo_t *cr,
                                            const char *cpStart,
                                            size_t cpLen,
                                            cairo_font_slant_t slant,
                                            cairo_font_weight_t weight,
                                            float fontSize,
-                                           const char *primaryFamily) {
+                                           const char *primaryFamily,
+                                           const std::vector<const char *> &regFams) {
     if (cpLen == 1 && static_cast<unsigned char>(cpStart[0]) < 0x80) {
         return primaryFamily;
     }
     selectUiFontFace(cr, primaryFamily, slant, weight);
     cairo_set_font_size(cr, fontSize);
     if (scaledFontHasAllGlyphs(cr, cpStart, cpLen)) {
+        return primaryFamily;
+    }
+    if (!regFams.empty()) {
+        for (const char *fb : regFams) {
+            selectUiFontFace(cr, fb, slant, weight);
+            cairo_set_font_size(cr, fontSize);
+            if (scaledFontHasAllGlyphs(cr, cpStart, cpLen)) {
+                return fb;
+            }
+        }
         return primaryFamily;
     }
     static const char *const kFallbackFamilies[] = {
@@ -102,6 +145,7 @@ void runWithCairoFontFallback(cairo_t *cr,
     }
 
     // Fallback path: split into runs by glyph coverage (e.g. IPA in Noto Sans vs CJK in Noto Sans SC)
+    const auto &regFams = registeredFallbackFamilies(slant, weight);
     const char *runFam = nullptr;
     size_t runStart = 0;
     std::string runBuf;
@@ -122,7 +166,8 @@ void runWithCairoFontFallback(cairo_t *cr,
             else if ((uc & 0xF0) == 0xE0) nxt = std::min(totalLen, pos + 3);
             else if ((uc & 0xF8) == 0xF0) nxt = std::min(totalLen, pos + 4);
         }
-        const char *fam = pickFallbackFamilyForCodepoint(cr, utf8 + pos, nxt - pos, slant, weight, fontSize, primary);
+        const char *fam = pickFallbackFamilyForCodepoint(
+            cr, utf8 + pos, nxt - pos, slant, weight, fontSize, primary, regFams);
         if (!runFam) {
             runFam = fam;
             runStart = pos;

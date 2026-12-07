@@ -82,6 +82,9 @@ extern "C" __attribute__((visibility("hidden"))) struct wl_proxy *wl_proxy_marsh
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace openfalcon {
 
@@ -128,7 +131,7 @@ void roundedRectPath(cairo_t *cr, double x, double y, double w, double h, double
     cairo_close_path(cr);
 }
 
-std::vector<uint8_t> decodeBase64(const std::string &in) {
+std::vector<uint8_t> decodeBase64Range(const char *data, size_t len) {
     static const int8_t T[256] = {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -148,9 +151,11 @@ std::vector<uint8_t> decodeBase64(const std::string &in) {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
     };
     std::vector<uint8_t> out;
-    out.reserve(in.size() * 3 / 4);
+    if (!data || len == 0) return out;
+    out.reserve(len * 3 / 4);
     int val = 0, valb = -8;
-    for (unsigned char c : in) {
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = static_cast<unsigned char>(data[i]);
         int d = T[c];
         if (d == -1) {
             if (c == '=') break;
@@ -370,7 +375,17 @@ uint64_t fnv1a64(const std::string &s) {
         h ^= c;
         h *= 1099511628211ULL;
     }
-    return h;
+    return h ? h : 1ULL;
+}
+
+std::string stripUriQueryAndFragment(const std::string &s, bool *outHadQuery = nullptr) {
+    size_t cut = s.find_first_of("?#");
+    if (cut == std::string::npos) {
+        if (outHadQuery) *outHadQuery = false;
+        return s;
+    }
+    if (outHadQuery) *outHadQuery = true;
+    return s.substr(0, cut);
 }
 
 struct CurlApi {
@@ -974,7 +989,11 @@ bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stri
     mLogicalH = logicalH;
     mOffsetY = x3sStripMode ? stripOffsetY : 0;
     mBufW = x3sStripMode ? std::max(logicalW, prof.surfaceWidth) : logicalW;
-    mBufH = x3sStripMode ? (stripOffsetY > 0 ? logicalH + stripOffsetY * 2 : std::max(logicalH, prof.surfaceHeight)) : logicalH;
+    mBufH = x3sStripMode
+                ? (prof.surfaceHeight >= logicalH + mOffsetY
+                       ? prof.surfaceHeight
+                       : (mOffsetY > 0 ? logicalH + mOffsetY * 2 : logicalH))
+                : logicalH;
 
     if (manageSysConfig) {
         ensureSysConfigFile(prof.fallbackSn, prof.fallbackSku, prof.hal.backlightDefault);
@@ -1245,6 +1264,71 @@ void WlCairoWindow::clearScaledSprites() {
     mScaledSpriteBytes = 0;
 }
 
+void WlCairoWindow::evictScaledSpritesForSurface(const cairo_surface_t *baseSurf) {
+    if (!baseSurf || mScaledSprites.empty()) return;
+    for (auto it = mScaledSprites.begin(); it != mScaledSprites.end(); ) {
+        if (it->second.sourceSurface == baseSurf) {
+            mScaledSpriteBytes = (mScaledSpriteBytes >= it->second.byteSize)
+                                     ? (mScaledSpriteBytes - it->second.byteSize)
+                                     : 0;
+            if (it->second.surface) cairo_surface_destroy(it->second.surface);
+            it = mScaledSprites.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void WlCairoWindow::invalidateCachedImage(const std::string &src) {
+    if (src.empty()) return;
+#if defined(OF_DISPLAY_WAYLAND)
+    if (mGlRenderer) {
+        mGlRenderer->invalidateImageCache();
+    }
+#endif
+    auto evictByKey = [&](const std::string &key) {
+        auto it = mImageCache.find(key);
+        if (it != mImageCache.end()) {
+            evictScaledSpritesForSurface(it->second.surface);
+            mImageCacheBytes = (mImageCacheBytes >= it->second.byteSize)
+                                   ? (mImageCacheBytes - it->second.byteSize)
+                                   : 0;
+            if (it->second.surface) cairo_surface_destroy(it->second.surface);
+            mImageCache.erase(it);
+        }
+        mFailedLocalImages.erase(key);
+    };
+
+    if (src.rfind("data:", 0) == 0) {
+        char hbuf[32];
+        snprintf(hbuf, sizeof(hbuf), "data#%016llx", static_cast<unsigned long long>(fnv1a64(src)));
+        evictByKey(hbuf);
+    } else if (src.rfind("http://", 0) == 0 || src.rfind("https://", 0) == 0) {
+        evictByKey(src);
+        std::lock_guard<std::mutex> lk(mDownloadMutex);
+        mFailedDownloads.erase(src);
+    } else {
+        std::string cleanSrc = stripUriQueryAndFragment(src);
+        bool isVirt = false;
+        std::string virtPath = resolveVirtualUriPath(cleanSrc, mWorkspaceDir, mDataDir, mAppId, &isVirt, nullptr);
+        std::string resolved = isVirt ? virtPath : cleanSrc;
+        if (!isVirt) {
+            if (resolved.rfind("file://", 0) == 0) {
+                resolved = resolved.substr(7);
+            } else if (resolved.rfind("falcon://", 0) == 0) {
+                std::string rel = resolved.substr(9);
+                while (!rel.empty() && rel[0] == '/') rel.erase(0, 1);
+                resolved = mWorkspaceDir + "/" + rel;
+            } else if (!resolved.empty() && resolved[0] != '/') {
+                if (resolved.rfind("./", 0) == 0) resolved.erase(0, 2);
+                resolved = mWorkspaceDir + "/" + resolved;
+            }
+        }
+        evictByKey("file:" + resolved);
+    }
+    mDirty = true;
+}
+
 void WlCairoWindow::trimImageCache() {
 #if defined(OF_DISPLAY_WAYLAND)
     if (mGlRenderer) {
@@ -1271,6 +1355,18 @@ void WlCairoWindow::trimImageCache() {
     for (auto &d : staleDecodes) {
         if (d.surface) cairo_surface_destroy(d.surface);
     }
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+
+void WlCairoWindow::invalidateFontCaches() {
+#if defined(OF_DISPLAY_WAYLAND)
+    if (mGlRenderer) {
+        mGlRenderer->clearCaches();
+    }
+#endif
+    mDirty = true;
 }
 
 std::vector<WlCairoWindow::PendingImageEvent> WlCairoWindow::takePendingImageEvents() {
@@ -1318,7 +1414,8 @@ int64_t WlCairoWindow::lastFrameUs() const {
 #endif
 }
 
-void WlCairoWindow::insertImageCacheEntry(const std::string &src, cairo_surface_t *surf, int origW, int origH) {
+void WlCairoWindow::insertImageCacheEntry(const std::string &src, cairo_surface_t *surf, int origW, int origH,
+                                          int64_t mtimeSec, int64_t mtimeNsec, int64_t fileSize) {
     if (!surf) return;
     size_t surfBytes = static_cast<size_t>(std::max(0, cairo_image_surface_get_stride(surf))) *
                        static_cast<size_t>(std::max(0, cairo_image_surface_get_height(surf)));
@@ -1330,15 +1427,19 @@ void WlCairoWindow::insertImageCacheEntry(const std::string &src, cairo_surface_
             mImageCacheBytes = 0;
         }
         if (existing->second.surface && existing->second.surface != surf) {
+            evictScaledSpritesForSurface(existing->second.surface);
             cairo_surface_destroy(existing->second.surface);
         }
-        existing->second = CachedImageEntry{surf, origW, origH, surfBytes, ++mImageUseSeq};
+        existing->second = CachedImageEntry{surf, nullptr, origW, origH, surfBytes, ++mImageUseSeq,
+                                            mtimeSec, mtimeNsec, fileSize};
         mImageCacheBytes += surfBytes;
         return;
     }
 
     const size_t maxBytes = activeDeviceProfile().memory.imageCacheMaxBytes;
-    if (mImageCache.size() >= 256 || (maxBytes > 0 && mImageCacheBytes + surfBytes > maxBytes)) {
+    const size_t maxEntries = (maxBytes > 0 && maxBytes <= 8ULL * 1024ULL * 1024ULL) ? 96 : 192;
+    const size_t trimEntries = (maxEntries * 3) / 4;
+    if (mImageCache.size() >= maxEntries || (maxBytes > 0 && mImageCacheBytes + surfBytes > maxBytes)) {
         std::vector<std::pair<uint64_t, std::string>> byAge;
         byAge.reserve(mImageCache.size());
         for (const auto &kv : mImageCache) {
@@ -1346,11 +1447,12 @@ void WlCairoWindow::insertImageCacheEntry(const std::string &src, cairo_surface_
         }
         std::sort(byAge.begin(), byAge.end());
         for (size_t i = 0; i < byAge.size(); ++i) {
-            if (mImageCache.size() < 224 && (maxBytes == 0 || mImageCacheBytes + surfBytes <= maxBytes)) {
+            if (mImageCache.size() < trimEntries && (maxBytes == 0 || mImageCacheBytes + surfBytes <= maxBytes)) {
                 break;
             }
             auto vit = mImageCache.find(byAge[i].second);
             if (vit != mImageCache.end()) {
+                evictScaledSpritesForSurface(vit->second.surface);
                 if (mImageCacheBytes >= vit->second.byteSize) {
                     mImageCacheBytes -= vit->second.byteSize;
                 } else {
@@ -1361,7 +1463,8 @@ void WlCairoWindow::insertImageCacheEntry(const std::string &src, cairo_surface_
             }
         }
     }
-    mImageCache.emplace(src, CachedImageEntry{surf, origW, origH, surfBytes, ++mImageUseSeq});
+    mImageCache.emplace(src, CachedImageEntry{surf, nullptr, origW, origH, surfBytes, ++mImageUseSeq,
+                                              mtimeSec, mtimeNsec, fileSize});
     mImageCacheBytes += surfBytes;
 }
 
@@ -1385,6 +1488,8 @@ void WlCairoWindow::drainCompletedImageDecodes() {
 cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomNode *ownerNode) {
     drainCompletedImageDecodes();
 
+    const uint64_t srcHash = src.empty() ? 0ULL : fnv1a64(src);
+
     auto notifyLoad = [&](cairo_surface_t *surf, int origW, int origH) {
         if (!surf || !ownerNode) return;
         int iw = origW > 0 ? origW : cairo_image_surface_get_width(surf);
@@ -1398,8 +1503,8 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
             }
         }
         if (ownerNode->hasEventLoad &&
-            (ownerNode->notifiedImgSrc != src || ownerNode->notifiedImgState != 1)) {
-            ownerNode->notifiedImgSrc = src;
+            (ownerNode->notifiedImgHash != srcHash || ownerNode->notifiedImgState != 1)) {
+            ownerNode->notifiedImgHash = srcHash;
             ownerNode->notifiedImgState = 1;
             mPendingImageEvents.push_back(PendingImageEvent{ownerNode->id, true, iw, ih});
         }
@@ -1407,8 +1512,8 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
 
     auto notifyError = [&]() {
         if (ownerNode && ownerNode->hasEventError &&
-            (ownerNode->notifiedImgSrc != src || ownerNode->notifiedImgState != -1)) {
-            ownerNode->notifiedImgSrc = src;
+            (ownerNode->notifiedImgHash != srcHash || ownerNode->notifiedImgState != -1)) {
+            ownerNode->notifiedImgHash = srcHash;
             ownerNode->notifiedImgState = -1;
             mPendingImageEvents.push_back(PendingImageEvent{ownerNode->id, false, 0, 0});
         }
@@ -1420,16 +1525,56 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
     }
 
     bool isDataUri = (src.rfind("data:image/", 0) == 0);
-    bool isHttpUri = (src.rfind("http://", 0) == 0 || src.rfind("https://", 0) == 0);
+    if (isDataUri && ownerNode) {
+        // Streaming base64 frames (video / emulator / camera) replace a single transient
+        // per-node surface in-place instead of filling global mImageCache & mScaledSprites.
+        if (ownerNode->inlineImgSurface && ownerNode->inlineImgHash == srcHash) {
+            notifyLoad(ownerNode->inlineImgSurface, ownerNode->inlineImgOrigW, ownerNode->inlineImgOrigH);
+            return ownerNode->inlineImgSurface;
+        }
+        ownerNode->clearInlineImage();
+        cairo_surface_t *loaded = nullptr;
+        int origW = 0, origH = 0;
+        size_t comma = src.find(',');
+        if (comma != std::string::npos && comma + 1 < src.size()) {
+            std::vector<uint8_t> raw = decodeBase64Range(src.data() + comma + 1, src.size() - comma - 1);
+            if (raw.size() >= 8) {
+                loaded = decodeImageMemorySized(raw.data(), raw.size(), &origW, &origH);
+            }
+        }
+        if (!loaded) {
+            notifyError();
+            return nullptr;
+        }
+        ownerNode->inlineImgSurface = loaded;
+        ownerNode->inlineImgHash = srcHash;
+        ownerNode->inlineImgOrigW = origW;
+        ownerNode->inlineImgOrigH = origH;
+        notifyLoad(loaded, origW, origH);
+        return loaded;
+    }
+
+    bool isHttpUri = !isDataUri && (src.rfind("http://", 0) == 0 || src.rfind("https://", 0) == 0);
     std::string resolvedLocalPath;
-    std::string cacheKey = src;
-    if (!isDataUri && !isHttpUri) {
+    std::string cacheKey;
+    bool checkMutableLocalFile = false;
+    int64_t diskMtimeSec = 0, diskMtimeNsec = 0, diskSize = -1;
+
+    if (isDataUri) {
+        char hbuf[32];
+        snprintf(hbuf, sizeof(hbuf), "data#%016llx", static_cast<unsigned long long>(srcHash));
+        cacheKey = hbuf;
+    } else if (isHttpUri) {
+        cacheKey = src;
+    } else {
+        bool hadQuery = false;
+        std::string cleanSrc = stripUriQueryAndFragment(src, &hadQuery);
         bool isVirt = false;
-        std::string virtPath = resolveVirtualUriPath(src, mWorkspaceDir, mDataDir, mAppId, &isVirt, nullptr);
+        std::string virtPath = resolveVirtualUriPath(cleanSrc, mWorkspaceDir, mDataDir, mAppId, &isVirt, nullptr);
         if (isVirt) {
             resolvedLocalPath = virtPath;
         } else {
-            resolvedLocalPath = src;
+            resolvedLocalPath = cleanSrc;
             if (resolvedLocalPath.rfind("file://", 0) == 0) {
                 resolvedLocalPath = resolvedLocalPath.substr(7);
             } else if (resolvedLocalPath.rfind("falcon://", 0) == 0) {
@@ -1442,23 +1587,40 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
             }
         }
         cacheKey = "file:" + resolvedLocalPath;
+        checkMutableLocalFile = hadQuery ||
+                                (resolvedLocalPath.rfind("/tmp/", 0) == 0) ||
+                                (resolvedLocalPath.find("/of_tmp/") != std::string::npos);
+        if (checkMutableLocalFile) {
+            struct stat st{};
+            if (stat(resolvedLocalPath.c_str(), &st) == 0) {
+                diskMtimeSec = static_cast<int64_t>(st.st_mtim.tv_sec);
+                diskMtimeNsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+                diskSize = static_cast<int64_t>(st.st_size);
+            }
+        }
     }
 
     auto it = mImageCache.find(cacheKey);
     if (it != mImageCache.end()) {
-        it->second.lastUse = ++mImageUseSeq;
-        cairo_surface_t *cached = it->second.surface;
-        if (cached) notifyLoad(cached, it->second.origW, it->second.origH);
-        else notifyError();
-        return cached;
+        const bool staleMutable = checkMutableLocalFile && diskSize >= 0 &&
+                                  (it->second.fileMtimeSec != diskMtimeSec ||
+                                   it->second.fileMtimeNsec != diskMtimeNsec ||
+                                   it->second.fileSize != diskSize);
+        if (!staleMutable) {
+            it->second.lastUse = ++mImageUseSeq;
+            cairo_surface_t *cached = it->second.surface;
+            if (cached) notifyLoad(cached, it->second.origW, it->second.origH);
+            else notifyError();
+            return cached;
+        }
     }
 
     cairo_surface_t *loaded = nullptr;
     int origW = 0, origH = 0;
     if (isDataUri) {
         size_t comma = src.find(',');
-        if (comma != std::string::npos) {
-            std::vector<uint8_t> raw = decodeBase64(src.substr(comma + 1));
+        if (comma != std::string::npos && comma + 1 < src.size()) {
+            std::vector<uint8_t> raw = decodeBase64Range(src.data() + comma + 1, src.size() - comma - 1);
             if (raw.size() >= 8) {
                 loaded = decodeImageMemorySized(raw.data(), raw.size(), &origW, &origH);
             }
@@ -1488,7 +1650,7 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
         if (needSubmit) {
             char buf[64];
             snprintf(buf, sizeof(buf), "/%016llx.img",
-                     static_cast<unsigned long long>(fnv1a64(src)));
+                     static_cast<unsigned long long>(srcHash));
             std::string cacheFile = imageCacheDirPath() + buf;
             AsyncWakeCallback wake = mAsyncWakeCb;
             ImageDownloadPool::instance().submit(DownloadJob{
@@ -1523,9 +1685,17 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
     } else {
         const int64_t nowMs = monotonicMs();
         auto fit = mFailedLocalImages.find(cacheKey);
-        if (fit != mFailedLocalImages.end() && (nowMs - fit->second) < 2000) {
+        if (!checkMutableLocalFile && fit != mFailedLocalImages.end() && (nowMs - fit->second) < 2000) {
             notifyError();
             return nullptr;
+        }
+        if (!checkMutableLocalFile) {
+            struct stat st{};
+            if (stat(resolvedLocalPath.c_str(), &st) == 0) {
+                diskMtimeSec = static_cast<int64_t>(st.st_mtim.tv_sec);
+                diskMtimeNsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+                diskSize = static_cast<int64_t>(st.st_size);
+            }
         }
         loaded = loadImageFileAuto(resolvedLocalPath, &origW, &origH);
         if (!loaded) {
@@ -1538,7 +1708,7 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
     }
 
     if (loaded) {
-        insertImageCacheEntry(cacheKey, loaded, origW, origH);
+        insertImageCacheEntry(cacheKey, loaded, origW, origH, diskMtimeSec, diskMtimeNsec, diskSize);
         notifyLoad(loaded, origW, origH);
     }
     return loaded;
@@ -1551,6 +1721,8 @@ cairo_surface_t *WlCairoWindow::resolveScaledSprite(const std::string &src,
                                                     float radius,
                                                     const std::string &resizeMode) {
     if (!baseSurf || targetW <= 0 || targetH <= 0) return nullptr;
+    // Never bake or cache scaled sprites for transient data:image/* frames
+    if (src.rfind("data:image/", 0) == 0) return nullptr;
     const int iw = cairo_image_surface_get_width(baseSurf);
     const int ih = cairo_image_surface_get_height(baseSurf);
     if (iw <= 0 || ih <= 0) return nullptr;
@@ -1565,10 +1737,11 @@ cairo_surface_t *WlCairoWindow::resolveScaledSprite(const std::string &src,
         return nullptr;
     }
 
-    char dimBuf[96];
-    snprintf(dimBuf, sizeof(dimBuf), "|%dx%d|%d|%s|%p",
+    char spKeyBuf[128];
+    snprintf(spKeyBuf, sizeof(spKeyBuf), "%016llx|%dx%d|%d|%s|%p",
+             static_cast<unsigned long long>(fnv1a64(src)),
              targetW, targetH, radHalfPx, resizeMode.c_str(), static_cast<const void *>(baseSurf));
-    std::string spKey = src + dimBuf;
+    std::string spKey(spKeyBuf);
 
     auto it = mScaledSprites.find(spKey);
     if (it != mScaledSprites.end()) {
@@ -1613,8 +1786,14 @@ cairo_surface_t *WlCairoWindow::resolveScaledSprite(const std::string &src,
 
     const size_t surfBytes = static_cast<size_t>(cairo_image_surface_get_stride(baked)) *
                              static_cast<size_t>(targetH);
-    constexpr size_t kMaxSpriteBytes = 20ULL * 1024ULL * 1024ULL;
-    if (mScaledSprites.size() >= 96 || mScaledSpriteBytes + surfBytes > kMaxSpriteBytes) {
+    const size_t imgBudget = activeDeviceProfile().memory.imageCacheMaxBytes;
+    const size_t maxSpriteBytes = std::clamp<size_t>(
+        imgBudget > 0 ? (imgBudget / 2) : (12ULL * 1024ULL * 1024ULL),
+        1ULL * 1024ULL * 1024ULL,
+        20ULL * 1024ULL * 1024ULL);
+    const size_t maxSpriteCount = (maxSpriteBytes <= 4ULL * 1024ULL * 1024ULL) ? 32 : 96;
+    const size_t trimSpriteCount = (maxSpriteCount * 3) / 4;
+    if (mScaledSprites.size() >= maxSpriteCount || mScaledSpriteBytes + surfBytes > maxSpriteBytes) {
         std::vector<std::pair<uint64_t, std::string>> byAge;
         byAge.reserve(mScaledSprites.size());
         for (const auto &kv : mScaledSprites) {
@@ -1622,7 +1801,7 @@ cairo_surface_t *WlCairoWindow::resolveScaledSprite(const std::string &src,
         }
         std::sort(byAge.begin(), byAge.end());
         for (const auto &ageKv : byAge) {
-            if (mScaledSprites.size() < 72 && mScaledSpriteBytes + surfBytes <= kMaxSpriteBytes) {
+            if (mScaledSprites.size() < trimSpriteCount && mScaledSpriteBytes + surfBytes <= maxSpriteBytes) {
                 break;
             }
             auto vit = mScaledSprites.find(ageKv.second);
@@ -1635,7 +1814,8 @@ cairo_surface_t *WlCairoWindow::resolveScaledSprite(const std::string &src,
             }
         }
     }
-    mScaledSprites.emplace(std::move(spKey), CachedImageEntry{baked, targetW, targetH, surfBytes, ++mImageUseSeq});
+    mScaledSprites.emplace(std::move(spKey),
+                           CachedImageEntry{baked, baseSurf, targetW, targetH, surfBytes, ++mImageUseSeq, 0, 0, -1});
     mScaledSpriteBytes += surfBytes;
     return baked;
 }
@@ -2246,7 +2426,8 @@ void WlCairoWindow::paintImeOverlay(cairo_t *cr) {
     mIme.keys.clear();
 
     const float W = static_cast<float>(std::max(320, mLogicalW));
-    const float H = static_cast<float>(std::max(200, mLogicalH));
+    const float H = static_cast<float>(std::max(140, mLogicalH));
+    const bool compact = (H < 210.0f);
 
     // Pure-black #000000 backdrop across entire logical viewport
     cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 1.0);
@@ -2260,7 +2441,7 @@ void WlCairoWindow::paintImeOverlay(cairo_t *cr) {
                       bool accent = false, bool subtle = false, bool recording = false) {
         mIme.keys.push_back(KeyRect{x, y, w, h, lbl, act});
         bool pressed = (mIme.pressedAction == act);
-        roundedRectPath(cr, x, y, w, h, 8.0);
+        roundedRectPath(cr, x, y, w, h, compact ? 6.0 : 8.0);
         if (recording) {
             cairo_set_source_rgba(cr, pressed ? 0.62 : 0.78, pressed ? 0.12 : 0.16, pressed ? 0.12 : 0.16, 1.0);
         } else if (accent) {
@@ -2281,7 +2462,8 @@ void WlCairoWindow::paintImeOverlay(cairo_t *cr) {
         cairo_set_line_width(cr, 1.0);
         cairo_stroke(cr);
 
-        cairo_set_font_size(cr, lbl.size() > 3 ? 17.0 : 20.0);
+        const double keyFont = compact ? (lbl.size() > 3 ? 14.0 : 17.0) : (lbl.size() > 3 ? 17.0 : 20.0);
+        cairo_set_font_size(cr, keyFont);
         cairo_text_extents_t ext{};
         cairo_text_extents(cr, lbl.c_str(), &ext);
         cairo_font_extents_t fext{};
@@ -2293,14 +2475,16 @@ void WlCairoWindow::paintImeOverlay(cairo_t *cr) {
         cairo_show_text(cr, lbl.c_str());
     };
 
+    const float topY = compact ? 2.0f : 4.0f;
+    const float topH = compact ? 32.0f : 40.0f;
     const float btnW = 76.0f;
     const float boxX = 88.0f;
     const float boxW = std::max(120.0f, W - 176.0f);
-    addKey(6.0f, 4.0f, btnW, 40.0f, "取消", "__CANCEL__", false, true);
-    addKey(W - 6.0f - btnW, 4.0f, btnW, 40.0f, "确定", "__CONFIRM__", true, false);
+    addKey(6.0f, topY, btnW, topH, "取消", "__CANCEL__", false, true);
+    addKey(W - 6.0f - btnW, topY, btnW, topH, "确定", "__CONFIRM__", true, false);
 
     // Input preview box (border highlights green when pen-tip scanning, red when listening)
-    roundedRectPath(cr, boxX, 4.0, boxW, 40.0, 8.0);
+    roundedRectPath(cr, boxX, topY, boxW, topH, compact ? 6.0 : 8.0);
     cairo_set_source_rgba(cr, 0.05, 0.05, 0.06, 1.0);
     cairo_fill_preserve(cr);
     if (mIme.voiceRecording) {
@@ -2318,22 +2502,24 @@ void WlCairoWindow::paintImeOverlay(cairo_t *cr) {
     else if (mIme.voiceTranscribing) statusBadge = "正在识别语音…";
     else if (mIme.scanning) statusBadge = "正在提笔扫入…";
 
-    double badgeReservedW = statusBadge.empty() ? 0.0 : 186.0;
+    double badgeReservedW = statusBadge.empty() ? 0.0 : (compact ? 164.0 : 186.0);
 
     cairo_save(cr);
-    cairo_rectangle(cr, boxX + 8.0, 6.0, std::max(40.0, boxW - 16.0 - badgeReservedW), 36.0);
+    cairo_rectangle(cr, boxX + 8.0, topY + 2.0, std::max(40.0, boxW - 16.0 - badgeReservedW), topH - 4.0);
     cairo_clip(cr);
-    cairo_set_font_size(cr, 20.0);
+    cairo_set_font_size(cr, compact ? 17.0 : 20.0);
     cairo_font_extents_t fext{};
     cairo_font_extents(cr, &fext);
-    double baseY = 4.0 + (40.0 + fext.ascent - fext.descent) * 0.5;
+    double baseY = topY + (topH + fext.ascent - fext.descent) * 0.5;
+    const double curY = topY + (compact ? 5.0 : 7.0);
+    const double curH = topH - (compact ? 10.0 : 14.0);
     if (mIme.text.empty()) {
         cairo_set_source_rgba(cr, 0.45, 0.46, 0.49, 1.0);
         cairo_move_to(cr, boxX + 12.0, baseY);
         cairo_show_text(cr, mIme.placeholder.c_str());
         // Cursor bar at start
         cairo_set_source_rgba(cr, 0.04, 0.52, 1.0, 1.0);
-        cairo_rectangle(cr, boxX + 10.0, 11.0, 2.0, 26.0);
+        cairo_rectangle(cr, boxX + 10.0, curY, 2.0, curH);
         cairo_fill(cr);
     } else {
         cairo_text_extents_t ext{};
@@ -2345,14 +2531,14 @@ void WlCairoWindow::paintImeOverlay(cairo_t *cr) {
         cairo_move_to(cr, startX, baseY);
         cairo_show_text(cr, mIme.text.c_str());
         cairo_set_source_rgba(cr, 0.04, 0.52, 1.0, 1.0);
-        cairo_rectangle(cr, startX + tw + 2.0, 11.0, 2.0, 26.0);
+        cairo_rectangle(cr, startX + tw + 2.0, curY, 2.0, curH);
         cairo_fill(cr);
     }
     cairo_restore(cr);
 
     if (!statusBadge.empty()) {
         cairo_save(cr);
-        cairo_set_font_size(cr, 15.0);
+        cairo_set_font_size(cr, compact ? 13.0 : 15.0);
         cairo_text_extents_t bext{};
         cairo_text_extents(cr, statusBadge.c_str(), &bext);
         if (mIme.voiceRecording) cairo_set_source_rgba(cr, 0.98, 0.42, 0.42, 1.0);
@@ -2363,7 +2549,7 @@ void WlCairoWindow::paintImeOverlay(cairo_t *cr) {
         cairo_restore(cr);
     }
 
-    // 4-row responsive keyboard grid across y = 50..H-4
+    // 4-row responsive keyboard grid across y0..H-bottomPad
     static const char *kRow0Lower[10] = {"q","w","e","r","t","y","u","i","o","p"};
     static const char *kRow1Lower[9]  = {"a","s","d","f","g","h","j","k","l"};
     static const char *kRow2Lower[7]  = {"z","x","c","v","b","n","m"};
@@ -2378,9 +2564,11 @@ void WlCairoWindow::paintImeOverlay(cairo_t *cr) {
 
     const float usableW = W - 12.0f;
     const float gapX = 4.0f;
-    const float gapY = 4.0f;
-    const float y0 = 50.0f;
-    const float kh = std::clamp((H - y0 - 4.0f - 3.0f * gapY) / 4.0f, 38.0f, 54.0f);
+    const float gapY = compact ? 3.0f : 4.0f;
+    const float y0 = topY + topH + (compact ? 4.0f : 6.0f);
+    const float bottomPad = compact ? 2.0f : 4.0f;
+    const float kh = std::clamp((H - y0 - bottomPad - 3.0f * gapY) / 4.0f,
+                                compact ? 24.0f : 38.0f, 54.0f);
     const float kw = (usableW - 9.0f * gapX) / 10.0f;
     const float sideW = std::round(W * 0.128f);
 
@@ -2579,12 +2767,16 @@ static const PowerCardDef kPowerCards[4] = {
 void WlCairoWindow::rebuildPowerMenuButtons() {
     mPowerMenu.buttons.clear();
     const float W = static_cast<float>(std::max(320, mLogicalW));
-    const float H = static_cast<float>(std::max(200, mLogicalH));
+    const float H = static_cast<float>(std::max(140, mLogicalH));
+    const bool compact = (H < 210.0f);
     const float cancelX = W - 104.0f;
-    mPowerMenu.buttons.push_back(KeyRect{cancelX, 12, 84, 38, "取消", "CANCEL"});
+    const float cancelY = compact ? 8.0f : 12.0f;
+    const float cancelH = compact ? 32.0f : 38.0f;
+    mPowerMenu.buttons.push_back(KeyRect{cancelX, cancelY, 84, cancelH, "取消", "CANCEL"});
     float startX = 20.0f, gap = 14.0f;
     float cw = (W - 40.0f - 3 * gap) / 4.0f;
-    float cy = 66.0f, ch = std::max(100.0f, H - 88.0f);
+    float cy = compact ? 46.0f : 66.0f;
+    float ch = std::max(compact ? 72.0f : 100.0f, H - cy - (compact ? 10.0f : 22.0f));
     for (int i = 0; i < 4; ++i) {
         float cx = startX + i * (cw + gap);
         mPowerMenu.buttons.push_back(KeyRect{cx, cy, cw, ch, kPowerCards[i].title, kPowerCards[i].act});
@@ -2617,36 +2809,41 @@ void WlCairoWindow::paintPowerMenuOverlay(cairo_t *cr) {
     cairo_rectangle(cr, 0, 0, mLogicalW, mLogicalH);
     cairo_fill(cr);
 
+    const float W = static_cast<float>(std::max(320, mLogicalW));
+    const float H = static_cast<float>(std::max(140, mLogicalH));
+    const bool compact = (H < 210.0f);
+
     selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-    cairo_set_font_size(cr, 22.0);
+    cairo_set_font_size(cr, compact ? 19.0 : 22.0);
     cairo_set_source_rgba(cr, 0.96, 0.96, 0.98, 1.0);
-    cairo_move_to(cr, 24.0, 38.0);
+    cairo_move_to(cr, 24.0, compact ? 30.0 : 38.0);
     cairo_show_text(cr, "电源与系统切换");
 
     // Cancel pill
-    const float W = static_cast<float>(std::max(320, mLogicalW));
-    const float H = static_cast<float>(std::max(200, mLogicalH));
     const float cancelX = W - 104.0f;
+    const float cancelY = compact ? 8.0f : 12.0f;
+    const float cancelH = compact ? 32.0f : 38.0f;
     bool cancelPressed = (mPowerMenu.pressedAction == "CANCEL");
-    roundedRectPath(cr, cancelX, 12, 84, 38, 10.0);
+    roundedRectPath(cr, cancelX, cancelY, 84, cancelH, compact ? 8.0 : 10.0);
     cairo_set_source_rgba(cr, cancelPressed ? 0.22 : 0.10, cancelPressed ? 0.23 : 0.10, cancelPressed ? 0.26 : 0.12, 1.0);
     cairo_fill_preserve(cr);
     cairo_set_source_rgba(cr, cancelPressed ? 0.45 : 0.22, cancelPressed ? 0.46 : 0.22, cancelPressed ? 0.52 : 0.25, 1.0);
     cairo_set_line_width(cr, 1.0);
     cairo_stroke(cr);
-    cairo_set_font_size(cr, 18.0);
+    cairo_set_font_size(cr, compact ? 16.0 : 18.0);
     cairo_set_source_rgba(cr, 0.90, 0.90, 0.92, 1.0);
-    cairo_move_to(cr, cancelX + 24.0f, 37);
+    cairo_move_to(cr, cancelX + 24.0f, cancelY + (compact ? 22.0f : 25.0f));
     cairo_show_text(cr, "取消");
 
     float startX = 20.0f, gap = 14.0f;
     float cw = (W - 40.0f - 3 * gap) / 4.0f;
-    float cy = 66.0f, ch = std::max(100.0f, H - 88.0f);
+    float cy = compact ? 46.0f : 66.0f;
+    float ch = std::max(compact ? 72.0f : 100.0f, H - cy - (compact ? 10.0f : 22.0f));
     for (int i = 0; i < 4; ++i) {
         float cx = startX + i * (cw + gap);
         bool pressed = (mPowerMenu.pressedAction == kPowerCards[i].act);
         double boost = pressed ? 0.10 : 0.0;
-        roundedRectPath(cr, cx, cy, cw, ch, 14.0);
+        roundedRectPath(cr, cx, cy, cw, ch, compact ? 10.0 : 14.0);
         cairo_set_source_rgba(cr, std::min(1.0, kPowerCards[i].r + boost),
                               std::min(1.0, kPowerCards[i].g + boost),
                               std::min(1.0, kPowerCards[i].b + boost), 1.0);
@@ -2656,18 +2853,18 @@ void WlCairoWindow::paintPowerMenuOverlay(cairo_t *cr) {
         cairo_stroke(cr);
 
         selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-        cairo_set_font_size(cr, 22.0);
+        cairo_set_font_size(cr, compact ? 18.0 : 22.0);
         cairo_text_extents_t ext{};
         cairo_text_extents(cr, kPowerCards[i].title, &ext);
         cairo_set_source_rgba(cr, 0.97, 0.97, 0.99, 1.0);
-        cairo_move_to(cr, cx + (cw - ext.width) * 0.5, cy + 78.0);
+        cairo_move_to(cr, cx + (cw - ext.width) * 0.5, cy + ch * 0.47);
         cairo_show_text(cr, kPowerCards[i].title);
 
         selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
-        cairo_set_font_size(cr, 15.0);
+        cairo_set_font_size(cr, compact ? 13.0 : 15.0);
         cairo_text_extents(cr, kPowerCards[i].sub, &ext);
         cairo_set_source_rgba(cr, 0.65, 0.66, 0.70, 1.0);
-        cairo_move_to(cr, cx + (cw - ext.width) * 0.5, cy + 114.0);
+        cairo_move_to(cr, cx + (cw - ext.width) * 0.5, cy + ch * 0.70);
         cairo_show_text(cr, kPowerCards[i].sub);
     }
 }

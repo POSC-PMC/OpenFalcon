@@ -517,19 +517,47 @@ void Gles2Renderer::pruneImageCacheIfNeeded() {
     }
 }
 
+static uint64_t fnv1a64Gles(const std::string &s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+void Gles2Renderer::invalidateImageCache() {
+    for (auto &kv : mImageTexCache) {
+        if (kv.second.tex) glDeleteTextures(1, &kv.second.tex);
+    }
+    mImageTexCache.clear();
+}
+
 const Gles2Renderer::GlTexEntry *Gles2Renderer::resolveImageTex(
     const std::string &src, DomNode *ownerNode, const ImageResolver &imgResolver) {
     if (src.empty()) return nullptr;
-    std::string cacheKey = src;
-    if (src.rfind("http://", 0) != 0 && src.rfind("https://", 0) != 0 &&
-        src.rfind("data:", 0) != 0 && src.rfind("file://", 0) != 0 &&
-        src.rfind("shared://", 0) != 0 && src[0] != '/') {
-        if (!mWorkspaceDir.empty()) {
-            cacheKey = mWorkspaceDir + "::" + src;
+    const uint64_t srcHash = fnv1a64Gles(src);
+    const bool isDataUri = (src.rfind("data:", 0) == 0);
+    std::string cacheKey;
+    if (isDataUri) {
+        if (ownerNode) {
+            cacheKey = "data@node:" + std::to_string(ownerNode->id);
+        } else {
+            char hbuf[32];
+            snprintf(hbuf, sizeof(hbuf), "data#%016llx", static_cast<unsigned long long>(srcHash));
+            cacheKey = hbuf;
+        }
+    } else {
+        cacheKey = src;
+        if (src.rfind("http://", 0) != 0 && src.rfind("https://", 0) != 0 &&
+            src.rfind("file://", 0) != 0 && src.rfind("shared://", 0) != 0 && src[0] != '/') {
+            if (!mWorkspaceDir.empty()) {
+                cacheKey = mWorkspaceDir + "::" + src;
+            }
         }
     }
     auto it = mImageTexCache.find(cacheKey);
-    if (it != mImageTexCache.end()) {
+    if (it != mImageTexCache.end() && it->second.contentHash == srcHash) {
         it->second.lastFrame = mFrameSeq;
         if (ownerNode) {
             if (!ownerNode->attrs.count("__natW")) {
@@ -540,7 +568,7 @@ const Gles2Renderer::GlTexEntry *Gles2Renderer::resolveImageTex(
                 }
             }
             if (ownerNode->hasEventLoad &&
-                (ownerNode->notifiedImgSrc != src || ownerNode->notifiedImgState != 1) &&
+                (ownerNode->notifiedImgHash != srcHash || ownerNode->notifiedImgState != 1) &&
                 imgResolver) {
                 (void)imgResolver(src, ownerNode);
             }
@@ -551,13 +579,20 @@ const Gles2Renderer::GlTexEntry *Gles2Renderer::resolveImageTex(
     cairo_surface_t *surf = imgResolver ? imgResolver(src, ownerNode) : nullptr;
     if (!surf) return nullptr;
 
-    pruneImageCacheIfNeeded();
+    uint32_t reuseTex = (it != mImageTexCache.end()) ? it->second.tex : 0;
+    if (!reuseTex) {
+        pruneImageCacheIfNeeded();
+    }
 
     int w = 0, h = 0;
-    uint32_t tex = uploadCairoSurface(surf, 0, &w, &h);
+    uint32_t tex = uploadCairoSurface(surf, reuseTex, &w, &h);
     if (!tex) return nullptr;
 
-    auto res = mImageTexCache.emplace(cacheKey, GlTexEntry{tex, w, h, mFrameSeq});
+    if (it != mImageTexCache.end()) {
+        it->second = GlTexEntry{tex, w, h, mFrameSeq, srcHash};
+        return &it->second;
+    }
+    auto res = mImageTexCache.emplace(std::move(cacheKey), GlTexEntry{tex, w, h, mFrameSeq, srcHash});
     return &res.first->second;
 }
 

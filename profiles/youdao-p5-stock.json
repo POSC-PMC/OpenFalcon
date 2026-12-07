@@ -26,6 +26,31 @@
     "supportsLeftHandMode": true,
     "gripRightRotates180": true
   },
+  "storage": {
+    "tempDir": "/tmp",
+    "fontsXmlPath": "/etc/miniapp/resources/fonts/fonts.xml",
+    "packageRegistryFiles": [
+      "/etc/miniapp/resources/local_packages.json",
+      "/etc/miniapp/resources/local_packages_thirdparty.json",
+      "/userdata/miniapp/data/mini_app/pkg/packages.json",
+      "/userdisk/miniapp/data/mini_app/pkg/packages.json"
+    ],
+    "packageSearchRoots": [
+      "/userdata/miniapp/data/mini_app/pkg",
+      "/userdisk/miniapp/data/mini_app/pkg"
+    ],
+    "presetPackageDirs": [
+      "/etc/miniapp/resources/presetpkgs"
+    ],
+    "appDataRoot": "/userdata/miniapp/data/mini_app/data",
+    "extraAppDataRoots": [
+      "/userdisk/miniapp/data/mini_app/data"
+    ],
+    "stockJsapiLibs": [
+      "/etc/miniapp/jsapis/libjsapi_export_core.so",
+      "/etc/miniapp/jsapis/libjsapi_export.so"
+    ]
+  },
   "quirks": {
     "readOnlyStockFs": true,
     "useStockJsapiExport": true,

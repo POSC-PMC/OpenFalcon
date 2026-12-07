@@ -26,11 +26,16 @@ int64_t bridgeMonotonicMs() {
 
 std::mutex g_bridgeRegistryMutex;
 std::unordered_map<JSContext *, DomBridge *> g_bridgeRegistry;
+std::unordered_map<JSRuntime *, DomBridge *> g_runtimeBridgeRegistry;
+JSClassID g_domNodeGcClassId = 0;
 
 void registerBridgeContext(JSContext *ctx, DomBridge *bridge) {
     if (!ctx) return;
     std::lock_guard<std::mutex> lk(g_bridgeRegistryMutex);
     g_bridgeRegistry[ctx] = bridge;
+    if (JSRuntime *rt = JS_GetRuntime(ctx)) {
+        g_runtimeBridgeRegistry[rt] = bridge;
+    }
 }
 
 void unregisterBridgeContext(JSContext *ctx, DomBridge *bridge) {
@@ -39,6 +44,54 @@ void unregisterBridgeContext(JSContext *ctx, DomBridge *bridge) {
     auto it = g_bridgeRegistry.find(ctx);
     if (it != g_bridgeRegistry.end() && it->second == bridge) {
         g_bridgeRegistry.erase(it);
+    }
+    if (JSRuntime *rt = JS_GetRuntime(ctx)) {
+        auto rit = g_runtimeBridgeRegistry.find(rt);
+        if (rit != g_runtimeBridgeRegistry.end() && rit->second == bridge) {
+            g_runtimeBridgeRegistry.erase(rit);
+        }
+    }
+}
+
+DomBridge *lookupBridgeByRuntime(JSRuntime *rt) {
+    if (!rt) return nullptr;
+    std::lock_guard<std::mutex> lk(g_bridgeRegistryMutex);
+    auto it = g_runtimeBridgeRegistry.find(rt);
+    return (it != g_runtimeBridgeRegistry.end()) ? it->second : nullptr;
+}
+
+void domNodeGcFinalizer(JSRuntime *rt, JSValue val) {
+    if (!rt || g_domNodeGcClassId == 0) return;
+    intptr_t nid = reinterpret_cast<intptr_t>(JS_GetOpaque(val, g_domNodeGcClassId));
+    if (nid <= 0) return;
+    if (DomBridge *bridge = lookupBridgeByRuntime(rt)) {
+        DomNode *n = bridge->getNode(static_cast<int>(nid));
+        if (n && bridge->activeRoot() != n) {
+            bridge->destroySingleNode(static_cast<int>(nid));
+        }
+    }
+}
+
+const JSClassDef kDomNodeGcClassDef = {
+    "OfDomNodeGcRef",
+    domNodeGcFinalizer,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+void ensureDomNodeGcClass(JSRuntime *rt) {
+    if (!rt) return;
+    JSClassID cid = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_bridgeRegistryMutex);
+        if (g_domNodeGcClassId == 0) {
+            JS_NewClassID(&g_domNodeGcClassId);
+        }
+        cid = g_domNodeGcClassId;
+    }
+    if (cid != 0 && !JS_IsRegisteredClass(rt, cid)) {
+        JS_NewClass(rt, cid, &kDomNodeGcClassDef);
     }
 }
 
@@ -347,7 +400,8 @@ JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
                 if (ks == "src") {
                     n->attrs.erase("__natW");
                     n->attrs.erase("__natH");
-                    n->notifiedImgSrc.clear();
+                    n->clearInlineImage();
+                    n->notifiedImgHash = 0;
                     n->notifiedImgState = 0;
                     n->markLayoutDirty();
                 } else if (ks == "lines") {
@@ -544,6 +598,51 @@ JSValue js_of_get_rect(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
     JS_SetPropertyStr(ctx, obj, "right", JS_NewFloat64(ctx, x + w));
     JS_SetPropertyStr(ctx, obj, "bottom", JS_NewFloat64(ctx, y + h));
     return obj;
+}
+
+JSValue js_of_bind_node_gc(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!ctx || argc < 1) return JS_UNDEFINED;
+    int32_t id = 0;
+    if (JS_ToInt32(ctx, &id, argv[0]) != 0 || id <= 0) return JS_UNDEFINED;
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    ensureDomNodeGcClass(rt);
+    JSValue obj = JS_NewObjectProtoClass(ctx, JS_NULL, static_cast<int>(g_domNodeGcClassId));
+    if (JS_IsException(obj)) return obj;
+    JS_SetOpaque(obj, reinterpret_cast<void *>(static_cast<intptr_t>(id)));
+    return obj;
+}
+
+JSValue js_of_destroy_subtree(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge || argc < 1) return JS_UNDEFINED;
+    int32_t id = 0;
+    if (JS_ToInt32(ctx, &id, argv[0]) == 0 && id > 0) {
+        bridge->destroySubtree(id);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_of_reload_image(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge || argc < 1) return JS_UNDEFINED;
+    int32_t id = 0;
+    if (JS_ToInt32(ctx, &id, argv[0]) != 0 || id <= 0) return JS_UNDEFINED;
+    DomNode *n = bridge->getNode(id);
+    if (!n) return JS_UNDEFINED;
+    n->attrs.erase("__natW");
+    n->attrs.erase("__natH");
+    n->clearInlineImage();
+    n->notifiedImgHash = 0;
+    n->notifiedImgState = 0;
+    n->markLayoutDirty();
+    if (bridge->window()) {
+        std::string src = resolveNodeImageSrc(n);
+        if (!src.empty()) {
+            bridge->window()->invalidateCachedImage(src);
+        }
+    }
+    bridge->markWindowDirty();
+    return JS_UNDEFINED;
 }
 
 JSValue js_of_set_active_root(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
@@ -1054,6 +1153,23 @@ void DomBridge::markWindowDirty() {
     }
 }
 
+void DomBridge::invalidateAllLayouts() {
+    for (auto &kv : mNodes) {
+        if (DomNode *n = kv.second.get()) {
+            n->intrinsicDirty = true;
+            n->subtreeLayoutDirty = true;
+            n->layoutValid = false;
+            n->intrinsicCache[0].valid = false;
+            n->intrinsicCache[1].valid = false;
+        }
+    }
+    markWindowDirty();
+}
+
+void DomBridge::setCoreCModuleLoaders(std::map<std::string, JQuickCModuleLoaderFn> loaders) {
+    mCoreCModLoaders = std::move(loaders);
+}
+
 void DomBridge::setCModuleLoaders(std::map<std::string, JQuickCModuleLoaderFn> loaders) {
     mCModLoaders = std::move(loaders);
 }
@@ -1069,6 +1185,12 @@ void DomBridge::mergeCModuleLoaders(const std::map<std::string, JQuickCModuleLoa
 JQuickCModuleLoaderFn DomBridge::findCModuleLoader(const std::string &name) const {
     auto it = mCModLoaders.find(name);
     return (it != mCModLoaders.end()) ? it->second : nullptr;
+}
+
+bool DomBridge::isExternalCModuleLoader(const std::string &name, JQuickCModuleLoaderFn fn) const {
+    if (!fn) return false;
+    auto it = mCoreCModLoaders.find(name);
+    return (it == mCoreCModLoaders.end() || it->second != fn);
 }
 
 void DomBridge::saveKvStore() {
@@ -1258,6 +1380,7 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     mSeekbarNodeId = 0;
     mScrollStartedEmitted = false;
     mCancelledTimers.clear();
+    ensureDomNodeGcClass(JS_GetRuntime(ctx));
     registerBridgeContext(ctx, this);
     if (mIsForeground && mWindow) mWindow->setAppWorkspace(workspaceDir, dataDir, appId);
 
@@ -1377,6 +1500,9 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     regFn("__of_create_node", js_of_create_node, 1);
     regFn("__of_create_text", js_of_create_text, 1);
     regFn("__of_create_comment", js_of_create_comment, 1);
+    regFn("__of_bind_node_gc", js_of_bind_node_gc, 1);
+    regFn("__of_destroy_subtree", js_of_destroy_subtree, 1);
+    regFn("__of_reload_image", js_of_reload_image, 1);
     regFn("__of_insert_before", js_of_insert_before, 3);
     regFn("__of_remove_child", js_of_remove_child, 2);
     regFn("__of_set_attr", js_of_set_attr, 3);
@@ -1478,8 +1604,67 @@ void DomBridge::setActiveRoot(int nodeId) {
     markWindowDirty();
 }
 
+void DomBridge::destroySingleNode(int id) {
+    if (id <= 0) return;
+    auto it = mNodes.find(id);
+    if (it == mNodes.end()) return;
+    DomNode *n = it->second.get();
+    if (mActiveRoot == n) mActiveRoot = nullptr;
+    if (n->parent) {
+        auto &sibs = n->parent->children;
+        sibs.erase(std::remove(sibs.begin(), sibs.end(), n), sibs.end());
+        n->parent->textCacheValid = false;
+        n->parent = nullptr;
+    }
+    for (DomNode *ch : n->children) {
+        if (ch && ch->parent == n) {
+            ch->parent = nullptr;
+        }
+    }
+    n->children.clear();
+    mAppearNodes.erase(id);
+    auto cit = mCanvasStates.find(id);
+    if (cit != mCanvasStates.end()) {
+        if (cit->second.cr) cairo_destroy(cit->second.cr);
+        mCanvasStates.erase(cit);
+    }
+    if (mScrollAnim.active && mScrollAnim.nodeId == id) cancelScrollAnimation();
+    if (mPendingScrollNodeId == id) mPendingScrollNodeId = 0;
+    if (mDownNodeId == id) mDownNodeId = 0;
+    if (mRawDownNodeId == id) mRawDownNodeId = 0;
+    if (mScrollNodeId == id) mScrollNodeId = 0;
+    if (mSeekbarNodeId == id) mSeekbarNodeId = 0;
+    if (mClickTargetId == id) mClickTargetId = 0;
+    if (mLongPressNodeId == id) mLongPressNodeId = 0;
+    mNodes.erase(it);
+}
+
+void DomBridge::destroySubtree(int rootId) {
+    DomNode *root = getNode(rootId);
+    if (!root) return;
+    std::vector<int> ids;
+    std::vector<DomNode *> stack;
+    stack.push_back(root);
+    while (!stack.empty()) {
+        DomNode *cur = stack.back();
+        stack.pop_back();
+        if (!cur) continue;
+        ids.push_back(cur->id);
+        for (DomNode *ch : cur->children) {
+            if (ch) stack.push_back(ch);
+        }
+    }
+    for (auto it = ids.rbegin(); it != ids.rend(); ++it) {
+        destroySingleNode(*it);
+    }
+}
+
 void DomBridge::destroyAllNodes() {
     cancelScrollAnimation();
+    for (auto &kv : mCanvasStates) {
+        if (kv.second.cr) cairo_destroy(kv.second.cr);
+    }
+    mCanvasStates.clear();
     mActiveRoot = nullptr;
     mAppearNodes.clear();
     mNodes.clear();

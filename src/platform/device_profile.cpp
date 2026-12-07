@@ -96,8 +96,8 @@ void applyStockCfgJson(const JQuick::Json &cfg, RuntimePlatformProfile &prof) {
             prof.screenHeight = h;
             prof.xOffset = scr["xoffset"].int_value();
             prof.yOffset = scr["yoffset"].int_value();
-            prof.surfaceWidth = w + (prof.xOffset > 0 ? prof.xOffset * 2 : 0);
-            prof.surfaceHeight = (prof.yOffset > 0) ? (h + prof.yOffset * 2) : h;
+            prof.surfaceWidth = scr["surfaceWidth"].is_number() ? scr["surfaceWidth"].int_value() : 0;
+            prof.surfaceHeight = scr["surfaceHeight"].is_number() ? scr["surfaceHeight"].int_value() : 0;
         }
         if (scr["bpp"].is_number() && scr["bpp"].int_value() > 0) {
             prof.display.drmBpp = scr["bpp"].int_value();
@@ -120,8 +120,8 @@ void applyStockCfgJson(const JQuick::Json &cfg, RuntimePlatformProfile &prof) {
         if (w >= 200 && h >= 100) {
             prof.screenWidth = w;
             prof.screenHeight = h;
-            prof.surfaceWidth = w;
-            prof.surfaceHeight = (prof.yOffset > 0) ? (h + prof.yOffset * 2) : h;
+            prof.surfaceWidth = 0;
+            prof.surfaceHeight = 0;
         }
     }
     const JQuick::Json &dev = cfg["device"];
@@ -684,7 +684,10 @@ void setActiveDeviceProfile(const RuntimePlatformProfile &profile) {
     JQuick::setCustomEnvString("osName", profile.osName);
     JQuick::setCustomEnvInt("screenWidth", profile.screenWidth);
     JQuick::setCustomEnvInt("screenHeight", profile.screenHeight);
+    const PenGripHand initGrip = profile.supportsLeftHandMode ? queryGripHand() : PenGripHand::Right;
+    JQuick::setCustomEnvBool("IsRightHandMode", initGrip == PenGripHand::Right);
     JQuick::setSliderEchoSuppression(profile.quirks.suppressSliderEcho);
+    clearLayoutFontCaches();
 }
 
 RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
@@ -701,6 +704,7 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
     prof.topPanelAppId = "8080222501178405";
     prof.protectedResidentAppIds = {"8080222501178405"};
     prof.bootServices = {"falcon://8080252464522508/lookup"};
+    prof.yOffset = 0;
     prof.quirks.readOnlyStockFs = true;
     prof.quirks.useStockJsapiExport = true;
     prof.quirks.useStockPackageBridge = true;
@@ -711,7 +715,7 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
     prof.quirks.enableStockEdgeGestures = true;
 #endif
 
-    // 0. Auto-tune safe low-RAM defaults (e.g. 128 MB RV1106 R3) before JSON profile overrides
+    // 0. Auto-tune safe RAM defaults (128 MB RV1106 R3 vs <=1.2 GB RK3562 X7P/X3S) before JSON profile overrides
     size_t memTotalKb = detectSystemMemTotalKb();
     if (memTotalKb > 0 && memTotalKb < 196608) {
         if (dirExists("/userdisk")) {
@@ -722,9 +726,16 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
         prof.memory.jsHeapLimitBytes = 24ULL * 1024ULL * 1024ULL;
         prof.memory.jsStackLimitBytes = 512ULL * 1024ULL;
         prof.memory.maxIdleBackgroundApps = 0;
+        prof.protectedResidentAppIds.clear();
         prof.memory.imageCacheMaxBytes = 4ULL * 1024ULL * 1024ULL;
         prof.memory.maxImageDecodeWidth = 640;
         prof.memory.maxImageDecodeHeight = 320;
+    } else if (memTotalKb > 0 && memTotalKb <= 1228800) {
+        prof.memory.jsHeapLimitBytes = 48ULL * 1024ULL * 1024ULL;
+        prof.memory.maxIdleBackgroundApps = 3;
+        prof.memory.imageCacheMaxBytes = 8ULL * 1024ULL * 1024ULL;
+        prof.memory.maxImageDecodeWidth = 1280;
+        prof.memory.maxImageDecodeHeight = 720;
     }
 
     // 1. Parse /etc/miniapp/resources/cfg.json if present (on both Stock and OpenPenOS)
@@ -747,6 +758,12 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
         prof.supportsLeftHandMode = false;
         prof.gripRightRotates180 = false;
         prof.display.useTslib = true;
+    } else if (prof.platformId == "almond_platform") {
+        // P5 Stock runs a 960x266 strip centered inside a 960x480 Weston fullscreen surface
+        if (prof.screenWidth == 960 && prof.screenHeight == 266 && prof.yOffset == 0) {
+            prof.yOffset = 107;
+            prof.surfaceHeight = 480;
+        }
     } else if (prof.platformId == "popcorn_platform" || prof.platformId == "y02_1_platform") {
         prof.defaultFontFamily = "HarmonyOS Sans SC";
         prof.desktopFallbackPlatforms = {
@@ -788,11 +805,19 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
     }
     if (const char *envW = std::getenv("OPENFALCON_SCREEN_WIDTH")) {
         int w = std::atoi(envW);
-        if (w >= 200 && w <= 3840) prof.screenWidth = w;
+        if (w >= 200 && w <= 3840 && w != prof.screenWidth) {
+            prof.screenWidth = w;
+            prof.xOffset = 0;
+            prof.surfaceWidth = 0;
+        }
     }
     if (const char *envH = std::getenv("OPENFALCON_SCREEN_HEIGHT")) {
         int h = std::atoi(envH);
-        if (h >= 100 && h <= 2160) prof.screenHeight = h;
+        if (h >= 100 && h <= 2160 && h != prof.screenHeight) {
+            prof.screenHeight = h;
+            prof.yOffset = 0;
+            prof.surfaceHeight = 0;
+        }
     }
     if (const char *envPlat = std::getenv("OPENFALCON_PLATFORM_ID")) {
         if (envPlat[0]) {
@@ -804,12 +829,15 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
     if (prof.theme.empty()) {
         prof.theme = deriveThemeFromPlatformId(prof.platformId);
     }
-    prof.surfaceWidth = std::max(prof.screenWidth, prof.xOffset > 0 ? prof.screenWidth + prof.xOffset * 2 : prof.screenWidth);
+    const int minSurfW = prof.screenWidth + (prof.xOffset > 0 ? prof.xOffset * 2 : 0);
+    prof.surfaceWidth = (prof.surfaceWidth >= minSurfW) ? prof.surfaceWidth : minSurfW;
     if (prof.stripMode) {
         if (prof.yOffset > 0) {
-            prof.surfaceHeight = prof.screenHeight + prof.yOffset * 2;
+            const int minStripH = prof.screenHeight + prof.yOffset;
+            const int symStripH = prof.screenHeight + prof.yOffset * 2;
+            prof.surfaceHeight = (prof.surfaceHeight >= minStripH) ? prof.surfaceHeight : symStripH;
         } else {
-            prof.surfaceHeight = std::max(prof.surfaceHeight, prof.screenHeight);
+            prof.surfaceHeight = (prof.surfaceHeight >= prof.screenHeight) ? prof.surfaceHeight : prof.screenHeight;
         }
     } else {
         prof.surfaceHeight = prof.screenHeight;

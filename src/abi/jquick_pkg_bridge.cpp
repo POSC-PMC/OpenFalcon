@@ -214,18 +214,35 @@ private:
                 info.icon = item["icon"].string_value();
                 info.installPath = item["installPath"].is_string() ? item["installPath"].string_value()
                                  : item["pkgDir"].string_value();
-                if (!info.installPath.empty() && !pathExists(info.installPath + "/manifest.json") &&
-                    !pathExists(info.installPath + "/app.js.bin") && !pathExists(info.installPath + "/app.js")) {
+                auto hasBundleFiles = [](const std::string &d) -> bool {
+                    return !d.empty() &&
+                           (pathExists(d + "/manifest.json") ||
+                            pathExists(d + "/app.js.bin") ||
+                            pathExists(d + "/app.js"));
+                };
+                if (!info.installPath.empty() && !hasBundleFiles(info.installPath)) {
                     info.installPath.clear();
                 }
                 if (info.installPath.empty()) {
-                    bool useB = item["b"].bool_value();
+                    const char *const kSubDefault[3] = {"", "/b", "/a"};
+                    const char *const kSubB[3] = {"/b", "/a", ""};
+                    const char *const kSubA[3] = {"/a", "/b", ""};
+                    const char *const *subs = kSubDefault;
+                    if (item["b"].is_bool()) {
+                        subs = item["b"].bool_value() ? kSubB : kSubA;
+                    } else if (item["b"].is_number()) {
+                        subs = (item["b"].int_value() != 0) ? kSubB : kSubA;
+                    }
                     for (const std::string &rawRoot : prof.storage.packageSearchRoots) {
                         std::string base = rawRoot + "/" + id;
-                        if (useB && pathExists(base + "/b")) { info.installPath = base + "/b"; break; }
-                        if (pathExists(base + "/a")) { info.installPath = base + "/a"; break; }
-                        if (pathExists(base + "/b")) { info.installPath = base + "/b"; break; }
-                        if (pathExists(base)) { info.installPath = base; break; }
+                        for (int si = 0; si < 3; ++si) {
+                            std::string cand = base + subs[si];
+                            if (hasBundleFiles(cand)) {
+                                info.installPath = cand;
+                                break;
+                            }
+                        }
+                        if (!info.installPath.empty()) break;
                     }
                 }
                 if (info.installPath.empty() && !prof.storage.tempDir.empty()) {

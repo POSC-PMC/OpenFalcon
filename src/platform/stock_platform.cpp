@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/platform_backend.h"
+#include "openfalcon/dom_node.h"
 #include "openfalcon/font_manager.h"
 #include "jquick/jquick_pkg_bridge.h"
 
@@ -63,6 +64,7 @@ public:
                 g_stockWin->setGripHand(flipped ? PenGripHand::Right : PenGripHand::Left);
                 g_stockWin->markDirty();
             }
+            JQuick::setCustomEnvBool("IsRightHandMode", flipped);
         });
 
         JQuick::registerInjectKeyEventFunc([](JQuick::KeyAction action, KeyCode /*code*/, int /*flags*/) -> bool {
@@ -119,13 +121,7 @@ public:
             if (fileExists("/usr/bin/hal-screen")) {
                 (void)system("/usr/bin/hal-screen on >/dev/null 2>&1");
             }
-            using SingletonFn = void *(*)();
-            if (exportHandle) {
-                if (auto getBtnInst = reinterpret_cast<SingletonFn>(
-                        dlsym(exportHandle, "_ZN11YDALBASEAPI10YSingletonIN7YDALAPI18YButtonEventModuleEE8instanceEv"))) {
-                    (void)getBtnInst();
-                }
-            }
+            ensureButtonEventSingleton(exportHandle);
         }
 
         if (secondaryReadyNow) {
@@ -235,16 +231,36 @@ private:
         return nullptr;
     }
 
+    static void ensureButtonEventSingleton(void *exportHandle) {
+        using SingletonFn = void *(*)();
+        void *lookupHandle = (exportHandle && exportHandle != reinterpret_cast<void *>(1))
+                                 ? exportHandle
+                                 : RTLD_DEFAULT;
+        auto getBtnInst = reinterpret_cast<SingletonFn>(
+            dlsym(lookupHandle, "_ZN11YDALBASEAPI10YSingletonIN7YDALAPI18YButtonEventModuleEE8instanceEv"));
+        if (!getBtnInst && lookupHandle != RTLD_DEFAULT) {
+            getBtnInst = reinterpret_cast<SingletonFn>(
+                dlsym(RTLD_DEFAULT, "_ZN11YDALBASEAPI10YSingletonIN7YDALAPI18YButtonEventModuleEE8instanceEv"));
+        }
+        if (getBtnInst) {
+            (void)getBtnInst();
+        }
+    }
+
     void completeSecondaryStartup() {
         mSecondaryInitialized = true;
         fprintf(stderr, "[OpenFalcon/Stock] Secondary section mounted; loading secondary JSAPIs & fonts\n");
 
+        void *secondaryExportHandle = nullptr;
         if (!mDeferredSecondaryLibs.empty()) {
             auto savedLoaders = JQuick::snapshotCModuleLoaders();
             JQuick::clearCModuleLoaders();
             JQuick::restoreCModuleLoaders(mSystemLoaders);
             for (const std::string &soPath : mDeferredSecondaryLibs) {
-                (void)loadOneStockPlugin(soPath);
+                void *h = loadOneStockPlugin(soPath);
+                if (h && h != reinterpret_cast<void *>(1)) {
+                    secondaryExportHandle = h;
+                }
             }
             mDeferredSecondaryLibs.clear();
             mSystemLoaders = JQuick::snapshotCModuleLoaders();
@@ -255,7 +271,14 @@ private:
             }
         }
 
+        ensureButtonEventSingleton(secondaryExportHandle);
+        syncInitialHandedness(secondaryExportHandle);
+
         reloadFontManager();
+        clearLayoutFontCaches();
+        if (mHostCbs.onFontsReloaded) {
+            mHostCbs.onFontsReloaded();
+        }
         reloadStockPackageBridge();
         if (mPkgMgr) mPkgMgr->invalidateCache();
         JQuick::setIsSecondaryStartUp(true);
@@ -299,7 +322,9 @@ private:
         if (pollWestonSpinConfig()) return;
 
         // Query persisted handedness from YSystemInfoModule::Instance()->getScreenFliped() when available (e.g. X7P)
-        void *lookupHandle = exportHandle ? exportHandle : RTLD_DEFAULT;
+        void *lookupHandle = (exportHandle && exportHandle != reinterpret_cast<void *>(1))
+                                 ? exportHandle
+                                 : RTLD_DEFAULT;
         using SysInfoInstFn = void *(*)();
         using GetScreenFlipedFn = bool (*)(void *);
         auto instFn = reinterpret_cast<SysInfoInstFn>(

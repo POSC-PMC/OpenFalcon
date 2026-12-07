@@ -186,14 +186,31 @@ struct DomNode {
     bool isAppeared = false;
     float lastLoadmoreContentH = -1.0f;
 
-    std::string notifiedImgSrc;
+    uint64_t notifiedImgHash = 0;
     int8_t notifiedImgState = 0; // 0 = none, 1 = load, -1 = error
+
+    // Transient per-node decoded surface for inline data:image/* streams (never globally cached)
+    cairo_surface_t *inlineImgSurface = nullptr;
+    uint64_t inlineImgHash = 0;
+    int inlineImgOrigW = 0;
+    int inlineImgOrigH = 0;
 
     // Optional canvas surface for <canvas>
     cairo_surface_t *canvasSurface = nullptr;
     uint32_t canvasGen = 0;
 
+    void clearInlineImage() {
+        if (inlineImgSurface) {
+            cairo_surface_destroy(inlineImgSurface);
+            inlineImgSurface = nullptr;
+        }
+        inlineImgHash = 0;
+        inlineImgOrigW = 0;
+        inlineImgOrigH = 0;
+    }
+
     ~DomNode() {
+        clearInlineImage();
         if (canvasSurface) {
             cairo_surface_destroy(canvasSurface);
             canvasSurface = nullptr;
@@ -313,6 +330,7 @@ struct DomNode {
 };
 
 const char *defaultUiFontFamily();
+void clearLayoutFontCaches();
 
 inline bool isImageTag(const std::string &tag) {
     return tag == "image" || tag == "img" || tag == "image-frame";

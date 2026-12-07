@@ -26,6 +26,7 @@ struct PlatformHostCallbacks {
     std::function<void()> wakeMainLooper;
     std::function<void(const std::string &evType, const std::string &rawJson)> enqueueAidEvent;
     std::function<void(const std::map<std::string, JQuickCModuleLoaderFn> &loaders)> onSystemJsapisUpdated;
+    std::function<void()> onFontsReloaded;
 };
 
 struct BackendAudioStatus {

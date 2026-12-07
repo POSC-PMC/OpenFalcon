@@ -11,7 +11,7 @@
   "defaultFontFamily": "PuHuiTi",
   "defaultHomeAppId": "8080222437664451",
   "topPanelAppId": "8080222501178405",
-  "protectedResidentAppIds": ["8080222501178405"],
+  "protectedResidentAppIds": [],
   "bootServices": ["falcon://8080252464522508/lookup"],
   "desktopFallbackPlatforms": ["y11_platform", "x3s_platform"],
   "iconFallbackKeys": ["y11_platform", "theme-y11", "theme-coco", "default"],

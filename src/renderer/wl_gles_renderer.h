@@ -36,6 +36,7 @@ public:
     int64_t lastFrameUs() const { return mLastFrameUs; }
 
     void clearCaches();
+    void invalidateImageCache();
     void setWorkspaceDir(const std::string &ws) { mWorkspaceDir = ws; }
 
     void renderAndPresent(DomNode *root,
@@ -82,6 +83,7 @@ private:
         int w = 0;
         int h = 0;
         uint64_t lastFrame = 0;
+        uint64_t contentHash = 0;
     };
 
     struct TextTexEntry {

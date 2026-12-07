@@ -148,9 +148,14 @@ public:
     // Save current 800x254 logical viewport to PNG
     bool captureViewportPng(const std::string &outPath, DomNode *root);
 
-    // Image cache management (for miniapp_cli trimImageCache)
+    // Image cache management (for miniapp_cli trimImageCache & <image>.reload())
     void trimImageCache();
+    void invalidateCachedImage(const std::string &src);
+    void invalidateFontCaches();
     size_t imageCacheCount() const { return mImageCache.size(); }
+    size_t imageCacheBytes() const { return mImageCacheBytes; }
+    size_t scaledSpriteCount() const { return mScaledSprites.size(); }
+    size_t scaledSpriteBytes() const { return mScaledSpriteBytes; }
     std::vector<PendingImageEvent> takePendingImageEvents();
 
     // GPU acceleration status & diagnostics
@@ -201,15 +206,21 @@ private:
                                          float radius,
                                          const std::string &resizeMode);
     void clearScaledSprites();
+    void evictScaledSpritesForSurface(const cairo_surface_t *baseSurf);
     void drainCompletedImageDecodes();
-    void insertImageCacheEntry(const std::string &src, cairo_surface_t *surf, int origW, int origH);
+    void insertImageCacheEntry(const std::string &src, cairo_surface_t *surf, int origW, int origH,
+                               int64_t mtimeSec = 0, int64_t mtimeNsec = 0, int64_t fileSize = -1);
 
     struct CachedImageEntry {
         cairo_surface_t *surface = nullptr;
+        const cairo_surface_t *sourceSurface = nullptr;
         int origW = 0;
         int origH = 0;
         size_t byteSize = 0;
         uint64_t lastUse = 0;
+        int64_t fileMtimeSec = 0;
+        int64_t fileMtimeNsec = 0;
+        int64_t fileSize = -1;
     };
 
     struct CompletedImageDecode {

@@ -5,11 +5,14 @@
 #include "openfalcon/richtext.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <unistd.h>
 #include <unordered_map>
@@ -17,6 +20,8 @@
 namespace openfalcon {
 
 namespace {
+
+std::atomic<uint64_t> g_layoutFontEpoch{1};
 
 std::string trimStr(const std::string &s) {
     size_t b = 0, e = s.size();
@@ -106,9 +111,11 @@ TextMetrics measureTextBlock(const std::string &text, const ComputedStyle &st, f
         return tm;
     }
 
+    const char *uiFam = defaultUiFontFamily();
     bool constrained = !std::isnan(maxWidth) && maxWidth > 1.0f;
     LayoutHash64 key;
     key.addStr(text);
+    key.addStr(uiFam ? uiFam : "");
     key.addInt(constrained ? static_cast<int32_t>(std::round(maxWidth * 4.0f)) : -1);
     key.addInt(static_cast<int32_t>(std::round(st.fontSize * 4.0f)));
     key.addInt(st.fontWeight >= 600 ? 1 : 0);
@@ -117,6 +124,12 @@ TextMetrics measureTextBlock(const std::string &text, const ComputedStyle &st, f
     key.addInt(cr ? 1 : 0);
 
     static std::unordered_map<uint64_t, TextMetrics> sMetricsCache;
+    static uint64_t sMetricsEpoch = 0;
+    const uint64_t curEpoch = g_layoutFontEpoch.load(std::memory_order_acquire);
+    if (sMetricsEpoch != curEpoch) {
+        sMetricsCache.clear();
+        sMetricsEpoch = curEpoch;
+    }
     auto cacheIt = sMetricsCache.find(key.h);
     if (cacheIt != sMetricsCache.end()) {
         return cacheIt->second;
@@ -1440,14 +1453,32 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
 
 } // namespace
 
+void clearLayoutFontCaches() {
+    g_layoutFontEpoch.fetch_add(1, std::memory_order_acq_rel);
+}
+
 const char *defaultUiFontFamily() {
-    static std::string sEnvOverride;
-    static const char *sFamily = []() -> const char * {
+    static std::mutex sFamMtx;
+    static std::vector<std::unique_ptr<std::string>> sInterned;
+    static uint64_t sCachedEpoch = 0;
+    static const char *sCachedPtr = nullptr;
+
+    const uint64_t curEpoch = g_layoutFontEpoch.load(std::memory_order_acquire);
+    std::lock_guard<std::mutex> lk(sFamMtx);
+    if (sCachedPtr && sCachedEpoch == curEpoch) {
+        return sCachedPtr;
+    }
+
+    auto resolveNow = []() -> std::string {
         if (const char *env = std::getenv("OPENFALCON_FONT_FAMILY")) {
-            if (*env) {
-                sEnvOverride = env;
-                return sEnvOverride.c_str();
-            }
+            if (*env) return env;
+        }
+        const std::string profFam = activeDeviceProfile().defaultFontFamily;
+#if defined(OF_USE_FREETYPE_FONTS)
+        if (!profFam.empty()) return profFam;
+#else
+        if (!profFam.empty() && profFam != "WenQuanYi Micro Hei") {
+            return profFam;
         }
         struct FontCandidate {
             const char *path;
@@ -1467,10 +1498,26 @@ const char *defaultUiFontFamily() {
                 return c.family;
             }
         }
-        static std::string sProfFallback = activeDeviceProfile().defaultFontFamily;
-        return sProfFallback.empty() ? "WenQuanYi Micro Hei" : sProfFallback.c_str();
-    }();
-    return sFamily;
+        if (!profFam.empty()) return profFam;
+#endif
+        return "WenQuanYi Micro Hei";
+    };
+
+    std::string chosen = resolveNow();
+    const char *interned = nullptr;
+    for (const auto &p : sInterned) {
+        if (*p == chosen) {
+            interned = p->c_str();
+            break;
+        }
+    }
+    if (!interned) {
+        sInterned.push_back(std::make_unique<std::string>(std::move(chosen)));
+        interned = sInterned.back()->c_str();
+    }
+    sCachedPtr = interned;
+    sCachedEpoch = curEpoch;
+    return sCachedPtr;
 }
 
 void computeFlexLayout(DomNode *root, float viewportW, float viewportH, cairo_t *measureCr) {

@@ -23,6 +23,7 @@
     "surfaceWidth": 800,
     "surfaceHeight": 480,
     "stripMode": true,
+    "supportsLeftHandMode": true,
     "gripRightRotates180": true
   },
   "quirks": {

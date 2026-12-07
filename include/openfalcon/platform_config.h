@@ -137,8 +137,8 @@ struct RuntimePlatformProfile {
     int screenHeight = 254;
     int xOffset = 0;
     int yOffset = 113;
-    int surfaceWidth = 800;
-    int surfaceHeight = 480;
+    int surfaceWidth = 0;
+    int surfaceHeight = 0;
     bool stripMode = true;
     bool supportsLeftHandMode = true;
     bool gripRightRotates180 = true;
@@ -151,7 +151,9 @@ struct RuntimePlatformProfile {
 
     bool isProtectedResidentApp(const std::string &appId) const {
         if (appId.empty()) return false;
-        if (!topPanelAppId.empty() && appId == topPanelAppId) return true;
+        if (memory.maxIdleBackgroundApps > 0 && !topPanelAppId.empty() && appId == topPanelAppId) {
+            return true;
+        }
         return std::find(protectedResidentAppIds.begin(),
                          protectedResidentAppIds.end(),
                          appId) != protectedResidentAppIds.end();

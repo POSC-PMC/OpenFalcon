@@ -36,8 +36,49 @@
 #include <ucontext.h>
 #include <unistd.h>
 #include <vector>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace {
+
+inline void trimProcessHeap() {
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+
+void terminateOrphanAppProcesses(const std::string &workspaceDir) {
+    if (workspaceDir.size() < 12 || workspaceDir.find("/mini_app/pkg/") == std::string::npos) {
+        return;
+    }
+    std::string prefix = workspaceDir;
+    while (prefix.size() > 1 && prefix.back() == '/') prefix.pop_back();
+    prefix.push_back('/');
+
+    const pid_t selfPid = getpid();
+    DIR *procDir = opendir("/proc");
+    if (!procDir) return;
+    struct dirent *ent = nullptr;
+    while ((ent = readdir(procDir)) != nullptr) {
+        if (ent->d_name[0] < '1' || ent->d_name[0] > '9') continue;
+        pid_t pid = static_cast<pid_t>(std::atoi(ent->d_name));
+        if (pid <= 1 || pid == selfPid) continue;
+
+        char exeLink[64];
+        snprintf(exeLink, sizeof(exeLink), "/proc/%d/exe", static_cast<int>(pid));
+        char exeBuf[512];
+        ssize_t n = readlink(exeLink, exeBuf, sizeof(exeBuf) - 1);
+        if (n <= 0) continue;
+        exeBuf[n] = '\0';
+        if (strncmp(exeBuf, prefix.c_str(), prefix.size()) == 0) {
+            fprintf(stderr, "[OpenFalcon] Reaping orphan app helper process pid=%d (%s)\n",
+                    static_cast<int>(pid), exeBuf);
+            kill(pid, SIGTERM);
+        }
+    }
+    closedir(procDir);
+}
 
 volatile sig_atomic_t g_quitSignal = 0;
 int g_quitWakeFd = -1;
@@ -275,7 +316,11 @@ public:
 
         std::string exe = executableDir();
         std::string modDir = runtimeModuleDir();
-        std::string vuePath = findFirstExisting({
+        std::vector<std::string> vueCandidates;
+        if (const char *envVue = std::getenv("OPENFALCON_VUE_RUNTIME")) {
+            if (envVue[0]) vueCandidates.emplace_back(envVue);
+        }
+        vueCandidates.insert(vueCandidates.end(), {
             modDir + "/vue.runtime.common.prod.js",
             "/userdisk/openfalcon/vue.runtime.common.prod.js",
             "/usr/share/openfalcon/vue.runtime.common.prod.js",
@@ -284,6 +329,7 @@ public:
             exe + "/../../third_party/vue2/vue.runtime.common.prod.js",
             "./third_party/vue2/vue.runtime.common.prod.js"
         });
+        std::string vuePath = findFirstExisting(vueCandidates);
         if (vuePath.empty()) {
             fprintf(stderr, "[OpenFalcon] Cannot find vue.runtime.common.prod.js\n");
             return false;
@@ -437,6 +483,18 @@ public:
                 }
             }
         };
+        hostCbs.onFontsReloaded = [this]() {
+            openfalcon::clearLayoutFontCaches();
+            if (mSession && mSession->domBridge) {
+                mSession->domBridge->invalidateAllLayouts();
+            }
+            for (const auto &bg : mBackgroundSessions) {
+                if (bg && bg->domBridge) {
+                    bg->domBridge->invalidateAllLayouts();
+                }
+            }
+            mWindow.invalidateFontCaches();
+        };
         if (mBackend) {
             mBackend->init(mProfile, &mWindow, &mPkgMgr, hostCbs);
         }
@@ -454,7 +512,8 @@ public:
             for (const auto &svc : mProfile.bootServices) {
                 enqueueStartService(svc);
             }
-            if (!mProfile.topPanelAppId.empty() && mProfile.topPanelAppId != mCurrentAppId) {
+            if (!mProfile.topPanelAppId.empty() && mProfile.topPanelAppId != mCurrentAppId &&
+                mProfile.memory.maxIdleBackgroundApps > 0) {
                 mTopPanelPrewarmPending = true;
                 mTopPanelPrewarmDueMs = monotonicNowMs() + 1200;
             }
@@ -857,10 +916,10 @@ public:
         // Register system JSAPIs + app's native libs/libjsapi_*.so plugins
         JQuick::clearCModuleLoaders();
         falcon::setJSModuleContext(appId);
+        openfalcon::registerCoreSystemJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
+        mSession->domBridge->setCoreCModuleLoaders(JQuick::snapshotCModuleLoaders());
         if (mBackend) {
             mBackend->registerSessionJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
-        } else {
-            openfalcon::registerCoreSystemJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
         }
         mSession->hasNativeJsapi = loadAppNativeLibraries(workspaceDir + "/libs");
         if (mSession->hasNativeJsapi) {
@@ -931,6 +990,8 @@ public:
             JS_FreeValue(mCtx, bf);
             JS_FreeValue(mCtx, g);
         }
+        if (mRt) JS_RunGC(mRt);
+        trimProcessHeap();
         mWindow.markDirty();
         fprintf(stderr, "[OpenFalcon] Launched '%s' (page='%s') from %s\n",
                 appId.c_str(), entryPage.c_str(), workspaceDir.c_str());
@@ -1083,6 +1144,34 @@ public:
                 if (preparedWlRead) mWindow.finishRead(false);
                 continue;
             }
+            if (prc == 0) {
+                if (preparedWlRead) {
+                    if (!mWindow.finishRead(false)) {
+                        fprintf(stderr, "[OpenFalcon] Wayland dispatch error\n");
+                        break;
+                    }
+                }
+                int64_t idleNow = monotonicNowMs();
+                fgDom = activeDom();
+                const bool idleBusy = fgDom && (fgDom->isDraggingHorizontalScroller() ||
+                                                fgDom->isDraggingVerticalScroller() ||
+                                                fgDom->isDraggingSeekbar() ||
+                                                fgDom->hasActiveAnimation());
+                if (!idleBusy && !mWindow.isDirty() && (idleNow - mLastIdleMemTrimMs) >= 15000) {
+                    mLastIdleMemTrimMs = idleNow;
+                    if (mRt) {
+                        JSMemoryUsage imu{};
+                        JS_ComputeMemoryUsage(mRt, &imu);
+                        if (imu.malloc_size != mLastIdleGcMallocSize) {
+                            JS_RunGC(mRt);
+                            JS_ComputeMemoryUsage(mRt, &imu);
+                            mLastIdleGcMallocSize = imu.malloc_size;
+                            trimProcessHeap();
+                        }
+                    }
+                }
+                continue;
+            }
 
             size_t idx = 0;
             if (wlFd >= 0) {
@@ -1123,6 +1212,8 @@ private:
         int reapAttempts = 0;
         int64_t nextReapMs = 0;
         bool hasNativeJsapi = false;
+        bool keepContextShell = false;
+        bool shellCompacted = false;
         bool bootFailed = false;
         bool hasActiveServices = false;
         std::set<std::string> activeServices;
@@ -1214,6 +1305,8 @@ private:
         if (!s->appId.empty()) {
             JQuick::notifyAppLifecycle(JQuick::LifecycleOnHide, s->appId);
         }
+        if (s->rt) JS_RunGC(s->rt);
+        trimProcessHeap();
     }
 
     bool hasLiveSession(const std::string &appId) const {
@@ -1407,10 +1500,12 @@ private:
         JQuick::Looper::setMainLooper(sess->rtOpaque.mainLooper);
         JQuick::clearCModuleLoaders();
         falcon::setJSModuleContext(appId);
+        JQuick::clearCModuleLoaders();
+        falcon::setJSModuleContext(appId);
+        openfalcon::registerCoreSystemJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
+        sess->domBridge->setCoreCModuleLoaders(JQuick::snapshotCModuleLoaders());
         if (mBackend) {
             mBackend->registerSessionJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
-        } else {
-            openfalcon::registerCoreSystemJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
         }
         sess->hasNativeJsapi = loadAppNativeLibraries(workspaceDir + "/libs");
         if (sess->hasNativeJsapi && mLastNativePluginAppId.empty()) {
@@ -1437,6 +1532,7 @@ private:
         }
         JS_FreeValue(sess->ctx, r);
         drainRuntimeJobs(sess->rt);
+        if (sess->rt) JS_RunGC(sess->rt);
 
         // Restore foreground JQuick globals after app boot / microtasks bind to this session's looper
         JQuick::restoreCModuleLoaders(savedLoaders);
@@ -1489,10 +1585,10 @@ private:
         JQuick::Looper::setMainLooper(sess->rtOpaque.mainLooper);
         JQuick::clearCModuleLoaders();
         falcon::setJSModuleContext(appId);
+        openfalcon::registerCoreSystemJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
+        sess->domBridge->setCoreCModuleLoaders(JQuick::snapshotCModuleLoaders());
         if (mBackend) {
             mBackend->registerSessionJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
-        } else {
-            openfalcon::registerCoreSystemJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
         }
         sess->hasNativeJsapi = loadAppNativeLibraries(info.pkgDir + "/libs");
         sess->domBridge->setCModuleLoaders(JQuick::snapshotCModuleLoaders());
@@ -1527,6 +1623,7 @@ private:
         sess->domBridge->dispatchLifecycleAppShow(false);
         JQuick::notifyAppLifecycle(JQuick::LifecycleOnHide, appId);
         drainRuntimeJobs(sess->rt);
+        if (sess->rt) JS_RunGC(sess->rt);
 
         JQuick::restoreCModuleLoaders(savedLoaders);
         JQuick::setTopApp(savedTopApp);
@@ -1538,6 +1635,7 @@ private:
             return;
         }
         mBackgroundSessions.push_back(std::move(sess));
+        trimProcessHeap();
         fprintf(stderr, "[OpenFalcon] Prewarmed resident panel '%s' in background\n", appId.c_str());
     }
 
@@ -1563,6 +1661,7 @@ private:
             }
             JS_FreeValue(sess->ctx, r);
             drainRuntimeJobs(sess->rt);
+            if (sess->rt) JS_RunGC(sess->rt);
             if (!mCurrentAppId.empty()) falcon::setJSModuleContext(mCurrentAppId);
         });
     }
@@ -2255,11 +2354,13 @@ private:
             JQuick::notifyAppLifecycle(JQuick::LifecycleOnHide, mSession->appId);
         }
         drainRuntimeJobs(mSession->rt);
+        if (mSession->rt) JS_RunGC(mSession->rt);
         mSession->lastActiveMs = monotonicNowMs();
         mBackgroundSessions.push_back(std::move(mSession));
         mRt = nullptr;
         mCtx = nullptr;
         pruneBackgroundSessions();
+        trimProcessHeap();
     }
 
     void pruneBackgroundSessions() {
@@ -2296,6 +2397,16 @@ private:
         }
     }
 
+    void runGcAcrossAllSessions() {
+        if (mRt) JS_RunGC(mRt);
+        for (const auto &bg : mBackgroundSessions) {
+            if (bg && bg->rt) JS_RunGC(bg->rt);
+        }
+        for (const auto &rs : mRetiredSessions) {
+            if (rs && rs->rt) JS_RunGC(rs->rt);
+        }
+    }
+
     void destroySession(std::unique_ptr<JsSession> s) {
         if (!s) return;
         if (mBackend) mBackend->onSessionClosing(s->domBridge.get(), s->appId);
@@ -2307,14 +2418,18 @@ private:
             JQuick::notifyAppLifecycle(JQuick::LifecycleOnHide, s->appId);
             JQuick::notifyAppLifecycle(JQuick::LifecycleOnDestroy, s->appId);
         }
+        terminateOrphanAppProcesses(s->workspaceDir);
+        const bool usedExternalCMod = s->domBridge && s->domBridge->usedExternalCModule();
         if (s->domBridge) {
             s->domBridge->detachContext();
             s->domBridge.reset();
         }
         if (s->rtOpaque.mainLooper.get()) {
             s->rtOpaque.mainLooper->stop();
+            s->rtOpaque.mainLooper->clearPendingTasks();
         }
-        const bool hasExternalNativeRefs = mProfile.quirks.useStockJsapiExport || s->hasNativeJsapi;
+        const bool hasExternalNativeRefs =
+            s->hasNativeJsapi || (mProfile.quirks.useStockJsapiExport && usedExternalCMod);
         if (s->ctx) {
             openfalcon::cleanupServiceProxiesForContext(s->ctx);
             for (const std::string &sk : s->activeServices) {
@@ -2324,18 +2439,26 @@ private:
             if (mCtx == s->ctx) mCtx = nullptr;
             if (hasExternalNativeRefs) {
                 // Stock/native C++ singletons & worker threads (YWifiModule, YHttpManager,
-                // YUserCenterManager, YLittlePManager) retain raw (JSContext*, JSValue) pointers
-                // without thread locks. Drop heavy JS app globals after DOM teardown, and park
-                // (ctx, rt) without running non-thread-safe JS_FreeContext / JS_RunGC.
+                // YUserCenterManager, YLittlePManager) may retain raw (JSContext*, JSValue) pointers
+                // briefly after close. Drop all heavy JS app/Vue/DOM globals and compact immediately,
+                // then run a second delayed GC pass once in-flight worker tasks settle.
                 JSValue g = JS_GetGlobalObject(s->ctx);
-                JS_SetPropertyStr(s->ctx, g, "$app", JS_UNDEFINED);
-                JS_SetPropertyStr(s->ctx, g, "__of_services", JS_UNDEFINED);
+                for (const char *prop : {"$app", "$page", "$pages", "Vue", "$falcon",
+                                         "__of_node_registry", "__of_vm_stack", "__of_global_styles",
+                                         "__of_services", "__of_cmod_cache", "__of_bridge",
+                                         "document", "window"}) {
+                    JS_SetPropertyStr(s->ctx, g, prop, JS_UNDEFINED);
+                }
                 JS_FreeValue(s->ctx, g);
                 if (mRt == s->rt) mRt = nullptr;
-                s->reapAttempts = 99;
-                s->nextReapMs = INT64_MAX;
+                if (s->rt) JS_RunGC(s->rt);
+                s->keepContextShell = true;
+                s->shellCompacted = false;
+                s->reapAttempts = 0;
+                s->nextReapMs = monotonicNowMs() + 1500;
                 mRetiredSessions.push_back(std::move(s));
                 mWindow.trimImageCache();
+                trimProcessHeap();
                 return;
             }
             JS_FreeContext(s->ctx);
@@ -2359,11 +2482,13 @@ private:
             }
         }
         mWindow.trimImageCache();
+        trimProcessHeap();
     }
 
     int64_t reapRetiredSessions(bool shuttingDown) {
         int64_t now = monotonicNowMs();
         int64_t nextWakeMs = -1;
+        bool freedAny = false;
         for (auto it = mRetiredSessions.begin(); it != mRetiredSessions.end(); ) {
             JsSession *s = it->get();
             if (s->rtOpaque.mainLooper.get()) {
@@ -2373,8 +2498,29 @@ private:
                 it = mRetiredSessions.erase(it);
                 continue;
             }
+            if (s->keepContextShell) {
+                if (shuttingDown) {
+                    (void)it->release();
+                    it = mRetiredSessions.erase(it);
+                    continue;
+                }
+                if (!s->shellCompacted && now >= s->nextReapMs) {
+                    JS_RunGC(s->rt);
+                    s->shellCompacted = true;
+                    s->reapAttempts = 99;
+                    s->nextReapMs = INT64_MAX;
+                    freedAny = true;
+                }
+                if (!s->shellCompacted) {
+                    int64_t waitMs = std::max<int64_t>(50, s->nextReapMs - now);
+                    if (nextWakeMs < 0 || waitMs < nextWakeMs) nextWakeMs = waitMs;
+                }
+                ++it;
+                continue;
+            }
             if (shuttingDown || (s->reapAttempts < 3 && now >= s->nextReapMs)) {
                 JS_RunGC(s->rt);
+                freedAny = true;
                 JSMemoryUsage mu{};
                 JS_ComputeMemoryUsage(s->rt, &mu);
                 if (mu.obj_count == 0) {
@@ -2391,7 +2537,7 @@ private:
                 }
                 ++s->reapAttempts;
                 if (s->reapAttempts < 3) {
-                    s->nextReapMs = now + static_cast<int64_t>(s->reapAttempts) * 2500;
+                    s->nextReapMs = now + static_cast<int64_t>(s->reapAttempts) * 2000;
                 }
             }
             if (s->reapAttempts < 3) {
@@ -2399,6 +2545,51 @@ private:
                 if (nextWakeMs < 0 || waitMs < nextWakeMs) nextWakeMs = waitMs;
             }
             ++it;
+        }
+
+        if (!shuttingDown) {
+            const size_t maxCompactedShells =
+                (openfalcon::runtimeDeviceTier(mProfile) == "lite" ||
+                 mProfile.memory.maxIdleBackgroundApps <= 4) ? 2 : 8;
+            size_t compactedCount = 0;
+            for (const auto &rs : mRetiredSessions) {
+                if (rs && rs->keepContextShell && rs->shellCompacted) {
+                    ++compactedCount;
+                }
+            }
+            for (auto it = mRetiredSessions.begin();
+                 compactedCount > maxCompactedShells && it != mRetiredSessions.end(); ) {
+                JsSession *s = it->get();
+                if (!s || !s->keepContextShell || !s->shellCompacted) {
+                    ++it;
+                    continue;
+                }
+                --compactedCount;
+                freedAny = true;
+                if (s->ctx) {
+                    JS_FreeContext(s->ctx);
+                    s->ctx = nullptr;
+                }
+                if (s->rt) {
+                    JS_RunGC(s->rt);
+                    JSMemoryUsage mu{};
+                    JS_ComputeMemoryUsage(s->rt, &mu);
+                    if (mu.obj_count == 0) {
+                        JS_FreeRuntime(s->rt);
+                        s->rt = nullptr;
+                        it = mRetiredSessions.erase(it);
+                        continue;
+                    }
+                    // Native singleton still holds a live JSValue ref; context is freed, keep tiny rt shell
+                    s->keepContextShell = false;
+                    s->reapAttempts = 99;
+                    s->nextReapMs = INT64_MAX;
+                }
+                ++it;
+            }
+            if (freedAny) {
+                trimProcessHeap();
+            }
         }
         return nextWakeMs;
     }
@@ -2768,6 +2959,24 @@ private:
             bool ran = runOnMainThreadTimed([&]() {
                 JSMemoryUsage mu{};
                 if (mRt) JS_ComputeMemoryUsage(mRt, &mu);
+                int64_t totalJsMalloc = mu.malloc_size;
+                int64_t totalJsUsed = mu.memory_used_size;
+                for (const auto &bg : mBackgroundSessions) {
+                    if (bg && bg->rt) {
+                        JSMemoryUsage bmu{};
+                        JS_ComputeMemoryUsage(bg->rt, &bmu);
+                        totalJsMalloc += bmu.malloc_size;
+                        totalJsUsed += bmu.memory_used_size;
+                    }
+                }
+                for (const auto &rs : mRetiredSessions) {
+                    if (rs && rs->rt) {
+                        JSMemoryUsage rmu{};
+                        JS_ComputeMemoryUsage(rs->rt, &rmu);
+                        totalJsMalloc += rmu.malloc_size;
+                        totalJsUsed += rmu.memory_used_size;
+                    }
+                }
                 long rssPages = 0;
                 FILE *fp = fopen("/proc/self/statm", "r");
                 if (fp) {
@@ -2776,6 +2985,15 @@ private:
                     fclose(fp);
                 }
                 long rssKb = rssPages * (sysconf(_SC_PAGESIZE) / 1024);
+                long rssAnonKb = 0, rssFileKb = 0, rssShmemKb = 0;
+                if (std::ifstream sifs("/proc/self/status"); sifs.is_open()) {
+                    std::string line;
+                    while (std::getline(sifs, line)) {
+                        if (line.rfind("RssAnon:", 0) == 0) rssAnonKb = std::atol(line.c_str() + 8);
+                        else if (line.rfind("RssFile:", 0) == 0) rssFileKb = std::atol(line.c_str() + 8);
+                        else if (line.rfind("RssShmem:", 0) == 0) rssShmemKb = std::atol(line.c_str() + 9);
+                    }
+                }
                 openfalcon::PenGripHand grip = mWindow.gripHand();
                 std::string audioApp;
                 bool audioPlaying = false;
@@ -2787,22 +3005,33 @@ private:
                     audioPlaying = true;
                     audioApp = mLastNativePluginAppId;
                 }
-                char buf[1024];
+                size_t domNodes = (mSession && mSession->domBridge) ? mSession->domBridge->nodeCount() : 0;
+                char buf[1536];
                 snprintf(buf, sizeof(buf),
                          "{\"ret\":0,\"code\":0,\"activeApp\":\"%s\",\"backgroundSessionCount\":%zu,"
-                         "\"audioPlaying\":%s,\"audioApp\":\"%s\",\"rssKB\":%ld,"
+                         "\"retiredSessionCount\":%zu,\"audioPlaying\":%s,\"audioApp\":\"%s\","
+                         "\"rssKB\":%ld,\"rssAnonKB\":%ld,\"rssFileKB\":%ld,\"rssShmemKB\":%ld,"
                          "\"jsMallocSize\":%lld,\"jsMemoryUsedSize\":%lld,"
-                         "\"imageCacheCount\":%zu,\"gpuAccelerated\":%s,"
+                         "\"totalJsMallocSize\":%lld,\"totalJsMemoryUsedSize\":%lld,"
+                         "\"domNodeCount\":%zu,\"imageCacheCount\":%zu,\"imageCacheBytes\":%zu,"
+                         "\"scaledSpriteCount\":%zu,\"scaledSpriteBytes\":%zu,\"gpuAccelerated\":%s,"
                          "\"renderer\":\"%s\",\"glTextureCacheCount\":%zu,\"lastFrameUs\":%lld,"
                          "\"gripHand\":\"%s\",\"screenRotation\":%d,\"ocrStitchDirection\":\"%s\"}",
                          jsonEscapeStr(mCurrentAppId).c_str(),
                          mBackgroundSessions.size(),
+                         mRetiredSessions.size(),
                          audioPlaying ? "true" : "false",
                          jsonEscapeStr(audioApp).c_str(),
-                         rssKb,
+                         rssKb, rssAnonKb, rssFileKb, rssShmemKb,
                          static_cast<long long>(mu.malloc_size),
                          static_cast<long long>(mu.memory_used_size),
+                         static_cast<long long>(totalJsMalloc),
+                         static_cast<long long>(totalJsUsed),
+                         domNodes,
                          mWindow.imageCacheCount(),
+                         mWindow.imageCacheBytes(),
+                         mWindow.scaledSpriteCount(),
+                         mWindow.scaledSpriteBytes(),
                          mWindow.isGpuAccelerated() ? "true" : "false",
                          jsonEscapeStr(mWindow.rendererName()).c_str(),
                          mWindow.glTextureCacheCount(),
@@ -2848,7 +3077,9 @@ private:
         if (uri == "/trimImageCache") {
             bool ran = runOnMainThreadTimed([&]() {
                 mWindow.trimImageCache();
-                if (mRt) JS_RunGC(mRt);
+                runGcAcrossAllSessions();
+                (void)reapRetiredSessions(false);
+                trimProcessHeap();
                 mWindow.markDirty();
             });
             if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
@@ -2975,12 +3206,18 @@ private:
     static JSModuleDef *moduleLoader(JSContext *ctx, const char *module_name, void *opaque) {
         auto *self = static_cast<RuntimeHost *>(opaque);
         openfalcon::DomBridge *dom = openfalcon::DomBridge::fromContext(ctx);
-        if (dom) {
+        if (dom && module_name) {
             if (auto cmod = dom->findCModuleLoader(module_name)) {
+                if (dom->isExternalCModuleLoader(module_name, cmod)) {
+                    dom->markUsedExternalCModule();
+                }
                 return cmod(ctx, module_name);
             }
         }
         if (auto cmod = JQuick::findCModuleLoader(module_name)) {
+            if (dom && module_name && dom->isExternalCModuleLoader(module_name, cmod)) {
+                dom->markUsedExternalCModule();
+            }
             return cmod(ctx, module_name);
         }
 
@@ -3178,6 +3415,8 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     std::vector<std::string> mAppBackStack;
     bool mTopPanelPrewarmPending = false;
     int64_t mTopPanelPrewarmDueMs = 0;
+    int64_t mLastIdleMemTrimMs = 0;
+    int64_t mLastIdleGcMallocSize = -1;
 
     std::mutex mControlMutex;
     JQuick::sp<JQuick::Looper> mActiveLooper;

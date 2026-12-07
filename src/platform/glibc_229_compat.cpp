@@ -161,4 +161,7 @@ __attribute__((visibility("hidden"), noreturn)) void __throw_bad_array_new_lengt
 
 } // namespace std
 
+// Force STV_HIDDEN in ELF symbol table without triggering -Wattributes against <bits/c++config.h>
+__asm__(".hidden _ZSt21__glibcxx_assert_failPKciS0_S0_");
+
 #endif // OF_GLIBC_COMPAT_229 || OF_GLIBC_COMPAT_236

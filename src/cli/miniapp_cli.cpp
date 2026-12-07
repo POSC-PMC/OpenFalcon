@@ -104,7 +104,13 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (sockPath.empty()) {
-        for (const char *cand : {"/userdisk/openfalcon/miniapp-dbg.socket",
+        if (const char *envSock = std::getenv("OPENFALCON_SOCKET")) {
+            if (envSock[0]) sockPath = envSock;
+        }
+    }
+    if (sockPath.empty()) {
+        for (const char *cand : {"/tmp/openfalcon-dbg.socket",
+                                 "/userdisk/openfalcon/miniapp-dbg.socket",
                                  "/userdisk/openfalcon/tmp/miniapp-dbg.socket",
                                  "/var/run/miniapp-dbg.socket"}) {
             if (access(cand, F_OK) == 0) {

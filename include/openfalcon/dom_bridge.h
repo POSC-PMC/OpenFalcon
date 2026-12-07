@@ -43,16 +43,23 @@ public:
     }
     void markWindowDirty();
 
+    void setCoreCModuleLoaders(std::map<std::string, JQuickCModuleLoaderFn> loaders);
     void setCModuleLoaders(std::map<std::string, JQuickCModuleLoaderFn> loaders);
     void mergeCModuleLoaders(const std::map<std::string, JQuickCModuleLoaderFn> &loaders);
     JQuickCModuleLoaderFn findCModuleLoader(const std::string &name) const;
+    bool isExternalCModuleLoader(const std::string &name, JQuickCModuleLoaderFn fn) const;
+    void markUsedExternalCModule() { mUsedExternalCMod = true; }
+    bool usedExternalCModule() const { return mUsedExternalCMod; }
 
     DomNode *activeRoot() const { return mActiveRoot; }
     void setActiveRoot(int nodeId);
 
     DomNode *getNode(int id) const;
     int createNode(const std::string &tag);
+    void destroySingleNode(int id);
+    void destroySubtree(int rootId);
     void destroyAllNodes();
+    size_t nodeCount() const { return mNodes.size(); }
 
     // Input dispatch from WlCairoWindow (eventTimeMs <= 0 falls back to monotonic clock)
     void onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeMs = -1);
@@ -70,6 +77,7 @@ public:
 
     // Ensure flex layout is up to date (O(1) no-op when subtreeLayoutDirty is false)
     void ensureLayout();
+    void invalidateAllLayouts();
 
     // Flush coalesced scroll/loadmore events once per frame before layout & render
     bool hasPendingPreRenderEvents() const { return mPendingScrollNodeId > 0; }
@@ -152,7 +160,9 @@ private:
     std::unordered_set<int> mAppearNodes;
     std::unordered_map<std::string, ComputedStyle> mStyleCache;
     std::unordered_map<int, CanvasDrawState> mCanvasStates;
+    std::map<std::string, JQuickCModuleLoaderFn> mCoreCModLoaders;
     std::map<std::string, JQuickCModuleLoaderFn> mCModLoaders;
+    bool mUsedExternalCMod = false;
     DomNode *mActiveRoot = nullptr;
 
     // Per-app KV storage & timer state

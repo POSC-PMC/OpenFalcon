@@ -55,8 +55,11 @@
     "tpYOffset": 0
   },
   "memory": {
-    "maxIdleBackgroundApps": 12,
-    "imageCacheMaxBytes": 41943040
+    "jsHeapLimitMB": 48,
+    "maxIdleBackgroundApps": 3,
+    "imageCacheMaxBytes": 8388608,
+    "maxImageDecodeWidth": 1280,
+    "maxImageDecodeHeight": 720
   },
   "storage": {
     "tempDir": "/tmp",

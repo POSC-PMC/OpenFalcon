@@ -168,7 +168,7 @@ std::string stripTrailingSlashes(std::string p) {
     return p;
 }
 
-std::string locateUnpackedPkgDir(const std::string &appId, const std::string &hintDir) {
+std::string locateUnpackedPkgDir(const std::string &appId, const std::string &hintDir, int slotBPref = -1) {
     struct stat st{};
     auto hasAppEntry = [&](const std::string &d) -> bool {
         if (d.empty()) return false;
@@ -185,22 +185,34 @@ std::string locateUnpackedPkgDir(const std::string &appId, const std::string &hi
         }
         return false;
     };
+    const char *const kSubOrderDefault[3] = {"", "/b", "/a"};
+    const char *const kSubOrderB[3] = {"/b", "/a", ""};
+    const char *const kSubOrderA[3] = {"/a", "/b", ""};
+    const char *const *subOrder = (slotBPref == 1) ? kSubOrderB
+                                : (slotBPref == 0) ? kSubOrderA
+                                                   : kSubOrderDefault;
+
     std::string cleanHint = stripTrailingSlashes(hintDir);
-    if (hasAppEntry(cleanHint)) return cleanHint;
+    if (!cleanHint.empty()) {
+        for (int si = 0; si < 3; ++si) {
+            std::string cand = cleanHint + subOrder[si];
+            if (hasAppEntry(cand)) return cand;
+        }
+    }
     if (!appId.empty()) {
         const auto &roots = activeDeviceProfile().storage.packageSearchRoots;
         if (!roots.empty()) {
             for (const auto &rawRoot : roots) {
                 std::string root = stripTrailingSlashes(rawRoot);
                 if (root.empty()) continue;
-                for (const char *sub : {"", "/b", "/a"}) {
-                    std::string cand = root + "/" + appId + sub;
+                for (int si = 0; si < 3; ++si) {
+                    std::string cand = root + "/" + appId + subOrder[si];
                     if (hasAppEntry(cand)) return cand;
                 }
             }
         } else {
-            for (const char *sub : {"", "/b", "/a"}) {
-                std::string cand = std::string(kUserPkgRoot) + "/" + appId + sub;
+            for (int si = 0; si < 3; ++si) {
+                std::string cand = std::string(kUserPkgRoot) + "/" + appId + subOrder[si];
                 if (hasAppEntry(cand)) return cand;
             }
         }
@@ -621,7 +633,16 @@ std::vector<MiniAppInfo> PackageManager::listInstalledApps(JSContext *parseCtx, 
                 if (id.empty()) id = jsPropStr(parseCtx, item, "id");
                 std::string rawPath = jsPropStr(parseCtx, item, "path");
                 if (rawPath.empty()) rawPath = jsPropStr(parseCtx, item, "installPath");
-                std::string pkgDir = locateUnpackedPkgDir(id, rawPath);
+                int slotBPref = -1;
+                JSValue bVal = JS_GetPropertyStr(parseCtx, item, "b");
+                if (JS_IsBool(bVal)) {
+                    slotBPref = (JS_ToBool(parseCtx, bVal) != 0) ? 1 : 0;
+                } else if (JS_IsNumber(bVal)) {
+                    int32_t bi = 0;
+                    if (JS_ToInt32(parseCtx, &bi, bVal) == 0) slotBPref = (bi != 0) ? 1 : 0;
+                }
+                JS_FreeValue(parseCtx, bVal);
+                std::string pkgDir = locateUnpackedPkgDir(id, rawPath, slotBPref);
                 if (id.empty() || pkgDir.empty()) {
                     JS_FreeValue(parseCtx, item);
                     continue;

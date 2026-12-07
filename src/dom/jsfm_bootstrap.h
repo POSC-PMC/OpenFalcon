@@ -157,6 +157,53 @@ static const char *const kPreVueBootstrapJs = R"JS(
   var nodeRegistry = {};
   g.__of_node_registry = nodeRegistry;
 
+  function registerAttachedSubtree(node) {
+    if (!node) return;
+    if (!node._attached) {
+      node._attached = true;
+      nodeRegistry[node._nid] = node;
+    }
+    var ch = node.childNodes;
+    for (var i = 0; i < ch.length; i++) {
+      if (ch[i] && !ch[i]._attached) registerAttachedSubtree(ch[i]);
+    }
+  }
+  function unregisterDetachedSubtree(node) {
+    if (!node || !node._attached) return;
+    node._attached = false;
+    delete nodeRegistry[node._nid];
+    var ch = node.childNodes;
+    for (var i = 0; i < ch.length; i++) {
+      if (ch[i] && ch[i]._attached) unregisterDetachedSubtree(ch[i]);
+    }
+  }
+  g.__of_register_root = registerAttachedSubtree;
+  g.__of_teardown_dom_tree = function(root) {
+    if (!root) return;
+    var rootNid = root._nid || 0;
+    var stack = [root];
+    while (stack.length > 0) {
+      var cur = stack.pop();
+      if (!cur) continue;
+      cur._attached = false;
+      if (cur._nid) delete nodeRegistry[cur._nid];
+      var ch = cur.childNodes;
+      if (ch && ch.length) {
+        for (var i = 0; i < ch.length; i++) stack.push(ch[i]);
+        cur.childNodes = [];
+      }
+      cur.parentNode = null;
+      cur._listeners = {};
+      cur._styleMaps = null;
+      cur._styleProxy = null;
+      cur._ctx2d = null;
+      cur._rawAttrs = null;
+    }
+    if (rootNid > 0 && typeof __of_destroy_subtree === "function") {
+      __of_destroy_subtree(rootNid);
+    }
+  };
+
   function createCanvas2D(el) {
     var state = {
       fillStyle: "#ffffff",
@@ -343,7 +390,8 @@ static const char *const kPreVueBootstrapJs = R"JS(
       }
     }
 
-    nodeRegistry[nid] = this;
+    this._attached = false;
+    this._gcRef = (typeof __of_bind_node_gc === "function") ? __of_bind_node_gc(nid) : null;
   }
 
   Object.defineProperties(DomNodeJS.prototype, {
@@ -432,6 +480,7 @@ static const char *const kPreVueBootstrapJs = R"JS(
       refChild = null;
     }
     newChild.parentNode = this;
+    if (this._attached) registerAttachedSubtree(newChild);
     __of_insert_before(this._nid, newChild._nid, refChild ? refChild._nid : 0);
     return newChild;
   };
@@ -446,6 +495,7 @@ static const char *const kPreVueBootstrapJs = R"JS(
     if (idx >= 0) {
       this.childNodes.splice(idx, 1);
       child.parentNode = null;
+      if (child._attached) unregisterDetachedSubtree(child);
       __of_remove_child(this._nid, child._nid);
     }
     return child;
@@ -578,8 +628,9 @@ static const char *const kPreVueBootstrapJs = R"JS(
     __of_set_attr(this._nid, "__resetLoadmore", "1");
   };
   DomNodeJS.prototype.reload = function() {
-    var cur = (this._attrs && this._attrs.src) || "";
-    if (cur) __of_set_attr(this._nid, "src", cur);
+    if (typeof __of_reload_image === "function") {
+      __of_reload_image(this._nid);
+    }
   };
   DomNodeJS.prototype.start = function() {
     __of_set_attr(this._nid, "autoPlay", "true");
@@ -686,6 +737,7 @@ static const char *const kPreVueBootstrapJs = R"JS(
     removeEventListener: g.removeEventListener
   };
   docBody = g.document.createElement("div");
+  registerAttachedSubtree(docBody);
   g.document.body = docBody;
   g.document.documentElement = docBody;
 })(globalThis);
@@ -1053,7 +1105,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
       pageStack.splice(idx, 1);
       callPageHide(this);
       callPageUnload(this);
-      try { if (this.$vm) this.$vm.$destroy(); } catch (_) {}
+      teardownPageInstance(this);
     }
   };
 
@@ -1190,6 +1242,21 @@ static const char *const kPostVueBootstrapJs = R"JS(
     }
     try { p.emit("hide"); } catch (_) {}
   }
+  function teardownPageInstance(p) {
+    if (!p) return;
+    try { if (p.$vm) p.$vm.$destroy(); } catch (_) {}
+    if (p._rootContainer) {
+      if (typeof g.__of_teardown_dom_tree === "function") {
+        g.__of_teardown_dom_tree(p._rootContainer);
+      }
+      p._rootContainer = null;
+    }
+    p.$vm = null;
+    p.$root = null;
+    p._mountComp = null;
+    p._listeners = {};
+  }
+
   function callPageUnload(p) {
     if (!p) return;
     try { p.onUnload(); } catch (_) {}
@@ -1264,7 +1331,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
       if (replaceTop) {
         pageStack.pop();
         callPageUnload(prev);
-        try { if (prev.$vm) prev.$vm.$destroy(); } catch (_) {}
+        teardownPageInstance(prev);
       }
     }
 
@@ -1297,6 +1364,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
     pageInst.$app = appInstance;
 
     var rootWrap = g.document.createElement("div");
+    if (typeof g.__of_register_root === "function") g.__of_register_root(rootWrap);
     rootWrap.style.width = "100vw";
     rootWrap.style.height = "100vh";
     rootWrap.style.backgroundColor = "#000000";
@@ -1359,6 +1427,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
     if (!pageInst.$vm) {
       var badIdx = pageStack.indexOf(pageInst);
       if (badIdx >= 0) pageStack.splice(badIdx, 1);
+      teardownPageInstance(pageInst);
       g.console.error("[OpenFalcon] Page failed to mount component:", pageKey);
       if (!isFallback && !prev) {
         var fb2 = resolveFallbackEntryKey(pageKey);
@@ -1468,7 +1537,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
     if (p) p._aborted = true;
     if (isTop) callPageHide(p);
     callPageUnload(p);
-    try { if (p.$vm) p.$vm.$destroy(); } catch (_) {}
+    teardownPageInstance(p);
     if (isTop && pageStack.length) {
       var prev = pageStack[pageStack.length - 1];
       if (prev && prev._rootContainer) {
@@ -1486,7 +1555,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
       p._aborted = true;
       callPageHide(p);
       callPageUnload(p);
-      try { if (p.$vm) p.$vm.$destroy(); } catch (_) {}
+      teardownPageInstance(p);
     }
     __of_set_active_root(0);
   };
@@ -1726,7 +1795,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
         if (top) top._aborted = true;
         callPageHide(top);
         callPageUnload(top);
-        try { if (top.$vm) top.$vm.$destroy(); } catch (_) {}
+        teardownPageInstance(top);
 
         var prev = pageStack[pageStack.length - 1];
         if (prev && prev._rootContainer) {
@@ -1874,6 +1943,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
   g.__of_mount_guard_page = function(titleText, detailText, btnLabel) {
     try {
       var rootWrap = g.document.createElement("div");
+      if (typeof g.__of_register_root === "function") g.__of_register_root(rootWrap);
       rootWrap.style.width = "100%";
       rootWrap.style.height = "100%";
       rootWrap.style.backgroundColor = "#000000";
@@ -1939,7 +2009,9 @@ static const char *const kPostVueBootstrapJs = R"JS(
       card.appendChild(btn);
       rootWrap.appendChild(card);
 
-      pageStack.length = 0;
+      while (pageStack.length > 0) {
+        teardownPageInstance(pageStack.pop());
+      }
       var guardPage = new FalconPage();
       guardPage.pageName = "__guard__";
       guardPage._rootContainer = rootWrap;
