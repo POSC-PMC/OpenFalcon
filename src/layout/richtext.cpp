@@ -1219,6 +1219,23 @@ uint64_t hashRichTextNode(DomNode *node,
 
 std::string resolveNodeImageSrc(const DomNode *node) {
     if (!node) return {};
+    if (node->tag == "qrcode") {
+        const std::string *txt = nullptr;
+        for (const char *k : {"qrcodeText", "value", "text", "content"}) {
+            auto it = node->attrs.find(k);
+            if (it != node->attrs.end() && !it->second.empty()) {
+                txt = &it->second;
+                break;
+            }
+        }
+        if (!txt) return {};
+        std::string scaleStr = "0.9";
+        auto itSc = node->attrs.find("qrScale");
+        if (itSc != node->attrs.end() && !itSc->second.empty()) {
+            scaleStr = itSc->second;
+        }
+        return "__qrcode__:" + scaleStr + "|" + *txt;
+    }
     auto it = node->attrs.find("src");
     if (it == node->attrs.end() || it->second.empty()) return {};
     const std::string &raw = it->second;

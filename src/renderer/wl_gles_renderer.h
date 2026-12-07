@@ -51,7 +51,11 @@ public:
                           const OverlayPainter &modalPainter,
                           const std::string &toastText,
                           const OverlayPainter &toastPainter,
-                          bool flip180 = false);
+                          bool flip180 = false,
+                          DomNode *slideOverlayRoot = nullptr,
+                          float slideOverlayOffsetY = 0.0f,
+                          const std::string &slideOverlayWorkspaceDir = "",
+                          const ImageResolver &slideOverlayImgResolver = nullptr);
 
     bool captureViewportPng(const std::string &outPath,
                             DomNode *root,
@@ -63,7 +67,11 @@ public:
                             const std::string &modalOverlaySignature,
                             const OverlayPainter &modalPainter,
                             const std::string &toastText,
-                            const OverlayPainter &toastPainter);
+                            const OverlayPainter &toastPainter,
+                            DomNode *slideOverlayRoot = nullptr,
+                            float slideOverlayOffsetY = 0.0f,
+                            const std::string &slideOverlayWorkspaceDir = "",
+                            const ImageResolver &slideOverlayImgResolver = nullptr);
 
 private:
     struct GlVertex {
@@ -114,7 +122,11 @@ private:
                           const OverlayPainter &modalPainter,
                           const std::string &toastText,
                           const OverlayPainter &toastPainter,
-                          bool flip180);
+                          bool flip180,
+                          DomNode *slideOverlayRoot = nullptr,
+                          float slideOverlayOffsetY = 0.0f,
+                          const std::string &slideOverlayWorkspaceDir = "",
+                          const ImageResolver &slideOverlayImgResolver = nullptr);
 
     void paintNodeGl(DomNode *node,
                      float baseX,
@@ -178,9 +190,18 @@ private:
     int mUniClipBox = -1;
     int mUniClipRadius = -1;
 
+    struct ScaleXfState {
+        bool active = false;
+        float ox = 0.0f;
+        float oy = 0.0f;
+        float sx = 1.0f;
+        float sy = 1.0f;
+    };
+
     uint32_t mBoundTex = 0;
     std::vector<GlVertex> mBatch;
     std::vector<ClipState> mClipStack;
+    ScaleXfState mScaleXf;
 
     uint64_t mFrameSeq = 0;
     int64_t mLastFrameUs = 0;

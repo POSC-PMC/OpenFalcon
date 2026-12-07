@@ -257,7 +257,7 @@ bool isKnownRenderedDomTag(const std::string &t) {
         "div", "text", "image", "img", "image-frame", "scroller", "list", "cell",
         "header", "textarea", "input", "richtext", "canvas", "span", "p", "a",
         "button", "switch", "slider", "seekbar", "modal", "indicator", "loading",
-        "refresh", "#text", "#comment"
+        "refresh", "qrcode", "#text", "#comment"
     };
     return kKnownTags.count(t) > 0;
 }
@@ -412,7 +412,10 @@ JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
             if (!unchanged) {
                 if (vs.empty()) n->attrs.erase(ks);
                 else n->attrs[ks] = vs;
-                if (ks == "src") {
+                if (ks == "src" ||
+                    (n->tag == "qrcode" &&
+                     (ks == "qrcodeText" || ks == "value" || ks == "text" || ks == "content" ||
+                      ks == "size" || ks == "backgroundSize" || ks == "qrSize" || ks == "qrScale"))) {
                     n->attrs.erase("__natW");
                     n->attrs.erase("__natH");
                     n->clearInlineImage();
@@ -1555,17 +1558,27 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     JS_SetPropertyStr(ctx, global, "__of_apiLevel", JS_NewInt32(ctx, kOpenFalconApiLevel));
     JS_SetPropertyStr(ctx, global, "__of_tier", JS_NewString(ctx, runtimeDeviceTier(prof).c_str()));
 
+    static std::mutex sEnvJsonMtx;
+    static bool sEnvJsonLoaded = false;
+    static std::string sCachedCustomEnvJson;
     std::string customEnvJson;
-    for (const char *envPath : {"/userdisk/miniapp/resources/env.json", "/etc/miniapp/resources/env.json"}) {
-        std::ifstream eifs(envPath, std::ios::binary);
-        if (eifs.is_open()) {
-            std::ostringstream eoss;
-            eoss << eifs.rdbuf();
-            if (!eoss.str().empty()) {
-                customEnvJson = eoss.str();
-                break;
+    {
+        std::lock_guard<std::mutex> lk(sEnvJsonMtx);
+        if (!sEnvJsonLoaded) {
+            for (const char *envPath : {"/userdisk/miniapp/resources/env.json", "/etc/miniapp/resources/env.json"}) {
+                std::ifstream eifs(envPath, std::ios::binary);
+                if (eifs.is_open()) {
+                    std::ostringstream eoss;
+                    eoss << eifs.rdbuf();
+                    if (!eoss.str().empty()) {
+                        sCachedCustomEnvJson = eoss.str();
+                        break;
+                    }
+                }
             }
+            sEnvJsonLoaded = true;
         }
+        customEnvJson = sCachedCustomEnvJson;
     }
     JS_SetPropertyStr(ctx, global, "__of_customEnvJson", JS_NewString(ctx, customEnvJson.c_str()));
     std::string runtimeCustomEnvJson = JQuick::exportCustomEnvJson();
@@ -1613,8 +1626,69 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     regFn("__of_disasm", js_of_disasm, 2);
     JS_FreeValue(ctx, global);
 
-    auto evalChecked = [&](const char *src, size_t len, const char *fname) {
-        JSValue r = JS_Eval(ctx, src, len, fname, JS_EVAL_TYPE_GLOBAL);
+    struct BootstrapBytecodeCache {
+        std::mutex mtx;
+        std::vector<uint8_t> preVueBc;
+        std::vector<uint8_t> vueBc;
+        size_t vueSrcLen = 0;
+        uint64_t vueSrcHash = 0;
+        std::vector<uint8_t> postVueBc;
+    };
+    static BootstrapBytecodeCache sBootBc;
+
+    auto fnvHashStr = [](const std::string &s) -> uint64_t {
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : s) {
+            h ^= c;
+            h *= 1099511628211ULL;
+        }
+        return h;
+    };
+
+    auto evalCachedOrCompile = [&](std::vector<uint8_t> &slot, const char *src, size_t len, const char *fname) {
+        std::vector<uint8_t> localBc;
+        {
+            std::lock_guard<std::mutex> lk(sBootBc.mtx);
+            localBc = slot;
+        }
+        if (!localBc.empty()) {
+            JSValue fn = JS_ReadObject(ctx, localBc.data(), localBc.size(), JS_READ_OBJ_BYTECODE);
+            if (!JS_IsException(fn)) {
+                JSValue r = JS_EvalFunction(ctx, fn); // consumes fn
+                if (JS_IsException(r)) {
+                    JSValue exc = JS_GetException(ctx);
+                    const char *es = JS_ToCString(ctx, exc);
+                    fprintf(stderr, "[OpenFalcon] Bootstrap bytecode exception in %s: %s\n", fname, es ? es : "?");
+                    if (es) JS_FreeCString(ctx, es);
+                    JS_FreeValue(ctx, exc);
+                }
+                JS_FreeValue(ctx, r);
+                return;
+            }
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+
+        JSValue compiled = JS_Eval(ctx, src, len, fname, JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+        if (JS_IsException(compiled)) {
+            JSValue exc = JS_GetException(ctx);
+            const char *es = JS_ToCString(ctx, exc);
+            fprintf(stderr, "[OpenFalcon] Bootstrap compile exception in %s: %s\n", fname, es ? es : "?");
+            if (es) JS_FreeCString(ctx, es);
+            JS_FreeValue(ctx, exc);
+            return;
+        }
+        size_t bcLen = 0;
+        uint8_t *bcPtr = JS_WriteObject(ctx, &bcLen, compiled, JS_WRITE_OBJ_BYTECODE);
+        if (bcPtr && bcLen > 0) {
+            std::lock_guard<std::mutex> lk(sBootBc.mtx);
+            if (slot.empty()) {
+                slot.assign(bcPtr, bcPtr + bcLen);
+            }
+            js_free(ctx, bcPtr);
+        } else if (bcPtr) {
+            js_free(ctx, bcPtr);
+        }
+        JSValue r = JS_EvalFunction(ctx, compiled); // consumes compiled
         if (JS_IsException(r)) {
             JSValue exc = JS_GetException(ctx);
             const char *es = JS_ToCString(ctx, exc);
@@ -1625,15 +1699,30 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
         JS_FreeValue(ctx, r);
     };
 
-    evalChecked(kPreVueBootstrapJs, strlen(kPreVueBootstrapJs), "<pre_vue>");
+    evalCachedOrCompile(sBootBc.preVueBc, kPreVueBootstrapJs, strlen(kPreVueBootstrapJs), "<pre_vue>");
 
     // Evaluate CommonJS Vue 2 runtime inside an isolated function scope so minified `var` names cannot shadow outer vars!
-    std::string vueWrapped =
-        "(function(){ var __m = { exports: {} }; (function(module, exports){\n" +
-        vueRuntimeJs +
-        "\n})(__m, __m.exports); globalThis.Vue = __m.exports.default || __m.exports; })();";
-    evalChecked(vueWrapped.c_str(), vueWrapped.size(), "<vue2_runtime>");
-    evalChecked(kPostVueBootstrapJs, strlen(kPostVueBootstrapJs), "<post_vue>");
+    const uint64_t vueHash = fnvHashStr(vueRuntimeJs);
+    bool needVueRebuild = false;
+    {
+        std::lock_guard<std::mutex> lk(sBootBc.mtx);
+        if (sBootBc.vueBc.empty() || sBootBc.vueSrcLen != vueRuntimeJs.size() || sBootBc.vueSrcHash != vueHash) {
+            sBootBc.vueBc.clear();
+            sBootBc.vueSrcLen = vueRuntimeJs.size();
+            sBootBc.vueSrcHash = vueHash;
+            needVueRebuild = true;
+        }
+    }
+    if (needVueRebuild) {
+        std::string vueWrapped =
+            "(function(){ var __m = { exports: {} }; (function(module, exports){\n" +
+            vueRuntimeJs +
+            "\n})(__m, __m.exports); globalThis.Vue = __m.exports.default || __m.exports; })();";
+        evalCachedOrCompile(sBootBc.vueBc, vueWrapped.c_str(), vueWrapped.size(), "<vue2_runtime>");
+    } else {
+        evalCachedOrCompile(sBootBc.vueBc, "", 0, "<vue2_runtime>");
+    }
+    evalCachedOrCompile(sBootBc.postVueBc, kPostVueBootstrapJs, strlen(kPostVueBootstrapJs), "<post_vue>");
     drainPendingMicrotasks(ctx);
 }
 
@@ -1655,6 +1744,7 @@ void DomBridge::detachContext() {
     mPendingScrollNodeId = 0;
     mCancelledTimers.clear();
     cancelScrollAnimation();
+    clearActivePressImmediate();
     mVelTracker.reset();
     mPointerDown = false;
     mDragging = false;
@@ -1719,6 +1809,16 @@ void DomBridge::destroySingleNode(int id) {
     if (mSeekbarNodeId == id) mSeekbarNodeId = 0;
     if (mClickTargetId == id) mClickTargetId = 0;
     if (mLongPressNodeId == id) mLongPressNodeId = 0;
+    if (mActivePress.active) {
+        auto &vec = mActivePress.nodeIds;
+        vec.erase(std::remove(vec.begin(), vec.end(), id), vec.end());
+        if (mActivePress.rootNodeId == id || vec.empty()) {
+            mActivePress.active = false;
+            mActivePress.releasing = false;
+            mActivePress.unrenderedDown = false;
+            mActivePress.rootNodeId = 0;
+        }
+    }
     mNodes.erase(it);
 }
 
@@ -1885,7 +1985,10 @@ void collectHitStackingLayers(DomNode *container,
         float cnx = (ch->style.position == PositionType::Fixed) ? ch->layout.x : (childOffX + ch->layout.x);
         float cny = (ch->style.position == PositionType::Fixed) ? ch->layout.y : (childOffY + ch->layout.y);
         bool nextOnlyFixed = (ch->style.position == PositionType::Fixed) ? false : onlyFixed;
-        if (ch->style.overflowHidden || ch->isScrollable()) {
+        const bool chZero = (ch->layout.w <= 0.1f || ch->layout.h <= 0.1f);
+        const bool chClips = ch->isScrollable() ||
+                             (ch->style.overflowHidden && (!chZero || ch->style.overflowExplicit));
+        if (chClips) {
             bool insideCh = (px >= cnx && px <= cnx + ch->layout.w &&
                              py >= cny && py <= cny + ch->layout.h);
             if (!insideCh) {
@@ -2014,7 +2117,10 @@ DomNode *hitTestImpl(DomNode *node, float px, float py, float offsetX, float off
     float nw = node->layout.w;
     float nh = node->layout.h;
     bool insideSelf = !onlyFixed && (px >= nx && px <= nx + nw && py >= ny && py <= ny + nh);
-    if ((node->style.overflowHidden || node->isScrollable()) && !insideSelf) {
+    const bool selfZero = (nw <= 0.1f || nh <= 0.1f);
+    const bool selfClips = node->isScrollable() ||
+                           (node->style.overflowHidden && (!selfZero || node->style.overflowExplicit));
+    if (selfClips && !insideSelf) {
         if (!node->hasFixedDescendant) {
             return nullptr;
         }
@@ -2022,7 +2128,7 @@ DomNode *hitTestImpl(DomNode *node, float px, float py, float offsetX, float off
     }
 
     if (node->tag == "richtext") {
-        if (!insideSelf) return nullptr;
+        if (!insideSelf || node->style.visibilityHidden) return nullptr;
         return (!requireInteractive || isNodeTouchInteractive(node) || isBlockingOverlayContainer(node))
             ? node
             : nullptr;
@@ -2070,7 +2176,7 @@ DomNode *hitTestImpl(DomNode *node, float px, float py, float offsetX, float off
                 if (hit) return hit;
             }
         }
-        if (!insideSelf) return nullptr;
+        if (!insideSelf || node->style.visibilityHidden) return nullptr;
         return (!requireInteractive || isNodeTouchInteractive(node) || isBlockingOverlayContainer(node))
             ? node
             : nullptr;
@@ -2083,7 +2189,7 @@ DomNode *hitTestImpl(DomNode *node, float px, float py, float offsetX, float off
                                    /*isStackingRoot=*/false, onlyFixed, requireInteractive);
         if (hit) return hit;
     }
-    if (!insideSelf) return nullptr;
+    if (!insideSelf || node->style.visibilityHidden) return nullptr;
     return (!requireInteractive || isNodeTouchInteractive(node) || isBlockingOverlayContainer(node))
         ? node
         : nullptr;
@@ -2164,7 +2270,8 @@ void collectFatFingerCandidates(DomNode *node, float px, float py, float radius,
 
     float childClipX0 = curClipX0, childClipY0 = curClipY0;
     float childClipX1 = curClipX1, childClipY1 = curClipY1;
-    if (node->style.overflowHidden || node->isScrollable()) {
+    const bool zeroBox = (nw <= 0.1f || nh <= 0.1f);
+    if (node->isScrollable() || (node->style.overflowHidden && (!zeroBox || node->style.overflowExplicit))) {
         childClipX0 = std::max(childClipX0, nx);
         childClipY0 = std::max(childClipY0, ny);
         childClipX1 = std::min(childClipX1, nx + nw);
@@ -2362,7 +2469,8 @@ bool evaluateNodeAppearVisibility(DomNode *target, DomNode *activeRoot, float vp
                 clipX1 = vpW;
                 clipY1 = vpH;
             }
-            if (n->style.overflowHidden || n->isScrollable()) {
+            const bool nZero = (n->layout.w <= 0.1f || n->layout.h <= 0.1f);
+            if (n->isScrollable() || (n->style.overflowHidden && (!nZero || n->style.overflowExplicit))) {
                 clipX0 = std::max(clipX0, nx);
                 clipY0 = std::max(clipY0, ny);
                 clipX1 = std::min(clipX1, nx + n->layout.w);
@@ -2665,6 +2773,97 @@ static JSValue makeValueExtra(JSContext *ctx, double val) {
     return extra;
 }
 
+static int findActiveStyledAncestorId(DomNode *hit) {
+    for (DomNode *cur = hit; cur; cur = cur->parent) {
+        if (cur->style.hasActiveStyle) return cur->id;
+    }
+    return 0;
+}
+
+static void collectActivatedSubtreeNodes(DomNode *node, bool isRoot, std::vector<int> &outIds, int &maxTransMs) {
+    if (!node || node->style.displayNone || node->tag == "#comment" || node->tag == "#text") return;
+    if (!isRoot && (node->hasEventClick || node->hasEventItemClick || node->hasEventLongPress)) {
+        // Matches stock greenui::View::setActivated(child, true, /*fromParent=*/true):
+        // stop propagating activation into nested independently clickable controls.
+        return;
+    }
+    if (node->style.hasActiveStyle) {
+        outIds.push_back(node->id);
+        if (node->style.transitionDurationMs > maxTransMs) {
+            maxTransMs = node->style.transitionDurationMs;
+        }
+    }
+    for (DomNode *ch : node->children) {
+        collectActivatedSubtreeNodes(ch, false, outIds, maxTransMs);
+    }
+}
+
+void DomBridge::clearActivePressImmediate() {
+    if (!mActivePress.active && mActivePress.nodeIds.empty()) return;
+    bool changed = false;
+    for (int nid : mActivePress.nodeIds) {
+        if (DomNode *n = getNode(nid)) {
+            if (n->activeBlend > 0.0f) {
+                n->activeBlend = 0.0f;
+                changed = true;
+            }
+        }
+    }
+    mActivePress.active = false;
+    mActivePress.releasing = false;
+    mActivePress.unrenderedDown = false;
+    mActivePress.rootNodeId = 0;
+    mActivePress.nodeIds.clear();
+    if (changed) markWindowDirty();
+}
+
+void DomBridge::activatePressForTarget(int rootNodeId, int64_t nowMs) {
+    clearActivePressImmediate();
+    if (rootNodeId <= 0) return;
+    DomNode *root = getNode(rootNodeId);
+    if (!root) return;
+
+    std::vector<int> ids;
+    int maxTransMs = 0;
+    collectActivatedSubtreeNodes(root, true, ids, maxTransMs);
+    if (ids.empty()) {
+        // Check if an ancestor wrapper holds the ':active' style for this hit target
+        for (DomNode *anc = root->parent; anc; anc = anc->parent) {
+            if (anc->style.hasActiveStyle) {
+                ids.push_back(anc->id);
+                maxTransMs = anc->style.transitionDurationMs;
+                break;
+            }
+            if (anc->hasEventClick || anc->hasEventItemClick || anc->hasEventLongPress) break;
+        }
+    }
+    if (ids.empty()) return;
+
+    for (int nid : ids) {
+        if (DomNode *n = getNode(nid)) {
+            n->activeBlend = 1.0f;
+        }
+    }
+    mActivePress.active = true;
+    mActivePress.releasing = false;
+    mActivePress.unrenderedDown = true;
+    mActivePress.rootNodeId = rootNodeId;
+    mActivePress.nodeIds = std::move(ids);
+    mActivePress.downMs = nowMs;
+    mActivePress.fadeStartMs = 0;
+    mActivePress.fadeDurationMs = (maxTransMs > 0) ? std::clamp<int64_t>(maxTransMs, 70, 220) : 110;
+    markWindowDirty();
+}
+
+void DomBridge::releaseActivePress(int64_t nowMs) {
+    if (!mActivePress.active) return;
+    if (mActivePress.releasing) return;
+    constexpr int64_t kMinHoldMs = 85;
+    mActivePress.releasing = true;
+    mActivePress.fadeStartMs = std::max(nowMs, mActivePress.downMs + kMinHoldMs);
+    markWindowDirty();
+}
+
 void DomBridge::cancelScrollAnimation() {
     mScrollAnim.active = false;
     mScrollAnim.nodeId = 0;
@@ -2679,6 +2878,33 @@ int64_t DomBridge::tickAnimations(int64_t nowMs) {
         if (w < 0) return;
         if (nextWakeMs < 0 || w < nextWakeMs) nextWakeMs = w;
     };
+
+    if (mActivePress.active && mActivePress.releasing) {
+        if (nowMs < mActivePress.fadeStartMs) {
+            mergeWake(std::min<int64_t>(16, mActivePress.fadeStartMs - nowMs));
+        } else {
+            float dur = static_cast<float>(std::max<int64_t>(1, mActivePress.fadeDurationMs));
+            float t = std::clamp(static_cast<float>(nowMs - mActivePress.fadeStartMs) / dur, 0.0f, 1.0f);
+            float blend = 1.0f - (t * (2.0f - t)); // smooth quad ease-out fade
+            if (t >= 1.0f || blend <= 0.005f) {
+                clearActivePressImmediate();
+            } else {
+                bool anyLive = false;
+                for (int nid : mActivePress.nodeIds) {
+                    if (DomNode *n = getNode(nid)) {
+                        n->activeBlend = blend;
+                        anyLive = true;
+                    }
+                }
+                if (!anyLive) {
+                    clearActivePressImmediate();
+                } else {
+                    markWindowDirty();
+                    mergeWake(16);
+                }
+            }
+        }
+    }
 
     if (mPointerDown && !mDragging && !mLongPressFired && mLongPressNodeId > 0) {
         int64_t elapsed = nowMs - mDownTimeMs;
@@ -2902,6 +3128,9 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
         mClickTargetId = findClickTargetIdInChain(hit);
         mLongPressNodeId = findLongPressTargetIdInChain(hit);
         mClickValid = true;
+        int pressRootId = (mClickTargetId > 0) ? mClickTargetId
+                        : ((mLongPressNodeId > 0) ? mLongPressNodeId : findActiveStyledAncestorId(hit));
+        activatePressForTarget(pressRootId, nowMs);
 
         if (mDownNodeId > 0 && mDownHasTouchListener) {
             emitDomEvent(mDownNodeId, "touchstart", lx, ly, true);
@@ -2948,6 +3177,9 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
             mClickTargetId = findClickTargetIdInChain(reHit);
             mLongPressNodeId = findLongPressTargetIdInChain(reHit);
             mClickValid = true;
+            int pressRootId = (mClickTargetId > 0) ? mClickTargetId
+                            : ((mLongPressNodeId > 0) ? mLongPressNodeId : findActiveStyledAncestorId(reHit));
+            activatePressForTarget(pressRootId, nowMs);
             if (mDownNodeId > 0 && mDownHasTouchListener) {
                 emitDomEvent(mDownNodeId, "touchstart", lx, ly, true);
             }
@@ -3086,6 +3318,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                         }
                     }
                     cancelScrollAnimation();
+                    clearActivePressImmediate();
                     mDragging = true;
                     mClickValid = false;
                     mLongPressNodeId = 0;
@@ -3125,6 +3358,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                     }
 
                     if (boundaryConfirmed || std::hypot(totalDx, totalDy) > 22.0f) {
+                        clearActivePressImmediate();
                         mClickValid = false;
                         mLongPressNodeId = 0;
                         if (boundaryConfirmed && mDownNodeId > 0 && mDownHasTouchListener && !mTouchCancelledToChild) {
@@ -3144,6 +3378,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                 const float kOutSlop = 20.0f;
                 if (fx < rx - kOutSlop || fx > rx + rw + kOutSlop ||
                     fy < ry - kOutSlop || fy > ry + rh + kOutSlop) {
+                    clearActivePressImmediate();
                     mClickValid = false;
                     mLongPressNodeId = 0;
                 }
@@ -3425,8 +3660,14 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                 }
             }
         }
+        if (mDragging || !mClickValid) {
+            clearActivePressImmediate();
+        } else {
+            releaseActivePress(nowMs);
+        }
         resetGestureState();
     } else if (phase == TouchPhase::Cancel) {
+        clearActivePressImmediate();
         if (!mPointerDown) return;
         mPointerDown = false;
         if (mSeekbarNodeId > 0) {

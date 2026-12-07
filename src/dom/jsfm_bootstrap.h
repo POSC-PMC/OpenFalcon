@@ -1572,6 +1572,16 @@ static const char *const kPostVueBootstrapJs = R"JS(
         try { loadFn.call(vm, pageOpts); } catch (e) { g.console.error("vm.onLoad err:", e); }
       }
       vm.$mount(mountEl);
+      var hasPageOpts = false;
+      if (pageOpts && typeof pageOpts === "object") {
+        for (var pok in pageOpts) {
+          if (Object.prototype.hasOwnProperty.call(pageOpts, pok)) { hasPageOpts = true; break; }
+        }
+      }
+      if (hasPageOpts && typeof pageInst.onNewOptions === "function" &&
+          pageInst.onNewOptions !== FalconPage.prototype.onNewOptions) {
+        try { pageInst.onNewOptions(pageOpts); } catch (e) { g.console.error("page.onNewOptions err:", e); }
+      }
       var newOptsFn = resolveVmHook(vm, "onNewOptions");
       if (newOptsFn) {
         try { newOptsFn.call(vm, pageOpts); } catch (e) { g.console.error("vm.onNewOptions err:", e); }
@@ -1673,6 +1683,13 @@ static const char *const kPostVueBootstrapJs = R"JS(
   };
 
   function ServiceProvider() {}
+  ServiceProvider.prototype.onCreate = function() {};
+  ServiceProvider.prototype.onNewOptions = function() {};
+  ServiceProvider.prototype.onConnected = function() {};
+  ServiceProvider.prototype.onDisconnected = function() {};
+  ServiceProvider.prototype.onCommand = function() {};
+  ServiceProvider.prototype.onDestroy = function() {};
+  ServiceProvider.prototype.finish = function() {};
 
   function FalconService() {
     this._serviceKey = "";
@@ -1688,15 +1705,36 @@ static const char *const kPostVueBootstrapJs = R"JS(
     if (!this._serviceKey || typeof __of_service_send_message !== "function") return;
     var jsonStr = "";
     if (payload !== undefined) {
-      try { jsonStr = typeof payload === "string" ? payload : JSON.stringify(payload); }
-      catch (_) { jsonStr = ""; }
+      try { jsonStr = JSON.stringify(payload); }
+      catch (_) { jsonStr = JSON.stringify(String(payload)); }
     }
     __of_service_send_message(this._serviceKey, String(topic || ""), jsonStr);
   };
+  FalconService.prototype.sendDLinkMessage = FalconService.prototype.sendMessage;
+  FalconService.prototype.sendCommand = function(action, params, cb) {
+    if (typeof cb === "function") cb(0, undefined);
+    return true;
+  };
+  FalconService.prototype.sendDLinkCommand = FalconService.prototype.sendCommand;
   FalconService.prototype.hasConnection = function() {
     if (!this._serviceKey || typeof __of_service_has_connection !== "function") return false;
     return !!__of_service_has_connection(this._serviceKey);
   };
+  FalconService.prototype.hasProvider = function() {
+    return this.hasConnection();
+  };
+  FalconService.prototype.isProviderLinked = FalconService.prototype.hasProvider;
+  FalconService.prototype.hasLinked = FalconService.prototype.hasConnection;
+  FalconService.prototype.removeProvider = function() { return true; };
+  FalconService.prototype.unlinkProvider = function() { return true; };
+  FalconService.prototype.disconnectProvider = function() { return true; };
+  FalconService.prototype.unlinkDLink = function() { return true; };
+  FalconService.prototype.$persistent = function() { return true; };
+  FalconService.prototype.persistent = FalconService.prototype.$persistent;
+  FalconService.prototype.$attachApp = function() { return true; };
+  FalconService.prototype.attachApp = FalconService.prototype.$attachApp;
+  FalconService.prototype.$detachApp = function() { return true; };
+  FalconService.prototype.detachApp = FalconService.prototype.$detachApp;
   FalconService.prototype.finish = function() {};
 
   function closePageAtIndex(idx) {
@@ -2228,9 +2266,17 @@ static const char *const kPostVueBootstrapJs = R"JS(
       } else {
         svc = new FalconService();
       }
-      if (typeof svc.sendMessage !== "function") svc.sendMessage = FalconService.prototype.sendMessage;
-      if (typeof svc.hasConnection !== "function") svc.hasConnection = FalconService.prototype.hasConnection;
-      if (typeof svc.finish !== "function") svc.finish = FalconService.prototype.finish;
+      var svcProtoKeys = [
+        "sendMessage", "sendDLinkMessage", "sendCommand", "sendDLinkCommand",
+        "hasConnection", "hasProvider", "isProviderLinked", "hasLinked",
+        "removeProvider", "unlinkProvider", "disconnectProvider", "unlinkDLink",
+        "$persistent", "persistent", "$attachApp", "attachApp", "$detachApp", "detachApp",
+        "finish"
+      ];
+      for (var spi = 0; spi < svcProtoKeys.length; spi++) {
+        var spk = svcProtoKeys[spi];
+        if (typeof svc[spk] !== "function") svc[spk] = FalconService.prototype[spk];
+      }
       svc._serviceKey = serviceKey;
       svc._serviceName = serviceName;
       g.__of_services[serviceKey] = svc;
@@ -2250,18 +2296,24 @@ static const char *const kPostVueBootstrapJs = R"JS(
 
   g.__of_dispatch_service_command = function(serviceKey, reqId, action, paramsJson) {
     var svc = g.__of_services && g.__of_services[serviceKey];
-    var reply = function(code, result) {
+    var reply = function(a, b) {
+      var code = 0;
+      var result = a;
+      if (arguments.length >= 2) {
+        code = Number(a) || 0;
+        result = b;
+      }
       var s = "";
       if (result !== undefined) {
-        try { s = (typeof result === "string") ? result : JSON.stringify(result); }
-        catch (_) { s = String(result); }
+        try { s = JSON.stringify(result); }
+        catch (_) { s = JSON.stringify(String(result)); }
       }
       if (typeof __of_service_command_reply === "function") {
-        __of_service_command_reply(reqId, Number(code) || 0, s);
+        __of_service_command_reply(reqId, code, s);
       }
     };
     if (!svc || typeof svc.onCommand !== "function") {
-      reply(2, "");
+      reply(2, undefined);
       return;
     }
     var params = undefined;
@@ -2273,7 +2325,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
       svc.onCommand(action, params, reply);
     } catch (e) {
       g.console.error("service.onCommand err:", e);
-      reply(-1, "");
+      reply(-1, undefined);
     }
   };
 

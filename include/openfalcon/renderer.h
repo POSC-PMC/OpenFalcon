@@ -145,6 +145,15 @@ public:
     // Render active DOM tree + overlays into SHM buffer and present to Wayland
     void renderAndPresent(DomNode *root);
 
+    // Optional sliding top-panel overlay composited over the base DOM tree during pull-down/push-up gestures
+    void setSlideOverlay(DomNode *overlayRoot,
+                         float overlayOffsetY,
+                         const std::string &overlayWorkspaceDir,
+                         const std::string &overlayDataDir,
+                         const std::string &overlayAppId);
+    void clearSlideOverlay();
+    bool hasSlideOverlay() const { return mSlideOverlay.root != nullptr; }
+
     // Save current 800x254 logical viewport to PNG
     bool captureViewportPng(const std::string &outPath, DomNode *root);
 
@@ -254,6 +263,15 @@ private:
     PenGripHand mGripHand = PenGripHand::Right;
     bool mRotate180 = true;
     bool mSceneFlip180 = false;
+    float mActiveLayerOffsetY = 0.0f;
+
+    struct SlideOverlayState {
+        DomNode *root = nullptr;
+        float offsetY = 0.0f;
+        std::string workspaceDir;
+        std::string dataDir;
+        std::string appId;
+    } mSlideOverlay;
 
     bool mConfigured = false;
     bool mDirty = true;

@@ -951,6 +951,13 @@ void Gles2Renderer::applyClipState(const ClipState &cs) {
 }
 
 void Gles2Renderer::pushClip(float x, float y, float w, float h, float radius) {
+    if (mScaleXf.active) {
+        x = mScaleXf.ox + (x - mScaleXf.ox) * mScaleXf.sx;
+        y = mScaleXf.oy + (y - mScaleXf.oy) * mScaleXf.sy;
+        w *= mScaleXf.sx;
+        h *= mScaleXf.sy;
+        radius *= std::min(mScaleXf.sx, mScaleXf.sy);
+    }
     flushBatch();
     ClipState next{};
     if (mClipStack.empty()) {
@@ -998,6 +1005,13 @@ void Gles2Renderer::popClip() {
 
 void Gles2Renderer::emitSolidRoundedRect(float x, float y, float w, float h, float radius,
                                          float r, float g, float b, float a) {
+    if (mScaleXf.active) {
+        x = mScaleXf.ox + (x - mScaleXf.ox) * mScaleXf.sx;
+        y = mScaleXf.oy + (y - mScaleXf.oy) * mScaleXf.sy;
+        w *= mScaleXf.sx;
+        h *= mScaleXf.sy;
+        radius *= std::min(mScaleXf.sx, mScaleXf.sy);
+    }
     if (w <= 0.05f || h <= 0.05f || a <= 0.002f) return;
     if (!mClipStack.empty()) {
         const ClipState &cs = mClipStack.back();
@@ -1027,6 +1041,15 @@ void Gles2Renderer::emitSolidRoundedRect(float x, float y, float w, float h, flo
 
 void Gles2Renderer::emitRoundedBorder(float x, float y, float w, float h, float radius, float borderW,
                                       float r, float g, float b, float a) {
+    if (mScaleXf.active) {
+        x = mScaleXf.ox + (x - mScaleXf.ox) * mScaleXf.sx;
+        y = mScaleXf.oy + (y - mScaleXf.oy) * mScaleXf.sy;
+        w *= mScaleXf.sx;
+        h *= mScaleXf.sy;
+        float sc = std::min(mScaleXf.sx, mScaleXf.sy);
+        radius *= sc;
+        borderW *= sc;
+    }
     if (w <= 0.05f || h <= 0.05f || borderW <= 0.05f || a <= 0.002f) return;
     if (!mClipStack.empty()) {
         const ClipState &cs = mClipStack.back();
@@ -1057,6 +1080,17 @@ void Gles2Renderer::emitRoundedBorder(float x, float y, float w, float h, float 
 void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, float h,
                                      float clipBoxX, float clipBoxY, float clipBoxW, float clipBoxH,
                                      float clipRadius, float opacity) {
+    if (mScaleXf.active) {
+        x = mScaleXf.ox + (x - mScaleXf.ox) * mScaleXf.sx;
+        y = mScaleXf.oy + (y - mScaleXf.oy) * mScaleXf.sy;
+        w *= mScaleXf.sx;
+        h *= mScaleXf.sy;
+        clipBoxX = mScaleXf.ox + (clipBoxX - mScaleXf.ox) * mScaleXf.sx;
+        clipBoxY = mScaleXf.oy + (clipBoxY - mScaleXf.oy) * mScaleXf.sy;
+        clipBoxW *= mScaleXf.sx;
+        clipBoxH *= mScaleXf.sy;
+        clipRadius *= std::min(mScaleXf.sx, mScaleXf.sy);
+    }
     if (!tex || w <= 0.05f || h <= 0.05f || opacity <= 0.002f) return;
     if (!mClipStack.empty()) {
         const ClipState &cs = mClipStack.back();
@@ -1179,8 +1213,11 @@ void collectGlStackingLayers(DomNode *container,
         float nextCx1 = chFixed ? 0.0f : clipX1;
         float nextCy1 = chFixed ? 0.0f : clipY1;
         bool nextHasClip = chFixed ? false : hasAncestorClip;
-        bool chClips = ch->style.overflowHidden || ch->isScrollable() ||
-                       (ch->style.borderRadius > 0.5f && !ch->children.empty());
+        const bool chZero = (ch->layout.w <= 0.1f || ch->layout.h <= 0.1f);
+        bool chClips = ch->isScrollable() ||
+                       (!chZero && !ch->children.empty() &&
+                        (ch->style.borderRadius > 0.5f ||
+                         (ch->style.overflowHidden && ch->hasOverflowingChild)));
         if (chClips) {
             if (nextHasClip) {
                 nextCx0 = std::max(nextCx0, cnx);
@@ -1221,13 +1258,17 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
     const LayoutBox &box = node->layout;
     const ComputedStyle &st = node->style;
 
-    if (st.opacity <= 0.002f) {
+    const float actT = (st.hasActiveStyle && node->activeBlend > 0.005f) ? node->activeBlend : 0.0f;
+    const float nodeOpacity = (actT > 0.0f && st.hasActiveOpacity)
+                                  ? (st.opacity + (st.activeOpacity - st.opacity) * actT)
+                                  : st.opacity;
+    if (nodeOpacity <= 0.002f) {
         return;
     }
 
     const bool selfIsFixed = (st.position == PositionType::Fixed);
-    float nx = selfIsFixed ? box.x : (baseX + box.x);
-    float ny = selfIsFixed ? (static_cast<float>(stripOffsetY) + box.y) : (baseY + box.y);
+    float nx = (selfIsFixed ? box.x : (baseX + box.x)) + st.translateX;
+    float ny = (selfIsFixed ? (static_cast<float>(stripOffsetY) + box.y) : (baseY + box.y)) + st.translateY;
 
     std::vector<ClipState> savedClips;
     if (selfIsFixed && mClipStack.size() > 1) {
@@ -1276,21 +1317,63 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
             (void)imgResolver(st.backgroundImage, nullptr);
         }
         if (node->children.empty() || node->tag == "text" || node->tag == "richtext" ||
-            ((st.overflowHidden || node->isScrollable()) && !node->hasFixedDescendant)) {
+            (((st.overflowHidden && st.overflowExplicit) || node->isScrollable()) && !node->hasFixedDescendant)) {
             return;
         }
     }
 
-    float effOpacity = baseOpacity * st.opacity;
-
-    if (!zeroBox) {
-        if (st.backgroundColor.isVisible()) {
-            emitSolidRoundedRect(nx, ny, box.w, box.h, st.borderRadius,
-                                 st.backgroundColor.r, st.backgroundColor.g,
-                                 st.backgroundColor.b, st.backgroundColor.a * effOpacity);
+    float effOpacity = baseOpacity * nodeOpacity;
+    const float effScaleX = st.scaleX * ((actT > 0.0f && st.hasActiveScale)
+                                             ? (1.0f + (st.activeScaleX - 1.0f) * actT)
+                                             : 1.0f);
+    const float effScaleY = st.scaleY * ((actT > 0.0f && st.hasActiveScale)
+                                             ? (1.0f + (st.activeScaleY - 1.0f) * actT)
+                                             : 1.0f);
+    const ScaleXfState prevScaleXf = mScaleXf;
+    struct ScaleXfRestore {
+        ScaleXfState &dst;
+        ScaleXfState saved;
+        ~ScaleXfRestore() { dst = saved; }
+    } restoreScaleXf{mScaleXf, prevScaleXf};
+    if (!zeroBox && (std::fabs(effScaleX - 1.0f) > 0.001f || std::fabs(effScaleY - 1.0f) > 0.001f)) {
+        float pivX = nx + box.w * 0.5f;
+        float pivY = ny + box.h * 0.5f;
+        if (prevScaleXf.active) {
+            float tx = prevScaleXf.ox + (pivX - prevScaleXf.ox) * prevScaleXf.sx;
+            float ty = prevScaleXf.oy + (pivY - prevScaleXf.oy) * prevScaleXf.sy;
+            float nsx = prevScaleXf.sx * effScaleX;
+            float nsy = prevScaleXf.sy * effScaleY;
+            mScaleXf.active = true;
+            mScaleXf.sx = nsx;
+            mScaleXf.sy = nsy;
+            mScaleXf.ox = (std::fabs(1.0f - nsx) > 1e-4f) ? ((tx - pivX * nsx) / (1.0f - nsx)) : pivX;
+            mScaleXf.oy = (std::fabs(1.0f - nsy) > 1e-4f) ? ((ty - pivY * nsy) / (1.0f - nsy)) : pivY;
+        } else {
+            mScaleXf.active = true;
+            mScaleXf.ox = pivX;
+            mScaleXf.oy = pivY;
+            mScaleXf.sx = effScaleX;
+            mScaleXf.sy = effScaleY;
         }
-        if (!st.backgroundImage.empty()) {
-            const GlTexEntry *bgImg = resolveImageTex(st.backgroundImage, nullptr, imgResolver);
+    }
+    const bool hideSelf = st.visibilityHidden;
+    ColorRGBA bgCol = st.backgroundColor;
+    if (actT > 0.0f && st.hasActiveBgColor) {
+        bgCol.r += (st.activeBgColor.r - bgCol.r) * actT;
+        bgCol.g += (st.activeBgColor.g - bgCol.g) * actT;
+        bgCol.b += (st.activeBgColor.b - bgCol.b) * actT;
+        bgCol.a += (st.activeBgColor.a - bgCol.a) * actT;
+    }
+    const std::string &bgImgSrc = (actT >= 0.5f && !st.activeBgImage.empty()) ? st.activeBgImage : st.backgroundImage;
+
+    if (!zeroBox && !hideSelf) {
+        if (bgCol.isVisible()) {
+            emitSolidRoundedRect(nx, ny, box.w, box.h, st.borderRadius,
+                                 bgCol.r, bgCol.g,
+                                 bgCol.b, bgCol.a * effOpacity);
+        }
+        if (!bgImgSrc.empty()) {
+            const GlTexEntry *bgImg = resolveImageTex(bgImgSrc, nullptr, imgResolver);
             if (bgImg && bgImg->w > 0 && bgImg->h > 0) {
                 emitTexturedQuad(bgImg->tex,
                                  nx, ny, box.w, box.h,
@@ -1300,16 +1383,17 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
         }
     }
 
-    // Childless <image> nodes are already SDF-clipped analytically in emitTexturedQuad,
-    // avoiding 2 redundant VBO flushes + glScissor state changes per visible icon!
-    bool doClip = st.overflowHidden || node->isScrollable() ||
-                  (!zeroBox && st.borderRadius > 0.5f && !node->children.empty());
+    // Only emit glScissor + VBO flush when scrollable, rounded with children, or an overflowHidden container
+    // actually has a child extending outside its box!
+    bool doClip = node->isScrollable() ||
+                  (!zeroBox && !node->children.empty() &&
+                   (st.borderRadius > 0.5f || (st.overflowHidden && node->hasOverflowingChild)));
     if (doClip) {
         pushClip(nx, ny, std::max(0.0f, box.w), std::max(0.0f, box.h), zeroBox ? 0.0f : st.borderRadius);
     }
 
-    if (zeroBox) {
-        // Skip self content rendering for 0-area wrapper containers while still traversing children below
+    if (zeroBox || hideSelf) {
+        // Skip self content rendering for 0-area or visibility:hidden containers while traversing children below
     } else if (isImageTag(node->tag)) {
         std::string src = resolveNodeImageSrc(node);
         const GlTexEntry *img = resolveImageTex(src, node, imgResolver);
@@ -1557,30 +1641,37 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
         popClip();
     }
 
-    if (!zeroBox && st.borderColor.isVisible()) {
+    ColorRGBA borderCol = st.borderColor;
+    if (actT > 0.0f && st.hasActiveBorderColor) {
+        borderCol.r += (st.activeBorderColor.r - borderCol.r) * actT;
+        borderCol.g += (st.activeBorderColor.g - borderCol.g) * actT;
+        borderCol.b += (st.activeBorderColor.b - borderCol.b) * actT;
+        borderCol.a += (st.activeBorderColor.a - borderCol.a) * actT;
+    }
+    if (!zeroBox && !hideSelf && borderCol.isVisible()) {
         float bw = std::max({st.borderTopWidth, st.borderRightWidth, st.borderBottomWidth, st.borderLeftWidth});
         if (bw > 0.1f) {
-            float ba = st.borderColor.a * effOpacity;
+            float ba = borderCol.a * effOpacity;
             if (st.borderTopWidth > 0 && st.borderRightWidth > 0 &&
                 st.borderBottomWidth > 0 && st.borderLeftWidth > 0) {
                 emitRoundedBorder(nx, ny, box.w, box.h, st.borderRadius, bw,
-                                  st.borderColor.r, st.borderColor.g, st.borderColor.b, ba);
+                                  borderCol.r, borderCol.g, borderCol.b, ba);
             } else {
                 if (st.borderTopWidth > 0) {
                     emitSolidRoundedRect(nx, ny, box.w, st.borderTopWidth, 0.0f,
-                                         st.borderColor.r, st.borderColor.g, st.borderColor.b, ba);
+                                         borderCol.r, borderCol.g, borderCol.b, ba);
                 }
                 if (st.borderBottomWidth > 0) {
                     emitSolidRoundedRect(nx, ny + box.h - st.borderBottomWidth, box.w, st.borderBottomWidth, 0.0f,
-                                         st.borderColor.r, st.borderColor.g, st.borderColor.b, ba);
+                                         borderCol.r, borderCol.g, borderCol.b, ba);
                 }
                 if (st.borderLeftWidth > 0) {
                     emitSolidRoundedRect(nx, ny, st.borderLeftWidth, box.h, 0.0f,
-                                         st.borderColor.r, st.borderColor.g, st.borderColor.b, ba);
+                                         borderCol.r, borderCol.g, borderCol.b, ba);
                 }
                 if (st.borderRightWidth > 0) {
                     emitSolidRoundedRect(nx + box.w - st.borderRightWidth, ny, st.borderRightWidth, box.h, 0.0f,
-                                         st.borderColor.r, st.borderColor.g, st.borderColor.b, ba);
+                                         borderCol.r, borderCol.g, borderCol.b, ba);
                 }
             }
         }
@@ -1600,7 +1691,11 @@ void Gles2Renderer::renderTargetPass(int targetW,
                                      const OverlayPainter &modalPainter,
                                      const std::string &toastText,
                                      const OverlayPainter &toastPainter,
-                                     bool flip180) {
+                                     bool flip180,
+                                     DomNode *slideOverlayRoot,
+                                     float slideOverlayOffsetY,
+                                     const std::string &slideOverlayWorkspaceDir,
+                                     const ImageResolver &slideOverlayImgResolver) {
     ++mFrameSeq;
     mActiveTargetW = targetW;
     mActiveTargetH = targetH;
@@ -1651,10 +1746,34 @@ void Gles2Renderer::renderTargetPass(int targetW,
                              static_cast<float>(logicalW), static_cast<float>(logicalH),
                              0.0f, 1.0f);
         }
-    } else if (root) {
-        computeFlexLayout(root, static_cast<float>(logicalW), static_cast<float>(logicalH), measureCr);
-        paintNodeGl(root, 0.0f, static_cast<float>(offsetY), 1.0f,
-                    offsetY, logicalW, logicalH, imgResolver);
+    } else {
+        const bool overlayCoversAll = (slideOverlayRoot != nullptr && slideOverlayOffsetY >= -0.5f);
+        if (root && !overlayCoversAll) {
+            computeFlexLayout(root, static_cast<float>(logicalW), static_cast<float>(logicalH), measureCr);
+            paintNodeGl(root, 0.0f, static_cast<float>(offsetY), 1.0f,
+                        offsetY, logicalW, logicalH, imgResolver);
+            if (slideOverlayRoot && slideOverlayOffsetY > -static_cast<float>(logicalH) + 0.5f) {
+                float progress = std::clamp(1.0f + slideOverlayOffsetY / std::max(1.0f, static_cast<float>(logicalH)),
+                                            0.0f, 1.0f);
+                if (progress > 0.01f) {
+                    emitSolidRoundedRect(0.0f, static_cast<float>(offsetY),
+                                         static_cast<float>(logicalW), static_cast<float>(logicalH),
+                                         0.0f, 0.0f, 0.0f, 0.0f, 0.42f * progress);
+                }
+            }
+        }
+        if (slideOverlayRoot && slideOverlayOffsetY > -static_cast<float>(logicalH) + 0.5f) {
+            std::string prevWs = mWorkspaceDir;
+            if (!slideOverlayWorkspaceDir.empty()) {
+                mWorkspaceDir = slideOverlayWorkspaceDir;
+            }
+            const int ovBaseY = offsetY + static_cast<int>(std::lround(slideOverlayOffsetY));
+            computeFlexLayout(slideOverlayRoot, static_cast<float>(logicalW), static_cast<float>(logicalH), measureCr);
+            paintNodeGl(slideOverlayRoot, 0.0f, static_cast<float>(ovBaseY), 1.0f,
+                        ovBaseY, logicalW, logicalH,
+                        slideOverlayImgResolver ? slideOverlayImgResolver : imgResolver);
+            mWorkspaceDir = std::move(prevWs);
+        }
     }
 
     if (!toastText.empty()) {
@@ -1695,7 +1814,11 @@ void Gles2Renderer::renderAndPresent(DomNode *root,
                                      const OverlayPainter &modalPainter,
                                      const std::string &toastText,
                                      const OverlayPainter &toastPainter,
-                                     bool flip180) {
+                                     bool flip180,
+                                     DomNode *slideOverlayRoot,
+                                     float slideOverlayOffsetY,
+                                     const std::string &slideOverlayWorkspaceDir,
+                                     const ImageResolver &slideOverlayImgResolver) {
     if (!mReady) return;
     int64_t t0 = monotonicUs();
 
@@ -1708,7 +1831,9 @@ void Gles2Renderer::renderAndPresent(DomNode *root,
     renderTargetPass(mBufW, mBufH, stripMode ? offsetY : 0, root,
                      logicalW, logicalH, measureCr, imgResolver,
                      hasModalOverlay, modalOverlaySignature, modalPainter,
-                     toastText, toastPainter, flip180);
+                     toastText, toastPainter, flip180,
+                     slideOverlayRoot, slideOverlayOffsetY,
+                     slideOverlayWorkspaceDir, slideOverlayImgResolver);
 
     eglSwapBuffers(edpy, esurf);
     mLastFrameUs = monotonicUs() - t0;
@@ -1724,7 +1849,11 @@ bool Gles2Renderer::captureViewportPng(const std::string &outPath,
                                        const std::string &modalOverlaySignature,
                                        const OverlayPainter &modalPainter,
                                        const std::string &toastText,
-                                       const OverlayPainter &toastPainter) {
+                                       const OverlayPainter &toastPainter,
+                                       DomNode *slideOverlayRoot,
+                                       float slideOverlayOffsetY,
+                                       const std::string &slideOverlayWorkspaceDir,
+                                       const ImageResolver &slideOverlayImgResolver) {
     if (!mReady || logicalW <= 0 || logicalH <= 0) return false;
 
     EGLDisplay edpy = static_cast<EGLDisplay>(mEglDisplay);
@@ -1754,7 +1883,9 @@ bool Gles2Renderer::captureViewportPng(const std::string &outPath,
     renderTargetPass(logicalW, logicalH, 0, root,
                      logicalW, logicalH, measureCr, imgResolver,
                      hasModalOverlay, modalOverlaySignature, modalPainter,
-                     toastText, toastPainter, false);
+                     toastText, toastPainter, false,
+                     slideOverlayRoot, slideOverlayOffsetY,
+                     slideOverlayWorkspaceDir, slideOverlayImgResolver);
 
     std::vector<uint8_t> rgba(static_cast<size_t>(logicalW) * static_cast<size_t>(logicalH) * 4);
     glPixelStorei(GL_PACK_ALIGNMENT, 4);

@@ -2,6 +2,7 @@
 #include "openfalcon/renderer.h"
 #include "openfalcon/font_manager.h"
 #include "openfalcon/platform_config.h"
+#include "openfalcon/qrcode_gen.h"
 #include "openfalcon/richtext.h"
 
 #if defined(OF_DISPLAY_KMS)
@@ -1524,6 +1525,70 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
         return nullptr;
     }
 
+    if (src.rfind("__qrcode__:", 0) == 0 && ownerNode) {
+        if (ownerNode->inlineImgSurface && ownerNode->inlineImgHash == srcHash) {
+            notifyLoad(ownerNode->inlineImgSurface, ownerNode->inlineImgOrigW, ownerNode->inlineImgOrigH);
+            return ownerNode->inlineImgSurface;
+        }
+        ownerNode->clearInlineImage();
+        std::string payload = src.substr(11);
+        float qrScale = 0.90f;
+        std::string qrText = payload;
+        size_t bar = payload.find('|');
+        if (bar != std::string::npos) {
+            float sc = std::strtof(payload.substr(0, bar).c_str(), nullptr);
+            if (sc >= 0.5f && sc <= 1.0f) qrScale = sc;
+            qrText = payload.substr(bar + 1);
+        }
+        std::vector<uint8_t> qrMod;
+        int qrN = 0;
+        if (!encodeQrCodeByteMode(qrText, qrMod, qrN) || qrN <= 0) {
+            notifyError();
+            return nullptr;
+        }
+        const int surfSz = std::max(240, (qrN + 8) * 5);
+        cairo_surface_t *qrSurf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, surfSz, surfSz);
+        cairo_t *qcr = cairo_create(qrSurf);
+        cairo_set_antialias(qcr, CAIRO_ANTIALIAS_DEFAULT);
+        roundedRectPath(qcr, 0.0, 0.0, surfSz, surfSz, surfSz * 0.07);
+        cairo_set_source_rgba(qcr, 1.0, 1.0, 1.0, 1.0);
+        cairo_fill(qcr);
+
+        const double maxSpan = surfSz * std::clamp(static_cast<double>(qrScale), 0.72, 0.92);
+        const int cellPx = std::max(2, static_cast<int>(std::floor(maxSpan / static_cast<double>(qrN))));
+        const int totalPx = cellPx * qrN;
+        const int offPx = (surfSz - totalPx) / 2;
+        cairo_set_antialias(qcr, CAIRO_ANTIALIAS_NONE);
+        cairo_set_source_rgba(qcr, 0.0, 0.0, 0.0, 1.0);
+        for (int r = 0; r < qrN; ++r) {
+            int c = 0;
+            while (c < qrN) {
+                if (!qrMod[r * qrN + c]) {
+                    ++c;
+                    continue;
+                }
+                int cEnd = c + 1;
+                while (cEnd < qrN && qrMod[r * qrN + cEnd]) ++cEnd;
+                cairo_rectangle(qcr,
+                                offPx + c * cellPx,
+                                offPx + r * cellPx,
+                                (cEnd - c) * cellPx,
+                                cellPx);
+                c = cEnd;
+            }
+        }
+        cairo_fill(qcr);
+        cairo_destroy(qcr);
+        cairo_surface_flush(qrSurf);
+
+        ownerNode->inlineImgSurface = qrSurf;
+        ownerNode->inlineImgHash = srcHash;
+        ownerNode->inlineImgOrigW = surfSz;
+        ownerNode->inlineImgOrigH = surfSz;
+        notifyLoad(qrSurf, surfSz, surfSz);
+        return qrSurf;
+    }
+
     bool isDataUri = (src.rfind("data:image/", 0) == 0);
     if (isDataUri && ownerNode) {
         // Streaming base64 frames (video / emulator / camera) replace a single transient
@@ -1835,7 +1900,11 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
         }
     }
 
-    if (st.opacity <= 0.002f) {
+    const float actT = (st.hasActiveStyle && node->activeBlend > 0.005f) ? node->activeBlend : 0.0f;
+    const float nodeOpacity = (actT > 0.0f && st.hasActiveOpacity)
+                                  ? (st.opacity + (st.activeOpacity - st.opacity) * actT)
+                                  : st.opacity;
+    if (nodeOpacity <= 0.002f) {
         return;
     }
     const bool zeroBox = (box.w <= 0.1f || box.h <= 0.1f);
@@ -1850,12 +1919,22 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
             (void)resolveImageSurface(st.backgroundImage, nullptr);
         }
         if (node->children.empty() || node->tag == "text" || node->tag == "richtext" ||
-            ((st.overflowHidden || node->isScrollable()) && !node->hasFixedDescendant)) {
+            (((st.overflowHidden && st.overflowExplicit) || node->isScrollable()) && !node->hasFixedDescendant)) {
             return;
         }
     }
 
-    bool useGroup = !zeroBox && st.opacity < 0.995f;
+    bool useGroup = !zeroBox && nodeOpacity < 0.995f;
+    const bool hideSelf = st.visibilityHidden;
+    ColorRGBA bgCol = st.backgroundColor;
+    if (actT > 0.0f && st.hasActiveBgColor) {
+        bgCol.r += (st.activeBgColor.r - bgCol.r) * actT;
+        bgCol.g += (st.activeBgColor.g - bgCol.g) * actT;
+        bgCol.b += (st.activeBgColor.b - bgCol.b) * actT;
+        bgCol.a += (st.activeBgColor.a - bgCol.a) * actT;
+    }
+    const std::string &bgImgSrc = (actT >= 0.5f && !st.activeBgImage.empty()) ? st.activeBgImage : st.backgroundImage;
+
     cairo_save(cr);
     if (st.position == PositionType::Fixed) {
         // Reset transform & clip to logical viewport origin for position: fixed
@@ -1868,25 +1947,43 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
         cairo_translate(cr, 0.0, mStripMode ? mOffsetY : 0.0);
         cairo_rectangle(cr, 0.0, 0.0, mLogicalW, mLogicalH);
         cairo_clip(cr);
+        if (std::fabs(mActiveLayerOffsetY) > 0.05f) {
+            cairo_translate(cr, 0.0, mActiveLayerOffsetY);
+            cairo_rectangle(cr, 0.0, 0.0, mLogicalW, mLogicalH);
+            cairo_clip(cr);
+        }
     }
-    cairo_translate(cr, std::round(box.x), std::round(box.y));
+    cairo_translate(cr, std::round(box.x + st.translateX), std::round(box.y + st.translateY));
+    const float effScaleX = st.scaleX * ((actT > 0.0f && st.hasActiveScale)
+                                             ? (1.0f + (st.activeScaleX - 1.0f) * actT)
+                                             : 1.0f);
+    const float effScaleY = st.scaleY * ((actT > 0.0f && st.hasActiveScale)
+                                             ? (1.0f + (st.activeScaleY - 1.0f) * actT)
+                                             : 1.0f);
+    if (!zeroBox && (std::fabs(effScaleX - 1.0f) > 0.001f || std::fabs(effScaleY - 1.0f) > 0.001f)) {
+        const double pivX = box.w * 0.5;
+        const double pivY = box.h * 0.5;
+        cairo_translate(cr, pivX, pivY);
+        cairo_scale(cr, effScaleX, effScaleY);
+        cairo_translate(cr, -pivX, -pivY);
+    }
     if (useGroup) cairo_push_group(cr);
 
     // Background
-    if (!zeroBox && st.backgroundColor.isVisible()) {
+    if (!zeroBox && !hideSelf && bgCol.isVisible()) {
         roundedRectPath(cr, 0, 0, box.w, box.h, st.borderRadius);
-        cairo_set_source_rgba(cr, st.backgroundColor.r, st.backgroundColor.g,
-                              st.backgroundColor.b, st.backgroundColor.a);
+        cairo_set_source_rgba(cr, bgCol.r, bgCol.g,
+                              bgCol.b, bgCol.a);
         cairo_fill(cr);
     }
-    if (!zeroBox && !st.backgroundImage.empty()) {
-        if (cairo_surface_t *bgImg = resolveImageSurface(st.backgroundImage, nullptr)) {
+    if (!zeroBox && !hideSelf && !bgImgSrc.empty()) {
+        if (cairo_surface_t *bgImg = resolveImageSurface(bgImgSrc, nullptr)) {
             int iw = cairo_image_surface_get_width(bgImg);
             int ih = cairo_image_surface_get_height(bgImg);
             if (iw > 0 && ih > 0) {
                 const int tw = std::max(1, static_cast<int>(std::lround(box.w)));
                 const int th = std::max(1, static_cast<int>(std::lround(box.h)));
-                cairo_surface_t *sp = resolveScaledSprite(st.backgroundImage, bgImg, tw, th, st.borderRadius, "bg");
+                cairo_surface_t *sp = resolveScaledSprite(bgImgSrc, bgImg, tw, th, st.borderRadius, "bg");
                 if (sp) {
                     cairo_save(cr);
                     cairo_set_source_surface(cr, sp, 0.0, 0.0);
@@ -1906,10 +2003,11 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
         }
     }
 
-    // Clip when overflow:hidden, scrollable, or rounded corners with children
+    // Clip when scrollable, rounded corners with children, or overflowHidden with overflowing child
     const bool leafImageTag = isImageTag(node->tag) && node->children.empty();
-    bool doClip = !zeroBox && (st.overflowHidden || node->isScrollable() ||
-                  (st.borderRadius > 0.5f && !node->children.empty()));
+    bool doClip = !zeroBox && (node->isScrollable() ||
+                  (!node->children.empty() &&
+                   (st.borderRadius > 0.5f || (st.overflowHidden && node->hasOverflowingChild))));
     if (doClip) {
         cairo_save(cr);
         if (st.borderRadius <= 0.5f) {
@@ -1921,8 +2019,8 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
     }
 
     // Content rendering by tag
-    if (zeroBox) {
-        // Skip self content rendering on 0-area wrappers while traversing children below
+    if (zeroBox || hideSelf) {
+        // Skip self content rendering on 0-area or visibility:hidden wrappers while traversing children below
     } else if (isImageTag(node->tag)) {
         std::string src = resolveNodeImageSrc(node);
         cairo_surface_t *img = resolveImageSurface(src, node);
@@ -2289,11 +2387,18 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
     }
 
     // Borders
-    if (!zeroBox && st.borderColor.isVisible()) {
+    ColorRGBA borderCol = st.borderColor;
+    if (actT > 0.0f && st.hasActiveBorderColor) {
+        borderCol.r += (st.activeBorderColor.r - borderCol.r) * actT;
+        borderCol.g += (st.activeBorderColor.g - borderCol.g) * actT;
+        borderCol.b += (st.activeBorderColor.b - borderCol.b) * actT;
+        borderCol.a += (st.activeBorderColor.a - borderCol.a) * actT;
+    }
+    if (!zeroBox && !hideSelf && borderCol.isVisible()) {
         float bw = std::max({st.borderTopWidth, st.borderRightWidth, st.borderBottomWidth, st.borderLeftWidth});
         if (bw > 0.1f) {
-            cairo_set_source_rgba(cr, st.borderColor.r, st.borderColor.g,
-                                  st.borderColor.b, st.borderColor.a);
+            cairo_set_source_rgba(cr, borderCol.r, borderCol.g,
+                                  borderCol.b, borderCol.a);
             cairo_set_line_width(cr, bw);
             if (st.borderTopWidth > 0 && st.borderRightWidth > 0 &&
                 st.borderBottomWidth > 0 && st.borderLeftWidth > 0) {
@@ -2331,7 +2436,7 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
 
     if (useGroup) {
         cairo_pop_group_to_source(cr);
-        cairo_paint_with_alpha(cr, st.opacity);
+        cairo_paint_with_alpha(cr, nodeOpacity);
     }
     cairo_restore(cr);
 }
@@ -2986,6 +3091,32 @@ void WlCairoWindow::setGripHand(PenGripHand hand) {
     mDirty = true;
 }
 
+void WlCairoWindow::setSlideOverlay(DomNode *overlayRoot,
+                                    float overlayOffsetY,
+                                    const std::string &overlayWorkspaceDir,
+                                    const std::string &overlayDataDir,
+                                    const std::string &overlayAppId) {
+    const bool changed = (mSlideOverlay.root != overlayRoot) ||
+                         (std::fabs(mSlideOverlay.offsetY - overlayOffsetY) > 0.1f) ||
+                         (mSlideOverlay.workspaceDir != overlayWorkspaceDir);
+    mSlideOverlay.root = overlayRoot;
+    mSlideOverlay.offsetY = overlayOffsetY;
+    mSlideOverlay.workspaceDir = overlayWorkspaceDir;
+    mSlideOverlay.dataDir = overlayDataDir;
+    mSlideOverlay.appId = overlayAppId;
+    if (changed) mDirty = true;
+}
+
+void WlCairoWindow::clearSlideOverlay() {
+    if (!mSlideOverlay.root) return;
+    mSlideOverlay.root = nullptr;
+    mSlideOverlay.offsetY = 0.0f;
+    mSlideOverlay.workspaceDir.clear();
+    mSlideOverlay.dataDir.clear();
+    mSlideOverlay.appId.clear();
+    mDirty = true;
+}
+
 void WlCairoWindow::paintScene(cairo_t *cr, DomNode *root, bool flip180) {
     // Pure-black 0xFF000000 across the entire physical surface (including off-strip rows!)
     cairo_save(cr);
@@ -3010,9 +3141,45 @@ void WlCairoWindow::paintScene(cairo_t *cr, DomNode *root, bool flip180) {
         paintPowerMenuOverlay(cr);
     } else if (mIme.active) {
         paintImeOverlay(cr);
-    } else if (root) {
-        computeFlexLayout(root, static_cast<float>(mLogicalW), static_cast<float>(mLogicalH), mMeasureCr);
-        paintNode(cr, root);
+    } else {
+        const bool overlayCoversAll = (mSlideOverlay.root != nullptr && mSlideOverlay.offsetY >= -0.5f);
+        mActiveLayerOffsetY = 0.0f;
+        if (root && !overlayCoversAll) {
+            computeFlexLayout(root, static_cast<float>(mLogicalW), static_cast<float>(mLogicalH), mMeasureCr);
+            paintNode(cr, root);
+            if (mSlideOverlay.root && mSlideOverlay.offsetY > -static_cast<float>(mLogicalH) + 0.5f) {
+                float progress = std::clamp(1.0f + mSlideOverlay.offsetY / std::max(1.0f, static_cast<float>(mLogicalH)),
+                                            0.0f, 1.0f);
+                if (progress > 0.01f) {
+                    cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.42 * progress);
+                    cairo_rectangle(cr, 0.0, 0.0, mLogicalW, mLogicalH);
+                    cairo_fill(cr);
+                }
+            }
+        }
+        if (mSlideOverlay.root && mSlideOverlay.offsetY > -static_cast<float>(mLogicalH) + 0.5f) {
+            std::string savedWs = mWorkspaceDir;
+            std::string savedData = mDataDir;
+            std::string savedApp = mAppId;
+            if (!mSlideOverlay.workspaceDir.empty()) {
+                mWorkspaceDir = mSlideOverlay.workspaceDir;
+                mDataDir = mSlideOverlay.dataDir;
+                mAppId = mSlideOverlay.appId;
+            }
+            float dy = std::round(mSlideOverlay.offsetY);
+            mActiveLayerOffsetY = dy;
+            cairo_save(cr);
+            cairo_translate(cr, 0.0, dy);
+            cairo_rectangle(cr, 0.0, 0.0, mLogicalW, mLogicalH);
+            cairo_clip(cr);
+            computeFlexLayout(mSlideOverlay.root, static_cast<float>(mLogicalW), static_cast<float>(mLogicalH), mMeasureCr);
+            paintNode(cr, mSlideOverlay.root);
+            cairo_restore(cr);
+            mActiveLayerOffsetY = 0.0f;
+            mWorkspaceDir = std::move(savedWs);
+            mDataDir = std::move(savedData);
+            mAppId = std::move(savedApp);
+        }
     }
     paintToastOverlay(cr);
     cairo_restore(cr);
@@ -3054,6 +3221,20 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
                        ":" + std::to_string(mIme.voiceTranscribing ? 1 : 0) +
                        ":" + mIme.text + ":" + mIme.placeholder;
         }
+        auto overlayResolver = [this](const std::string &src, DomNode *owner) -> cairo_surface_t * {
+            if (mSlideOverlay.workspaceDir.empty()) return resolveImageSurface(src, owner);
+            std::string savedWs = mWorkspaceDir;
+            std::string savedData = mDataDir;
+            std::string savedApp = mAppId;
+            mWorkspaceDir = mSlideOverlay.workspaceDir;
+            mDataDir = mSlideOverlay.dataDir;
+            mAppId = mSlideOverlay.appId;
+            cairo_surface_t *res = resolveImageSurface(src, owner);
+            mWorkspaceDir = std::move(savedWs);
+            mDataDir = std::move(savedData);
+            mAppId = std::move(savedApp);
+            return res;
+        };
         attachFrameCallback();
         mGlRenderer->renderAndPresent(
             root,
@@ -3071,7 +3252,11 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
             },
             mToast.text,
             [this](cairo_t *cr) { paintToastOverlay(cr); },
-            mRotate180);
+            mRotate180,
+            mSlideOverlay.root,
+            mSlideOverlay.offsetY,
+            mSlideOverlay.workspaceDir,
+            overlayResolver);
         wl_display_flush(mDisplay);
         mDirty = false;
         return;
@@ -3124,6 +3309,20 @@ bool WlCairoWindow::captureViewportPng(const std::string &outPath, DomNode *root
                        ":" + std::to_string(mIme.voiceTranscribing ? 1 : 0) +
                        ":" + mIme.text + ":" + mIme.placeholder;
         }
+        auto overlayResolver = [this](const std::string &src, DomNode *owner) -> cairo_surface_t * {
+            if (mSlideOverlay.workspaceDir.empty()) return resolveImageSurface(src, owner);
+            std::string savedWs = mWorkspaceDir;
+            std::string savedData = mDataDir;
+            std::string savedApp = mAppId;
+            mWorkspaceDir = mSlideOverlay.workspaceDir;
+            mDataDir = mSlideOverlay.dataDir;
+            mAppId = mSlideOverlay.appId;
+            cairo_surface_t *res = resolveImageSurface(src, owner);
+            mWorkspaceDir = std::move(savedWs);
+            mDataDir = std::move(savedData);
+            mAppId = std::move(savedApp);
+            return res;
+        };
         if (mGlRenderer->captureViewportPng(
                 outPath,
                 root,
@@ -3138,7 +3337,11 @@ bool WlCairoWindow::captureViewportPng(const std::string &outPath, DomNode *root
                     else if (mIme.active) paintImeOverlay(cr);
                 },
                 mToast.text,
-                [this](cairo_t *cr) { paintToastOverlay(cr); })) {
+                [this](cairo_t *cr) { paintToastOverlay(cr); },
+                mSlideOverlay.root,
+                mSlideOverlay.offsetY,
+                mSlideOverlay.workspaceDir,
+                overlayResolver)) {
             return true;
         }
     }

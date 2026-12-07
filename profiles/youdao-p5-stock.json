@@ -12,7 +12,7 @@
   "defaultHomeAppId": "8080222437664451",
   "topPanelAppId": "8080222501178405",
   "protectedResidentAppIds": ["8080222501178405"],
-  "bootServices": ["falcon://8080252464522508/lookup"],
+  "bootServices": ["falcon://8080252464522508/lookup", "falcon://8080282263329158/userCenter"],
   "desktopFallbackPlatforms": ["almond_platform", "x3s_platform"],
   "iconFallbackKeys": ["almond_platform", "x3s_platform", "theme-coco", "default"],
   "screen": {

@@ -91,7 +91,25 @@ struct ComputedStyle {
     float opacity = 1.0f;
     int zIndex = 0;
     bool pointerEventsNone = false;
-    bool overflowHidden = false;
+    bool visibilityHidden = false;
+    bool overflowHidden = true;
+    bool overflowExplicit = false;
+
+    // :active pseudo-class overrides (Weex/Falcon compiled '<prop>:active' style entries)
+    bool hasActiveStyle = false;
+    bool hasActiveOpacity = false;
+    bool hasActiveBgColor = false;
+    bool hasActiveBorderColor = false;
+    bool hasActiveColor = false;
+    float activeOpacity = 1.0f;
+    ColorRGBA activeBgColor{0, 0, 0, 0};
+    ColorRGBA activeBorderColor{0, 0, 0, 0};
+    ColorRGBA activeColor{0, 0, 0, 0};
+    std::string activeBgImage;
+    bool hasActiveScale = false;
+    float activeScaleX = 1.0f;
+    float activeScaleY = 1.0f;
+    int transitionDurationMs = 0;
 
     float fontSize = 24.0f;
     int fontWeight = 400;
@@ -109,6 +127,8 @@ struct ComputedStyle {
 
     float translateX = 0.0f;
     float translateY = 0.0f;
+    float scaleX = 1.0f;
+    float scaleY = 1.0f;
 };
 
 struct LayoutBox {
@@ -148,6 +168,8 @@ struct DomNode {
     bool wsOnlyCached = true;
     bool hasFixedDescendant = false;
     bool hasImageDescendant = false;
+    bool hasOverflowingChild = false;
+    float activeBlend = 0.0f;
     int minSubtreeZ = 0;
     int maxSubtreeZ = 0;
     IntrinsicCacheSlot intrinsicCache[2];
@@ -311,6 +333,16 @@ struct DomNode {
 
     ColorRGBA resolvedColor() const {
         for (const DomNode *cur = this; cur; cur = cur->parent) {
+            if (cur->activeBlend > 0.005f && cur->style.hasActiveColor) {
+                ColorRGBA base = cur->style.hasExplicitColor ? cur->style.color : style.color;
+                float t = cur->activeBlend;
+                return ColorRGBA{
+                    base.r + (cur->style.activeColor.r - base.r) * t,
+                    base.g + (cur->style.activeColor.g - base.g) * t,
+                    base.b + (cur->style.activeColor.b - base.b) * t,
+                    base.a + (cur->style.activeColor.a - base.a) * t
+                };
+            }
             if (cur->style.hasExplicitColor) {
                 return cur->style.color;
             }
@@ -333,7 +365,7 @@ const char *defaultUiFontFamily();
 void clearLayoutFontCaches();
 
 inline bool isImageTag(const std::string &tag) {
-    return tag == "image" || tag == "img" || tag == "image-frame";
+    return tag == "image" || tag == "img" || tag == "image-frame" || tag == "qrcode";
 }
 
 std::string resolveNodeImageSrc(const DomNode *node);

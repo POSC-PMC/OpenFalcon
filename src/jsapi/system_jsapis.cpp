@@ -5101,17 +5101,15 @@ JSValue js_service_proxy_sendCommand(JSContext *ctx, JSValueConst thisVal, int a
 
     uint64_t pid = readProxyId(ctx, thisVal);
     std::string serviceKey;
-    bool connected = false;
     {
         std::lock_guard<std::mutex> lk(serviceHub().mtx);
         auto it = serviceHub().proxies.find(pid);
         if (it != serviceHub().proxies.end()) {
-            connected = it->second.connected;
             serviceKey = it->second.serviceKey;
         }
     }
 
-    if (!connected || serviceKey.empty() || !g_hooks.dispatchServiceCommand) {
+    if (serviceKey.empty() || !g_hooks.dispatchServiceCommand) {
         if (argc >= 3 && JS_IsFunction(ctx, argv[2])) {
             JSValue args[2] = {JS_NewInt32(ctx, 50), JS_NewString(ctx, "")};
             JSValue r = JS_Call(ctx, argv[2], JS_UNDEFINED, 2, args);
@@ -5278,6 +5276,22 @@ int initServiceProxyModule(JSContext *ctx, JSModuleDef *m) {
 }
 
 JSValue js_service_start_stub(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc >= 1) {
+        std::string rawUrl = extractOptStrProp(ctx, argv[0], "url");
+        if (rawUrl.empty() && JS_IsString(argv[0])) {
+            const char *cs = JS_ToCString(ctx, argv[0]);
+            if (cs) {
+                rawUrl = cs;
+                JS_FreeCString(ctx, cs);
+            }
+        }
+        if (!rawUrl.empty()) {
+            std::string sk = g_hooks.normalizeServiceUrl ? g_hooks.normalizeServiceUrl(rawUrl) : rawUrl;
+            if (!sk.empty() && g_hooks.requestStartService) {
+                g_hooks.requestStartService(sk);
+            }
+        }
+    }
     invokeSuccessIfPresent(ctx, argc, argv, JS_TRUE);
     return makeResolvedPromise(ctx, JS_TRUE);
 }
@@ -5310,6 +5324,8 @@ JSModuleDef *loadServiceModule(JSContext *ctx, const char *name) {
     static const ExportEntry kEntries[] = {
         {"startService", js_service_start_stub, 2},
         {"startServiceProvider", js_service_start_stub, 2},
+        {"stopService", js_stub_true, 1},
+        {"stopProvider", js_stub_true, 1},
         {"tryFinishApp", js_stub_true, 0},
         {"on", js_global_on, 2},
         {"off", js_global_off, 2},
@@ -5663,6 +5679,30 @@ JSValue js_of_service_has_connection(JSContext *ctx, JSValueConst, int argc, JSV
     return JS_NewBool(ctx, has);
 }
 
+struct ScopedServiceCallbackContext {
+    JQuick::sp<JQuick::Looper> prevLooper;
+    explicit ScopedServiceCallbackContext(JSContext *ctx)
+        : prevLooper(JQuick::Looper::getMainLooper()) {
+        if (ctx) {
+            auto targetLooper = JQuick::getJSLooper(ctx);
+            if (targetLooper.get()) {
+                JQuick::Looper::setMainLooper(targetLooper);
+            }
+        }
+    }
+    ~ScopedServiceCallbackContext() {
+        JQuick::Looper::setMainLooper(prevLooper);
+    }
+};
+
+void drainContextPendingJobs(JSContext *ctx) {
+    if (!ctx) return;
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    if (!rt) return;
+    JSContext *pctx = nullptr;
+    while (JS_ExecutePendingJob(rt, &pctx) > 0) {}
+}
+
 } // namespace
 
 void registerServiceRuntimeGlobals(JSContext *ctx) {
@@ -5693,7 +5733,11 @@ void notifyProxyConnectedById(uint64_t proxyId) {
         serviceKey = it->second.serviceKey;
     }
     if (ctx && JS_IsObject(obj)) {
-        invokeJsCallbackVoid(ctx, obj, "onConnected");
+        {
+            ScopedServiceCallbackContext scope(ctx);
+            invokeJsCallbackVoid(ctx, obj, "onConnected");
+            drainContextPendingJobs(ctx);
+        }
         if (g_hooks.notifyServiceLinkState && !serviceKey.empty()) {
             g_hooks.notifyServiceLinkState(serviceKey, true);
         }
@@ -5715,7 +5759,11 @@ void notifyServiceReady(const std::string &serviceKey) {
         }
     }
     for (auto &item : toConnect) {
-        invokeJsCallbackVoid(item.first, item.second, "onConnected");
+        {
+            ScopedServiceCallbackContext scope(item.first);
+            invokeJsCallbackVoid(item.first, item.second, "onConnected");
+            drainContextPendingJobs(item.first);
+        }
         JS_FreeValue(item.first, item.second);
     }
     if (!toConnect.empty() && g_hooks.notifyServiceLinkState) {
@@ -5738,6 +5786,7 @@ void deliverServiceMessage(const std::string &serviceKey, const std::string &top
     for (auto &t : targets) {
         JSContext *ctx = t.first;
         JSValue obj = t.second;
+        ScopedServiceCallbackContext scope(ctx);
         JSValue map = JS_GetPropertyStr(ctx, obj, "_ofListeners");
         if (JS_IsObject(map)) {
             JSValue arr = JS_GetPropertyStr(ctx, map, topic.c_str());
@@ -5764,6 +5813,7 @@ void deliverServiceMessage(const std::string &serviceKey, const std::string &top
                         JS_FreeValue(ctx, fn);
                     }
                     JS_FreeValue(ctx, payload);
+                    drainContextPendingJobs(ctx);
                 }
             }
             JS_FreeValue(ctx, arr);
@@ -5785,12 +5835,14 @@ void deliverServiceCommandReply(int32_t reqId, int32_t code, const std::string &
         serviceHub().pendingCmds.erase(it);
     }
     if (ctx && JS_IsFunction(ctx, cb)) {
+        ScopedServiceCallbackContext scope(ctx);
         JSValue args[2] = {JS_NewInt32(ctx, code), parseJsonOrString(ctx, resultJson)};
         JSValue r = JS_Call(ctx, cb, JS_UNDEFINED, 2, args);
         if (JS_IsException(r)) dumpQJSException(ctx);
         JS_FreeValue(ctx, r);
         JS_FreeValue(ctx, args[0]);
         JS_FreeValue(ctx, args[1]);
+        drainContextPendingJobs(ctx);
     }
     if (ctx) JS_FreeValue(ctx, cb);
 }

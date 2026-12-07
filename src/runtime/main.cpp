@@ -360,6 +360,9 @@ public:
         mBackend = openfalcon::createPlatformBackend(mProfile);
 
         mWindow.setTouchCallback([this](openfalcon::TouchPhase phase, float lx, float ly, int64_t eventTimeMs) {
+            if (phase == openfalcon::TouchPhase::Down && mPanelSlide.active && mPanelSlide.settling) {
+                commitPanelSlideFinish();
+            }
             auto *dom = activeDom();
             if (mBackend && mBackend->onTouchIntercept(phase, lx, ly, eventTimeMs,
                                                        mCurrentAppId, mHomeAppId, dom)) {
@@ -497,6 +500,13 @@ public:
                 }
             }
             mWindow.invalidateFontCaches();
+        };
+        hostCbs.onPanelPullMove = [this](bool pullingToShow, float ly, int64_t eventTimeMs) {
+            handlePanelPullMove(pullingToShow, ly, eventTimeMs);
+        };
+        hostCbs.onPanelPullRelease = [this](bool pullingToShow, float ly, float vyPxPerSec,
+                                            bool cancelled, int64_t eventTimeMs) {
+            handlePanelPullRelease(pullingToShow, ly, vyPxPerSec, cancelled, eventTimeMs);
         };
         if (mBackend) {
             mBackend->init(mProfile, &mWindow, &mPkgMgr, hostCbs);
@@ -673,7 +683,11 @@ public:
 
     bool launchApp(const std::string &rawAppId, const std::string &entryPage,
                    bool forceCloseCurrent = false, bool recordBackStack = true) {
+        const int64_t launchT0Ms = monotonicNowMs();
         std::string appId = resolveAppAlias(rawAppId);
+        if (mPanelSlide.active && appId != mCurrentAppId) {
+            cancelPanelSlide(/*hideBackgroundPanelIfNotified=*/appId != mProfile.topPanelAppId);
+        }
         if (appId == mHomeAppId) {
             mAppBackStack.clear();
         } else if (recordBackStack && !mCurrentAppId.empty() &&
@@ -731,6 +745,7 @@ public:
                 mBackgroundSessions.erase(mBackgroundSessions.begin() + static_cast<std::ptrdiff_t>(i));
 
                 if (mWindow.isImeActive()) mWindow.closeIme("", false);
+                presentPendingPressBeforeTransition();
                 if (mSession) {
                     if (forceCloseCurrent && !isProtectedResidentApp(mSession->appId)) {
                         if (mSession->hasActiveServices) {
@@ -826,8 +841,9 @@ public:
                 mSession->domBridge->dispatchLifecycleAppShow(true);
 
                 drainAllLoopersAndJobs();
-                fprintf(stderr, "[OpenFalcon] Resumed resident '%s' (bg_count=%zu)\n",
-                        appId.c_str(), mBackgroundSessions.size());
+                fprintf(stderr, "[OpenFalcon] Resumed resident '%s' in %lld ms (bg_count=%zu)\n",
+                        appId.c_str(), static_cast<long long>(monotonicNowMs() - launchT0Ms),
+                        mBackgroundSessions.size());
                 return true;
             }
         }
@@ -847,6 +863,7 @@ public:
         }
 
         if (mWindow.isImeActive()) mWindow.closeIme("", false);
+        presentPendingPressBeforeTransition();
         if (mSession) {
             if (forceCloseCurrent && !isProtectedResidentApp(mSession->appId)) {
                 if (mSession->hasActiveServices) {
@@ -984,6 +1001,10 @@ public:
         }
         JS_FreeValue(mCtx, r);
         drainAllLoopersAndJobs();
+        for (int svcRound = 0; svcRound < 4 && hasPendingServiceWork(); ++svcRound) {
+            checkPendingServicesAndCommands();
+            drainAllLoopersAndJobs();
+        }
         if (mSession && mCtx) {
             JSValue g = JS_GetGlobalObject(mCtx);
             JSValue bf = JS_GetPropertyStr(mCtx, g, "__of_boot_failed");
@@ -993,11 +1014,21 @@ public:
             JS_FreeValue(mCtx, bf);
             JS_FreeValue(mCtx, g);
         }
-        if (mRt) JS_RunGC(mRt);
-        trimProcessHeap();
-        mWindow.markDirty();
-        fprintf(stderr, "[OpenFalcon] Launched '%s' (page='%s') from %s\n",
-                appId.c_str(), entryPage.c_str(), workspaceDir.c_str());
+        scheduleDeferredLaunchCleanup();
+        const bool screenOffAtLaunch = mBackend && mBackend->isScreenOff();
+        if (!screenOffAtLaunch && mSession && mSession->domBridge &&
+            mSession->domBridge->activeRoot() && mWindow.canPresentFrame(monotonicNowMs())) {
+            mSession->domBridge->ensureLayout();
+            mWindow.renderAndPresent(mSession->domBridge->activeRoot());
+            mWindow.flush();
+            mSession->domBridge->flushPostRenderEvents();
+            drainForegroundJobs();
+        } else {
+            mWindow.markDirty();
+        }
+        fprintf(stderr, "[OpenFalcon] Launched '%s' (page='%s') in %lld ms from %s\n",
+                appId.c_str(), entryPage.c_str(),
+                static_cast<long long>(monotonicNowMs() - launchT0Ms), workspaceDir.c_str());
         return true;
     }
 
@@ -1024,6 +1055,8 @@ public:
             const bool screenOff = mBackend && mBackend->isScreenOff();
 
             openfalcon::DomBridge *fgDom = activeDom();
+            int64_t nextPanelSlideMs = (!screenOff) ? tickPanelSlide(now) : -1;
+            fgDom = activeDom();
             int64_t nextAnimMs = (!screenOff && fgDom) ? fgDom->tickAnimations(now) : -1;
             if (!screenOff && fgDom) {
                 drainForegroundJobs();
@@ -1051,8 +1084,7 @@ public:
 
                 now = monotonicNowMs();
                 if (!screenOff && mWindow.isDirty() && fgDom && mWindow.canPresentFrame(now)) {
-                    fgDom->ensureLayout();
-                    mWindow.renderAndPresent(fgDom->activeRoot());
+                    renderOrCaptureScene(nullptr);
                     fgDom->flushPostRenderEvents();
                     drainForegroundJobs();
                     checkPendingNavigation();
@@ -1063,21 +1095,44 @@ public:
             if (mTopPanelPrewarmPending) {
                 now = monotonicNowMs();
                 if (now >= mTopPanelPrewarmDueMs) {
-                    bool servicesIdle = false;
-                    {
-                        std::lock_guard<std::mutex> lk(mControlMutex);
-                        servicesIdle = mPendingServices.empty() && mPendingServiceCommands.empty();
-                    }
+                    bool servicesIdle = !hasPendingServiceWork();
                     fgDom = activeDom();
-                    const bool userBusy = fgDom && (fgDom->isDraggingHorizontalScroller() ||
-                                                    fgDom->isDraggingVerticalScroller() ||
-                                                    fgDom->isDraggingSeekbar() ||
-                                                    fgDom->hasActiveAnimation());
+                    const bool userBusy = mPanelSlide.active ||
+                                          (fgDom && (fgDom->isDraggingHorizontalScroller() ||
+                                                     fgDom->isDraggingVerticalScroller() ||
+                                                     fgDom->isDraggingSeekbar() ||
+                                                     fgDom->hasActiveAnimation()));
                     if (!servicesIdle || userBusy) {
                         mTopPanelPrewarmDueMs = now + 350;
                     } else {
                         mTopPanelPrewarmPending = false;
                         prewarmResidentApp(mProfile.topPanelAppId);
+                    }
+                }
+            }
+
+            if (mDeferredLaunchCleanupPending) {
+                now = monotonicNowMs();
+                if (now >= mDeferredLaunchCleanupDueMs) {
+                    fgDom = activeDom();
+                    const bool userBusy = mPanelSlide.active || mWindow.isDirty() ||
+                                          hasPendingServiceWork() ||
+                                          (fgDom && (fgDom->isDraggingHorizontalScroller() ||
+                                                     fgDom->isDraggingVerticalScroller() ||
+                                                     fgDom->isDraggingSeekbar() ||
+                                                     fgDom->hasActiveAnimation()));
+                    if (userBusy) {
+                        mDeferredLaunchCleanupDueMs = now + 600;
+                    } else {
+                        mDeferredLaunchCleanupPending = false;
+                        mLastIdleMemTrimMs = now;
+                        runGcAcrossAllSessions();
+                        if (mRt) {
+                            JSMemoryUsage imu{};
+                            JS_ComputeMemoryUsage(mRt, &imu);
+                            mLastIdleGcMallocSize = imu.malloc_size;
+                        }
+                        trimProcessHeap();
                     }
                 }
             }
@@ -1090,12 +1145,16 @@ public:
                 if (timeoutMs < 0 || ti < timeoutMs) timeoutMs = ti;
             };
             mergeTimeout(nextLooperMs);
+            mergeTimeout(nextPanelSlideMs);
             mergeTimeout(nextAnimMs);
             mergeTimeout(nextToastMs);
             mergeTimeout(nextPowerMs);
             mergeTimeout(nextReapMs);
             if (mTopPanelPrewarmPending) {
                 mergeTimeout(std::max<int64_t>(0, mTopPanelPrewarmDueMs - now));
+            }
+            if (mDeferredLaunchCleanupPending) {
+                mergeTimeout(std::max<int64_t>(0, mDeferredLaunchCleanupDueMs - now));
             }
             fgDom = activeDom();
             if (!screenOff &&
@@ -2240,6 +2299,11 @@ private:
                 }
             }
             if (!mCurrentAppId.empty() && mCurrentAppId != mHomeAppId) {
+                if (!mProfile.topPanelAppId.empty() && mCurrentAppId == mProfile.topPanelAppId &&
+                    !(mBackend && mBackend->isScreenOff())) {
+                    startAutoCloseTopPanel();
+                    return;
+                }
                 launchApp(popPreviousAppOrHome(), "index", /*forceCloseCurrent=*/false, /*recordBackStack=*/false);
                 return;
             }
@@ -2349,6 +2413,7 @@ private:
         if (mWindow.isImeActive()) mWindow.closeIme("", false);
         if (mBackend) mBackend->onSessionClosing(mSession->domBridge.get(), mSession->appId);
         if (mSession->domBridge && !keepServiceOnly) {
+            mSession->domBridge->clearActivePressImmediate();
             mSession->domBridge->setForeground(false);
             mSession->domBridge->dispatchLifecycleAppShow(false);
             mSession->domBridge->flushKvStoreNow();
@@ -2357,13 +2422,12 @@ private:
             JQuick::notifyAppLifecycle(JQuick::LifecycleOnHide, mSession->appId);
         }
         drainRuntimeJobs(mSession->rt);
-        if (mSession->rt) JS_RunGC(mSession->rt);
         mSession->lastActiveMs = monotonicNowMs();
         mBackgroundSessions.push_back(std::move(mSession));
         mRt = nullptr;
         mCtx = nullptr;
         pruneBackgroundSessions();
-        trimProcessHeap();
+        scheduleDeferredLaunchCleanup();
     }
 
     void pruneBackgroundSessions() {
@@ -2767,6 +2831,21 @@ private:
 
         if (uri == "/touch") {
             std::string act = parseField("action");
+            if (act == "down" || act == "move" || act == "up" || act == "cancel") {
+                float x = static_cast<float>(parseNumField("x"));
+                float y = static_cast<float>(parseNumField("y"));
+                openfalcon::TouchPhase ph = openfalcon::TouchPhase::Down;
+                if (act == "move") ph = openfalcon::TouchPhase::Move;
+                else if (act == "up") ph = openfalcon::TouchPhase::Up;
+                else if (act == "cancel") ph = openfalcon::TouchPhase::Cancel;
+                bool ran = runOnMainThreadTimed([&]() {
+                    if (mBackend) mBackend->notifyUserActivity();
+                    mWindow.injectLogicalTouch(ph, x, y);
+                    drainJobs();
+                    mWindow.markDirty();
+                });
+                return ran ? "{\"ret\":0,\"code\":0,\"success\":true}" : "{\"ret\":-1,\"code\":-1}";
+            }
             if (act == "tap") {
                 float x = static_cast<float>(parseNumField("x"));
                 float y = static_cast<float>(parseNumField("y"));
@@ -2948,9 +3027,7 @@ private:
             }
             bool ok = false;
             bool ran = runOnMainThreadTimed([&]() {
-                openfalcon::DomBridge *fgDom = activeDom();
-                if (fgDom) fgDom->ensureLayout();
-                ok = mWindow.captureViewportPng(outPath, fgDom ? fgDom->activeRoot() : nullptr);
+                ok = renderOrCaptureScene(&outPath);
             });
             if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
             if (!ok) return "{\"ret\":-1,\"code\":-1,\"message\":\"capture failed\"}";
@@ -3618,8 +3695,327 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     std::string mCurrentWorkspace;
     std::string mLastNativePluginAppId;
     std::vector<std::string> mAppBackStack;
+    struct PanelSlideState {
+        bool active = false;
+        bool dragging = false;
+        bool settling = false;
+        bool pullingToShow = true;
+        bool targetOpen = false;
+        bool notifiedPanelShow = false;
+        float offsetY = 0.0f;
+        float startOffsetY = 0.0f;
+        float targetOffsetY = 0.0f;
+        int64_t animStartMs = 0;
+        int64_t animDurationMs = 180;
+    };
+
+    bool hasPendingServiceWork() {
+        std::lock_guard<std::mutex> lk(mControlMutex);
+        return !mPendingServices.empty() || !mPendingProxyConnects.empty() ||
+               !mPendingServiceCommands.empty();
+    }
+
+    void scheduleDeferredLaunchCleanup() {
+        mDeferredLaunchCleanupPending = true;
+        mDeferredLaunchCleanupDueMs = monotonicNowMs() + 1800;
+    }
+
+    void presentPendingPressBeforeTransition() {
+        if (mBackend && mBackend->isScreenOff()) return;
+        if (!mSession || !mSession->domBridge || !mSession->domBridge->hasPendingPressVisual()) return;
+        if (!mSession->domBridge->activeRoot()) return;
+        mSession->domBridge->ensureLayout();
+        if (mWindow.canPresentFrame(monotonicNowMs())) {
+            mWindow.renderAndPresent(mSession->domBridge->activeRoot());
+            mWindow.flush();
+            mSession->domBridge->markPressVisualPresented();
+        }
+    }
+
+    JsSession *peekUnderlyingSessionForTopPanel() const {
+        for (auto it = mAppBackStack.rbegin(); it != mAppBackStack.rend(); ++it) {
+            if (!it->empty() && *it != mCurrentAppId) {
+                if (JsSession *s = findLiveSession(*it)) {
+                    if (s->domBridge && s->domBridge->activeRoot()) return s;
+                }
+            }
+        }
+        if (!mHomeAppId.empty() && mHomeAppId != mCurrentAppId) {
+            if (JsSession *home = findLiveSession(mHomeAppId)) {
+                if (home->domBridge && home->domBridge->activeRoot()) return home;
+            }
+        }
+        return nullptr;
+    }
+
+    JsSession *ensureResidentTopPanelReady() {
+        if (mProfile.topPanelAppId.empty()) return nullptr;
+        JsSession *panelSess = findLiveSession(mProfile.topPanelAppId);
+        if (!panelSess) {
+            mTopPanelPrewarmPending = false;
+            prewarmResidentApp(mProfile.topPanelAppId);
+            panelSess = findLiveSession(mProfile.topPanelAppId);
+        }
+        if (!panelSess || !panelSess->domBridge || !panelSess->domBridge->activeRoot()) {
+            return nullptr;
+        }
+        return panelSess;
+    }
+
+    void notifyBackgroundTopPanelVisibility(JsSession *panelSess, bool visible) {
+        if (!panelSess || !panelSess->domBridge) return;
+        withSessionLooperScope(panelSess, [&]() {
+            if (!panelSess->appId.empty()) falcon::setJSModuleContext(panelSess->appId);
+            if (visible) {
+                JQuick::notifyAppLifecycle(JQuick::LifecycleOnShow, panelSess->appId);
+                panelSess->domBridge->dispatchLifecycleAppShow(true);
+            } else {
+                panelSess->domBridge->dispatchLifecycleAppShow(false);
+                JQuick::notifyAppLifecycle(JQuick::LifecycleOnHide, panelSess->appId);
+            }
+            if (panelSess->rtOpaque.mainLooper.get()) {
+                (void)panelSess->rtOpaque.mainLooper->drainDueTasks();
+            }
+            drainRuntimeJobs(panelSess->rt);
+            if (!mCurrentAppId.empty()) falcon::setJSModuleContext(mCurrentAppId);
+        });
+        if (visible && panelSess->domBridge->activeRoot()) {
+            panelSess->domBridge->ensureLayout();
+        }
+    }
+
+    void handlePanelPullMove(bool pullingToShow, float ly, int64_t /*eventTimeMs*/) {
+        if (mProfile.topPanelAppId.empty() || (mBackend && mBackend->isScreenOff())) return;
+        const float vh = static_cast<float>(std::max(1, mWindow.logicalHeight()));
+        const float offsetY = std::clamp(ly - vh, -vh, 0.0f);
+
+        if (pullingToShow) {
+            if (mCurrentAppId == mProfile.topPanelAppId) return;
+            JsSession *panelSess = ensureResidentTopPanelReady();
+            if (!panelSess) return;
+            if (!mPanelSlide.active || !mPanelSlide.pullingToShow || !mPanelSlide.notifiedPanelShow) {
+                notifyBackgroundTopPanelVisibility(panelSess, true);
+                mPanelSlide.notifiedPanelShow = true;
+            }
+            mPanelSlide.active = true;
+            mPanelSlide.dragging = true;
+            mPanelSlide.settling = false;
+            mPanelSlide.pullingToShow = true;
+            mPanelSlide.offsetY = offsetY;
+            panelSess->domBridge->ensureLayout();
+            mWindow.setSlideOverlay(panelSess->domBridge->activeRoot(),
+                                    mPanelSlide.offsetY,
+                                    panelSess->workspaceDir,
+                                    panelSess->dataDir,
+                                    panelSess->appId);
+        } else {
+            if (mCurrentAppId != mProfile.topPanelAppId) return;
+            mPanelSlide.active = true;
+            mPanelSlide.dragging = true;
+            mPanelSlide.settling = false;
+            mPanelSlide.pullingToShow = false;
+            mPanelSlide.offsetY = offsetY;
+            mWindow.markDirty();
+        }
+    }
+
+    void handlePanelPullRelease(bool pullingToShow, float ly, float vyPxPerSec,
+                                bool cancelled, int64_t eventTimeMs) {
+        if (mProfile.topPanelAppId.empty()) return;
+        const float vh = static_cast<float>(std::max(1, mWindow.logicalHeight()));
+        const int64_t nowMs = (eventTimeMs > 0) ? eventTimeMs : monotonicNowMs();
+
+        if (!mPanelSlide.active) {
+            if (cancelled) return;
+            handlePanelPullMove(pullingToShow, ly, nowMs);
+            if (!mPanelSlide.active) return;
+        } else {
+            mPanelSlide.offsetY = std::clamp(ly - vh, -vh, 0.0f);
+        }
+
+        bool targetOpen = false;
+        if (pullingToShow) {
+            targetOpen = !cancelled &&
+                         (vyPxPerSec > 60.0f ||
+                          (vyPxPerSec >= -60.0f && mPanelSlide.offsetY > -vh * 0.55f));
+        } else {
+            targetOpen = cancelled ||
+                         (vyPxPerSec > 60.0f ||
+                          (vyPxPerSec >= -60.0f && mPanelSlide.offsetY > -vh * 0.22f));
+        }
+
+        const float targetY = targetOpen ? 0.0f : -vh;
+        const float dist = std::fabs(targetY - mPanelSlide.offsetY);
+        mPanelSlide.dragging = false;
+        mPanelSlide.targetOpen = targetOpen;
+        mPanelSlide.startOffsetY = mPanelSlide.offsetY;
+        mPanelSlide.targetOffsetY = targetY;
+        if (dist < 0.5f) {
+            commitPanelSlideFinish();
+            return;
+        }
+
+        const float speed = std::max(std::fabs(vyPxPerSec), 950.0f);
+        mPanelSlide.settling = true;
+        mPanelSlide.animStartMs = nowMs;
+        mPanelSlide.animDurationMs =
+            static_cast<int64_t>(std::clamp((dist / speed) * 1000.0f * 1.35f, 120.0f, 240.0f));
+        mWindow.markDirty();
+    }
+
+    void startAutoCloseTopPanel() {
+        if (mProfile.topPanelAppId.empty() || mCurrentAppId != mProfile.topPanelAppId) return;
+        if (!peekUnderlyingSessionForTopPanel()) {
+            launchApp(popPreviousAppOrHome(), "index", /*forceCloseCurrent=*/false, /*recordBackStack=*/false);
+            return;
+        }
+        const float vh = static_cast<float>(std::max(1, mWindow.logicalHeight()));
+        const float startY = mPanelSlide.active ? mPanelSlide.offsetY : 0.0f;
+        mPanelSlide.active = true;
+        mPanelSlide.dragging = false;
+        mPanelSlide.settling = true;
+        mPanelSlide.pullingToShow = false;
+        mPanelSlide.targetOpen = false;
+        mPanelSlide.offsetY = startY;
+        mPanelSlide.startOffsetY = startY;
+        mPanelSlide.targetOffsetY = -vh;
+        mPanelSlide.animStartMs = monotonicNowMs();
+        mPanelSlide.animDurationMs = 210;
+        mWindow.markDirty();
+    }
+
+    void cancelPanelSlide(bool hideBackgroundPanelIfNotified = true) {
+        if (!mPanelSlide.active) {
+            mWindow.clearSlideOverlay();
+            return;
+        }
+        const bool needHideBg = hideBackgroundPanelIfNotified &&
+                                mPanelSlide.pullingToShow &&
+                                mPanelSlide.notifiedPanelShow &&
+                                !mProfile.topPanelAppId.empty() &&
+                                mCurrentAppId != mProfile.topPanelAppId;
+        mPanelSlide = PanelSlideState{};
+        mWindow.clearSlideOverlay();
+        if (needHideBg) {
+            if (JsSession *panelSess = findLiveSession(mProfile.topPanelAppId)) {
+                notifyBackgroundTopPanelVisibility(panelSess, false);
+            }
+        }
+    }
+
+    void commitPanelSlideFinish() {
+        if (!mPanelSlide.active) return;
+        const bool wasPullingToShow = mPanelSlide.pullingToShow;
+        const bool shouldOpen = mPanelSlide.targetOpen;
+        const bool hadNotifiedShow = mPanelSlide.notifiedPanelShow;
+        mPanelSlide = PanelSlideState{};
+        mWindow.clearSlideOverlay();
+        if (wasPullingToShow) {
+            if (shouldOpen && !mProfile.topPanelAppId.empty()) {
+                launchApp(mProfile.topPanelAppId, "index");
+            } else {
+                if (hadNotifiedShow && !mProfile.topPanelAppId.empty() &&
+                    mCurrentAppId != mProfile.topPanelAppId) {
+                    if (JsSession *panelSess = findLiveSession(mProfile.topPanelAppId)) {
+                        notifyBackgroundTopPanelVisibility(panelSess, false);
+                    }
+                }
+                mWindow.markDirty();
+            }
+        } else {
+            if (!shouldOpen && !mProfile.topPanelAppId.empty() &&
+                mCurrentAppId == mProfile.topPanelAppId) {
+                launchApp(popPreviousAppOrHome(), "index",
+                          /*forceCloseCurrent=*/false, /*recordBackStack=*/false);
+            } else {
+                mWindow.markDirty();
+            }
+        }
+    }
+
+    int64_t tickPanelSlide(int64_t nowMs) {
+        if (!mPanelSlide.active || !mPanelSlide.settling) return -1;
+        const int64_t elapsed = std::max<int64_t>(0, nowMs - mPanelSlide.animStartMs);
+        const int64_t dur = std::max<int64_t>(1, mPanelSlide.animDurationMs);
+        if (elapsed >= dur) {
+            mPanelSlide.offsetY = mPanelSlide.targetOffsetY;
+            commitPanelSlideFinish();
+            return -1;
+        }
+        const float t = std::clamp(static_cast<float>(elapsed) / static_cast<float>(dur), 0.0f, 1.0f);
+        const float inv = 1.0f - t;
+        const float eased = 1.0f - inv * inv * inv; // cubic ease-out
+        mPanelSlide.offsetY =
+            mPanelSlide.startOffsetY + (mPanelSlide.targetOffsetY - mPanelSlide.startOffsetY) * eased;
+        mWindow.markDirty();
+        return 16;
+    }
+
+    bool renderOrCaptureScene(const std::string *captureOutPath) {
+        openfalcon::DomBridge *fgDom = activeDom();
+        if (!fgDom) return false;
+        fgDom->ensureLayout();
+
+        if (mPanelSlide.active) {
+            if (mPanelSlide.pullingToShow && !mProfile.topPanelAppId.empty() &&
+                mCurrentAppId != mProfile.topPanelAppId) {
+                if (JsSession *panelSess = findLiveSession(mProfile.topPanelAppId)) {
+                    if (panelSess->domBridge && panelSess->domBridge->activeRoot()) {
+                        panelSess->domBridge->ensureLayout();
+                        mWindow.setSlideOverlay(panelSess->domBridge->activeRoot(),
+                                                mPanelSlide.offsetY,
+                                                panelSess->workspaceDir,
+                                                panelSess->dataDir,
+                                                panelSess->appId);
+                    }
+                }
+                if (captureOutPath) {
+                    return mWindow.captureViewportPng(*captureOutPath, fgDom->activeRoot());
+                }
+                mWindow.renderAndPresent(fgDom->activeRoot());
+                return true;
+            }
+            if (!mPanelSlide.pullingToShow && !mProfile.topPanelAppId.empty() &&
+                mCurrentAppId == mProfile.topPanelAppId && mSession) {
+                if (JsSession *underSess = peekUnderlyingSessionForTopPanel()) {
+                    underSess->domBridge->ensureLayout();
+                    mWindow.setSlideOverlay(fgDom->activeRoot(),
+                                            mPanelSlide.offsetY,
+                                            mSession->workspaceDir,
+                                            mSession->dataDir,
+                                            mSession->appId);
+                    mWindow.setAppWorkspace(underSess->workspaceDir,
+                                            underSess->dataDir,
+                                            underSess->appId);
+                    bool ok = true;
+                    if (captureOutPath) {
+                        ok = mWindow.captureViewportPng(*captureOutPath, underSess->domBridge->activeRoot());
+                    } else {
+                        mWindow.renderAndPresent(underSess->domBridge->activeRoot());
+                    }
+                    mWindow.setAppWorkspace(mSession->workspaceDir,
+                                            mSession->dataDir,
+                                            mSession->appId);
+                    return ok;
+                }
+            }
+        }
+
+        if (mWindow.hasSlideOverlay()) {
+            mWindow.clearSlideOverlay();
+        }
+        if (captureOutPath) {
+            return mWindow.captureViewportPng(*captureOutPath, fgDom->activeRoot());
+        }
+        mWindow.renderAndPresent(fgDom->activeRoot());
+        return true;
+    }
+
+    PanelSlideState mPanelSlide;
     bool mTopPanelPrewarmPending = false;
     int64_t mTopPanelPrewarmDueMs = 0;
+    bool mDeferredLaunchCleanupPending = false;
+    int64_t mDeferredLaunchCleanupDueMs = 0;
     int64_t mLastIdleMemTrimMs = 0;
     int64_t mLastIdleGcMallocSize = -1;
 

@@ -27,6 +27,8 @@ struct PlatformHostCallbacks {
     std::function<void(const std::string &evType, const std::string &rawJson)> enqueueAidEvent;
     std::function<void(const std::map<std::string, JQuickCModuleLoaderFn> &loaders)> onSystemJsapisUpdated;
     std::function<void()> onFontsReloaded;
+    std::function<void(bool pullingToShow, float ly, int64_t eventTimeMs)> onPanelPullMove;
+    std::function<void(bool pullingToShow, float ly, float vyPxPerSec, bool cancelled, int64_t eventTimeMs)> onPanelPullRelease;
 };
 
 struct BackendAudioStatus {
@@ -65,7 +67,9 @@ private:
     float mDownY = 0.0f;
     float mLastX = 0.0f;
     float mLastY = 0.0f;
+    float mVelY = 0.0f;
     int64_t mDownMs = 0;
+    int64_t mLastSampleMs = 0;
 };
 
 class IPlatformBackend {

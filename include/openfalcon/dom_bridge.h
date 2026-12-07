@@ -70,10 +70,13 @@ public:
     bool isSeekbarDragging() const { return mSeekbarNodeId > 0 && mSeekbarDragging; }
     bool canHorizontalScrollRightAt(float lx, float ly);
 
-    // Frame-driven scroll/snap fling animations and long-press timer
+    // Frame-driven scroll/snap fling animations, press-feedback fade, and long-press timer
     int64_t tickAnimations(int64_t nowMs);
-    bool hasActiveAnimation() const { return mScrollAnim.active; }
+    bool hasActiveAnimation() const { return mScrollAnim.active || mActivePress.active; }
+    bool hasPendingPressVisual() const { return mActivePress.active && mActivePress.unrenderedDown; }
+    void markPressVisualPresented() { mActivePress.unrenderedDown = false; }
     void cancelScrollAnimation();
+    void clearActivePressImmediate();
 
     // Ensure flex layout is up to date (O(1) no-op when subtreeLayoutDirty is false)
     void ensureLayout();
@@ -223,6 +226,20 @@ private:
         int64_t durationMs = 0;
         int64_t lastTickMs = 0;
     } mScrollAnim;
+
+    struct ActivePressState {
+        bool active = false;
+        bool releasing = false;
+        bool unrenderedDown = false;
+        int rootNodeId = 0;
+        std::vector<int> nodeIds;
+        int64_t downMs = 0;
+        int64_t fadeStartMs = 0;
+        int64_t fadeDurationMs = 110;
+    } mActivePress;
+
+    void activatePressForTarget(int rootNodeId, int64_t nowMs);
+    void releaseActivePress(int64_t nowMs);
 
     LaunchAppCallback mLaunchAppCb;
     ExitAppCallback mExitAppCb;

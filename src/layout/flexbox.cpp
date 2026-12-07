@@ -368,6 +368,65 @@ static Align parseAlign(const std::string &v) {
     return Align::Auto;
 }
 
+static bool parseCssTransformScale(const std::string &val, float &outSx, float &outSy) {
+    bool parsed = false;
+    size_t sc = val.find("scale(");
+    if (sc != std::string::npos) {
+        size_t end = val.find(')', sc + 6);
+        if (end != std::string::npos) {
+            std::string inner = val.substr(sc + 6, end - (sc + 6));
+            size_t comma = inner.find(',');
+            if (comma != std::string::npos) {
+                char *e1 = nullptr, *e2 = nullptr;
+                std::string p1 = trimStr(inner.substr(0, comma));
+                std::string p2 = trimStr(inner.substr(comma + 1));
+                float sx = std::strtof(p1.c_str(), &e1);
+                float sy = std::strtof(p2.c_str(), &e2);
+                if (e1 != p1.c_str() && e2 != p2.c_str()) {
+                    outSx = std::clamp(sx, 0.05f, 4.0f);
+                    outSy = std::clamp(sy, 0.05f, 4.0f);
+                    parsed = true;
+                }
+            } else {
+                char *e1 = nullptr;
+                std::string p1 = trimStr(inner);
+                float s = std::strtof(p1.c_str(), &e1);
+                if (e1 != p1.c_str()) {
+                    outSx = outSy = std::clamp(s, 0.05f, 4.0f);
+                    parsed = true;
+                }
+            }
+        }
+    }
+    size_t sxPos = val.find("scaleX(");
+    if (sxPos != std::string::npos) {
+        size_t end = val.find(')', sxPos + 7);
+        if (end != std::string::npos) {
+            std::string p1 = trimStr(val.substr(sxPos + 7, end - (sxPos + 7)));
+            char *e1 = nullptr;
+            float sx = std::strtof(p1.c_str(), &e1);
+            if (e1 != p1.c_str()) {
+                outSx = std::clamp(sx, 0.05f, 4.0f);
+                parsed = true;
+            }
+        }
+    }
+    size_t syPos = val.find("scaleY(");
+    if (syPos != std::string::npos) {
+        size_t end = val.find(')', syPos + 7);
+        if (end != std::string::npos) {
+            std::string p1 = trimStr(val.substr(syPos + 7, end - (syPos + 7)));
+            char *e1 = nullptr;
+            float sy = std::strtof(p1.c_str(), &e1);
+            if (e1 != p1.c_str()) {
+                outSy = std::clamp(sy, 0.05f, 4.0f);
+                parsed = true;
+            }
+        }
+    }
+    return parsed;
+}
+
 void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::string &rawVal,
                     float vw, float vh, float pxScale, float designHeight) {
     std::string key = kebabToCamel(trimStr(rawKey));
@@ -378,6 +437,67 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
     auto parseLen = [&](const std::string &s) -> CssLength {
         return parseCssLengthScaled(s, pxScale, designHeight);
     };
+
+    // Handle Weex/Falcon ':active' pseudo-class style keys (e.g. opacity:active, backgroundColor:active)
+    if (key.size() > 7 && key.compare(key.size() - 7, 7, ":active") == 0) {
+        std::string baseKey = key.substr(0, key.size() - 7);
+        if (baseKey == "opacity") {
+            st.activeOpacity = std::clamp(std::strtof(val.c_str(), nullptr), 0.0f, 1.0f);
+            st.hasActiveOpacity = true;
+            st.hasActiveStyle = true;
+            return;
+        }
+        if (baseKey == "backgroundColor" || baseKey == "background" || baseKey == "backgroundImage") {
+            std::string lv = toLowerCopy(val);
+            size_t urlPos = lv.find("url(");
+            if (urlPos != std::string::npos) {
+                size_t start = urlPos + 4;
+                size_t end = val.find(')', start);
+                std::string u = (end != std::string::npos) ? val.substr(start, end - start) : val.substr(start);
+                u = trimStr(u);
+                if (u.size() >= 2 &&
+                    ((u.front() == '"' && u.back() == '"') || (u.front() == '\'' && u.back() == '\''))) {
+                    u = trimStr(u.substr(1, u.size() - 2));
+                }
+                st.activeBgImage = u;
+                st.hasActiveStyle = true;
+            } else {
+                ColorRGBA c = parseCssColor(val);
+                if (c.isVisible() || lv == "transparent") {
+                    st.activeBgColor = c;
+                    st.hasActiveBgColor = true;
+                    st.hasActiveStyle = true;
+                }
+            }
+            return;
+        }
+        if (baseKey == "borderColor" || baseKey == "borderTopColor" || baseKey == "borderBottomColor") {
+            st.activeBorderColor = parseCssColor(val);
+            st.hasActiveBorderColor = true;
+            st.hasActiveStyle = true;
+            return;
+        }
+        if (baseKey == "color") {
+            ColorRGBA c = parseCssColor(val);
+            if (c.isVisible()) {
+                st.activeColor = c;
+                st.hasActiveColor = true;
+                st.hasActiveStyle = true;
+            }
+            return;
+        }
+        if (baseKey == "transform") {
+            float sx = 1.0f, sy = 1.0f;
+            if (parseCssTransformScale(val, sx, sy)) {
+                st.activeScaleX = sx;
+                st.activeScaleY = sy;
+                st.hasActiveScale = true;
+                st.hasActiveStyle = true;
+            }
+            return;
+        }
+        return;
+    }
 
     if (key == "display") {
         st.displayNone = (toLowerCopy(val) == "none");
@@ -468,34 +588,51 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
     } else if (key == "bottom") {
         st.bottom = parseLen(val);
     } else if (key == "padding") {
+        auto setPad = [&](const std::string &s, CssLength &dst) {
+            CssLength l = parseLen(s);
+            if (l.unit != UnitType::Auto && l.value < 0.0f) return;
+            dst = l;
+        };
         auto p = splitWs(val);
         if (p.size() == 1) {
-            st.paddingTop = st.paddingRight = st.paddingBottom = st.paddingLeft = parseLen(p[0]);
+            setPad(p[0], st.paddingTop);
+            setPad(p[0], st.paddingRight);
+            setPad(p[0], st.paddingBottom);
+            setPad(p[0], st.paddingLeft);
         } else if (p.size() == 2) {
-            st.paddingTop = st.paddingBottom = parseLen(p[0]);
-            st.paddingRight = st.paddingLeft = parseLen(p[1]);
+            setPad(p[0], st.paddingTop);
+            setPad(p[0], st.paddingBottom);
+            setPad(p[1], st.paddingRight);
+            setPad(p[1], st.paddingLeft);
         } else if (p.size() == 3) {
-            st.paddingTop = parseLen(p[0]);
-            st.paddingRight = st.paddingLeft = parseLen(p[1]);
-            st.paddingBottom = parseLen(p[2]);
+            setPad(p[0], st.paddingTop);
+            setPad(p[1], st.paddingRight);
+            setPad(p[1], st.paddingLeft);
+            setPad(p[2], st.paddingBottom);
         } else if (p.size() >= 4) {
-            st.paddingTop = parseLen(p[0]);
-            st.paddingRight = parseLen(p[1]);
-            st.paddingBottom = parseLen(p[2]);
-            st.paddingLeft = parseLen(p[3]);
+            setPad(p[0], st.paddingTop);
+            setPad(p[1], st.paddingRight);
+            setPad(p[2], st.paddingBottom);
+            setPad(p[3], st.paddingLeft);
         }
     } else if (key == "paddingTop") {
-        st.paddingTop = parseLen(val);
+        CssLength l = parseLen(val);
+        if (l.unit == UnitType::Auto || l.value >= 0.0f) st.paddingTop = l;
     } else if (key == "paddingRight") {
-        st.paddingRight = parseLen(val);
+        CssLength l = parseLen(val);
+        if (l.unit == UnitType::Auto || l.value >= 0.0f) st.paddingRight = l;
     } else if (key == "paddingBottom") {
-        st.paddingBottom = parseLen(val);
+        CssLength l = parseLen(val);
+        if (l.unit == UnitType::Auto || l.value >= 0.0f) st.paddingBottom = l;
     } else if (key == "paddingLeft") {
-        st.paddingLeft = parseLen(val);
+        CssLength l = parseLen(val);
+        if (l.unit == UnitType::Auto || l.value >= 0.0f) st.paddingLeft = l;
     } else if (key == "paddingHorizontal") {
-        st.paddingLeft = st.paddingRight = parseLen(val);
+        CssLength l = parseLen(val);
+        if (l.unit == UnitType::Auto || l.value >= 0.0f) st.paddingLeft = st.paddingRight = l;
     } else if (key == "paddingVertical") {
-        st.paddingTop = st.paddingBottom = parseLen(val);
+        CssLength l = parseLen(val);
+        if (l.unit == UnitType::Auto || l.value >= 0.0f) st.paddingTop = st.paddingBottom = l;
     } else if (key == "margin") {
         auto m = splitWs(val);
         if (m.size() == 1) {
@@ -575,9 +712,10 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
                 if (c.isVisible()) st.borderColor = c;
             }
         }
-    } else if (key == "borderRadius" || key == "borderTopLeftRadius" || key == "borderTopRightRadius") {
+    } else if (key == "borderRadius" || key == "borderTopLeftRadius" || key == "borderTopRightRadius" ||
+               key == "borderBottomLeftRadius" || key == "borderBottomRightRadius") {
         float br = parseLen(val).resolve(0, vw, vh);
-        if (!std::isnan(br)) st.borderRadius = std::max(0.0f, br);
+        if (!std::isnan(br)) st.borderRadius = std::max(st.borderRadius, std::max(0.0f, br));
     } else if (key == "backgroundColor" || key == "background" || key == "backgroundImage") {
         std::string lv = toLowerCopy(val);
         size_t urlPos = lv.find("url(");
@@ -614,8 +752,12 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
         st.zIndex = std::atoi(val.c_str());
     } else if (key == "pointerEvents") {
         st.pointerEventsNone = (toLowerCopy(val) == "none");
+    } else if (key == "visibility") {
+        st.visibilityHidden = (toLowerCopy(val) == "hidden");
     } else if (key == "overflow" || key == "overflowY" || key == "overflowX") {
-        st.overflowHidden = (toLowerCopy(val) == "hidden");
+        std::string lv = toLowerCopy(val);
+        st.overflowHidden = (lv != "visible");
+        st.overflowExplicit = true;
     } else if (key == "fontSize") {
         float fs = parseLen(val).resolve(0, vw, vh);
         if (!std::isnan(fs) && fs > 1.0f) {
@@ -668,6 +810,20 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
         else st.textAlign = TextAlign::Left;
     } else if (key == "lines" || key == "maxLines" || key == "webkitLineClamp") {
         st.maxLines = std::max(0, std::atoi(val.c_str()));
+    } else if (key == "whiteSpace") {
+        if (toLowerCopy(val) == "nowrap" && st.maxLines == 0) {
+            st.maxLines = 1;
+        }
+    } else if (key == "transitionDuration") {
+        std::string lv = toLowerCopy(trimStr(val));
+        char *endp = nullptr;
+        float dv = std::strtof(lv.c_str(), &endp);
+        if (endp != lv.c_str() && dv >= 0.0f) {
+            std::string u = trimStr(std::string(endp));
+            int ms = (u == "s") ? static_cast<int>(std::lround(dv * 1000.0f))
+                                : static_cast<int>(std::lround(dv));
+            st.transitionDurationMs = std::clamp(ms, 0, 2000);
+        }
     } else if (key == "lineHeight") {
         std::string s = trimStr(val);
         char *endp = nullptr;
@@ -701,15 +857,28 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
                 if (!std::isnan(v)) st.translateY = v;
             }
         }
+        float sx = st.scaleX, sy = st.scaleY;
+        const bool hasScale = parseCssTransformScale(val, sx, sy);
+        if (hasScale) {
+            st.scaleX = sx;
+            st.scaleY = sy;
+        }
         if (isCompatAuditEnabled() && tx == std::string::npos && ty == std::string::npos &&
-            !val.empty() && toLowerCopy(val) != "none") {
+            !hasScale && !val.empty() && toLowerCopy(val) != "none") {
             recordCompatIssue("unhandled_css_transform", val, rawKey);
         }
     } else if (isCompatAuditEnabled()) {
-        // Ignore benign defaults that match OpenFalcon's implicit layout/border model
+        // Ignore benign defaults/hints that match OpenFalcon's layout, transition, or border model
         if (!((key == "boxSizing" && toLowerCopy(val) == "border-box") ||
               (key == "borderStyle" && toLowerCopy(val) == "solid") ||
-              key == "fontFamily")) {
+              key == "fontFamily" || key == "alignContent" ||
+              key == "transitionProperty" || key == "transitionTimingFunction" ||
+              key == "transitionDelay" || key == "transition" ||
+              key == "animationName" || key == "animationDuration" ||
+              key == "animationTimingFunction" || key == "animationDelay" ||
+              key == "animationIterationCount" || key == "animationDirection" ||
+              key == "animationFillMode" || key == "animation" ||
+              key == "backgroundRepeat" || key == "backgroundPosition" || key == "backgroundSize")) {
             recordCompatIssue("unhandled_css_prop", key, val);
         }
     }
@@ -831,12 +1000,30 @@ void measureIntrinsic(DomNode *node, float availW, float vw, float vh, cairo_t *
     }
 
     if (isImageTag(node->tag)) {
+        float defImgSize = 48.0f;
+        if (node->tag == "qrcode") {
+            defImgSize = 180.0f;
+            for (const char *k : {"backgroundSize", "size", "qrSize"}) {
+                auto itSz = node->attrs.find(k);
+                if (itSz != node->attrs.end() && !itSz->second.empty()) {
+                    float parsedSz = parseCssLength(itSz->second).resolve(availW, vw, vh);
+                    if (!std::isnan(parsedSz) && parsedSz > 4.0f) {
+                        defImgSize = parsedSz;
+                        break;
+                    }
+                }
+            }
+        }
         auto itW = node->attrs.find("__natW");
         auto itH = node->attrs.find("__natH");
-        float natW = (itW != node->attrs.end()) ? std::strtof(itW->second.c_str(), nullptr) : 48.0f;
-        float natH = (itH != node->attrs.end()) ? std::strtof(itH->second.c_str(), nullptr) : 48.0f;
-        if (natW <= 0) natW = 48.0f;
-        if (natH <= 0) natH = 48.0f;
+        float natW = (node->tag != "qrcode" && itW != node->attrs.end())
+                         ? std::strtof(itW->second.c_str(), nullptr)
+                         : defImgSize;
+        float natH = (node->tag != "qrcode" && itH != node->attrs.end())
+                         ? std::strtof(itH->second.c_str(), nullptr)
+                         : defImgSize;
+        if (natW <= 0) natW = defImgSize;
+        if (natH <= 0) natH = defImgSize;
         float w = 0.0f, h = 0.0f;
         if (!std::isnan(explicitW)) {
             w = explicitW;
@@ -1338,10 +1525,13 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
 
             layoutSubtree(it.node, childX, childY, childW, childH, vw, vh, cr);
 
-            float effChildW = (!it.node->style.overflowHidden && !it.node->isScrollable())
+            const bool allowChildContentExpand =
+                (!it.node->style.overflowHidden && !it.node->isScrollable()) ||
+                (node->isScrollable() && !it.node->style.overflowExplicit && !it.node->isScrollable());
+            float effChildW = allowChildContentExpand
                                   ? std::max(childW, it.node->layout.contentW)
                                   : childW;
-            float effChildH = (!it.node->style.overflowHidden && !it.node->isScrollable())
+            float effChildH = allowChildContentExpand
                                   ? std::max(childH, it.node->layout.contentH)
                                   : childH;
             maxRight = std::max(maxRight, childX + effChildW + (isRow ? it.marginMainEnd : it.marginCrossEnd));
@@ -1393,10 +1583,58 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
         float mt = resolveOrZero(cs.marginTop, refH, vw, vh);
         float mb = resolveOrZero(cs.marginBottom, refH, vw, vh);
 
+        // Yoga / CSS Flexbox §4.1 static position when both insets on an axis are 'auto':
+        // align within the parent flex container's content box using justifyContent (main) and alignItems/alignSelf (cross).
+        float staticX = baseX + (isFixed ? 0.0f : padL) + ml;
+        float staticY = baseY + (isFixed ? 0.0f : padT) + mt;
+        if (!isFixed) {
+            const float availX = std::max(0.0f, innerW);
+            const float availY = std::max(0.0f, innerH);
+            const float outerW = cw + ml + mr;
+            const float outerH = chH + mt + mb;
+            const Align crossAlign = (cs.alignSelf != Align::Auto) ? cs.alignSelf : st.alignItems;
+
+            auto justifyOffset = [&](float avail, float itemOuter) -> float {
+                switch (st.justifyContent) {
+                    case Justify::Center:
+                    case Justify::SpaceAround:
+                    case Justify::SpaceEvenly:
+                        return (avail - itemOuter) * 0.5f;
+                    case Justify::FlexEnd:
+                        return avail - itemOuter;
+                    case Justify::FlexStart:
+                    case Justify::SpaceBetween:
+                    default:
+                        return 0.0f;
+                }
+            };
+            auto alignOffset = [&](float avail, float itemOuter) -> float {
+                switch (crossAlign) {
+                    case Align::Center:
+                        return (avail - itemOuter) * 0.5f;
+                    case Align::FlexEnd:
+                        return avail - itemOuter;
+                    case Align::FlexStart:
+                    case Align::Stretch:
+                    case Align::Auto:
+                    default:
+                        return 0.0f;
+                }
+            };
+
+            if (isRow) {
+                staticX += justifyOffset(availX, outerW);
+                staticY += alignOffset(availY, outerH);
+            } else {
+                staticX += alignOffset(availX, outerW);
+                staticY += justifyOffset(availY, outerH);
+            }
+        }
+
         float cx = !std::isnan(l) ? (baseX + l + ml)
-                 : (!std::isnan(r) ? (baseX + refW - r - mr - cw) : (baseX + padL + ml));
+                 : (!std::isnan(r) ? (baseX + refW - r - mr - cw) : staticX);
         float cy = !std::isnan(t) ? (baseY + t + mt)
-                 : (!std::isnan(b) ? (baseY + refH - b - mb - chH) : (baseY + padT + mt));
+                 : (!std::isnan(b) ? (baseY + refH - b - mb - chH) : staticY);
 
         layoutSubtree(ch, cx, cy, cw, chH, vw, vh, cr);
     }
@@ -1429,13 +1667,16 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
     // Compute subtree visual bounding box (in node-local coords) & descendant flags for O(1) culling
     node->hasFixedDescendant = (st.position == PositionType::Fixed);
     node->hasImageDescendant = (isImageTag(node->tag) || !st.backgroundImage.empty() || richTextHasImg);
+    node->hasOverflowingChild = false;
     node->minSubtreeZ = 0;
     node->maxSubtreeZ = 0;
     float vMinX = -2.0f;
     float vMinY = -2.0f;
     float vMaxX = node->layout.w + 2.0f;
     float vMaxY = node->layout.h + 2.0f;
-    const bool clipsChildren = st.overflowHidden || node->isScrollable();
+    const bool zeroAreaSelf = (node->layout.w <= 0.1f || node->layout.h <= 0.1f);
+    const bool clipsChildren = node->isScrollable() ||
+                               (st.overflowHidden && (!zeroAreaSelf || st.overflowExplicit));
 
     for (DomNode *ch : node->children) {
         if (ch->style.displayNone || ch->tag == "#comment") continue;
@@ -1448,12 +1689,26 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
             node->minSubtreeZ = std::min(node->minSubtreeZ, ch->minSubtreeZ);
             node->maxSubtreeZ = std::max(node->maxSubtreeZ, ch->maxSubtreeZ);
         }
-        if (!clipsChildren && ch->style.position != PositionType::Fixed &&
+        if (ch->style.position != PositionType::Fixed &&
             (ch->visualMaxX > ch->visualMinX) && (ch->visualMaxY > ch->visualMinY)) {
-            vMinX = std::min(vMinX, ch->layout.x + ch->visualMinX);
-            vMinY = std::min(vMinY, ch->layout.y + ch->visualMinY);
-            vMaxX = std::max(vMaxX, ch->layout.x + ch->visualMaxX);
-            vMaxY = std::max(vMaxY, ch->layout.y + ch->visualMaxY);
+            const float cMinX = ch->layout.x + ch->visualMinX;
+            const float cMinY = ch->layout.y + ch->visualMinY;
+            const float cMaxX = ch->layout.x + ch->visualMaxX;
+            const float cMaxY = ch->layout.y + ch->visualMaxY;
+            if (!zeroAreaSelf &&
+                (ch->layout.x < -0.5f || ch->layout.y < -0.5f ||
+                 ch->layout.x + ch->layout.w > node->layout.w + 0.5f ||
+                 ch->layout.y + ch->layout.h > node->layout.h + 0.5f ||
+                 cMinX < -2.5f || cMinY < -2.5f ||
+                 cMaxX > node->layout.w + 2.5f || cMaxY > node->layout.h + 2.5f)) {
+                node->hasOverflowingChild = true;
+            }
+            if (!clipsChildren) {
+                vMinX = std::min(vMinX, cMinX);
+                vMinY = std::min(vMinY, cMinY);
+                vMaxX = std::max(vMaxX, cMaxX);
+                vMaxY = std::max(vMaxY, cMaxY);
+            }
         }
     }
 
