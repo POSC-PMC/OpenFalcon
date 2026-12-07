@@ -17,12 +17,13 @@
   "iconFallbackKeys": ["almond_platform", "x3s_platform", "theme-coco", "default"],
   "screen": {
     "width": 960,
-    "height": 280,
+    "height": 266,
     "xOffset": 0,
-    "yOffset": 0,
+    "yOffset": 107,
     "surfaceWidth": 960,
-    "surfaceHeight": 280,
+    "surfaceHeight": 480,
     "stripMode": true,
+    "supportsLeftHandMode": true,
     "gripRightRotates180": true
   },
   "quirks": {
