@@ -89,28 +89,33 @@ static const char *const kPreVueBootstrapJs = R"JS(
   g.SVGElement = function() {};
   g.getComputedStyle = function(el) { return (el && el._inlineStyle) || {}; };
 
-  // Timers backed by C++ JQuick::Looper
+  // Timers backed by C++ JQuick::Looper (shared state across Pre/Post Vue bootstrap IIFEs)
+  var rtState = g.__of_rt_state;
+  if (!rtState) {
+    rtState = { pageStack: [], timerMap: {}, serviceCallDepth: 0 };
+    Object.defineProperty(g, "__of_rt_state", { value: rtState, configurable: true });
+  }
   var nextTimerId = 1;
-  var timerMap = {};
-  var serviceCallDepth = 0;
+  var timerMap = rtState.timerMap;
+  var pageStack = rtState.pageStack;
   g.__of_fire_timer = function(id) {
     var entry = timerMap[id];
     if (!entry) return;
     if (!entry.repeat) delete timerMap[id];
-    if (entry.inService) serviceCallDepth++;
+    if (entry.inService) rtState.serviceCallDepth++;
     try {
       entry.fn.apply(null, entry.args);
     } catch (e) {
       g.console.error("Timer exception:", e);
     } finally {
-      if (entry.inService && serviceCallDepth > 0) serviceCallDepth--;
+      if (entry.inService && rtState.serviceCallDepth > 0) rtState.serviceCallDepth--;
     }
   };
   g.setTimeout = function(fn, ms) {
     if (typeof fn !== "function") return 0;
     var id = nextTimerId++;
     var args = Array.prototype.slice.call(arguments, 2);
-    var inSvc = serviceCallDepth > 0;
+    var inSvc = rtState.serviceCallDepth > 0;
     var ownerPage = (!inSvc && pageStack.length > 0) ? pageStack[pageStack.length - 1] : null;
     timerMap[id] = { fn: fn, args: args, repeat: false, inService: inSvc, page: ownerPage };
     __of_schedule_timer(id, Math.max(0, Number(ms) || 0), false, ownerPage !== null);
@@ -127,7 +132,7 @@ static const char *const kPreVueBootstrapJs = R"JS(
     var id = nextTimerId++;
     var args = Array.prototype.slice.call(arguments, 2);
     var interval = Math.max(4, Number(ms) || 16);
-    var inSvc = serviceCallDepth > 0;
+    var inSvc = rtState.serviceCallDepth > 0;
     var ownerPage = (!inSvc && pageStack.length > 0) ? pageStack[pageStack.length - 1] : null;
     timerMap[id] = { fn: fn, args: args, repeat: true, inService: inSvc, page: ownerPage };
     __of_schedule_timer(id, interval, true, ownerPage !== null);
@@ -912,6 +917,14 @@ static const char *const kPostVueBootstrapJs = R"JS(
   if (!Vue) throw new Error("Vue 2 runtime failed to initialize");
   g.Vue = Vue;
 
+  var rtState = g.__of_rt_state;
+  if (!rtState) {
+    rtState = { pageStack: [], timerMap: {}, serviceCallDepth: 0 };
+    Object.defineProperty(g, "__of_rt_state", { value: rtState, configurable: true });
+  }
+  var timerMap = rtState.timerMap;
+  var pageStack = rtState.pageStack;
+
   Vue.config.silent = true;
   Vue.config.productionTip = false;
   Vue.config.devtools = false;
@@ -1328,7 +1341,6 @@ static const char *const kPostVueBootstrapJs = R"JS(
     }
   };
 
-  var pageStack = [];
   var appInstance = null;
 
   function normalizePageKey(rawUrl) {
@@ -1760,14 +1772,14 @@ static const char *const kPostVueBootstrapJs = R"JS(
   };
   FalconService.prototype.persistent = FalconService.prototype.$persistent;
   FalconService.prototype.setTimeout = function() {
-    serviceCallDepth++;
+    rtState.serviceCallDepth++;
     try { return g.setTimeout.apply(g, arguments); }
-    finally { if (serviceCallDepth > 0) serviceCallDepth--; }
+    finally { if (rtState.serviceCallDepth > 0) rtState.serviceCallDepth--; }
   };
   FalconService.prototype.setInterval = function() {
-    serviceCallDepth++;
+    rtState.serviceCallDepth++;
     try { return g.setInterval.apply(g, arguments); }
-    finally { if (serviceCallDepth > 0) serviceCallDepth--; }
+    finally { if (rtState.serviceCallDepth > 0) rtState.serviceCallDepth--; }
   };
   FalconService.prototype.clearTimeout = function(id) { return g.clearTimeout(id); };
   FalconService.prototype.clearInterval = function(id) { return g.clearInterval(id); };
@@ -2295,13 +2307,13 @@ static const char *const kPostVueBootstrapJs = R"JS(
       await g.__of_boot_app_only("");
       var existing = g.__of_services[serviceKey];
       if (existing) {
-        serviceCallDepth++;
+        rtState.serviceCallDepth++;
         try {
           if (typeof existing.onNewOptions === "function") existing.onNewOptions(opts || {});
         } catch (e) {
           g.console.error("service.onNewOptions err:", e);
         } finally {
-          if (serviceCallDepth > 0) serviceCallDepth--;
+          if (rtState.serviceCallDepth > 0) rtState.serviceCallDepth--;
         }
         if (typeof __of_service_ready === "function") __of_service_ready(serviceKey);
         return true;
@@ -2317,7 +2329,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
       var Def = mod && (mod.default || mod);
       var svc = null;
       var createPromise = null;
-      serviceCallDepth++;
+      rtState.serviceCallDepth++;
       try {
         if (typeof Def === "function") {
           svc = new Def();
@@ -2352,7 +2364,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
           }
         } catch (e) { g.console.error("service.onCreate err:", e); }
       } finally {
-        if (serviceCallDepth > 0) serviceCallDepth--;
+        if (rtState.serviceCallDepth > 0) rtState.serviceCallDepth--;
       }
       if (createPromise) {
         try { await createPromise; }
@@ -2400,28 +2412,28 @@ static const char *const kPostVueBootstrapJs = R"JS(
         params = paramsJson;
       }
     }
-    serviceCallDepth++;
+    rtState.serviceCallDepth++;
     try {
       svc.onCommand(action, params, reply);
     } catch (e) {
       g.console.error("service.onCommand err:", e);
       reply(-1, undefined);
     } finally {
-      if (serviceCallDepth > 0) serviceCallDepth--;
+      if (rtState.serviceCallDepth > 0) rtState.serviceCallDepth--;
     }
   };
 
   g.__of_dispatch_service_link = function(serviceKey, connected) {
     var svc = g.__of_services && g.__of_services[serviceKey];
     if (!svc) return;
-    serviceCallDepth++;
+    rtState.serviceCallDepth++;
     try {
       if (connected && typeof svc.onConnected === "function") svc.onConnected();
       else if (!connected && typeof svc.onDisconnected === "function") svc.onDisconnected();
     } catch (e) {
       g.console.error("service link cb err:", e);
     } finally {
-      if (serviceCallDepth > 0) serviceCallDepth--;
+      if (rtState.serviceCallDepth > 0) rtState.serviceCallDepth--;
     }
   };
 

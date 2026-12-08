@@ -811,6 +811,15 @@ public:
             mHomeAppId = "openpen-home";
             homeOk = launchApp(mHomeAppId, "index");
         }
+        if (homeOk && mSession && mSession->bootFailed &&
+            (!mSession->domBridge || !mSession->domBridge->activeRoot())) {
+            homeOk = false;
+        }
+        if (!homeOk) {
+            fprintf(stderr, "[OpenFalcon] Fatal: initial home app failed to boot; aborting startup\n");
+            shutdown();
+            return false;
+        }
         if (initialAppOverride != "openpen-home") {
             for (const auto &svc : mProfile.bootServices) {
                 enqueueStartService(svc);
@@ -2952,7 +2961,7 @@ private:
                 JSValue g = JS_GetGlobalObject(s->ctx);
                 for (const char *prop : {"$app", "$page", "$pages", "Vue", "$falcon",
                                          "__of_node_registry", "__of_vm_stack", "__of_global_styles",
-                                         "__of_services", "__of_cmod_cache", "__of_bridge",
+                                         "__of_services", "__of_rt_state", "__of_cmod_cache", "__of_bridge",
                                          "document", "window"}) {
                     JS_SetPropertyStr(s->ctx, g, prop, JS_UNDEFINED);
                 }
