@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -199,7 +200,14 @@ bool Gles2Renderer::init(struct wl_display *display, struct wl_surface *surface,
     mBufW = bufW;
     mBufH = bufH;
 
-    EGLDisplay edpy = eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, display, nullptr);
+    EGLDisplay edpy = EGL_NO_DISPLAY;
+    using PfnEglGetPlatformDisplay =
+        EGLDisplay (EGLAPIENTRY *)(EGLenum platform, void *native_display, const intptr_t *attrib_list);
+    auto getPlatformDpy =
+        reinterpret_cast<PfnEglGetPlatformDisplay>(eglGetProcAddress("eglGetPlatformDisplay"));
+    if (getPlatformDpy) {
+        edpy = getPlatformDpy(EGL_PLATFORM_WAYLAND_KHR, display, nullptr);
+    }
     if (edpy == EGL_NO_DISPLAY) {
         auto getPlatformDpyExt =
             reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(eglGetProcAddress("eglGetPlatformDisplayEXT"));

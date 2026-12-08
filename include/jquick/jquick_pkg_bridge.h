@@ -14,7 +14,17 @@
 
 namespace openfalcon {
 class PackageManager;
-void reloadStockPackageBridge();
+struct StockPkgReloadSummary {
+    bool changed = false;
+    std::vector<std::string> installed;
+    std::vector<std::string> removed;
+    std::vector<std::string> updated;
+    std::vector<std::string> desktopShown;
+    std::vector<std::string> desktopHidden;
+};
+void reloadStockPackageBridge(StockPkgReloadSummary *outSummary = nullptr);
+bool hasStockPackageBridgeChangedOnDisk();
+std::string exportStockPackageBridgeDiagJson();
 }
 
 namespace JQuick {

@@ -14,6 +14,7 @@
 #include <fstream>
 #include <map>
 #include <poll.h>
+#include <set>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -273,6 +274,108 @@ std::string resolvePreferredIcon(JSContext *ctx, JSValueConst propsObj,
     return {};
 }
 
+std::string ensureTrailingSlash(std::string p) {
+    if (!p.empty() && p.back() != '/') p.push_back('/');
+    return p;
+}
+
+std::set<std::string> loadSystemPresetAppIds(JSContext *ctx) {
+    std::set<std::string> ids;
+    if (!ctx) return ids;
+    const char *const kPresetFiles[] = {
+        "/etc/miniapp/resources/local_packages.json",
+        "/oem/YoudaoDictPen/output/resources/local_packages.json",
+    };
+    for (const char *path : kPresetFiles) {
+        std::string txt = readFileText(path);
+        if (txt.empty()) continue;
+        JSValue root = JS_ParseJSON(ctx, txt.c_str(), txt.size(), path);
+        if (JS_IsObject(root)) {
+            JSValue arr = JS_GetPropertyStr(ctx, root, "PackageList");
+            if (!JS_IsArray(ctx, arr)) {
+                JS_FreeValue(ctx, arr);
+                arr = JS_GetPropertyStr(ctx, root, "packages");
+            }
+            if (JS_IsArray(ctx, arr)) {
+                uint32_t len = 0;
+                JSValue lv = JS_GetPropertyStr(ctx, arr, "length");
+                JS_ToUint32(ctx, &len, lv);
+                JS_FreeValue(ctx, lv);
+                for (uint32_t i = 0; i < len; ++i) {
+                    JSValue item = JS_GetPropertyUint32(ctx, arr, i);
+                    std::string id = jsPropStr(ctx, item, "id");
+                    if (id.empty()) id = jsPropStr(ctx, item, "appid");
+                    bool sysApp = true;
+                    JSValue sa = JS_GetPropertyStr(ctx, item, "SystemApp");
+                    if (JS_IsBool(sa)) sysApp = (JS_ToBool(ctx, sa) != 0);
+                    JS_FreeValue(ctx, sa);
+                    if (!id.empty() && sysApp) ids.insert(id);
+                    JS_FreeValue(ctx, item);
+                }
+            }
+            JS_FreeValue(ctx, arr);
+        }
+        JS_FreeValue(ctx, root);
+    }
+    return ids;
+}
+
+bool getJsonBoolOrDefault(JSContext *ctx, JSValueConst obj, const char *key, bool defVal, bool *outHasKey = nullptr) {
+    if (!JS_IsObject(obj)) {
+        if (outHasKey) *outHasKey = false;
+        return defVal;
+    }
+    JSValue v = JS_GetPropertyStr(ctx, obj, key);
+    bool res = defVal;
+    bool has = false;
+    if (JS_IsBool(v)) {
+        res = (JS_ToBool(ctx, v) != 0);
+        has = true;
+    } else if (JS_IsNumber(v)) {
+        int32_t iv = 0;
+        if (JS_ToInt32(ctx, &iv, v) == 0) {
+            res = (iv != 0);
+            has = true;
+        }
+    }
+    JS_FreeValue(ctx, v);
+    if (outHasKey) *outHasKey = has;
+    return res;
+}
+
+int32_t getJsonInt32OrDefault(JSContext *ctx, JSValueConst obj, const char *key, int32_t defVal, bool *outHasKey = nullptr) {
+    if (!JS_IsObject(obj)) {
+        if (outHasKey) *outHasKey = false;
+        return defVal;
+    }
+    JSValue v = JS_GetPropertyStr(ctx, obj, key);
+    int32_t res = defVal;
+    bool has = false;
+    if (JS_IsNumber(v) && JS_ToInt32(ctx, &res, v) == 0) {
+        has = true;
+    }
+    JS_FreeValue(ctx, v);
+    if (outHasKey) *outHasKey = has;
+    return res;
+}
+
+std::string jsValueToCompactJson(JSContext *ctx, JSValueConst v) {
+    if (!ctx || JS_IsUndefined(v) || JS_IsNull(v)) return {};
+    JSValue j = JS_JSONStringify(ctx, v, JS_UNDEFINED, JS_UNDEFINED);
+    std::string out;
+    if (JS_IsString(j)) {
+        const char *cs = JS_ToCString(ctx, j);
+        if (cs) {
+            out = cs;
+            JS_FreeCString(ctx, cs);
+        }
+    } else if (JS_IsException(j)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+    JS_FreeValue(ctx, j);
+    return out;
+}
+
 } // namespace
 
 PackageManager::PackageManager() = default;
@@ -281,6 +384,34 @@ PackageManager::~PackageManager() = default;
 void PackageManager::invalidateCache() {
     std::lock_guard<std::recursive_mutex> lk(mMutex);
     mCacheValid = false;
+}
+
+std::string PackageManager::registryFilePath() const {
+    const auto &prof = activeDeviceProfile();
+    for (auto it = prof.storage.packageRegistryFiles.rbegin(); it != prof.storage.packageRegistryFiles.rend(); ++it) {
+        if (it->empty()) continue;
+        if (it->rfind("/etc/", 0) == 0 || it->rfind("/oem/", 0) == 0) continue;
+        struct stat st{};
+        if (stat(it->c_str(), &st) == 0) return *it;
+    }
+    return kUserPackagesJson;
+}
+
+bool PackageManager::reload(JSContext *parseCtx) {
+    std::lock_guard<std::recursive_mutex> lk(mMutex);
+    mCacheValid = false;
+    ensureDirectoriesAndRegistry(parseCtx);
+    (void)listInstalledApps(parseCtx, true);
+    return true;
+}
+
+bool PackageManager::reloadIfChanged(JSContext *parseCtx) {
+    std::lock_guard<std::recursive_mutex> lk(mMutex);
+    std::string fp = computeRegistryFingerprint();
+    if (mCacheValid && fp == mCacheFingerprint) {
+        return false;
+    }
+    return reload(parseCtx);
 }
 
 std::string PackageManager::computeRegistryFingerprint() const {
@@ -480,78 +611,210 @@ bool PackageManager::readManifestFile(JSContext *ctx, const std::string &pkgDir,
 
 void PackageManager::ensureDirectoriesAndRegistry(JSContext *parseCtx) {
     std::lock_guard<std::recursive_mutex> lk(mMutex);
-    if (mReadOnlyStockMode) {
-        // On Youdao Stock OS, never create /userdisk/miniapp/data dirs or overwrite stock registries!
-        return;
-    }
-    mkdirp(kUserPkgRoot);
-    mkdirp(kUserDataRoot);
-    mkdirp("/userdisk/pstore");
-    mkdirp("/userdisk/loli/datas");
-    mkdirp("/userdata/cfg");
-    mkdirp("/userdata/pstore");
-    mkdirp("/userdata/applog");
-    mkdirp("/etc/miniapp/resources");
     const auto &prof = activeDeviceProfile();
-    ensureSysConfigFile(prof.fallbackSn, prof.fallbackSku, prof.hal.backlightDefault);
+    if (!mReadOnlyStockMode) {
+        mkdirp(kUserPkgRoot);
+        mkdirp(kUserDataRoot);
+        mkdirp("/userdisk/pstore");
+        mkdirp("/userdisk/loli/datas");
+        mkdirp("/userdata/cfg");
+        mkdirp("/userdata/pstore");
+        mkdirp("/userdata/applog");
+        mkdirp("/etc/miniapp/resources");
+        ensureSysConfigFile(prof.fallbackSn, prof.fallbackSku, prof.hal.backlightDefault);
 
-    struct stat st{};
-    if (stat(kSysCfgJson, &st) != 0) {
-        char cfgBuf[512];
-        snprintf(cfgBuf, sizeof(cfgBuf),
-                 "{\n"
-                 "  \"width\": %d,\n"
-                 "  \"height\": %d,\n"
-                 "  \"screen\": { \"width\": %d, \"height\": %d, \"xoffset\": %d, \"yoffset\": %d },\n"
-                 "  \"platform\": \"%s\"\n"
-                 "}\n",
-                 prof.screenWidth, prof.screenHeight,
-                 prof.screenWidth, prof.screenHeight, prof.xOffset, prof.yOffset,
-                 prof.platformId.c_str());
-        writeFileAtomic(kSysCfgJson, cfgBuf);
-    }
-    if (stat(kSysPackagesJson, &st) != 0) {
-        writeFileAtomic(kSysPackagesJson, "{\n  \"packages\": []\n}\n");
+        struct stat st{};
+        if (stat(kSysCfgJson, &st) != 0) {
+            char cfgBuf[512];
+            snprintf(cfgBuf, sizeof(cfgBuf),
+                     "{\n"
+                     "  \"width\": %d,\n"
+                     "  \"height\": %d,\n"
+                     "  \"screen\": { \"width\": %d, \"height\": %d, \"xoffset\": %d, \"yoffset\": %d },\n"
+                     "  \"platform\": \"%s\"\n"
+                     "}\n",
+                     prof.screenWidth, prof.screenHeight,
+                     prof.screenWidth, prof.screenHeight, prof.xOffset, prof.yOffset,
+                     prof.platformId.c_str());
+            writeFileAtomic(kSysCfgJson, cfgBuf);
+        }
+        if (stat(kSysPackagesJson, &st) != 0) {
+            writeFileAtomic(kSysPackagesJson, "{\n  \"packages\": []\n}\n");
+        }
     }
 
     if (!parseCtx) return;
 
+    const std::string targetRegPath = registryFilePath();
+    std::string regTxt = readFileText(targetRegPath);
+    if (mReadOnlyStockMode && regTxt.empty()) {
+        // On Youdao Stock OS, never fabricate a new packages.json if stock didn't have one.
+        return;
+    }
+
     // Synchronize packages.json with any unpacked directories in /userdisk/miniapp/data/mini_app/pkg/
-    // while preserving any existing entries/props (such as PStore icon preferences or hidden flags)!
-    std::string regTxt = readFileText(kUserPackagesJson);
+    // and normalize stock/OpenFalcon entries (name, installPath trailing '/', b, category, 0x4000 flag)
+    // while preserving user props (e.g. PStore addDesktop toggles).
     JSValue rootObj = regTxt.empty() ? JS_UNDEFINED : JS_ParseJSON(parseCtx, regTxt.c_str(), regTxt.size(), "packages.json");
     if (!JS_IsObject(rootObj)) {
+        if (mReadOnlyStockMode) {
+            JS_FreeValue(parseCtx, rootObj);
+            return;
+        }
         JS_FreeValue(parseCtx, rootObj);
         rootObj = JS_NewObject(parseCtx);
     }
     JSValue pkgsArr = JS_GetPropertyStr(parseCtx, rootObj, "packages");
     if (!JS_IsArray(parseCtx, pkgsArr)) {
         JS_FreeValue(parseCtx, pkgsArr);
+        if (mReadOnlyStockMode) {
+            JS_FreeValue(parseCtx, rootObj);
+            return;
+        }
         pkgsArr = JS_NewArray(parseCtx);
         JS_SetPropertyStr(parseCtx, rootObj, "packages", JS_DupValue(parseCtx, pkgsArr));
     }
 
+    const std::set<std::string> systemPresetIds = loadSystemPresetAppIds(parseCtx);
     std::map<std::string, uint32_t> existingIds;
     uint32_t arrLen = 0;
     JSValue lenVal = JS_GetPropertyStr(parseCtx, pkgsArr, "length");
     JS_ToUint32(parseCtx, &arrLen, lenVal);
     JS_FreeValue(parseCtx, lenVal);
 
+    bool modified = (regTxt.empty());
+
+    auto computeNormalizedFlag = [&](const std::string &id, int32_t curFlag, bool hasFlag, JSValueConst propsObj) -> int32_t {
+        bool supportUninstIsFalse = false;
+        if (JS_IsObject(propsObj)) {
+            bool hasSu = false;
+            bool su = getJsonBoolOrDefault(parseCtx, propsObj, "supportUnInstall", true, &hasSu);
+            if (hasSu && !su) supportUninstIsFalse = true;
+        }
+        bool isSystem = (systemPresetIds.count(id) > 0) || ((curFlag & 0x3) != 0) || supportUninstIsFalse;
+        if (!isSystem && (curFlag & 0x4000) == 0) {
+            return curFlag | 0x4000;
+        }
+        (void)hasFlag;
+        return curFlag;
+    };
+
     for (uint32_t i = 0; i < arrLen; ++i) {
         JSValue item = JS_GetPropertyUint32(parseCtx, pkgsArr, i);
+        if (!JS_IsObject(item)) {
+            JS_FreeValue(parseCtx, item);
+            continue;
+        }
         std::string id = jsPropStr(parseCtx, item, "appid");
+        if (id.empty()) id = jsPropStr(parseCtx, item, "id");
         if (!id.empty()) existingIds[id] = i;
+
+        std::string name = jsPropStr(parseCtx, item, "name");
+        std::string altName = jsPropStr(parseCtx, item, "appName");
+        std::string installPath = jsPropStr(parseCtx, item, "installPath");
+        std::string altPath = jsPropStr(parseCtx, item, "path");
+
+        std::string resolvedPath = installPath.empty() ? altPath : installPath;
+        bool hasB = false;
+        bool bVal = getJsonBoolOrDefault(parseCtx, item, "b", false, &hasB);
+        if (!hasB && resolvedPath.size() >= 2) {
+            std::string cleanP = stripTrailingSlashes(resolvedPath);
+            if (cleanP.size() >= 2 && cleanP.compare(cleanP.size() - 2, 2, "/b") == 0) bVal = true;
+        }
+        if (resolvedPath.empty() && !id.empty()) {
+            resolvedPath = locateUnpackedPkgDir(id, "", hasB ? (bVal ? 1 : 0) : -1);
+        }
+        std::string normInstallPath = resolvedPath.empty() ? std::string() : ensureTrailingSlash(resolvedPath);
+
+        JSValue propsVal = JS_GetPropertyStr(parseCtx, item, "props");
+        std::string manifestDir = resolvedPath.empty() ? std::string() : stripTrailingSlashes(resolvedPath);
+        if ((name.empty() && altName.empty()) || jsPropStr(parseCtx, item, "icon").empty() ||
+            jsPropStr(parseCtx, item, "version").empty()) {
+            if (!manifestDir.empty()) {
+                std::string mfTxt = readFileText(manifestDir + "/manifest.json");
+                if (!mfTxt.empty()) {
+                    JSValue mf = JS_ParseJSON(parseCtx, mfTxt.c_str(), mfTxt.size(), "manifest.json");
+                    if (JS_IsObject(mf)) {
+                        if (name.empty() && altName.empty()) {
+                            altName = jsPropStr(parseCtx, mf, "appName", id);
+                        }
+                        if (jsPropStr(parseCtx, item, "icon").empty()) {
+                            std::string mIcon = jsPropStr(parseCtx, mf, "icon");
+                            if (!mIcon.empty()) {
+                                JS_SetPropertyStr(parseCtx, item, "icon", JS_NewString(parseCtx, mIcon.c_str()));
+                                modified = true;
+                            }
+                        }
+                        if (jsPropStr(parseCtx, item, "version").empty()) {
+                            std::string mVer = jsPropStr(parseCtx, mf, "version", "1.0.0");
+                            JS_SetPropertyStr(parseCtx, item, "version", JS_NewString(parseCtx, mVer.c_str()));
+                            modified = true;
+                        }
+                    }
+                    JS_FreeValue(parseCtx, mf);
+                }
+            }
+        }
+
+        if (name.empty()) {
+            std::string chosenName = !altName.empty() ? altName : id;
+            if (!chosenName.empty()) {
+                JS_SetPropertyStr(parseCtx, item, "name", JS_NewString(parseCtx, chosenName.c_str()));
+                modified = true;
+            }
+        }
+        if (!altName.empty()) {
+            JSAtom anAtom = JS_NewAtom(parseCtx, "appName");
+            JS_DeleteProperty(parseCtx, item, anAtom, 0);
+            JS_FreeAtom(parseCtx, anAtom);
+            modified = true;
+        }
+        if (!normInstallPath.empty() && installPath != normInstallPath) {
+            JS_SetPropertyStr(parseCtx, item, "installPath", JS_NewString(parseCtx, normInstallPath.c_str()));
+            modified = true;
+        }
+        if (!altPath.empty()) {
+            JSAtom pAtom = JS_NewAtom(parseCtx, "path");
+            JS_DeleteProperty(parseCtx, item, pAtom, 0);
+            JS_FreeAtom(parseCtx, pAtom);
+            modified = true;
+        }
+        if (!hasB) {
+            JS_SetPropertyStr(parseCtx, item, "b", JS_NewBool(parseCtx, bVal ? 1 : 0));
+            modified = true;
+        }
+        JSValue catVal = JS_GetPropertyStr(parseCtx, item, "category");
+        if (!JS_IsString(catVal)) {
+            JS_SetPropertyStr(parseCtx, item, "category", JS_NewString(parseCtx, ""));
+            modified = true;
+        }
+        JS_FreeValue(parseCtx, catVal);
+
+        bool hasFlag = false;
+        int32_t curFlag = getJsonInt32OrDefault(parseCtx, item, "flag", 0, &hasFlag);
+        int32_t newFlag = computeNormalizedFlag(id, curFlag, hasFlag, propsVal);
+        if (!hasFlag || newFlag != curFlag) {
+            JS_SetPropertyStr(parseCtx, item, "flag", JS_NewInt32(parseCtx, newFlag));
+            modified = true;
+        }
+
+        JS_FreeValue(parseCtx, propsVal);
         JS_FreeValue(parseCtx, item);
     }
 
-    bool modified = (regTxt.empty());
-    DIR *d = opendir(kUserPkgRoot);
+    std::string pkgRoot = kUserPkgRoot;
+    if (size_t sl = targetRegPath.rfind('/'); sl != std::string::npos) {
+        pkgRoot = targetRegPath.substr(0, sl);
+    }
+    DIR *d = opendir(pkgRoot.c_str());
     if (d) {
         struct dirent *ent;
         while ((ent = readdir(d)) != nullptr) {
             if (ent->d_name[0] == '.') continue;
-            std::string subDir = std::string(kUserPkgRoot) + "/" + ent->d_name;
-            std::string mfTxt = readFileText(subDir + "/manifest.json");
+            std::string subDir = pkgRoot + "/" + ent->d_name;
+            std::string mfDir = locateUnpackedPkgDir(ent->d_name, subDir, -1);
+            if (mfDir.empty()) mfDir = subDir;
+            std::string mfTxt = readFileText(mfDir + "/manifest.json");
             if (mfTxt.empty()) continue;
 
             JSValue mf = JS_ParseJSON(parseCtx, mfTxt.c_str(), mfTxt.size(), "manifest.json");
@@ -561,18 +824,26 @@ void PackageManager::ensureDirectoriesAndRegistry(JSContext *parseCtx) {
             }
             std::string id = jsPropStr(parseCtx, mf, "appid");
             if (!id.empty() && !existingIds.count(id)) {
+                bool isB = (mfDir.size() >= 2 && mfDir.compare(mfDir.size() - 2, 2, "/b") == 0);
+                JSValue props = JS_GetPropertyStr(parseCtx, mf, "props");
+                int32_t flag = computeNormalizedFlag(id, 0, false, props);
+                if (systemPresetIds.count(id) > 0 && (flag & 0x3) == 0) flag = 3;
+
                 JSValue entry = JS_NewObject(parseCtx);
                 JS_SetPropertyStr(parseCtx, entry, "appid", JS_NewString(parseCtx, id.c_str()));
-                JS_SetPropertyStr(parseCtx, entry, "appName", JS_NewString(parseCtx, jsPropStr(parseCtx, mf, "appName", id).c_str()));
-                JS_SetPropertyStr(parseCtx, entry, "version", JS_NewString(parseCtx, jsPropStr(parseCtx, mf, "version", "1.0.0").c_str()));
+                JS_SetPropertyStr(parseCtx, entry, "b", JS_NewBool(parseCtx, isB ? 1 : 0));
+                JS_SetPropertyStr(parseCtx, entry, "category", JS_NewString(parseCtx, jsPropStr(parseCtx, mf, "category", "").c_str()));
+                JS_SetPropertyStr(parseCtx, entry, "flag", JS_NewInt32(parseCtx, flag));
                 JS_SetPropertyStr(parseCtx, entry, "icon", JS_NewString(parseCtx, jsPropStr(parseCtx, mf, "icon", "icon.png").c_str()));
-                JS_SetPropertyStr(parseCtx, entry, "path", JS_NewString(parseCtx, subDir.c_str()));
-                JSValue props = JS_GetPropertyStr(parseCtx, mf, "props");
+                JS_SetPropertyStr(parseCtx, entry, "installPath", JS_NewString(parseCtx, ensureTrailingSlash(mfDir).c_str()));
+                JS_SetPropertyStr(parseCtx, entry, "name", JS_NewString(parseCtx, jsPropStr(parseCtx, mf, "appName", id).c_str()));
                 if (JS_IsObject(props)) {
                     JS_SetPropertyStr(parseCtx, entry, "props", props);
                 } else {
                     JS_FreeValue(parseCtx, props);
+                    JS_SetPropertyStr(parseCtx, entry, "props", JS_NULL);
                 }
+                JS_SetPropertyStr(parseCtx, entry, "version", JS_NewString(parseCtx, jsPropStr(parseCtx, mf, "version", "1.0.0").c_str()));
                 JS_SetPropertyUint32(parseCtx, pkgsArr, arrLen++, entry);
                 existingIds[id] = arrLen - 1;
                 modified = true;
@@ -586,7 +857,7 @@ void PackageManager::ensureDirectoriesAndRegistry(JSContext *parseCtx) {
         JSValue jsonStr = JS_JSONStringify(parseCtx, rootObj, JS_UNDEFINED, JS_NewInt32(parseCtx, 2));
         const char *cs = JS_ToCString(parseCtx, jsonStr);
         if (cs) {
-            writeFileAtomic(kUserPackagesJson, std::string(cs) + "\n");
+            writeFileAtomic(targetRegPath, std::string(cs) + "\n");
             JS_FreeCString(parseCtx, cs);
         }
         JS_FreeValue(parseCtx, jsonStr);
@@ -656,13 +927,14 @@ std::vector<MiniAppInfo> PackageManager::listInstalledApps(JSContext *parseCtx, 
                     continue;
                 }
 
-                std::string regName = jsPropStr(parseCtx, item, "appName");
-                if (regName.empty()) regName = jsPropStr(parseCtx, item, "name");
+                std::string regName = jsPropStr(parseCtx, item, "name");
+                if (regName.empty()) regName = jsPropStr(parseCtx, item, "appName");
                 if (regName.empty()) regName = jsPropStr(parseCtx, item, "Name");
                 std::string regVer = jsPropStr(parseCtx, item, "version");
                 if (regVer.empty()) regVer = jsPropStr(parseCtx, item, "Version");
                 std::string regCat = jsPropStr(parseCtx, item, "category");
                 if (regCat.empty()) regCat = jsPropStr(parseCtx, item, "Category");
+                int32_t regFlag = getJsonInt32OrDefault(parseCtx, item, "flag", 0);
                 JSValue regProps = JS_GetPropertyStr(parseCtx, item, "props");
 
                 MiniAppInfo info;
@@ -677,12 +949,16 @@ std::vector<MiniAppInfo> PackageManager::listInstalledApps(JSContext *parseCtx, 
                     info.appid = id;
                     info.pkgDir = pkgDir;
                 }
+                info.installPath = ensureTrailingSlash(pkgDir);
+                info.flag = regFlag;
+                info.isSystemPreset = isSys;
                 if (!regName.empty()) info.appName = regName;
                 if (!regVer.empty()) info.version = regVer;
                 if (!regCat.empty()) info.category = regCat;
 
                 // Registry props override manifest props (e.g. PStore desktop visibility & icon preferences!)
                 if (JS_IsObject(regProps)) {
+                    info.propsJson = jsValueToCompactJson(parseCtx, regProps);
                     info.showOnDesktop = evaluateDesktopVisibility(parseCtx, regProps);
                     if (info.showOnDesktop) {
                         std::string ovrIcon = resolvePreferredIcon(parseCtx, regProps, pkgDir, jsPropStr(parseCtx, item, "icon"));
@@ -698,8 +974,16 @@ std::vector<MiniAppInfo> PackageManager::listInstalledApps(JSContext *parseCtx, 
                 info.isSystem = isSys;
                 if (!info.appid.empty()) {
                     auto prevIt = byId.find(info.appid);
-                    if (prevIt != byId.end() && info.category.empty() && !prevIt->second.category.empty()) {
-                        info.category = prevIt->second.category;
+                    if (prevIt != byId.end()) {
+                        if (info.category.empty() && !prevIt->second.category.empty()) {
+                            info.category = prevIt->second.category;
+                        }
+                        if (prevIt->second.isSystemPreset) {
+                            info.isSystemPreset = true;
+                        }
+                        if (info.flag == 0 && prevIt->second.flag != 0) {
+                            info.flag = prevIt->second.flag;
+                        }
                     }
                     byId[info.appid] = info;
                 }
@@ -867,8 +1151,9 @@ bool PackageManager::installAmr(JSContext *parseCtx, const std::string &amrPath,
 
     // Update /userdisk/miniapp/data/mini_app/pkg/packages.json
     ensureDirectoriesAndRegistry(parseCtx);
-    std::string regTxt = readFileText(kUserPackagesJson);
-    JSValue root = JS_ParseJSON(parseCtx, regTxt.c_str(), regTxt.size(), "packages.json");
+    const std::string targetRegPath = registryFilePath();
+    std::string regTxt = readFileText(targetRegPath);
+    JSValue root = regTxt.empty() ? JS_UNDEFINED : JS_ParseJSON(parseCtx, regTxt.c_str(), regTxt.size(), "packages.json");
     if (!JS_IsObject(root)) {
         JS_FreeValue(parseCtx, root);
         root = JS_NewObject(parseCtx);
@@ -888,18 +1173,70 @@ bool PackageManager::installAmr(JSContext *parseCtx, const std::string &amrPath,
     JS_ToUint32(parseCtx, &len, lv);
     JS_FreeValue(parseCtx, lv);
 
-    JSValue newEntry = JS_NewObject(parseCtx);
-    JS_SetPropertyStr(parseCtx, newEntry, "appid", JS_NewString(parseCtx, info.appid.c_str()));
-    JS_SetPropertyStr(parseCtx, newEntry, "appName", JS_NewString(parseCtx, info.appName.c_str()));
-    JS_SetPropertyStr(parseCtx, newEntry, "version", JS_NewString(parseCtx, info.version.c_str()));
-    JS_SetPropertyStr(parseCtx, newEntry, "icon", JS_NewString(parseCtx, jsPropStr(parseCtx, mf, "icon", "icon.png").c_str()));
-    JS_SetPropertyStr(parseCtx, newEntry, "path", JS_NewString(parseCtx, finalDir.c_str()));
+    const std::set<std::string> systemPresetIds = loadSystemPresetAppIds(parseCtx);
+    bool existingFound = false;
+    bool existingB = false;
+    std::string existingCategory;
+    int32_t existingFlag = 0;
+    JSValue existingAddDesktop = JS_UNDEFINED;
+    for (uint32_t i = 0; i < len; ++i) {
+        JSValue it = JS_GetPropertyUint32(parseCtx, arr, i);
+        if (jsPropStr(parseCtx, it, "appid") == info.appid) {
+            existingFound = true;
+            existingB = getJsonBoolOrDefault(parseCtx, it, "b", false);
+            existingCategory = jsPropStr(parseCtx, it, "category");
+            existingFlag = getJsonInt32OrDefault(parseCtx, it, "flag", 0);
+            JSValue oldProps = JS_GetPropertyStr(parseCtx, it, "props");
+            if (JS_IsObject(oldProps)) {
+                JSValue ad = JS_GetPropertyStr(parseCtx, oldProps, "addDesktop");
+                if (JS_IsObject(ad) || JS_IsBool(ad)) {
+                    existingAddDesktop = ad;
+                } else {
+                    JS_FreeValue(parseCtx, ad);
+                }
+            }
+            JS_FreeValue(parseCtx, oldProps);
+            JS_FreeValue(parseCtx, it);
+            break;
+        }
+        JS_FreeValue(parseCtx, it);
+    }
+
+    std::string mfCat = jsPropStr(parseCtx, mf, "category", "");
+    std::string finalCat = !mfCat.empty() ? mfCat : existingCategory;
     JSValue mfProps = JS_GetPropertyStr(parseCtx, mf, "props");
+    bool isSystem = (systemPresetIds.count(info.appid) > 0) ||
+                    (existingFound && (existingFlag & 0x3) != 0);
+    if (!isSystem && JS_IsObject(mfProps)) {
+        bool hasSu = false;
+        bool su = getJsonBoolOrDefault(parseCtx, mfProps, "supportUnInstall", true, &hasSu);
+        if (hasSu && !su) isSystem = true;
+    }
+    int32_t finalFlag = isSystem
+        ? ((existingFound && existingFlag != 0) ? existingFlag : 3)
+        : ((existingFlag & ~0x3) | 0x4000);
+
+    JSValue finalProps = JS_UNDEFINED;
     if (JS_IsObject(mfProps)) {
-        JS_SetPropertyStr(parseCtx, newEntry, "props", mfProps);
+        finalProps = mfProps;
     } else {
         JS_FreeValue(parseCtx, mfProps);
+        finalProps = JS_NewObject(parseCtx);
     }
+    if (!JS_IsUndefined(existingAddDesktop)) {
+        JS_SetPropertyStr(parseCtx, finalProps, "addDesktop", existingAddDesktop);
+    }
+
+    JSValue newEntry = JS_NewObject(parseCtx);
+    JS_SetPropertyStr(parseCtx, newEntry, "appid", JS_NewString(parseCtx, info.appid.c_str()));
+    JS_SetPropertyStr(parseCtx, newEntry, "b", JS_NewBool(parseCtx, existingB ? 1 : 0));
+    JS_SetPropertyStr(parseCtx, newEntry, "category", JS_NewString(parseCtx, finalCat.c_str()));
+    JS_SetPropertyStr(parseCtx, newEntry, "flag", JS_NewInt32(parseCtx, finalFlag));
+    JS_SetPropertyStr(parseCtx, newEntry, "icon", JS_NewString(parseCtx, jsPropStr(parseCtx, mf, "icon", "icon.png").c_str()));
+    JS_SetPropertyStr(parseCtx, newEntry, "installPath", JS_NewString(parseCtx, ensureTrailingSlash(finalDir).c_str()));
+    JS_SetPropertyStr(parseCtx, newEntry, "name", JS_NewString(parseCtx, info.appName.c_str()));
+    JS_SetPropertyStr(parseCtx, newEntry, "props", finalProps);
+    JS_SetPropertyStr(parseCtx, newEntry, "version", JS_NewString(parseCtx, info.version.c_str()));
 
     bool replaced = false;
     for (uint32_t i = 0; i < len; ++i) {
@@ -921,7 +1258,7 @@ bool PackageManager::installAmr(JSContext *parseCtx, const std::string &amrPath,
     JSValue outJson = JS_JSONStringify(parseCtx, root, JS_UNDEFINED, JS_NewInt32(parseCtx, 2));
     const char *cs = JS_ToCString(parseCtx, outJson);
     if (cs) {
-        writeFileAtomic(kUserPackagesJson, std::string(cs) + "\n");
+        writeFileAtomic(targetRegPath, std::string(cs) + "\n");
         JS_FreeCString(parseCtx, cs);
     }
     JS_FreeValue(parseCtx, outJson);

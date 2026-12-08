@@ -18,10 +18,14 @@ struct MiniAppInfo {
     std::string version;
     std::string iconPath;
     std::string pkgDir;
+    std::string installPath;
     std::string category;
+    std::string propsJson;
     std::vector<std::string> bootupAliases;
+    int32_t flag = 0;
     bool showOnDesktop = true;
     bool isSystem = false;
+    bool isSystemPreset = false;
     bool supportUninstall = true;
 };
 
@@ -35,6 +39,9 @@ public:
 
     void ensureDirectoriesAndRegistry(JSContext *parseCtx);
     void invalidateCache();
+    bool reload(JSContext *parseCtx);
+    bool reloadIfChanged(JSContext *parseCtx);
+    std::string registryFilePath() const;
     std::vector<MiniAppInfo> listInstalledApps(JSContext *parseCtx, bool includeHidden = false);
     bool findApp(JSContext *parseCtx, const std::string &appId, MiniAppInfo &outInfo);
     std::string resolveAppIdAlias(JSContext *parseCtx, const std::string &idOrAlias);

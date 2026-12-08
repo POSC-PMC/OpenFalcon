@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "jquick/jquick_abi.h"
+#include "jquick/jquick_pkg_bridge.h"
 #include "openfalcon/compat_audit.h"
 #include "openfalcon/dom_bridge.h"
 #include "openfalcon/font_manager.h"
@@ -675,8 +676,9 @@ public:
         JQuick::Looper::prepareMainLooper();
 
         if ((mProfile.quirks.resolveHomeAliasFromRegistry && (mHomeAppId.empty() || mHomeAppId == "HOME")) ||
-            mHomeAppId.empty() || !mProfile.quirks.readOnlyStockFs) {
-            // Bootstrap temporary parser runtime to initialize & warm package registry cache once
+            mHomeAppId.empty() || !mProfile.quirks.readOnlyStockFs ||
+            !mPkgMgr.registryFilePath().empty()) {
+            // Bootstrap temporary parser runtime to initialize, normalize & warm package registry cache once
             JSRuntime *tmpRt = JS_NewRuntime();
             JSContext *tmpCtx = JS_NewContext(tmpRt);
             mPkgMgr.ensureDirectoriesAndRegistry(tmpCtx);
@@ -807,6 +809,13 @@ public:
             mBackend->init(mProfile, &mWindow, &mPkgMgr, hostCbs);
         }
 
+        if (mStockPkgObsId == 0) {
+            mStockPkgObsId = JQuick::PackageManager::instance()->addObserver(
+                [this](JQuick::ObserverType type, const JQuick::PackageInfo &info) {
+                    dispatchPackageBridgeEventToSessions(type, info);
+                });
+        }
+
         std::string bootApp = initialAppOverride.empty() ? mHomeAppId : initialAppOverride;
         std::string bootPage = initialPageOverride.empty() ? std::string("index") : initialPageOverride;
         bool homeOk = launchApp(bootApp, bootPage);
@@ -836,6 +845,89 @@ public:
             }
         }
         return homeOk;
+    }
+
+    void requestPkgRegistrySyncFromJs(const std::string & /*appId*/, bool /*hidden*/) {
+        mPendingPkgSync.store(true, std::memory_order_release);
+        wakeMainLooper();
+    }
+
+    void dispatchPackageBridgeEventToSessions(JQuick::ObserverType type, const JQuick::PackageInfo &info) {
+        std::vector<JsSession *> targets;
+        if (mSession && mSession->ctx) targets.push_back(mSession.get());
+        for (const auto &bg : mBackgroundSessions) {
+            if (bg && bg->ctx) targets.push_back(bg.get());
+        }
+        const std::string prevApp = mCurrentAppId;
+        for (JsSession *sess : targets) {
+            if (!sess || !sess->ctx) continue;
+            withSessionLooperScope(sess, [&]() {
+                if (!sess->appId.empty()) falcon::setJSModuleContext(sess->appId);
+                int fired = openfalcon::dispatchStockPackageEventToJs(sess->ctx, type, info);
+                if (fired > 0) {
+                    if (sess->rtOpaque.mainLooper.get()) {
+                        (void)sess->rtOpaque.mainLooper->drainDueTasks();
+                    }
+                    if (sess->rt) {
+                        drainRuntimeJobs(sess->rt);
+                    }
+                }
+                falcon::setJSModuleContext(prevApp);
+            });
+        }
+        mWindow.markDirty();
+    }
+
+    void syncPackagesAndNotifyHome(openfalcon::StockPkgReloadSummary *outSummary = nullptr) {
+        TempJsParser parser;
+        if (parser.ctx) {
+            mPkgMgr.reload(parser.ctx);
+        } else {
+            mPkgMgr.invalidateCache();
+        }
+        JsSession *homeSess = findLiveSession(mHomeAppId);
+        if (homeSess) {
+            withSessionLooperScope(homeSess, [&]() {
+                openfalcon::reloadStockPackageBridge(outSummary);
+                if (homeSess->rtOpaque.mainLooper.get()) {
+                    (void)homeSess->rtOpaque.mainLooper->drainDueTasks();
+                }
+                if (homeSess->rt) {
+                    drainRuntimeJobs(homeSess->rt);
+                }
+            });
+        } else {
+            openfalcon::reloadStockPackageBridge(outSummary);
+        }
+        mWindow.markDirty();
+    }
+
+    static void registerRuntimeGlobalHooks(JSContext *ctx) {
+        if (!ctx) return;
+        JSValue g = JS_GetGlobalObject(ctx);
+        JSValue fn = JS_NewCFunction(
+            ctx,
+            [](JSContext *c, JSValueConst, int argc, JSValueConst *argv) -> JSValue {
+                std::string appId;
+                bool hidden = false;
+                if (argc >= 1 && JS_IsString(argv[0])) {
+                    const char *s = JS_ToCString(c, argv[0]);
+                    if (s) {
+                        appId = s;
+                        JS_FreeCString(c, s);
+                    }
+                }
+                if (argc >= 2) {
+                    hidden = (JS_ToBool(c, argv[1]) > 0);
+                }
+                if (g_activeHost) {
+                    g_activeHost->requestPkgRegistrySyncFromJs(appId, hidden);
+                }
+                return JS_UNDEFINED;
+            },
+            "__of_notify_pkg_registry_changed", 2);
+        JS_SetPropertyStr(ctx, g, "__of_notify_pkg_registry_changed", fn);
+        JS_FreeValue(ctx, g);
     }
 
     bool findAppFast(const std::string &idOrAlias, openfalcon::MiniAppInfo &outInfo) {
@@ -938,6 +1030,10 @@ public:
     }
 
     void shutdown() {
+        if (mStockPkgObsId != 0) {
+            JQuick::PackageManager::instance()->removeObserver(mStockPkgObsId);
+            mStockPkgObsId = 0;
+        }
         JQuick::removeCustomEnvChangeListener(&RuntimeHost::onNativeCustomEnvChanged);
         falcon::setPostMessageFunction(nullptr);
         g_activeHost = nullptr;
@@ -1138,6 +1234,13 @@ public:
 
                 // Present Frame 0 of already-mounted resident apps (e.g. TOP_PANEL / HOME)
                 // immediately before synchronous onShow hardware UBUS queries run.
+                if (appId == mHomeAppId &&
+                    (mPendingPkgSync.exchange(false, std::memory_order_acq_rel) ||
+                     openfalcon::hasStockPackageBridgeChangedOnDisk())) {
+                    syncPackagesAndNotifyHome();
+                } else if (mPendingPkgSync.exchange(false, std::memory_order_acq_rel)) {
+                    syncPackagesAndNotifyHome();
+                }
                 const bool screenOffNow = mBackend && mBackend->isScreenOff();
                 if (!screenOffNow && mSession->domBridge->activeRoot() &&
                     mWindow.canPresentFrame(monotonicNowMs())) {
@@ -1158,6 +1261,10 @@ public:
         }
 
         std::string workspaceDir;
+        if (openfalcon::hasStockPackageBridgeChangedOnDisk()) {
+            mPkgMgr.invalidateCache();
+            openfalcon::reloadStockPackageBridge();
+        }
         if (appId == "openpen-home" && !mHomeAppDir.empty()) {
             workspaceDir = mHomeAppDir;
         } else {
@@ -1251,12 +1358,17 @@ public:
         if (mBackend) {
             mBackend->registerSessionJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
         }
-        mSession->hasNativeJsapi = loadAppNativeLibraries(workspaceDir + "/libs");
+        mSession->hasNativeJsapi = loadAppNativeLibraries(
+            workspaceDir + "/libs", &mSession->loadedPlugins, &mSession->failedPlugins);
         falcon::setJSModuleContext("");
         if (mSession->hasNativeJsapi) {
             mLastNativePluginAppId = appId;
         }
-        mSession->domBridge->setCModuleLoaders(JQuick::snapshotCModuleLoaders());
+        auto loadersSnap = JQuick::snapshotCModuleLoaders();
+        for (const auto &lkv : loadersSnap) {
+            mSession->cmoduleNames.push_back(lkv.first);
+        }
+        mSession->domBridge->setCModuleLoaders(std::move(loadersSnap));
 
         JQuick::notifyAppLifecycle(JQuick::LifecycleOnCreate, appId);
         JQuick::notifyAppLifecycle(JQuick::LifecycleOnLaunch, appId);
@@ -1264,6 +1376,7 @@ public:
 
         mSession->domBridge->attachContext(mCtx, mVueRuntimeJs, appId, workspaceDir, dataDir);
         openfalcon::registerServiceRuntimeGlobals(mCtx);
+        registerRuntimeGlobalHooks(mCtx);
         configureSessionEntryGlobals(mCtx, ofManifest);
 
         // Enforce openfalcon.minApiLevel & openfalcon.requires before executing app bundle
@@ -1347,6 +1460,9 @@ public:
     void runLoop() {
         while (!g_quitSignal) {
             int64_t nextReapMs = reapRetiredSessions(false);
+            if (mPendingPkgSync.exchange(false, std::memory_order_acq_rel)) {
+                syncPackagesAndNotifyHome();
+            }
             drainCustomEnvUpdates();
             drainAidEvents();
             drainPendingHostJsMsgs();
@@ -1599,6 +1715,10 @@ private:
         bool bootFailed = false;
         bool hasActiveServices = false;
         std::set<std::string> activeServices;
+        std::vector<std::string> loadedPlugins;
+        std::vector<std::string> failedPlugins;
+        std::vector<std::string> activeShims;
+        std::vector<std::string> cmoduleNames;
     };
 
     static void configureSessionEntryGlobals(JSContext *ctx,
@@ -1820,6 +1940,10 @@ private:
         }
 
         std::string workspaceDir;
+        if (openfalcon::hasStockPackageBridgeChangedOnDisk()) {
+            mPkgMgr.invalidateCache();
+            openfalcon::reloadStockPackageBridge();
+        }
         if (appId == "openpen-home" && !mHomeAppDir.empty()) {
             workspaceDir = mHomeAppDir;
         } else {
@@ -1986,9 +2110,14 @@ private:
         if (mBackend) {
             mBackend->registerSessionJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
         }
-        sess->hasNativeJsapi = loadAppNativeLibraries(info.pkgDir + "/libs");
+        sess->hasNativeJsapi = loadAppNativeLibraries(
+            info.pkgDir + "/libs", &sess->loadedPlugins, &sess->failedPlugins);
         falcon::setJSModuleContext("");
-        sess->domBridge->setCModuleLoaders(JQuick::snapshotCModuleLoaders());
+        auto bgLoaders = JQuick::snapshotCModuleLoaders();
+        for (const auto &lkv : bgLoaders) {
+            sess->cmoduleNames.push_back(lkv.first);
+        }
+        sess->domBridge->setCModuleLoaders(std::move(bgLoaders));
 
         JQuick::notifyAppLifecycle(JQuick::LifecycleOnCreate, appId);
         JQuick::notifyAppLifecycle(JQuick::LifecycleOnLaunch, appId);
@@ -1996,6 +2125,7 @@ private:
         sess->domBridge->attachContext(sess->ctx, mVueRuntimeJs, appId, info.pkgDir, sess->dataDir,
                                        /*foreground=*/false);
         openfalcon::registerServiceRuntimeGlobals(sess->ctx);
+        registerRuntimeGlobalHooks(sess->ctx);
 
         bool bootExc = false;
         const char *bootCall = "__of_boot_app('index');";
@@ -3127,7 +3257,9 @@ private:
         return false;
     }
 
-    bool loadAppNativeLibraries(const std::string &libsDir) {
+    bool loadAppNativeLibraries(const std::string &libsDir,
+                                std::vector<std::string> *outLoaded = nullptr,
+                                std::vector<std::string> *outFailed = nullptr) {
         std::vector<std::string> searchDirs;
 #if defined(__aarch64__)
         {
@@ -3207,14 +3339,20 @@ private:
         // satisfy DT_NEEDED cleanly without RTLD_GLOBAL symbol interposition across apps.
         bool loadedAnyPlugin = false;
         std::vector<std::string> failedPlugins;
+        auto baseOf = [](const std::string &p) -> std::string {
+            size_t sl = p.rfind('/');
+            return (sl == std::string::npos) ? p : p.substr(sl + 1);
+        };
         for (const auto &pl : jsapiPlugins) {
             if (JQuick::loadNativeJsapiPlugin(pl.c_str())) {
                 loadedAnyPlugin = true;
+                if (outLoaded) outLoaded->push_back(baseOf(pl));
             } else {
                 failedPlugins.push_back(pl);
             }
         }
 
+        std::vector<std::string> finalFailed = failedPlugins;
         if (!failedPlugins.empty() && !helperLibs.empty()) {
             // Load bundled helper SONAMEs with RTLD_LOCAL first so DT_NEEDED resolves via SONAME
             // without exposing conflicting C++ template symbols (e.g. RapidJSON) into RTLD_GLOBAL.
@@ -3227,10 +3365,12 @@ private:
             for (const auto &pl : failedPlugins) {
                 if (JQuick::loadNativeJsapiPlugin(pl.c_str())) {
                     loadedAnyPlugin = true;
+                    if (outLoaded) outLoaded->push_back(baseOf(pl));
                 } else {
                     stillFailed.push_back(pl);
                 }
             }
+            finalFailed.clear();
             if (!stillFailed.empty()) {
                 for (const auto &hl : helperLibs) {
                     (void)dlopen(hl.c_str(), RTLD_LAZY | RTLD_GLOBAL);
@@ -3238,8 +3378,16 @@ private:
                 for (const auto &pl : stillFailed) {
                     if (JQuick::loadNativeJsapiPlugin(pl.c_str())) {
                         loadedAnyPlugin = true;
+                        if (outLoaded) outLoaded->push_back(baseOf(pl));
+                    } else {
+                        finalFailed.push_back(pl);
                     }
                 }
+            }
+        }
+        if (outFailed) {
+            for (const auto &pl : finalFailed) {
+                outFailed->push_back(baseOf(pl));
             }
         }
         return loadedAnyPlugin;
@@ -3345,6 +3493,9 @@ private:
             if (amrPath.empty() || !mPkgMgr.installAmr(parser.ctx, amrPath, appId, err)) {
                 return "{\"ret\":-1,\"code\":-1,\"success\":false,\"message\":\"" + jsonEscapeStr(err) + "\"}";
             }
+            (void)runOnMainThreadTimed([&]() {
+                syncPackagesAndNotifyHome();
+            });
             mWindow.markDirty();
             wakeMainLooper();
             return "{\"ret\":0,\"code\":0,\"success\":true,\"status\":\"ok\",\"appID\":\"" +
@@ -3364,6 +3515,9 @@ private:
             if (!mPkgMgr.uninstallApp(parser.ctx, appId, err)) {
                 return "{\"ret\":-1,\"code\":-1,\"success\":false,\"message\":\"" + jsonEscapeStr(err) + "\"}";
             }
+            (void)runOnMainThreadTimed([&]() {
+                syncPackagesAndNotifyHome();
+            });
             mWindow.markDirty();
             wakeMainLooper();
             return "{\"ret\":0,\"code\":0,\"success\":true,\"status\":\"ok\"}";
@@ -3372,6 +3526,7 @@ private:
         if (uri == "/start") {
             std::string appId = parseField("appID", "appid");
             std::string page = parseField("page");
+            if (page.rfind("--", 0) == 0) page.erase(0, 2);
             if (appId.empty()) {
                 return "{\"ret\":-1,\"code\":-1,\"message\":\"missing appID\"}";
             }
@@ -4087,6 +4242,119 @@ private:
             return resp;
         }
 
+        if (uri == "/pkg-diag") {
+            std::string resp;
+            bool ran = runOnMainThreadTimed([&]() {
+                mPkgMgr.reloadIfChanged(parser.ctx);
+                auto apps = mPkgMgr.listInstalledApps(parser.ctx, true);
+                std::string out = "{\"ret\":0,\"code\":0";
+                out += ",\"platformId\":\"" + jsonEscapeStr(mProfile.platformId) +
+                       "\",\"theme\":\"" + jsonEscapeStr(mProfile.theme) +
+                       "\",\"registryFile\":\"" + jsonEscapeStr(mPkgMgr.registryFilePath()) +
+                       "\",\"openfalconPackageCount\":" + std::to_string(apps.size()) +
+                       ",\"openfalconPackages\":[";
+                for (size_t i = 0; i < apps.size(); ++i) {
+                    const auto &a = apps[i];
+                    if (i > 0) out += ",";
+                    out += "{\"appid\":\"" + jsonEscapeStr(a.appid) +
+                           "\",\"name\":\"" + jsonEscapeStr(a.appName) +
+                           "\",\"version\":\"" + jsonEscapeStr(a.version) +
+                           "\",\"flag\":" + std::to_string(a.flag) +
+                           ",\"isThirdParty0x4000\":" + ((a.flag & 0x4000) ? "true" : "false") +
+                           ",\"isSystem\":" + (a.isSystem ? "true" : "false") +
+                           ",\"installPath\":\"" + jsonEscapeStr(a.installPath) +
+                           "\",\"showOnDesktop\":" + (a.showOnDesktop ? "true" : "false") + "}";
+                }
+                out += "],\"stockBridge\":" + openfalcon::exportStockPackageBridgeDiagJson() + "}";
+                resp = std::move(out);
+            });
+            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            return resp;
+        }
+
+        if (uri == "/pkg-reload") {
+            std::string resp;
+            bool ran = runOnMainThreadTimed([&]() {
+                openfalcon::StockPkgReloadSummary summary;
+                syncPackagesAndNotifyHome(&summary);
+                auto emitArr = [&](const std::vector<std::string> &v) {
+                    std::string s = "[";
+                    for (size_t i = 0; i < v.size(); ++i) {
+                        if (i > 0) s += ",";
+                        s += "\"" + jsonEscapeStr(v[i]) + "\"";
+                    }
+                    s += "]";
+                    return s;
+                };
+                resp = std::string("{\"ret\":0,\"code\":0,\"changed\":") +
+                       (summary.changed ? "true" : "false") +
+                       ",\"installed\":" + emitArr(summary.installed) +
+                       ",\"removed\":" + emitArr(summary.removed) +
+                       ",\"updated\":" + emitArr(summary.updated) +
+                       ",\"desktopShown\":" + emitArr(summary.desktopShown) +
+                       ",\"desktopHidden\":" + emitArr(summary.desktopHidden) + "}";
+            });
+            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            return resp;
+        }
+
+        if (uri == "/mod-diag") {
+            std::string resp;
+            bool ran = runOnMainThreadTimed([&]() {
+                auto emitVec = [&](const std::vector<std::string> &v) {
+                    std::string s = "[";
+                    for (size_t i = 0; i < v.size(); ++i) {
+                        if (i > 0) s += ",";
+                        s += "\"" + jsonEscapeStr(v[i]) + "\"";
+                    }
+                    s += "]";
+                    return s;
+                };
+                std::string out = "{\"ret\":0,\"code\":0,\"sessions\":[";
+                bool first = true;
+                auto emitSess = [&](const JsSession *s, bool fg) {
+                    if (!s) return;
+                    if (!first) out += ",";
+                    first = false;
+                    bool consoleOverridden = false;
+                    if (s->ctx) {
+                        JSValue r = JS_Eval(s->ctx,
+                            "(typeof console==='object'&&console&&typeof console.log==='function'"
+                            "&&String(console.log).indexOf('[native code]')>=0&&typeof __of_orig_console_log==='function'&&console.log!==__of_orig_console_log)",
+                            157, "<mod_diag>", JS_EVAL_TYPE_GLOBAL);
+                        if (JS_IsException(r)) {
+                            JS_FreeValue(s->ctx, JS_GetException(s->ctx));
+                        } else {
+                            consoleOverridden = (JS_ToBool(s->ctx, r) > 0);
+                            JS_FreeValue(s->ctx, r);
+                        }
+                    }
+                    out += "{\"appId\":\"" + jsonEscapeStr(s->appId) +
+                           "\",\"foreground\":" + (fg ? "true" : "false") +
+                           ",\"workspace\":\"" + jsonEscapeStr(s->workspaceDir) +
+                           "\",\"hasNativeJsapi\":" + (s->hasNativeJsapi ? "true" : "false") +
+                           ",\"usedExternalCModule\":" + ((s->domBridge && s->domBridge->usedExternalCModule()) ? "true" : "false") +
+                           ",\"bootFailed\":" + (s->bootFailed ? "true" : "false") +
+                           ",\"consoleOverriddenByPlugin\":" + (consoleOverridden ? "true" : "false") +
+                           ",\"loadedPlugins\":" + emitVec(s->loadedPlugins) +
+                           ",\"failedPlugins\":" + emitVec(s->failedPlugins) +
+                           ",\"cmodules\":" + emitVec(s->cmoduleNames) +
+                           ",\"activeShims\":" + emitVec(s->activeShims) +
+                           ",\"pmPackageListeners\":" +
+                           std::to_string(s->ctx ? openfalcon::countJsPackageListeners(s->ctx) : 0) +
+                           ",\"compat\":" + openfalcon::exportCompatReportJson(s->appId) + "}";
+                };
+                emitSess(mSession.get(), true);
+                for (const auto &bg : mBackgroundSessions) {
+                    emitSess(bg.get(), false);
+                }
+                out += "],\"logsTail\":" + openfalcon::exportJsLogRingJson(20, false) + "}";
+                resp = std::move(out);
+            });
+            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            return resp;
+        }
+
         return "{\"ret\":-1,\"code\":-1,\"message\":\"unknown endpoint\"}";
     }
 
@@ -4325,6 +4593,143 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
                 JS_ThrowTypeError(ctx, "'%s' is not an ES module bytecode file", foundPath.c_str());
                 return nullptr;
             }
+
+            std::string modSpecStr = module_name ? module_name : "";
+            size_t slPos = rel.rfind('/');
+            std::string relBase = (slPos == std::string::npos) ? rel : rel.substr(slPos + 1);
+            if (relBase.rfind("desktop_icon", 0) == 0 && modSpecStr.rfind("__of_raw__/", 0) != 0) {
+                std::vector<std::string> exportNames;
+                JSValue meta = JS_InspectBytecodeMetadata(ctx, obj);
+                if (JS_IsObject(meta)) {
+                    JSValue expArr = JS_GetPropertyStr(ctx, meta, "exports");
+                    if (JS_IsArray(ctx, expArr)) {
+                        uint32_t elen = 0;
+                        JSValue lv = JS_GetPropertyStr(ctx, expArr, "length");
+                        JS_ToUint32(ctx, &elen, lv);
+                        JS_FreeValue(ctx, lv);
+                        for (uint32_t i = 0; i < elen; ++i) {
+                            JSValue ev = JS_GetPropertyUint32(ctx, expArr, i);
+                            if (JS_IsString(ev)) {
+                                const char *es = JS_ToCString(ctx, ev);
+                                if (es && es[0]) exportNames.emplace_back(es);
+                                if (es) JS_FreeCString(ctx, es);
+                            }
+                            JS_FreeValue(ctx, ev);
+                        }
+                    }
+                    JS_FreeValue(ctx, expArr);
+                }
+                JS_FreeValue(ctx, meta);
+
+                auto isValidIdent = [](const std::string &id) -> bool {
+                    if (id.empty()) return false;
+                    unsigned char c0 = static_cast<unsigned char>(id[0]);
+                    if (!((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_' || c0 == '$')) {
+                        return false;
+                    }
+                    for (size_t k = 1; k < id.size(); ++k) {
+                        unsigned char ck = static_cast<unsigned char>(id[k]);
+                        if (!((ck >= 'a' && ck <= 'z') || (ck >= 'A' && ck <= 'Z') ||
+                              (ck >= '0' && ck <= '9') || ck == '_' || ck == '$')) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+
+                if (!exportNames.empty()) {
+                    auto *rawM = static_cast<JSModuleDef *>(JS_VALUE_GET_PTR(obj));
+                    JSAtom origAtom = JS_DupAtom(ctx, JS_GetModuleName(ctx, rawM));
+                    std::string rawSpec = "__of_raw__/" + modSpecStr;
+                    JSAtom rawAtom = JS_NewAtom(ctx, rawSpec.c_str());
+                    QJS_SetModuleName(ctx, rawM, rawAtom);
+                    JS_FreeAtom(ctx, rawAtom);
+
+                    std::string wrapSrc =
+                        "import * as __raw from \"" + jsonEscapeStr(rawSpec) + "\";\n"
+                        "function __of_wrap_val(v) {\n"
+                        "  if (typeof v === 'function') {\n"
+                        "    var nm = v.name || '';\n"
+                        "    if (nm === 'platformKeyFromSku') {\n"
+                        "      return function platformKeyFromSku(sku) {\n"
+                        "        var r = v.apply(this, arguments);\n"
+                        "        if (!r && typeof $falcon === 'object' && $falcon && $falcon.env && $falcon.env.platform) {\n"
+                        "          return String($falcon.env.platform);\n"
+                        "        }\n"
+                        "        return r;\n"
+                        "      };\n"
+                        "    }\n"
+                        "    if (nm === 'isShownOnDesktop' || nm === 'isHiddenProps' || nm === 'collectHiddenIds') {\n"
+                        "      var fn = function() {\n"
+                        "        var args = Array.prototype.slice.call(arguments);\n"
+                        "        if (!args[1] && typeof $falcon === 'object' && $falcon && $falcon.env && $falcon.env.platform) {\n"
+                        "          args[1] = String($falcon.env.platform);\n"
+                        "        }\n"
+                        "        return v.apply(this, args);\n"
+                        "      };\n"
+                        "      try { Object.defineProperty(fn, 'name', { value: nm }); } catch (_) {}\n"
+                        "      return fn;\n"
+                        "    }\n"
+                        "    if (nm === 'applyIconState') {\n"
+                        "      return function applyIconState() {\n"
+                        "        var r = v.apply(this, arguments);\n"
+                        "        try {\n"
+                        "          if (r && r.ok && typeof globalThis.__of_notify_pkg_registry_changed === 'function') {\n"
+                        "            globalThis.__of_notify_pkg_registry_changed(String(arguments[1] || ''), !!arguments[2]);\n"
+                        "          }\n"
+                        "        } catch (_) {}\n"
+                        "        return r;\n"
+                        "      };\n"
+                        "    }\n"
+                        "    return v;\n"
+                        "  }\n"
+                        "  if (v && typeof v === 'object' && typeof v.platformKeyFromSku === 'function') {\n"
+                        "    var copy = Object.assign({}, v);\n"
+                        "    ['platformKeyFromSku', 'isShownOnDesktop', 'isHiddenProps', 'collectHiddenIds', 'applyIconState'].forEach(function(k) {\n"
+                        "      if (typeof copy[k] === 'function') copy[k] = __of_wrap_val(copy[k]);\n"
+                        "    });\n"
+                        "    return copy;\n"
+                        "  }\n"
+                        "  return v;\n"
+                        "}\n";
+                    for (const std::string &exp : exportNames) {
+                        if (exp == "default") {
+                            wrapSrc += "export default __of_wrap_val(__raw.default);\n";
+                        } else if (isValidIdent(exp)) {
+                            wrapSrc += "export const " + exp + " = __of_wrap_val(__raw[\"" + exp + "\"]);\n";
+                        }
+                    }
+                    JSValue funcVal = JS_Eval(ctx, wrapSrc.c_str(), wrapSrc.size(),
+                                              module_name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+                    if (!JS_IsException(funcVal)) {
+                        JS_FreeAtom(ctx, origAtom);
+                        JS_FreeValue(ctx, obj);
+                        if (self) {
+                            auto recordShim = [&](JsSession *s) {
+                                if (s && s->ctx == ctx) {
+                                    if (std::find(s->activeShims.begin(), s->activeShims.end(),
+                                                  "desktop_icon_platform_shim") == s->activeShims.end()) {
+                                        s->activeShims.push_back("desktop_icon_platform_shim");
+                                    }
+                                }
+                            };
+                            recordShim(self->mSession.get());
+                            for (const auto &bg : self->mBackgroundSessions) {
+                                recordShim(bg.get());
+                            }
+                        }
+                        auto *wm = static_cast<JSModuleDef *>(JS_VALUE_GET_PTR(funcVal));
+                        JS_FreeValue(ctx, funcVal);
+                        fprintf(stderr, "[OpenFalcon] Applied desktop_icon_platform_shim to %s (%zu exports)\n",
+                                modSpecStr.c_str(), exportNames.size());
+                        return wm;
+                    }
+                    JS_FreeValue(ctx, JS_GetException(ctx));
+                    QJS_SetModuleName(ctx, rawM, origAtom);
+                    JS_FreeAtom(ctx, origAtom);
+                }
+            }
+
             auto *m = static_cast<JSModuleDef *>(JS_VALUE_GET_PTR(obj));
             JS_FreeValue(ctx, obj);
             return m;
@@ -4772,6 +5177,8 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     };
     std::vector<PendingHostJsMsg> mPendingHostJsMsgs;
     std::set<std::string> mNormalizedBootServices;
+    std::atomic<bool> mPendingPkgSync{false};
+    int mStockPkgObsId = 0;
 };
 
 } // namespace

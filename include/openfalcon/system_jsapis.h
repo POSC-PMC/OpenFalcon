@@ -2,6 +2,7 @@
 #pragma once
 
 #include "jquick/jquick_abi.h"
+#include "jquick/jquick_pkg_bridge.h"
 #include "openfalcon/dom_bridge.h"
 #include "openfalcon/pkg_manager.h"
 #include "openfalcon/renderer.h"
@@ -72,5 +73,10 @@ void registerAllSystemJsapis(WlCairoWindow *window,
 // Dispatches an event from openpen-aid (/run/openpen/ai.sock) to active JS listeners
 // on ocr / scan / asr / voice / ai / global modules. Returns total JS listener count invoked.
 int dispatchAidEventToJs(JSContext *ctx, const std::string &eventType, const std::string &rawJson);
+
+int dispatchStockPackageEventToJs(JSContext *ctx,
+                                  JQuick::ObserverType type,
+                                  const JQuick::PackageInfo &info);
+size_t countJsPackageListeners(JSContext *ctx);
 
 } // namespace openfalcon

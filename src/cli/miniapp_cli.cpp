@@ -92,7 +92,10 @@ void printUsage() {
         "  eval <jsExpr> [--app <id>] Evaluate JS expression in live app context\n"
         "  disasm <jsExpr> [-r]      Disassemble a single live JS function (e.g. __of_top_vm().onTap)\n"
         "  compat [on|mock|off|clear|report] Query or control runtime boundary compatibility auditor\n"
-        "  trace [status|record <path>|replay <path>|off] Control JSAPI JSONL flight recorder/replayer\n");
+        "  trace [status|record <path>|replay <path>|off] Control JSAPI JSONL flight recorder/replayer\n"
+        "  pkg-diag                  Inspect package registry, flags (0x4000), and JQuick bridge state\n"
+        "  pkg-reload                Reload packages.json from disk and notify Stock HOME live\n"
+        "  mod-diag                  Inspect loaded native .so plugins, C modules, shims, and JS logs\n");
 }
 
 bool extractJsonStringValue(const std::string &json, const std::string &key, std::string &out) {
@@ -194,7 +197,15 @@ int main(int argc, char **argv) {
     } else if (cmd == "start" || cmd == "launch") {
         uri = "/start";
         std::string id = pickArg(2);
-        std::string page = (argc >= argStart + 3 && argv[argStart + 2][0] != '-') ? argv[argStart + 2] : "index";
+        std::string page = "index";
+        if (argc >= argStart + 3 && argv[argStart + 2] && argv[argStart + 2][0]) {
+            std::string rawPage = argv[argStart + 2];
+            if (rawPage.rfind("--", 0) == 0 && rawPage.size() > 2) {
+                page = rawPage.substr(2);
+            } else if (rawPage[0] != '-') {
+                page = rawPage;
+            }
+        }
         if (id.empty()) {
             puts("{\"ret\":-1,\"code\":-1,\"message\":\"missing appID\"}");
             return 1;
@@ -364,6 +375,18 @@ int main(int argc, char **argv) {
         body = "{\"action\":\"" + jsonEsc(sub) + "\"";
         if (!p.empty()) body += ",\"path\":\"" + jsonEsc(p) + "\"";
         body += "}";
+    } else if (cmd == "pkg-diag" || cmd == "pkgDiag") {
+        method = "GET";
+        uri = "/pkg-diag";
+        body.clear();
+    } else if (cmd == "pkg-reload" || cmd == "pkgReload") {
+        method = "POST";
+        uri = "/pkg-reload";
+        body = "{}";
+    } else if (cmd == "mod-diag" || cmd == "modDiag") {
+        method = "GET";
+        uri = "/mod-diag";
+        body.clear();
     } else if (cmd == "-h" || cmd == "--help" || cmd == "help") {
         printUsage();
         return 0;

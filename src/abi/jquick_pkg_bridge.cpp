@@ -32,6 +32,78 @@ std::string readTextFile(const std::string &path) {
     return oss.str();
 }
 
+std::string jsonEsc(const std::string &s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+bool isShownOnPlatform(const PackageInfo &pkg, const std::string &platformId) {
+    if ((pkg.flag & 0x1000) != 0) return false;
+    if (pkg.props.is_object()) {
+        const Json &ad = pkg.props["addDesktop"];
+        if (ad.is_bool()) return ad.bool_value();
+        if (ad.is_string() && ad.string_value() == "false") return false;
+        if (ad.is_object() && !platformId.empty()) {
+            const Json &pv = ad[platformId];
+            if (pv.is_bool() && !pv.bool_value()) return false;
+        }
+    }
+    return true;
+}
+
+std::vector<std::string> resolveRegistryFiles() {
+    const auto &prof = openfalcon::activeDeviceProfile();
+    if (!prof.storage.packageRegistryFiles.empty()) {
+        return prof.storage.packageRegistryFiles;
+    }
+    return {
+        "/etc/miniapp/resources/local_packages.json",
+        "/userdata/miniapp/data/mini_app/pkg/packages.json",
+        "/userdisk/miniapp/data/mini_app/pkg/packages.json",
+    };
+}
+
+std::string computeFilesFingerprint(const std::vector<std::string> &files) {
+    std::string fp;
+    fp.reserve(256);
+    for (const auto &path : files) {
+        if (path.empty()) continue;
+        struct stat st{};
+        if (stat(path.c_str(), &st) == 0) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), ":%lld:%ld:%lld;",
+                          static_cast<long long>(st.st_mtim.tv_sec),
+                          static_cast<long>(st.st_mtim.tv_nsec),
+                          static_cast<long long>(st.st_size));
+            fp += path;
+            fp += buf;
+        } else {
+            fp += path;
+            fp += ":missing;";
+        }
+    }
+    return fp;
+}
+
 class OpenFalconJQuickPackageManager final : public PackageManager {
 public:
     OpenFalconJQuickPackageManager() {
@@ -146,34 +218,123 @@ public:
         mFuncObservers.erase(observerId);
     }
 
-    void reloadAndNotify() {
-        std::vector<PackageInfo> added;
+    void reloadAndNotify(openfalcon::StockPkgReloadSummary *outSummary = nullptr) {
+        struct PendingNotify {
+            ObserverType type;
+            PackageInfo info;
+            PackageInfo oldInfo;
+        };
+        openfalcon::StockPkgReloadSummary summary;
+        std::vector<PendingNotify> events;
         std::vector<PackageObserver *> obsCopy;
         std::vector<std::function<void(ObserverType, const PackageInfo &)>> fnCopy;
         {
             std::lock_guard<std::mutex> lk(mMtx);
             std::map<std::string, PackageInfo> prev = std::move(mPackages);
             reloadFromDiskLocked();
-            for (const auto &kv : mPackages) {
-                if (prev.find(kv.first) == prev.end() && (kv.second.flag & 0x1000) == 0) {
-                    added.push_back(kv.second);
+            const std::string platId = openfalcon::activeDeviceProfile().platformId;
+
+            for (const auto &kv : prev) {
+                const auto &prevPkg = kv.second;
+                if ((prevPkg.flag & 0x1000) != 0) continue;
+                if (mPackages.find(kv.first) == mPackages.end()) {
+                    summary.removed.push_back(kv.first);
+                    PackageInfo cleanPkg = prevPkg;
+                    cleanPkg.props = JQuick::Json();
+                    events.push_back({OBS_REMOVED, std::move(cleanPkg), PackageInfo{}});
                 }
             }
-            if (!added.empty()) {
+
+            for (const auto &kv : mPackages) {
+                const auto &currPkg = kv.second;
+                if ((currPkg.flag & 0x1000) != 0) continue;
+                auto prevIt = prev.find(kv.first);
+                if (prevIt == prev.end()) {
+                    summary.installed.push_back(kv.first);
+                    if (isShownOnPlatform(currPkg, platId)) {
+                        events.push_back({OBS_INSTALLED, currPkg, PackageInfo{}});
+                    }
+                } else {
+                    const auto &prevPkg = prevIt->second;
+                    bool wasShown = isShownOnPlatform(prevPkg, platId);
+                    bool nowShown = isShownOnPlatform(currPkg, platId);
+                    if (wasShown && !nowShown) {
+                        summary.desktopHidden.push_back(kv.first);
+                        PackageInfo cleanPkg = currPkg;
+                        cleanPkg.props = JQuick::Json();
+                        events.push_back({OBS_REMOVED, std::move(cleanPkg), PackageInfo{}});
+                    } else if (!wasShown && nowShown) {
+                        summary.desktopShown.push_back(kv.first);
+                        events.push_back({OBS_INSTALLED, currPkg, PackageInfo{}});
+                    } else if (nowShown &&
+                               (prevPkg.version != currPkg.version ||
+                                prevPkg.icon != currPkg.icon ||
+                                prevPkg.name != currPkg.name ||
+                                prevPkg.installPath != currPkg.installPath)) {
+                        summary.updated.push_back(kv.first);
+                        events.push_back({OBS_UPDATED, currPkg, prevPkg});
+                    }
+                }
+            }
+
+            summary.changed = !events.empty() || !summary.installed.empty() || !summary.removed.empty() ||
+                              !summary.updated.empty() || !summary.desktopShown.empty() ||
+                              !summary.desktopHidden.empty();
+
+            if (!events.empty()) {
                 obsCopy = mObservers;
                 for (const auto &fnKv : mFuncObservers) {
                     if (fnKv.second) fnCopy.push_back(fnKv.second);
                 }
             }
         }
-        for (const auto &pkg : added) {
+        if (outSummary) {
+            *outSummary = summary;
+        }
+        for (const auto &ev : events) {
             for (auto *obs : obsCopy) {
-                if (obs) obs->packageInstalled(pkg);
+                if (!obs) continue;
+                if (ev.type == OBS_INSTALLED) obs->packageInstalled(ev.info);
+                else if (ev.type == OBS_REMOVED) obs->packageRemoved(ev.info);
+                else if (ev.type == OBS_UPDATED) obs->packageUpdated(ev.oldInfo, ev.info);
             }
             for (const auto &fn : fnCopy) {
-                fn(OBS_INSTALLED, pkg);
+                fn(ev.type, ev.info);
             }
         }
+    }
+
+    bool hasDiskChanged() {
+        std::string curFp = computeFilesFingerprint(resolveRegistryFiles());
+        std::lock_guard<std::mutex> lk(mMtx);
+        return curFp != mLastDiskFingerprint;
+    }
+
+    std::string exportDiagJson() {
+        std::lock_guard<std::mutex> lk(mMtx);
+        const std::string platId = openfalcon::activeDeviceProfile().platformId;
+        std::string out = "{\"platformId\":\"" + jsonEsc(platId) +
+                          "\",\"fingerprint\":\"" + jsonEsc(mLastDiskFingerprint) +
+                          "\",\"observerCount\":" + std::to_string(mObservers.size()) +
+                          ",\"funcObserverCount\":" + std::to_string(mFuncObservers.size()) +
+                          ",\"packages\":[";
+        bool first = true;
+        for (const auto &kv : mPackages) {
+            const auto &p = kv.second;
+            if (!first) out += ",";
+            first = false;
+            out += "{\"appid\":\"" + jsonEsc(p.appid) +
+                   "\",\"name\":\"" + jsonEsc(p.name) +
+                   "\",\"version\":\"" + jsonEsc(p.version) +
+                   "\",\"flag\":" + std::to_string(p.flag) +
+                   ",\"isThirdParty0x4000\":" + ((p.flag & 0x4000) ? "true" : "false") +
+                   ",\"installPath\":\"" + jsonEsc(p.installPath) +
+                   "\",\"icon\":\"" + jsonEsc(p.icon) +
+                   "\",\"shownOnPlatform\":" + (isShownOnPlatform(p, platId) ? "true" : "false") +
+                   "}";
+        }
+        out += "]}";
+        return out;
     }
 
 private:
@@ -184,14 +345,8 @@ private:
         // Load static /etc & /oem base registries first, then let mutable user
         // registries override updated fields while preserving non-empty base metadata
         // such as Category/props.
-        std::vector<std::string> pkgFiles = prof.storage.packageRegistryFiles;
-        if (pkgFiles.empty()) {
-            pkgFiles = {
-                "/etc/miniapp/resources/local_packages.json",
-                "/userdata/miniapp/data/mini_app/pkg/packages.json",
-                "/userdisk/miniapp/data/mini_app/pkg/packages.json",
-            };
-        }
+        std::vector<std::string> pkgFiles = resolveRegistryFiles();
+        mLastDiskFingerprint = computeFilesFingerprint(pkgFiles);
 
         for (const std::string &path : pkgFiles) {
             std::string raw = readTextFile(path);
@@ -221,7 +376,8 @@ private:
                               : item["Category"].string_value();
                 info.icon = item["icon"].string_value();
                 info.installPath = item["installPath"].is_string() ? item["installPath"].string_value()
-                                 : item["pkgDir"].string_value();
+                                 : (item["pkgDir"].is_string() ? item["pkgDir"].string_value()
+                                 : item["path"].string_value());
 
                 auto prevIt = mPackages.find(id);
                 if (prevIt != mPackages.end()) {
@@ -316,6 +472,7 @@ private:
     }
 
     std::mutex mMtx;
+    std::string mLastDiskFingerprint;
     std::map<std::string, PackageInfo> mPackages;
     std::vector<PackageObserver *> mObservers;
     std::map<int, std::function<void(ObserverType, const PackageInfo &)>> mFuncObservers;
@@ -379,8 +536,16 @@ void AppUpdateManager::installUpdate(
 
 namespace openfalcon {
 
-void reloadStockPackageBridge() {
-    JQuick::stockPkgBridgeImpl().reloadAndNotify();
+void reloadStockPackageBridge(StockPkgReloadSummary *outSummary) {
+    JQuick::stockPkgBridgeImpl().reloadAndNotify(outSummary);
+}
+
+bool hasStockPackageBridgeChangedOnDisk() {
+    return JQuick::stockPkgBridgeImpl().hasDiskChanged();
+}
+
+std::string exportStockPackageBridgeDiagJson() {
+    return JQuick::stockPkgBridgeImpl().exportDiagJson();
 }
 
 } // namespace openfalcon

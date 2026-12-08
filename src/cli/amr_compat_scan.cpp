@@ -972,9 +972,23 @@ PackageReport analyzeVirtualPackage(JSContext *ctx, const VirtualFileMap &vmap,
 
         std::string fn = baseNameOf(kv.first);
         if (startsWith(fn, "libjsapi_") && endsWith(fn, ".so") && fn.size() > 12) {
-            bundledPluginNames.insert(fn.substr(9, fn.size() - 12));
+            std::string stem = fn.substr(9, fn.size() - 12);
+            bundledPluginNames.insert(stem);
+            size_t u = stem.rfind('_');
+            if (u != std::string::npos && u + 1 < stem.size() &&
+                std::all_of(stem.begin() + static_cast<std::ptrdiff_t>(u + 1), stem.end(),
+                            [](unsigned char c) { return std::isdigit(c); })) {
+                bundledPluginNames.insert(stem.substr(0, u));
+            }
         } else if (startsWith(fn, "lib") && endsWith(fn, ".so") && fn.size() > 6) {
-            bundledPluginNames.insert(fn.substr(3, fn.size() - 6));
+            std::string stem = fn.substr(3, fn.size() - 6);
+            bundledPluginNames.insert(stem);
+            size_t u = stem.rfind('_');
+            if (u != std::string::npos && u + 1 < stem.size() &&
+                std::all_of(stem.begin() + static_cast<std::ptrdiff_t>(u + 1), stem.end(),
+                            [](unsigned char c) { return std::isdigit(c); })) {
+                bundledPluginNames.insert(stem.substr(0, u));
+            }
         }
 
         for (const auto &lib : ea.dtNeeded) {
@@ -1174,10 +1188,424 @@ void printUsage() {
         "Options:\n"
         "  --json                   Output structured JSON compatibility report\n"
         "  --disasm <file.js.bin>   Disassemble a .js.bin (BC_VERSION=1/5) or .js file offline and exit\n"
+        "  --strings <file.js.bin>  Dump module exports/imports, literals, and decoded obfuscator string tables\n"
         "  --exports-dir <dir>      Additional OpenFalcon build dir (e.g. build/r3-stock, build/p5-stock)\n"
         "                           to verify 32-bit/64-bit ELF native plugin symbols against\n"
         "  --verify-stock-abi <dir> Compare OpenFalcon .so OBJECT sizes, _ZTV* vtable slots, and\n"
         "                           libjsapi_export*.so UND symbols against pulled stock syslibs dir\n");
+}
+
+std::string obfBase64Decode(const std::string &in) {
+    static const char kAlpha[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=";
+    int bc = 0;
+    int bs = 0;
+    std::string raw;
+    for (unsigned char ch : in) {
+        const char *p = std::strchr(kAlpha, static_cast<char>(ch));
+        if (!p) continue;
+        int idx = static_cast<int>(p - kAlpha);
+        bs = (bc % 4) ? (bs * 64 + idx) : idx;
+        ++bc;
+        if ((bc - 1) % 4) {
+            unsigned int byteVal = 255u & (static_cast<unsigned int>(bs) >> ((-2 * bc) & 6));
+            raw.push_back(static_cast<char>(byteVal));
+        }
+    }
+    // URI percent-decode UTF-8 bytes
+    std::string decoded;
+    decoded.reserve(raw.size());
+    for (unsigned char c : raw) {
+        decoded.push_back(static_cast<char>(c));
+    }
+    return decoded;
+}
+
+std::vector<std::string> splitLines(const std::string &txt) {
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos <= txt.size()) {
+        size_t nl = txt.find('\n', pos);
+        if (nl == std::string::npos) {
+            lines.push_back(txt.substr(pos));
+            break;
+        }
+        lines.push_back(txt.substr(pos, nl - pos));
+        pos = nl + 1;
+        if (pos == txt.size()) break;
+    }
+    return lines;
+}
+
+bool parseTrailingInt(const std::string &line, const char *opPrefix, long long &outVal) {
+    size_t p = line.find(opPrefix);
+    if (p == std::string::npos) return false;
+    p += std::strlen(opPrefix);
+    while (p < line.size() && line[p] == ' ') ++p;
+    if (p >= line.size()) return false;
+    char *endp = nullptr;
+    long long v = std::strtoll(line.c_str() + p, &endp, 10);
+    if (endp == line.c_str() + p) return false;
+    outVal = v;
+    return true;
+}
+
+struct DisasmFuncBlock {
+    std::string header;
+    std::string name;
+    std::vector<std::string> lines;
+};
+
+struct ObfDecodedTable {
+    std::string funcName;
+    int baseOffset = 0;
+    long long targetChecksum = 0;
+    size_t rotations = 0;
+    std::vector<std::string> strings;
+};
+
+bool tryEvaluateRotationChecksum(const std::vector<std::string> &loopLines,
+                                 const std::vector<std::string> &table,
+                                 int baseOffset,
+                                 double &outSum) {
+    std::vector<double> stk;
+    std::string pendingConstInt;
+    size_t i = 0;
+    auto popVal = [&]() -> double {
+        if (stk.empty()) return 0.0;
+        double v = stk.back();
+        stk.pop_back();
+        return v;
+    };
+    while (i < loopLines.size()) {
+        const std::string &ln = loopLines[i];
+        if (ln.find("strict_eq") != std::string::npos) break;
+
+        long long iv = 0;
+        if (parseTrailingInt(ln, "push_i8", iv) || parseTrailingInt(ln, "push_i16", iv)) {
+            if (i + 1 < loopLines.size() && loopLines[i + 1].find("call1 1") != std::string::npos) {
+                long long idx = iv - baseOffset;
+                if (idx >= 0 && static_cast<size_t>(idx) < table.size()) {
+                    const std::string &s = table[static_cast<size_t>(idx)];
+                    char *ep = nullptr;
+                    long parsed = std::strtol(s.c_str(), &ep, 10);
+                    if (ep != s.c_str()) {
+                        stk.push_back(static_cast<double>(parsed));
+                    } else {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+                i += 2;
+                // Skip trailing call1 1 (from parseInt(v(idx)))
+                if (i < loopLines.size() && loopLines[i].find("call1 1") != std::string::npos) {
+                    ++i;
+                }
+                continue;
+            }
+            stk.push_back(static_cast<double>(iv));
+            ++i;
+            continue;
+        }
+        if (ln.find("push_1 1") != std::string::npos) { stk.push_back(1.0); ++i; continue; }
+        if (ln.find("push_2 2") != std::string::npos) { stk.push_back(2.0); ++i; continue; }
+        if (ln.find("push_3 3") != std::string::npos) { stk.push_back(3.0); ++i; continue; }
+        if (ln.find("push_4 4") != std::string::npos) { stk.push_back(4.0); ++i; continue; }
+        if (ln.find("push_5 5") != std::string::npos) { stk.push_back(5.0); ++i; continue; }
+        if (ln.find("push_6 6") != std::string::npos) { stk.push_back(6.0); ++i; continue; }
+        if (ln.find("push_7 7") != std::string::npos) { stk.push_back(7.0); ++i; continue; }
+        if (ln.find("neg") != std::string::npos && endsWith(ln, "neg")) {
+            if (!stk.empty()) stk.back() = -stk.back();
+            ++i;
+            continue;
+        }
+        if (endsWith(ln, " div")) {
+            double b = popVal(), a = popVal();
+            if (b == 0.0) return false;
+            stk.push_back(a / b);
+            ++i;
+            continue;
+        }
+        if (endsWith(ln, " mul")) {
+            double b = popVal(), a = popVal();
+            stk.push_back(a * b);
+            ++i;
+            continue;
+        }
+        if (endsWith(ln, " add")) {
+            double b = popVal(), a = popVal();
+            stk.push_back(a + b);
+            ++i;
+            continue;
+        }
+        if (endsWith(ln, " sub")) {
+            double b = popVal(), a = popVal();
+            stk.push_back(a - b);
+            ++i;
+            continue;
+        }
+        ++i;
+    }
+    if (stk.empty()) return false;
+    outSum = stk.back();
+    return true;
+}
+
+void extractObfuscatorTables(const std::string &disasmText,
+                             std::vector<ObfDecodedTable> &outTables,
+                             std::map<int, std::string> &outGlobalIndexMap) {
+    outTables.clear();
+    outGlobalIndexMap.clear();
+    std::vector<std::string> lines = splitLines(disasmText);
+
+    std::vector<DisasmFuncBlock> blocks;
+    DisasmFuncBlock cur;
+    for (const std::string &ln : lines) {
+        if (ln.find(": function ") != std::string::npos) {
+            if (!cur.lines.empty() || !cur.header.empty()) {
+                blocks.push_back(std::move(cur));
+                cur = DisasmFuncBlock{};
+            }
+            cur.header = ln;
+            size_t fp = ln.find(": function ");
+            size_t ns = fp + 11;
+            size_t ne = ln.find(' ', ns);
+            cur.name = (ne == std::string::npos) ? ln.substr(ns) : ln.substr(ns, ne - ns);
+        }
+        cur.lines.push_back(ln);
+    }
+    if (!cur.lines.empty() || !cur.header.empty()) {
+        blocks.push_back(std::move(cur));
+    }
+
+    auto isObfAlphabetBlock = [](const DisasmFuncBlock &b) -> bool {
+        for (const auto &l : b.lines) {
+            if (l.find("push_atom_value abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=") != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Map string-array functions (blocks with >= 8 push_atom_value strings + array_from + tail_call 0)
+    struct RawTableInfo {
+        std::string name;
+        std::vector<std::string> raw;
+    };
+    std::vector<RawTableInfo> rawTables;
+    for (const auto &b : blocks) {
+        if (b.name == "<null>" || b.name == "<eval>") continue;
+        bool hasTail = false;
+        std::vector<std::string> atoms;
+        for (const auto &l : b.lines) {
+            size_t ap = l.find("push_atom_value ");
+            if (ap != std::string::npos) {
+                std::string s = l.substr(ap + 16);
+                if (!s.empty()) atoms.push_back(std::move(s));
+            }
+            if (l.find("tail_call 0") != std::string::npos) hasTail = true;
+        }
+        if (hasTail && atoms.size() >= 8) {
+            rawTables.push_back({b.name, std::move(atoms)});
+        }
+    }
+
+    // Collect candidate checksum targets from push_i32 <TARGET> + call2 2
+    std::vector<long long> checksumTargets;
+    for (size_t i = 0; i + 1 < lines.size(); ++i) {
+        long long t = 0;
+        if (parseTrailingInt(lines[i], "push_i32", t) &&
+            lines[i + 1].find("call2 2") != std::string::npos) {
+            checksumTargets.push_back(t);
+        }
+    }
+
+    // Find decoder functions (whose next block is nested cpool[0] with obfuscator base64 alphabet)
+    for (size_t bi = 0; bi + 1 < blocks.size(); ++bi) {
+        if (!isObfAlphabetBlock(blocks[bi + 1])) continue;
+        const DisasmFuncBlock &decBlk = blocks[bi];
+
+        int baseOffset = -1;
+        for (size_t li = 0; li + 1 < decBlk.lines.size(); ++li) {
+            long long iv = 0;
+            if ((parseTrailingInt(decBlk.lines[li], "push_i16", iv) ||
+                 parseTrailingInt(decBlk.lines[li], "push_i8", iv)) &&
+                endsWith(decBlk.lines[li + 1], " sub")) {
+                baseOffset = static_cast<int>(iv);
+                break;
+            }
+        }
+        if (baseOffset < 0) continue;
+
+        // Find referenced string array name in decBlk's closures
+        std::string targetArrayName;
+        for (const auto &l : decBlk.lines) {
+            if (l.find("closures:") != std::string::npos) {
+                for (const auto &rt : rawTables) {
+                    if (l.find("=" + rt.name + "(") != std::string::npos) {
+                        targetArrayName = rt.name;
+                        break;
+                    }
+                }
+            }
+        }
+        if (targetArrayName.empty()) continue;
+
+        const RawTableInfo *chosenRaw = nullptr;
+        for (const auto &rt : rawTables) {
+            if (rt.name == targetArrayName) {
+                chosenRaw = &rt;
+                break;
+            }
+        }
+        if (!chosenRaw) continue;
+
+        // Decode raw base64 entries first
+        std::vector<std::string> decodedArr;
+        decodedArr.reserve(chosenRaw->raw.size());
+        for (const auto &s : chosenRaw->raw) {
+            decodedArr.push_back(obfBase64Decode(s));
+        }
+
+        // Find matching rotation IIFE block (calls decBlk.name or references closure)
+        size_t matchedRotations = 0;
+        long long matchedTarget = 0;
+        for (const auto &rotBlk : blocks) {
+            if (rotBlk.lines.size() < 15) continue;
+            bool hasCatch = false;
+            bool hasParseInt = false;
+            bool mentionsDec = false;
+            for (const auto &l : rotBlk.lines) {
+                if (l.find("catch ->") != std::string::npos) hasCatch = true;
+                if (l.find("get_var parseInt") != std::string::npos) hasParseInt = true;
+                if (l.find("closures:") != std::string::npos &&
+                    l.find("=" + decBlk.name + "(") != std::string::npos) {
+                    mentionsDec = true;
+                }
+            }
+            if (!hasCatch || !hasParseInt || !mentionsDec) continue;
+
+            // Extract catch-block arithmetic slice
+            std::vector<std::string> loopLines;
+            bool inLoop = false;
+            for (const auto &l : rotBlk.lines) {
+                if (l.find("catch ->") != std::string::npos) {
+                    inLoop = true;
+                    continue;
+                }
+                if (inLoop) {
+                    loopLines.push_back(l);
+                    if (l.find("strict_eq") != std::string::npos) break;
+                }
+            }
+
+            std::vector<std::string> testArr = decodedArr;
+            bool found = false;
+            for (size_t rot = 0; rot < testArr.size(); ++rot) {
+                double sumVal = 0.0;
+                if (tryEvaluateRotationChecksum(loopLines, testArr, baseOffset, sumVal)) {
+                    for (long long tgt : checksumTargets) {
+                        if (std::abs(sumVal - static_cast<double>(tgt)) < 0.5) {
+                            decodedArr = std::move(testArr);
+                            matchedRotations = rot;
+                            matchedTarget = tgt;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found) break;
+                }
+                if (!testArr.empty()) {
+                    std::string first = std::move(testArr.front());
+                    testArr.erase(testArr.begin());
+                    testArr.push_back(std::move(first));
+                }
+            }
+            if (found) break;
+        }
+
+        ObfDecodedTable tbl;
+        tbl.funcName = decBlk.name;
+        tbl.baseOffset = baseOffset;
+        tbl.targetChecksum = matchedTarget;
+        tbl.rotations = matchedRotations;
+        tbl.strings = std::move(decodedArr);
+        for (size_t k = 0; k < tbl.strings.size(); ++k) {
+            int encodedIdx = baseOffset + static_cast<int>(k);
+            if (outGlobalIndexMap.find(encodedIdx) == outGlobalIndexMap.end()) {
+                outGlobalIndexMap[encodedIdx] = tbl.strings[k];
+            }
+        }
+        outTables.push_back(std::move(tbl));
+    }
+}
+
+void printModuleMetadataHeader(JSContext *ctx, JSValueConst obj) {
+    JSValue meta = JS_InspectBytecodeMetadata(ctx, obj);
+    if (!JS_IsObject(meta)) {
+        JS_FreeValue(ctx, meta);
+        return;
+    }
+    std::printf("=== Module Metadata ===\n");
+    JSValue mn = JS_GetPropertyStr(ctx, meta, "moduleName");
+    if (JS_IsString(mn)) {
+        const char *s = JS_ToCString(ctx, mn);
+        if (s && s[0]) std::printf("  moduleName: %s\n", s);
+        if (s) JS_FreeCString(ctx, s);
+    }
+    JS_FreeValue(ctx, mn);
+
+    auto printStrArray = [&](const char *prop, const char *label) {
+        JSValue arr = JS_GetPropertyStr(ctx, meta, prop);
+        if (JS_IsArray(ctx, arr)) {
+            uint32_t len = 0;
+            JSValue lv = JS_GetPropertyStr(ctx, arr, "length");
+            JS_ToUint32(ctx, &len, lv);
+            JS_FreeValue(ctx, lv);
+            if (len > 0) {
+                std::printf("  %s (%u):", label, len);
+                for (uint32_t i = 0; i < len; ++i) {
+                    JSValue v = JS_GetPropertyUint32(ctx, arr, i);
+                    const char *s = JS_ToCString(ctx, v);
+                    if (s) {
+                        std::printf(" %s", s);
+                        JS_FreeCString(ctx, s);
+                    }
+                    JS_FreeValue(ctx, v);
+                }
+                std::printf("\n");
+            }
+        }
+        JS_FreeValue(ctx, arr);
+    };
+    printStrArray("reqModules", "reqModules");
+    printStrArray("exports", "exports");
+
+    JSValue impArr = JS_GetPropertyStr(ctx, meta, "imports");
+    if (JS_IsArray(ctx, impArr)) {
+        uint32_t ilen = 0;
+        JSValue lv = JS_GetPropertyStr(ctx, impArr, "length");
+        JS_ToUint32(ctx, &ilen, lv);
+        JS_FreeValue(ctx, lv);
+        if (ilen > 0) {
+            std::printf("  imports (%u):\n", ilen);
+            for (uint32_t i = 0; i < ilen; ++i) {
+                JSValue it = JS_GetPropertyUint32(ctx, impArr, i);
+                JSValue mv = JS_GetPropertyStr(ctx, it, "module");
+                JSValue nv = JS_GetPropertyStr(ctx, it, "name");
+                const char *ms = JS_IsString(mv) ? JS_ToCString(ctx, mv) : nullptr;
+                const char *ns = JS_IsString(nv) ? JS_ToCString(ctx, nv) : nullptr;
+                std::printf("    - %s from \"%s\"\n", ns ? ns : "*", ms ? ms : "");
+                if (ms) JS_FreeCString(ctx, ms);
+                if (ns) JS_FreeCString(ctx, ns);
+                JS_FreeValue(ctx, mv);
+                JS_FreeValue(ctx, nv);
+                JS_FreeValue(ctx, it);
+            }
+        }
+    }
+    JS_FreeValue(ctx, impArr);
+    JS_FreeValue(ctx, meta);
 }
 
 } // namespace
@@ -1185,6 +1613,7 @@ void printUsage() {
 int main(int argc, char **argv) {
     bool jsonMode = false;
     std::string disasmFile;
+    std::string stringsFile;
     std::string verifyStockAbiDir;
     std::vector<std::string> exportDirs = {executableDir()};
     std::vector<std::string> inputPaths;
@@ -1198,6 +1627,8 @@ int main(int argc, char **argv) {
             jsonMode = true;
         } else if (a == "--disasm" && i + 1 < argc) {
             disasmFile = argv[++i];
+        } else if (a == "--strings" && i + 1 < argc) {
+            stringsFile = argv[++i];
         } else if (a == "--exports-dir" && i + 1 < argc) {
             exportDirs.emplace_back(argv[++i]);
         } else if (a == "--verify-stock-abi" && i + 1 < argc) {
@@ -1217,41 +1648,97 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (!disasmFile.empty()) {
+    std::string inspectBcFile = !disasmFile.empty() ? disasmFile : stringsFile;
+    if (!inspectBcFile.empty()) {
+        const bool stringsOnly = disasmFile.empty();
         std::vector<uint8_t> buf;
-        if (!readBinaryFile(disasmFile, buf) || buf.empty()) {
-            std::fprintf(stderr, "Cannot read file: %s\n", disasmFile.c_str());
+        if (!readBinaryFile(inspectBcFile, buf) || buf.empty()) {
+            std::fprintf(stderr, "Cannot read file: %s\n", inspectBcFile.c_str());
             JS_FreeContext(ctx);
             JS_FreeRuntime(rt);
             return 1;
         }
-        bool isBc = endsWith(disasmFile, ".bin") || buf[0] == 0x01 || buf[0] == 0x81 || buf[0] == 0x0c;
+        bool isBc = endsWith(inspectBcFile, ".bin") || buf[0] == 0x01 || buf[0] == 0x81 || buf[0] == 0x0c;
         JSValue obj = JS_UNDEFINED;
         if (isBc) {
             obj = JS_ReadObject(ctx, buf.data(), buf.size(), JS_READ_OBJ_BYTECODE);
         } else {
             std::vector<char> src(buf.begin(), buf.end());
             src.push_back('\0');
-            obj = JS_Eval(ctx, src.data(), buf.size(), disasmFile.c_str(),
+            obj = JS_Eval(ctx, src.data(), buf.size(), inspectBcFile.c_str(),
                           JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
         }
         if (JS_IsException(obj)) {
             JSValue exc = JS_GetException(ctx);
             const char *es = JS_ToCString(ctx, exc);
-            std::fprintf(stderr, "Failed loading %s: %s\n", disasmFile.c_str(), es ? es : "?");
+            std::fprintf(stderr, "Failed loading %s: %s\n", inspectBcFile.c_str(), es ? es : "?");
             if (es) JS_FreeCString(ctx, es);
             JS_FreeValue(ctx, exc);
             JS_FreeContext(ctx);
             JS_FreeRuntime(rt);
             return 1;
         }
+
+        printModuleMetadataHeader(ctx, obj);
+
         JSValue txt = JS_DumpFunctionBytecodeToString(ctx, obj, /*recursive=*/1);
         const char *cs = JS_ToCString(ctx, txt);
-        if (cs) {
-            std::printf("%s", cs);
-            JS_FreeCString(ctx, cs);
-        }
+        std::string rawDisasm = cs ? cs : "";
+        if (cs) JS_FreeCString(ctx, cs);
         JS_FreeValue(ctx, txt);
+
+        std::vector<ObfDecodedTable> tables;
+        std::map<int, std::string> indexMap;
+        extractObfuscatorTables(rawDisasm, tables, indexMap);
+
+        if (!tables.empty()) {
+            std::printf("=== Decoded Obfuscator String Tables (%zu) ===\n", tables.size());
+            for (const auto &t : tables) {
+                std::printf("  decoder=%s base=%d rotations=%zu target=%lld entries=%zu\n",
+                            t.funcName.c_str(), t.baseOffset, t.rotations,
+                            t.targetChecksum, t.strings.size());
+                for (size_t k = 0; k < t.strings.size(); ++k) {
+                    std::printf("    [%d] (arr[%zu]) = \"%s\"\n",
+                                t.baseOffset + static_cast<int>(k), k, jsonEsc(t.strings[k]).c_str());
+                }
+            }
+        }
+
+        if (stringsOnly) {
+            JSValue meta = JS_InspectBytecodeMetadata(ctx, obj);
+            JSValue slObj = JS_IsObject(meta) ? JS_GetPropertyStr(ctx, meta, "stringLiterals") : JS_UNDEFINED;
+            std::map<std::string, int> lits;
+            collectMapKeysAndCounts(ctx, slObj, lits);
+            JS_FreeValue(ctx, slObj);
+            JS_FreeValue(ctx, meta);
+            if (!lits.empty()) {
+                std::printf("=== Raw String Literals (%zu) ===\n", lits.size());
+                for (const auto &kv : lits) {
+                    std::printf("  [%d] \"%s\"\n", kv.second, jsonEsc(kv.first).c_str());
+                }
+            }
+        } else {
+            std::printf("=== Disassembly ===\n");
+            if (indexMap.empty()) {
+                std::fwrite(rawDisasm.data(), 1, rawDisasm.size(), stdout);
+            } else {
+                std::vector<std::string> dlines = splitLines(rawDisasm);
+                for (size_t i = 0; i < dlines.size(); ++i) {
+                    long long iv = 0;
+                    if (i + 1 < dlines.size() &&
+                        (parseTrailingInt(dlines[i], "push_i16", iv) || parseTrailingInt(dlines[i], "push_i8", iv)) &&
+                        dlines[i + 1].find("call1 1") != std::string::npos) {
+                        auto it = indexMap.find(static_cast<int>(iv));
+                        if (it != indexMap.end()) {
+                            std::printf("%s   ; [deobf] \"%s\"\n",
+                                        dlines[i].c_str(), jsonEsc(it->second).c_str());
+                            continue;
+                        }
+                    }
+                    std::printf("%s\n", dlines[i].c_str());
+                }
+            }
+        }
         JS_FreeValue(ctx, obj);
         JS_FreeContext(ctx);
         JS_FreeRuntime(rt);

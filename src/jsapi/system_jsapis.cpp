@@ -267,6 +267,46 @@ JSValue js_global_off(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv
     if (JS_IsFunction(ctx, argv[0])) {
         ev = "textEditFinished";
         targetFn = argv[0];
+    } else if (argc == 1 && JS_IsNumber(argv[0])) {
+        int32_t singleTok = 0;
+        JS_ToInt32(ctx, &singleTok, argv[0]);
+        JSValue global = JS_GetGlobalObject(ctx);
+        JSValue map = JS_GetPropertyStr(ctx, global, "__of_global_evmap");
+        if (JS_IsObject(map)) {
+            JSPropertyEnum *tab = nullptr;
+            uint32_t tabLen = 0;
+            if (JS_GetOwnPropertyNames(ctx, &tab, &tabLen, map, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0 && tab) {
+                for (uint32_t k = 0; k < tabLen; ++k) {
+                    JSValue arr = JS_GetProperty(ctx, map, tab[k].atom);
+                    if (JS_IsArray(ctx, arr)) {
+                        JSValue nextArr = JS_NewArray(ctx);
+                        uint32_t len = 0, outIdx = 0;
+                        JSValue lv = JS_GetPropertyStr(ctx, arr, "length");
+                        JS_ToUint32(ctx, &len, lv);
+                        JS_FreeValue(ctx, lv);
+                        for (uint32_t i = 0; i < len; ++i) {
+                            JSValue fn = JS_GetPropertyUint32(ctx, arr, i);
+                            JSValue tv = JS_GetPropertyStr(ctx, fn, "__of_tok");
+                            int32_t ft = 0;
+                            bool match = (JS_IsNumber(tv) && JS_ToInt32(ctx, &ft, tv) == 0 && ft == singleTok);
+                            JS_FreeValue(ctx, tv);
+                            if (!match) {
+                                JS_SetPropertyUint32(ctx, nextArr, outIdx++, fn);
+                            } else {
+                                JS_FreeValue(ctx, fn);
+                            }
+                        }
+                        JS_SetProperty(ctx, map, tab[k].atom, nextArr);
+                    }
+                    JS_FreeValue(ctx, arr);
+                    JS_FreeAtom(ctx, tab[k].atom);
+                }
+                js_free(ctx, tab);
+            }
+        }
+        JS_FreeValue(ctx, map);
+        JS_FreeValue(ctx, global);
+        return JS_UNDEFINED;
     } else {
         ev = JS_ToCString(ctx, argv[0]);
         freeEv = true;
@@ -6033,6 +6073,83 @@ void cleanupServiceProxiesForContext(JSContext *ctx) {
             }
         }
     }
+}
+
+size_t countJsPackageListeners(JSContext *ctx) {
+    if (!ctx) return 0;
+    size_t count = 0;
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue map = JS_GetPropertyStr(ctx, global, "__of_global_evmap");
+    if (JS_IsObject(map)) {
+        JSValue arr = JS_GetPropertyStr(ctx, map, "package");
+        if (JS_IsArray(ctx, arr)) {
+            uint32_t len = 0;
+            JSValue lv = JS_GetPropertyStr(ctx, arr, "length");
+            JS_ToUint32(ctx, &len, lv);
+            JS_FreeValue(ctx, lv);
+            for (uint32_t i = 0; i < len; ++i) {
+                JSValue fn = JS_GetPropertyUint32(ctx, arr, i);
+                if (JS_IsFunction(ctx, fn)) ++count;
+                JS_FreeValue(ctx, fn);
+            }
+        }
+        JS_FreeValue(ctx, arr);
+    }
+    JS_FreeValue(ctx, map);
+    JS_FreeValue(ctx, global);
+    return count;
+}
+
+int dispatchStockPackageEventToJs(JSContext *ctx,
+                                  JQuick::ObserverType type,
+                                  const JQuick::PackageInfo &info) {
+    if (!ctx) return 0;
+    std::vector<JSValue> listeners;
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue map = JS_GetPropertyStr(ctx, global, "__of_global_evmap");
+    if (JS_IsObject(map)) {
+        JSValue arr = JS_GetPropertyStr(ctx, map, "package");
+        if (JS_IsArray(ctx, arr)) {
+            uint32_t len = 0;
+            JSValue lv = JS_GetPropertyStr(ctx, arr, "length");
+            JS_ToUint32(ctx, &len, lv);
+            JS_FreeValue(ctx, lv);
+            listeners.reserve(len);
+            for (uint32_t i = 0; i < len; ++i) {
+                JSValue fn = JS_GetPropertyUint32(ctx, arr, i);
+                if (JS_IsFunction(ctx, fn)) {
+                    listeners.push_back(fn);
+                } else {
+                    JS_FreeValue(ctx, fn);
+                }
+            }
+        }
+        JS_FreeValue(ctx, arr);
+    }
+    JS_FreeValue(ctx, map);
+    JS_FreeValue(ctx, global);
+
+    if (listeners.empty()) return 0;
+
+    const char *typeStr = "updated";
+    if (type == JQuick::OBS_INSTALLED) typeStr = "installed";
+    else if (type == JQuick::OBS_REMOVED) typeStr = "removed";
+
+    JSValue ev = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, typeStr));
+    JS_SetPropertyStr(ctx, ev, "info", serializeStockPkgToJs(ctx, info));
+
+    for (JSValue fn : listeners) {
+        JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &ev);
+        if (JS_IsException(r)) {
+            JSValue exc = JS_GetException(ctx);
+            JS_FreeValue(ctx, exc);
+        }
+        JS_FreeValue(ctx, r);
+        JS_FreeValue(ctx, fn);
+    }
+    JS_FreeValue(ctx, ev);
+    return static_cast<int>(listeners.size());
 }
 
 } // namespace openfalcon
