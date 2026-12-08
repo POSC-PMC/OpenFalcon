@@ -1188,14 +1188,60 @@ void killStaleSelfWestonProcesses(const std::string &westonBin, const std::strin
     usleep(50000);
 }
 
+std::string trimTrailingSlashes(std::string p) {
+    while (p.size() > 1 && p.back() == '/') p.pop_back();
+    return p;
+}
+
+std::string canonicalizeGpuRoot(const std::string &cand) {
+    if (cand.empty()) return {};
+    if (char *rp = realpath(cand.c_str(), nullptr)) {
+        std::string resolved(rp);
+        free(rp);
+        return trimTrailingSlashes(std::move(resolved));
+    }
+    return trimTrailingSlashes(cand);
+}
+
+std::string resolveSelfWestonGpuRoot() {
+    if (const char *envRoot = getenv("OPENFALCON_GPU_RUNTIME"); envRoot && envRoot[0]) {
+        return trimTrailingSlashes(std::string(envRoot));
+    }
+    Dl_info dli{};
+    if (dladdr(reinterpret_cast<const void *>(&resolveSelfWestonGpuRoot), &dli) != 0 &&
+        dli.dli_fname && dli.dli_fname[0]) {
+        std::string fname(dli.dli_fname);
+        size_t sl = fname.rfind('/');
+        if (sl != std::string::npos) {
+            std::string soDir = fname.substr(0, sl);
+            for (const std::string &cand : {soDir + "/../gpu-runtime", soDir + "/gpu-runtime"}) {
+                if (access((cand + "/bin/weston").c_str(), F_OK) == 0) {
+                    return canonicalizeGpuRoot(cand);
+                }
+            }
+        }
+    }
+    for (const char *fallback : {"/userdisk/openfalcon/gpu-runtime", "/userdata/openfalcon/gpu-runtime"}) {
+        if (access((std::string(fallback) + "/bin/weston").c_str(), F_OK) == 0) {
+            return canonicalizeGpuRoot(fallback);
+        }
+    }
+    return "/userdisk/openfalcon/gpu-runtime";
+}
+
 } // namespace
 
 bool WlCairoWindow::bootstrapSelfManagedWeston(int bufW, int bufH) {
-    const char *envRoot = getenv("OPENFALCON_GPU_RUNTIME");
-    std::string gpuRoot = (envRoot && envRoot[0]) ? std::string(envRoot) : std::string("/userdisk/openfalcon/gpu-runtime");
-    while (gpuRoot.size() > 1 && gpuRoot.back() == '/') gpuRoot.pop_back();
+    std::string gpuRoot = resolveSelfWestonGpuRoot();
 
     const std::string westonBin = gpuRoot + "/bin/weston";
+    if (access(westonBin.c_str(), F_OK) != 0) {
+        return false;
+    }
+    // Existing of-agent OTA unpackers mark bin/* as 0755, but gpu-runtime/bin/weston may be 0644; self-heal here.
+    if (access(westonBin.c_str(), X_OK) != 0) {
+        (void)chmod(westonBin.c_str(), 0755);
+    }
     if (access(westonBin.c_str(), X_OK) != 0) {
         return false;
     }

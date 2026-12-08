@@ -317,7 +317,7 @@ if(OF_DISPLAY STREQUAL "wayland")
         src/renderer/wl_cairo_window.cpp
     )
     if(OF_STATIC_CAIRO AND OF_DEPS_DIR)
-        set(OF_FALCON_RPATH "\$ORIGIN:/userdisk/openfalcon/gpu-runtime/mali/lib:/userdisk/openfalcon/gpu-runtime/lib")
+        set(OF_FALCON_RPATH "\$ORIGIN:\$ORIGIN/../gpu-runtime/mali/lib:\$ORIGIN/../gpu-runtime/lib:/userdisk/openfalcon/gpu-runtime/mali/lib:/userdisk/openfalcon/gpu-runtime/lib")
         list(APPEND OF_DISPLAY_LIBS
             wayland-egl EGL GLESv2 wayland-client
             "${OF_DEPS_DIR}/lib/libcairo.a"
