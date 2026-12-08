@@ -170,8 +170,11 @@ std::string stripTrailingSlashes(std::string p) {
 
 std::string locateUnpackedPkgDir(const std::string &appId, const std::string &hintDir, int slotBPref = -1) {
     struct stat st{};
+    auto isDir = [&](const std::string &p) -> bool {
+        return !p.empty() && stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    };
     auto hasAppEntry = [&](const std::string &d) -> bool {
-        if (d.empty()) return false;
+        if (!isDir(d)) return false;
         if (stat((d + "/app.js.bin").c_str(), &st) == 0 ||
             stat((d + "/app.js").c_str(), &st) == 0) {
             return true;
@@ -193,7 +196,7 @@ std::string locateUnpackedPkgDir(const std::string &appId, const std::string &hi
                                                    : kSubOrderDefault;
 
     std::string cleanHint = stripTrailingSlashes(hintDir);
-    if (!cleanHint.empty()) {
+    if (isDir(cleanHint)) {
         for (int si = 0; si < 3; ++si) {
             std::string cand = cleanHint + subOrder[si];
             if (hasAppEntry(cand)) return cand;
@@ -205,15 +208,20 @@ std::string locateUnpackedPkgDir(const std::string &appId, const std::string &hi
             for (const auto &rawRoot : roots) {
                 std::string root = stripTrailingSlashes(rawRoot);
                 if (root.empty()) continue;
+                std::string appBase = root + "/" + appId;
+                if (!isDir(appBase)) continue;
                 for (int si = 0; si < 3; ++si) {
-                    std::string cand = root + "/" + appId + subOrder[si];
+                    std::string cand = appBase + subOrder[si];
                     if (hasAppEntry(cand)) return cand;
                 }
             }
         } else {
-            for (int si = 0; si < 3; ++si) {
-                std::string cand = std::string(kUserPkgRoot) + "/" + appId + subOrder[si];
-                if (hasAppEntry(cand)) return cand;
+            std::string appBase = std::string(kUserPkgRoot) + "/" + appId;
+            if (isDir(appBase)) {
+                for (int si = 0; si < 3; ++si) {
+                    std::string cand = appBase + subOrder[si];
+                    if (hasAppEntry(cand)) return cand;
+                }
             }
         }
         std::string tmpDir = stripTrailingSlashes(activeDeviceProfile().storage.tempDir);
@@ -648,28 +656,42 @@ std::vector<MiniAppInfo> PackageManager::listInstalledApps(JSContext *parseCtx, 
                     continue;
                 }
 
-                MiniAppInfo info;
-                if (!readManifestFile(parseCtx, pkgDir, info)) {
-                    info.appid = id;
-                    info.pkgDir = pkgDir;
-                }
                 std::string regName = jsPropStr(parseCtx, item, "appName");
                 if (regName.empty()) regName = jsPropStr(parseCtx, item, "name");
                 if (regName.empty()) regName = jsPropStr(parseCtx, item, "Name");
-                if (!regName.empty()) info.appName = regName;
                 std::string regVer = jsPropStr(parseCtx, item, "version");
-                if (!regVer.empty()) info.version = regVer;
+                if (regVer.empty()) regVer = jsPropStr(parseCtx, item, "Version");
                 std::string regCat = jsPropStr(parseCtx, item, "category");
                 if (regCat.empty()) regCat = jsPropStr(parseCtx, item, "Category");
+                JSValue regProps = JS_GetPropertyStr(parseCtx, item, "props");
+
+                MiniAppInfo info;
+                const bool hasInlineMeta =
+                    JS_IsObject(regProps) && !regName.empty() && !regVer.empty();
+                if (hasInlineMeta) {
+                    info.appid = id;
+                    info.appName = regName;
+                    info.version = regVer;
+                    info.pkgDir = pkgDir;
+                } else if (!readManifestFile(parseCtx, pkgDir, info)) {
+                    info.appid = id;
+                    info.pkgDir = pkgDir;
+                }
+                if (!regName.empty()) info.appName = regName;
+                if (!regVer.empty()) info.version = regVer;
                 if (!regCat.empty()) info.category = regCat;
 
                 // Registry props override manifest props (e.g. PStore desktop visibility & icon preferences!)
-                JSValue regProps = JS_GetPropertyStr(parseCtx, item, "props");
                 if (JS_IsObject(regProps)) {
                     info.showOnDesktop = evaluateDesktopVisibility(parseCtx, regProps);
-                    std::string ovrIcon = resolvePreferredIcon(parseCtx, regProps, pkgDir, jsPropStr(parseCtx, item, "icon"));
-                    if (!ovrIcon.empty()) info.iconPath = ovrIcon;
+                    if (info.showOnDesktop) {
+                        std::string ovrIcon = resolvePreferredIcon(parseCtx, regProps, pkgDir, jsPropStr(parseCtx, item, "icon"));
+                        if (!ovrIcon.empty()) info.iconPath = ovrIcon;
+                    }
                     extractBootupAliases(parseCtx, regProps, info.bootupAliases);
+                    JSValue su = JS_GetPropertyStr(parseCtx, regProps, "supportUnInstall");
+                    if (JS_IsBool(su)) info.supportUninstall = JS_ToBool(parseCtx, su) != 0;
+                    JS_FreeValue(parseCtx, su);
                 }
                 JS_FreeValue(parseCtx, regProps);
 

@@ -409,6 +409,10 @@ std::string deriveThemeFromPlatformId(const std::string &platformId) {
 }
 
 std::string resolveAppDataDirectory(const std::string &appId, const std::string &workspaceDir) {
+    auto withTrailingSlash = [](std::string p) -> std::string {
+        if (!p.empty() && p.back() != '/') p.push_back('/');
+        return p;
+    };
     std::string ws = workspaceDir;
     while (ws.size() > 1 && ws.back() == '/') ws.pop_back();
     if (ws.size() > 2) {
@@ -416,7 +420,7 @@ std::string resolveAppDataDirectory(const std::string &appId, const std::string 
         if (tail == "/a" || tail == "/b") {
             std::string candidate = ws.substr(0, ws.size() - 2) + "/data";
             if (dirExists(candidate)) {
-                return candidate;
+                return withTrailingSlash(candidate);
             }
         }
     }
@@ -429,7 +433,7 @@ std::string resolveAppDataDirectory(const std::string &appId, const std::string 
         if (pkgPos != std::string::npos) {
             std::string partDataBase = ws.substr(0, pkgPos) + "/mini_app/data";
             if (dirExists(partDataBase)) {
-                return partDataBase + "/" + appId;
+                return withTrailingSlash(partDataBase + "/" + appId);
             }
         }
     }
@@ -439,7 +443,7 @@ std::string resolveAppDataDirectory(const std::string &appId, const std::string 
         std::string r = extraRoot;
         while (r.size() > 1 && r.back() == '/') r.pop_back();
         if (dirExists(r + "/" + appId)) {
-            return r + "/" + appId;
+            return withTrailingSlash(r + "/" + appId);
         }
     }
 
@@ -453,11 +457,11 @@ std::string resolveAppDataDirectory(const std::string &appId, const std::string 
             std::string r = extraRoot;
             while (r.size() > 1 && r.back() == '/') r.pop_back();
             if (dirExists(r)) {
-                return r + "/" + appId;
+                return withTrailingSlash(r + "/" + appId);
             }
         }
     }
-    return root + "/" + appId;
+    return withTrailingSlash(root + "/" + appId);
 }
 
 namespace {

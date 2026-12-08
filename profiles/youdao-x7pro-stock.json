@@ -57,7 +57,7 @@
   "memory": {
     "jsHeapLimitMB": 48,
     "maxIdleBackgroundApps": 3,
-    "imageCacheMaxBytes": 8388608,
+    "imageCacheMaxBytes": 25165824,
     "maxImageDecodeWidth": 1280,
     "maxImageDecodeHeight": 720
   },

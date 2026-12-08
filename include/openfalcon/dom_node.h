@@ -53,6 +53,17 @@ struct ColorRGBA {
     bool isVisible() const { return a > 0.002f; }
 };
 
+struct GradientStop {
+    float offset = 0.0f;
+    ColorRGBA color{0, 0, 0, 0};
+};
+
+struct LinearGradient {
+    bool active = false;
+    float angleDeg = 180.0f;
+    std::vector<GradientStop> stops;
+};
+
 struct ComputedStyle {
     bool displayNone = false;
     PositionType position = PositionType::Relative;
@@ -83,9 +94,15 @@ struct ComputedStyle {
     float borderTopWidth = 0, borderRightWidth = 0, borderBottomWidth = 0, borderLeftWidth = 0;
     ColorRGBA borderColor{0, 0, 0, 0};
     float borderRadius = 0.0f;
+    float borderRadiusTL = 0.0f;
+    float borderRadiusTR = 0.0f;
+    float borderRadiusBR = 0.0f;
+    float borderRadiusBL = 0.0f;
+    bool hasPerCornerRadius = false;
 
     ColorRGBA backgroundColor{0, 0, 0, 0};
     std::string backgroundImage;
+    LinearGradient bgGradient;
     ColorRGBA color{0.96f, 0.96f, 0.97f, 1.0f}; // high-contrast light text default on pure-black UI
     bool hasExplicitColor = false;
     float opacity = 1.0f;
@@ -125,10 +142,11 @@ struct ComputedStyle {
     float lineHeight = 0.0f;
     float letterSpacing = 0.0f;
 
-    float translateX = 0.0f;
-    float translateY = 0.0f;
+    CssLength translateX{UnitType::Px, 0.0f};
+    CssLength translateY{UnitType::Px, 0.0f};
     float scaleX = 1.0f;
     float scaleY = 1.0f;
+    float rotateDeg = 0.0f;
 };
 
 struct LayoutBox {
@@ -210,6 +228,36 @@ struct DomNode {
 
     uint64_t notifiedImgHash = 0;
     int8_t notifiedImgState = 0; // 0 = none, 1 = load, -1 = error
+
+    // Sprite-sequence playback state for <image-frame>
+    std::vector<std::string> imageFrames;
+    size_t imageFrameIndex = 0;
+    int imageFrameIntervalMs = 40;
+    int imageFrameLoopCount = 1; // 0 = infinite loop
+    int imageFrameCompletedLoops = 0;
+    bool imageFrameAutoPlay = true;
+    bool imageFramePlaying = false;
+    bool imageFrameFinished = false;
+    int64_t imageFrameLastTickMs = 0;
+    bool hasEventEnd = false;
+    bool hasEventFinish = false;
+
+    static void parseImageFrameSrc(const std::string &raw, std::vector<std::string> &out) {
+        out.clear();
+        if (raw.empty()) return;
+        size_t start = 0;
+        while (start <= raw.size()) {
+            size_t comma = raw.find(',', start);
+            std::string item = (comma == std::string::npos) ? raw.substr(start) : raw.substr(start, comma - start);
+            size_t a = 0;
+            size_t b = item.size();
+            while (a < b && (std::isspace(static_cast<unsigned char>(item[a])) || item[a] == '[' || item[a] == '"' || item[a] == '\'')) ++a;
+            while (b > a && (std::isspace(static_cast<unsigned char>(item[b - 1])) || item[b - 1] == ']' || item[b - 1] == '"' || item[b - 1] == '\'')) --b;
+            if (b > a) out.push_back(item.substr(a, b - a));
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+    }
 
     // Transient per-node decoded surface for inline data:image/* streams (never globally cached)
     cairo_surface_t *inlineImgSurface = nullptr;

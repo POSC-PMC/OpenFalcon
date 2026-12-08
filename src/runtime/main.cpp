@@ -674,19 +674,24 @@ public:
         // Ensure main thread has a valid Looper before any native JSAPI plugin initializes
         JQuick::Looper::prepareMainLooper();
 
-        // Bootstrap temporary parser runtime to initialize & warm package registry cache once
-        JSRuntime *tmpRt = JS_NewRuntime();
-        JSContext *tmpCtx = JS_NewContext(tmpRt);
-        mPkgMgr.ensureDirectoriesAndRegistry(tmpCtx);
-        (void)mPkgMgr.listInstalledApps(tmpCtx, true);
-        if (mProfile.quirks.resolveHomeAliasFromRegistry) {
-            std::string resolvedHome = mPkgMgr.resolveAppIdAlias(tmpCtx, "HOME");
-            if (!resolvedHome.empty() && resolvedHome != "HOME") {
-                mHomeAppId = resolvedHome;
+        if ((mProfile.quirks.resolveHomeAliasFromRegistry && (mHomeAppId.empty() || mHomeAppId == "HOME")) ||
+            mHomeAppId.empty() || !mProfile.quirks.readOnlyStockFs) {
+            // Bootstrap temporary parser runtime to initialize & warm package registry cache once
+            JSRuntime *tmpRt = JS_NewRuntime();
+            JSContext *tmpCtx = JS_NewContext(tmpRt);
+            mPkgMgr.ensureDirectoriesAndRegistry(tmpCtx);
+            (void)mPkgMgr.listInstalledApps(tmpCtx, true);
+            if (mProfile.quirks.resolveHomeAliasFromRegistry) {
+                std::string resolvedHome = mPkgMgr.resolveAppIdAlias(tmpCtx, "HOME");
+                if (!resolvedHome.empty() && resolvedHome != "HOME") {
+                    mHomeAppId = resolvedHome;
+                }
             }
+            JS_FreeContext(tmpCtx);
+            JS_FreeRuntime(tmpRt);
+        } else {
+            mPkgMgr.ensureDirectoriesAndRegistry(nullptr);
         }
-        JS_FreeContext(tmpCtx);
-        JS_FreeRuntime(tmpRt);
 
         g_activeHost = this;
         JQuick::registerGetAppDataDirFunc([](const std::string &appid) -> std::string {
@@ -1308,10 +1313,6 @@ public:
         }
         JS_FreeValue(mCtx, r);
         drainAllLoopersAndJobs();
-        for (int svcRound = 0; svcRound < 4 && hasPendingServiceWork(); ++svcRound) {
-            checkPendingServicesAndCommands();
-            drainAllLoopersAndJobs();
-        }
         if (mSession && mCtx) {
             JSValue g = JS_GetGlobalObject(mCtx);
             JSValue bf = JS_GetPropertyStr(mCtx, g, "__of_boot_failed");
@@ -1332,6 +1333,10 @@ public:
             drainForegroundJobs();
         } else {
             mWindow.markDirty();
+        }
+        for (int svcRound = 0; svcRound < 4 && hasPendingServiceWork(); ++svcRound) {
+            checkPendingServicesAndCommands();
+            drainAllLoopersAndJobs();
         }
         fprintf(stderr, "[OpenFalcon] Launched '%s' (page='%s') in %lld ms from %s\n",
                 appId.c_str(), entryPage.c_str(),

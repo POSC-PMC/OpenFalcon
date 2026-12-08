@@ -1443,36 +1443,24 @@ std::string resolveNodeImageSrc(const DomNode *node) {
         }
         return "__qrcode__:" + scaleStr + "|" + *txt;
     }
+    if (node->tag == "image-frame") {
+        if (node->imageFrames.empty()) return {};
+        size_t idx = node->imageFrameIndex;
+        if (!node->imageFramePlaying && !node->imageFrameFinished) {
+            if (auto itIdx = node->attrs.find("index"); itIdx != node->attrs.end() && !itIdx->second.empty()) {
+                long v = std::strtol(itIdx->second.c_str(), nullptr, 10);
+                if (v >= 0) idx = static_cast<size_t>(v);
+            } else if (auto itFrm = node->attrs.find("frame"); itFrm != node->attrs.end() && !itFrm->second.empty()) {
+                long v = std::strtol(itFrm->second.c_str(), nullptr, 10);
+                if (v >= 0) idx = static_cast<size_t>(v);
+            }
+        }
+        if (idx >= node->imageFrames.size()) idx = node->imageFrames.size() - 1;
+        return node->imageFrames[idx];
+    }
     auto it = node->attrs.find("src");
     if (it == node->attrs.end() || it->second.empty()) return {};
-    const std::string &raw = it->second;
-    if (node->tag != "image-frame") {
-        return raw;
-    }
-    std::vector<std::string> frames;
-    size_t start = 0;
-    while (start <= raw.size()) {
-        size_t comma = raw.find(',', start);
-        std::string item = (comma == std::string::npos) ? raw.substr(start) : raw.substr(start, comma - start);
-        size_t a = 0;
-        size_t b = item.size();
-        while (a < b && (std::isspace(static_cast<unsigned char>(item[a])) || item[a] == '[' || item[a] == '"' || item[a] == '\'')) ++a;
-        while (b > a && (std::isspace(static_cast<unsigned char>(item[b - 1])) || item[b - 1] == ']' || item[b - 1] == '"' || item[b - 1] == '\'')) --b;
-        if (b > a) frames.push_back(item.substr(a, b - a));
-        if (comma == std::string::npos) break;
-        start = comma + 1;
-    }
-    if (frames.empty()) return {};
-    size_t idx = 0;
-    if (auto itIdx = node->attrs.find("index"); itIdx != node->attrs.end() && !itIdx->second.empty()) {
-        long v = std::strtol(itIdx->second.c_str(), nullptr, 10);
-        if (v > 0) idx = static_cast<size_t>(v);
-    } else if (auto itFrm = node->attrs.find("frame"); itFrm != node->attrs.end() && !itFrm->second.empty()) {
-        long v = std::strtol(itFrm->second.c_str(), nullptr, 10);
-        if (v > 0) idx = static_cast<size_t>(v);
-    }
-    if (idx >= frames.size()) idx = frames.size() - 1;
-    return frames[idx];
+    return it->second;
 }
 
 std::string exportFontFallbackDiagJson() {

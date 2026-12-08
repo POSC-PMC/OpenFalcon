@@ -547,6 +547,8 @@ const Gles2Renderer::GlTexEntry *Gles2Renderer::resolveImageTex(
             snprintf(hbuf, sizeof(hbuf), "data#%016llx", static_cast<unsigned long long>(srcHash));
             cacheKey = hbuf;
         }
+    } else if (ownerNode && ownerNode->tag == "image-frame" && ownerNode->imageFrames.size() > 4) {
+        cacheKey = "frame@node:" + std::to_string(ownerNode->id);
     } else {
         cacheKey = src;
         if (src.rfind("http://", 0) != 0 && src.rfind("https://", 0) != 0 &&
@@ -1267,8 +1269,8 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
     }
 
     const bool selfIsFixed = (st.position == PositionType::Fixed);
-    float nx = (selfIsFixed ? box.x : (baseX + box.x)) + st.translateX;
-    float ny = (selfIsFixed ? (static_cast<float>(stripOffsetY) + box.y) : (baseY + box.y)) + st.translateY;
+    float nx = selfIsFixed ? box.x : (baseX + box.x);
+    float ny = selfIsFixed ? (static_cast<float>(stripOffsetY) + box.y) : (baseY + box.y);
 
     std::vector<ClipState> savedClips;
     if (selfIsFixed && mClipStack.size() > 1) {
@@ -1308,13 +1310,17 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
     const bool zeroBox = (box.w <= 0.1f || box.h <= 0.1f);
     if (zeroBox) {
         if (isImageTag(node->tag) && imgResolver) {
-            std::string src = resolveNodeImageSrc(node);
-            if (!src.empty()) {
-                (void)imgResolver(src, node);
+            const bool explicitZeroSize =
+                (st.width.unit != UnitType::Auto && st.width.value <= 0.1f) ||
+                (st.height.unit != UnitType::Auto && st.height.value <= 0.1f);
+            const bool parentCollapsed =
+                node->parent && node->parent->layout.w <= 0.1f && node->parent->layout.h <= 0.1f;
+            if (!explicitZeroSize && !parentCollapsed) {
+                std::string src = resolveNodeImageSrc(node);
+                if (!src.empty()) {
+                    (void)imgResolver(src, node);
+                }
             }
-        }
-        if (!st.backgroundImage.empty() && imgResolver) {
-            (void)imgResolver(st.backgroundImage, nullptr);
         }
         if (node->children.empty() || node->tag == "text" || node->tag == "richtext" ||
             (((st.overflowHidden && st.overflowExplicit) || node->isScrollable()) && !node->hasFixedDescendant)) {

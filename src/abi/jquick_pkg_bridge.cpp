@@ -102,11 +102,19 @@ public:
     bool getPackageByCategory(const std::string &category, PackageInfo &outInfo) override {
         std::lock_guard<std::mutex> lk(mMtx);
         if (category.empty()) return false;
+        const PackageInfo *fallback = nullptr;
         for (const auto &kv : mPackages) {
-            if (kv.second.category == category && (kv.second.flag & 0x1000) == 0) {
-                outInfo = kv.second;
-                return true;
+            if (kv.second.category == category) {
+                if ((kv.second.flag & 0x1000) == 0) {
+                    outInfo = kv.second;
+                    return true;
+                }
+                if (!fallback) fallback = &kv.second;
             }
+        }
+        if (fallback) {
+            outInfo = *fallback;
+            return true;
         }
         return false;
     }
@@ -173,14 +181,15 @@ private:
         mPackages.clear();
 
         const auto &prof = openfalcon::activeDeviceProfile();
+        // Load static /etc & /oem base registries first, then let mutable user
+        // registries override updated fields while preserving non-empty base metadata
+        // such as Category/props.
         std::vector<std::string> pkgFiles = prof.storage.packageRegistryFiles;
-        // Prefer mutable user registry entries before static /etc fallbacks
-        std::reverse(pkgFiles.begin(), pkgFiles.end());
         if (pkgFiles.empty()) {
             pkgFiles = {
-                "/userdisk/miniapp/data/mini_app/pkg/packages.json",
-                "/userdata/miniapp/data/mini_app/pkg/packages.json",
                 "/etc/miniapp/resources/local_packages.json",
+                "/userdata/miniapp/data/mini_app/pkg/packages.json",
+                "/userdisk/miniapp/data/mini_app/pkg/packages.json",
             };
         }
 
@@ -199,7 +208,6 @@ private:
                 std::string id = item["appid"].string_value();
                 if (id.empty()) id = item["id"].string_value();
                 if (id.empty()) continue;
-                if (mPackages.find(id) != mPackages.end()) continue;
 
                 PackageInfo info;
                 info.appid = id;
@@ -214,6 +222,16 @@ private:
                 info.icon = item["icon"].string_value();
                 info.installPath = item["installPath"].is_string() ? item["installPath"].string_value()
                                  : item["pkgDir"].string_value();
+
+                auto prevIt = mPackages.find(id);
+                if (prevIt != mPackages.end()) {
+                    if (info.name.empty()) info.name = prevIt->second.name;
+                    if (regVer.empty()) regVer = prevIt->second.version;
+                    if (info.props.is_null()) info.props = prevIt->second.props;
+                    if (info.category.empty()) info.category = prevIt->second.category;
+                    if (info.icon.empty()) info.icon = prevIt->second.icon;
+                }
+
                 auto hasBundleFiles = [](const std::string &d) -> bool {
                     return !d.empty() &&
                            (pathExists(d + "/manifest.json") ||
@@ -250,15 +268,22 @@ private:
                     if (pathExists(presetDir)) info.installPath = presetDir;
                 }
                 if (info.installPath.empty()) {
-                    continue;
+                    if (prevIt != mPackages.end() && !prevIt->second.installPath.empty()) {
+                        info.installPath = prevIt->second.installPath;
+                        while (info.installPath.size() > 1 && info.installPath.back() == '/') {
+                            info.installPath.pop_back();
+                        }
+                    } else {
+                        continue;
+                    }
                 }
                 std::string cleanInstallDir = info.installPath;
                 while (cleanInstallDir.size() > 1 && cleanInstallDir.back() == '/') {
                     cleanInstallDir.pop_back();
                 }
 
-                // Populate missing metadata (props.Icons, icon, version, appName) from <installPath>/manifest.json
-                if (info.props.is_null() || info.icon.empty() || regVer.empty() || info.name.empty()) {
+                // Populate missing metadata from <installPath>/manifest.json only when registry lacks props/version/name
+                if (info.props.is_null() || regVer.empty() || info.name.empty()) {
                     std::string mRaw = readTextFile(cleanInstallDir + "/manifest.json");
                     if (!mRaw.empty()) {
                         std::string mErr;
@@ -282,8 +307,10 @@ private:
                 info.installPath = cleanInstallDir + "/";
                 info.version = regVer.empty() ? "1.0.0" : regVer;
                 info.dataDir = openfalcon::resolveAppDataDirectory(id, cleanInstallDir);
-                info.flag = item["flag"].int_value();
-                mPackages.emplace(id, std::move(info));
+                info.flag = item["flag"].is_number()
+                                ? item["flag"].int_value()
+                                : (prevIt != mPackages.end() ? prevIt->second.flag : 0);
+                mPackages[id] = std::move(info);
             }
         }
     }

@@ -498,6 +498,34 @@ JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
             }
             bridge->markWindowDirty();
         } else {
+            if (ks == "__anim_cmd") {
+                if (n->tag == "image-frame") {
+                    if (vs == "start" || vs == "play") {
+                        n->imageFrameIndex = 0;
+                        n->imageFrameCompletedLoops = 0;
+                        n->imageFrameFinished = false;
+                        n->imageFramePlaying = !n->imageFrames.empty();
+                        n->imageFrameLastTickMs = 0;
+                        bridge->markWindowDirty();
+                    } else if (vs == "resume") {
+                        n->imageFrameFinished = false;
+                        n->imageFramePlaying = !n->imageFrames.empty();
+                        n->imageFrameLastTickMs = 0;
+                        bridge->markWindowDirty();
+                    } else if (vs == "pause") {
+                        n->imageFramePlaying = false;
+                    } else if (vs == "stop") {
+                        n->imageFramePlaying = false;
+                        n->imageFrameIndex = 0;
+                        n->imageFrameCompletedLoops = 0;
+                        n->imageFrameFinished = false;
+                        bridge->markWindowDirty();
+                    }
+                }
+                if (k) JS_FreeCString(ctx, k);
+                if (v) JS_FreeCString(ctx, v);
+                return JS_UNDEFINED;
+            }
             if (n->tag == "seekbar" && ks == "value" &&
                 bridge->activeSeekbarNodeId() == id && bridge->isSeekbarDragging()) {
                 if (k) JS_FreeCString(ctx, k);
@@ -510,6 +538,45 @@ JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
             if (!unchanged) {
                 if (vs.empty()) n->attrs.erase(ks);
                 else n->attrs[ks] = vs;
+                if (n->tag == "image-frame") {
+                    if (ks == "src") {
+                        DomNode::parseImageFrameSrc(vs, n->imageFrames);
+                        n->imageFrameIndex = 0;
+                        n->imageFrameCompletedLoops = 0;
+                        n->imageFrameFinished = false;
+                        n->imageFrameLastTickMs = 0;
+                        n->imageFramePlaying = (n->imageFrameAutoPlay && !n->imageFrames.empty());
+                    } else if (ks == "interval") {
+                        int iv = vs.empty() ? 40 : std::atoi(vs.c_str());
+                        n->imageFrameIntervalMs = std::max(16, iv);
+                    } else if (ks == "fps") {
+                        int fps = vs.empty() ? 25 : std::max(1, std::atoi(vs.c_str()));
+                        n->imageFrameIntervalMs = std::max(16, 1000 / fps);
+                    } else if (ks == "loopCount" || ks == "loop-count" || ks == "loop" || ks == "repeat") {
+                        if (vs == "true" || vs == "infinite") {
+                            n->imageFrameLoopCount = 0;
+                        } else if (vs == "false") {
+                            n->imageFrameLoopCount = 1;
+                        } else if (vs.empty()) {
+                            n->imageFrameLoopCount = 1;
+                        } else {
+                            int lc = std::atoi(vs.c_str());
+                            n->imageFrameLoopCount = (lc <= 0) ? 0 : lc;
+                        }
+                    } else if (ks == "autoPlay" || ks == "auto-play" || ks == "autoplay") {
+                        bool ap = (vs != "false" && vs != "0");
+                        n->imageFrameAutoPlay = ap;
+                        if (ap && !n->imageFrames.empty() && !n->imageFramePlaying && !n->imageFrameFinished) {
+                            n->imageFramePlaying = true;
+                            n->imageFrameLastTickMs = 0;
+                        } else if (!ap) {
+                            n->imageFramePlaying = false;
+                        }
+                    } else if (ks == "index" || ks == "frame") {
+                        int idx = vs.empty() ? 0 : std::max(0, std::atoi(vs.c_str()));
+                        n->imageFrameIndex = static_cast<size_t>(idx);
+                    }
+                }
                 if (ks == "src" ||
                     (n->tag == "qrcode" &&
                      (ks == "qrcodeText" || ks == "value" || ks == "text" || ks == "content" ||
@@ -672,6 +739,10 @@ JSValue js_of_set_event_flag(JSContext *ctx, JSValueConst, int, JSValueConst *ar
             if (en) bridge->markWindowDirty();
         } else if (strcmp(t, "loadmore") == 0) {
             n->hasEventLoadmore = en;
+        } else if (strcmp(t, "end") == 0) {
+            n->hasEventEnd = en;
+        } else if (strcmp(t, "finish") == 0) {
+            n->hasEventFinish = en;
         } else if (en && isCompatAuditEnabled()) {
             recordCompatIssue("unhandled_dom_event", "<" + n->tag + "> @" + t, "", bridge->appId());
         }
@@ -1861,6 +1932,9 @@ int DomBridge::createNode(const std::string &tag) {
     auto node = std::make_unique<DomNode>();
     node->id = id;
     node->tag = tag;
+    if (tag == "image-frame") {
+        mImageFrameNodes.insert(id);
+    }
     mNodes[id] = std::move(node);
     return id;
 }
@@ -1895,6 +1969,7 @@ void DomBridge::destroySingleNode(int id) {
     }
     n->children.clear();
     mAppearNodes.erase(id);
+    mImageFrameNodes.erase(id);
     auto cit = mCanvasStates.find(id);
     if (cit != mCanvasStates.end()) {
         if (cit->second.cr) cairo_destroy(cit->second.cr);
@@ -1949,6 +2024,7 @@ void DomBridge::destroyAllNodes() {
     mCanvasStates.clear();
     mActiveRoot = nullptr;
     mAppearNodes.clear();
+    mImageFrameNodes.clear();
     mNodes.clear();
     mNextNodeId = 1;
 }
@@ -3026,7 +3102,72 @@ int64_t DomBridge::tickAnimations(int64_t nowMs) {
         DomNode *sc = getNode(mScrollAnim.nodeId);
         if (!sc) {
             cancelScrollAnimation();
-            return nextWakeMs;
+            if (!mImageFrameNodes.empty()) {
+        std::vector<int> frameIds(mImageFrameNodes.begin(), mImageFrameNodes.end());
+        for (int fid : frameIds) {
+            DomNode *fn = getNode(fid);
+            if (!fn || !fn->imageFramePlaying || fn->imageFrames.empty()) continue;
+            bool inActiveTree = false;
+            for (DomNode *cur = fn; cur; cur = cur->parent) {
+                if (cur == mActiveRoot) {
+                    inActiveTree = true;
+                    break;
+                }
+            }
+            if (!inActiveTree) continue;
+
+            const int64_t interval = std::max(16, fn->imageFrameIntervalMs);
+            if (fn->imageFrameLastTickMs <= 0) {
+                fn->imageFrameLastTickMs = nowMs;
+                mergeWake(interval);
+                continue;
+            }
+            const int64_t elapsed = nowMs - fn->imageFrameLastTickMs;
+            if (elapsed < interval) {
+                mergeWake(interval - elapsed);
+                continue;
+            }
+
+            const size_t steps = static_cast<size_t>(elapsed / interval);
+            fn->imageFrameLastTickMs += static_cast<int64_t>(steps) * interval;
+            const size_t count = fn->imageFrames.size();
+            const size_t totalPos = fn->imageFrameIndex + steps;
+
+            if (fn->imageFrameLoopCount <= 0) {
+                const size_t nextIdx = totalPos % count;
+                if (nextIdx != fn->imageFrameIndex) {
+                    fn->imageFrameIndex = nextIdx;
+                    markWindowDirty();
+                }
+                mergeWake(std::max<int64_t>(1, interval - (nowMs - fn->imageFrameLastTickMs)));
+            } else {
+                const size_t completedCycles = totalPos / count;
+                const int nextCompletedLoops = fn->imageFrameCompletedLoops + static_cast<int>(completedCycles);
+                if (nextCompletedLoops >= fn->imageFrameLoopCount) {
+                    fn->imageFrameIndex = count - 1;
+                    fn->imageFrameCompletedLoops = fn->imageFrameLoopCount;
+                    fn->imageFramePlaying = false;
+                    fn->imageFrameFinished = true;
+                    const int nid = fn->id;
+                    const bool doEnd = fn->hasEventEnd;
+                    const bool doFinish = fn->hasEventFinish;
+                    markWindowDirty();
+                    if (doEnd) emitDomEvent(nid, "end", 0.0f, 0.0f, false);
+                    if (doFinish && getNode(nid)) emitDomEvent(nid, "finish", 0.0f, 0.0f, false);
+                } else {
+                    const size_t nextIdx = totalPos % count;
+                    fn->imageFrameCompletedLoops = nextCompletedLoops;
+                    if (nextIdx != fn->imageFrameIndex) {
+                        fn->imageFrameIndex = nextIdx;
+                        markWindowDirty();
+                    }
+                    mergeWake(std::max<int64_t>(1, interval - (nowMs - fn->imageFrameLastTickMs)));
+                }
+            }
+        }
+    }
+
+    return nextWakeMs;
         }
         if (mScrollAnim.isSlider) {
             float dur = static_cast<float>(std::max<int64_t>(1, mScrollAnim.durationMs));
@@ -3085,6 +3226,71 @@ int64_t DomBridge::tickAnimations(int64_t nowMs) {
                 }
             } else {
                 mergeWake(16);
+            }
+        }
+    }
+
+    if (!mImageFrameNodes.empty()) {
+        std::vector<int> frameIds(mImageFrameNodes.begin(), mImageFrameNodes.end());
+        for (int fid : frameIds) {
+            DomNode *fn = getNode(fid);
+            if (!fn || !fn->imageFramePlaying || fn->imageFrames.empty()) continue;
+            bool inActiveTree = false;
+            for (DomNode *cur = fn; cur; cur = cur->parent) {
+                if (cur == mActiveRoot) {
+                    inActiveTree = true;
+                    break;
+                }
+            }
+            if (!inActiveTree) continue;
+
+            const int64_t interval = std::max(16, fn->imageFrameIntervalMs);
+            if (fn->imageFrameLastTickMs <= 0) {
+                fn->imageFrameLastTickMs = nowMs;
+                mergeWake(interval);
+                continue;
+            }
+            const int64_t elapsed = nowMs - fn->imageFrameLastTickMs;
+            if (elapsed < interval) {
+                mergeWake(interval - elapsed);
+                continue;
+            }
+
+            const size_t steps = static_cast<size_t>(elapsed / interval);
+            fn->imageFrameLastTickMs += static_cast<int64_t>(steps) * interval;
+            const size_t count = fn->imageFrames.size();
+            const size_t totalPos = fn->imageFrameIndex + steps;
+
+            if (fn->imageFrameLoopCount <= 0) {
+                const size_t nextIdx = totalPos % count;
+                if (nextIdx != fn->imageFrameIndex) {
+                    fn->imageFrameIndex = nextIdx;
+                    markWindowDirty();
+                }
+                mergeWake(std::max<int64_t>(1, interval - (nowMs - fn->imageFrameLastTickMs)));
+            } else {
+                const size_t completedCycles = totalPos / count;
+                const int nextCompletedLoops = fn->imageFrameCompletedLoops + static_cast<int>(completedCycles);
+                if (nextCompletedLoops >= fn->imageFrameLoopCount) {
+                    fn->imageFrameIndex = count - 1;
+                    fn->imageFrameCompletedLoops = fn->imageFrameLoopCount;
+                    fn->imageFramePlaying = false;
+                    fn->imageFrameFinished = true;
+                    const int nid = fn->id;
+                    const bool doEnd = fn->hasEventEnd;
+                    const bool doFinish = fn->hasEventFinish;
+                    markWindowDirty();
+                    if (doEnd) emitDomEvent(nid, "end", 0.0f, 0.0f, false);
+                    if (doFinish && getNode(nid)) emitDomEvent(nid, "finish", 0.0f, 0.0f, false);
+                } else {
+                    const size_t nextIdx = totalPos % count;
+                    fn->imageFrameCompletedLoops = nextCompletedLoops;
+                    if (nextIdx != fn->imageFrameIndex) {
+                        fn->imageFrameIndex = nextIdx;
+                        markWindowDirty();
+                    }
+                    mergeWake(std::max<int64_t>(1, interval - (nowMs - fn->imageFrameLastTickMs)));
+                }
             }
         }
     }

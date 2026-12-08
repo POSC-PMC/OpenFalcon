@@ -289,6 +289,49 @@ static const char *const kPreVueBootstrapJs = R"JS(
         if (sm && sm[cname]) Object.assign(merged, sm[cname]);
       }
     }
+    var animName = merged.animationName || (el._hasInlineStyle && el._inlineStyle.animationName);
+    if (animName && animName !== "none") {
+      var iter = (el._hasInlineStyle && el._inlineStyle.animationIterationCount !== undefined)
+        ? el._inlineStyle.animationIterationCount
+        : merged.animationIterationCount;
+      var fill = (el._hasInlineStyle && el._inlineStyle.animationFillMode !== undefined)
+        ? el._inlineStyle.animationFillMode
+        : merged.animationFillMode;
+      if (iter !== "infinite" && iter !== Infinity && String(fill || "forwards") !== "backwards") {
+        var kfReg = g.$falcon && g.$falcon.__KEYFRAMES;
+        var frames = kfReg && kfReg[animName];
+        if (!frames) {
+          for (var km = maps.length - 1; km >= 0; km--) {
+            var ksm = maps[km];
+            if (ksm && ksm["@KEYFRAMES"] && ksm["@KEYFRAMES"][animName]) {
+              frames = ksm["@KEYFRAMES"][animName];
+              break;
+            }
+          }
+        }
+        var endFrame = null;
+        if (Array.isArray(frames) && frames.length > 0) {
+          for (var fi = 0; fi < frames.length; fi++) {
+            if (frames[fi] && (frames[fi].p === 1 || frames[fi].offset === 1 || frames[fi].percent === 100)) {
+              endFrame = frames[fi];
+            }
+          }
+          if (!endFrame) endFrame = frames[frames.length - 1];
+        } else if (frames && typeof frames === "object") {
+          endFrame = frames["100%"] || frames["100"] || frames.to || frames["1"] || null;
+        }
+        if (endFrame && typeof endFrame === "object") {
+          var kfSrc = (endFrame.styles && typeof endFrame.styles === "object") ? endFrame.styles : endFrame;
+          var kfKeys = Object.keys(kfSrc);
+          for (var ki = 0; ki < kfKeys.length; ki++) {
+            var kk = kfKeys[ki];
+            if (kk !== "p" && kk !== "offset" && kk !== "percent") {
+              merged[kk] = kfSrc[kk];
+            }
+          }
+        }
+      }
+    }
     if (el._hasInlineStyle) {
       Object.assign(merged, el._inlineStyle);
     }
@@ -384,7 +427,7 @@ static const char *const kPreVueBootstrapJs = R"JS(
         var cur = stk[stk.length - 1];
         var sigParts = [];
         while (cur) {
-          var thm = g.$falcon && g.$falcon.theme;
+          var thm = (g.$falcon && ((g.$falcon.env && g.$falcon.env.custom && g.$falcon.env.custom.theme) || g.$falcon.theme)) || g.__of_theme;
           var copts = cur.$options;
           var sm = copts && ((thm && copts.themes && copts.themes[thm]) || copts.style);
           if (sm) {
@@ -646,10 +689,19 @@ static const char *const kPreVueBootstrapJs = R"JS(
     }
   };
   DomNodeJS.prototype.start = function() {
-    __of_set_attr(this._nid, "autoPlay", "true");
+    __of_set_attr(this._nid, "__anim_cmd", "start");
+  };
+  DomNodeJS.prototype.play = function() {
+    __of_set_attr(this._nid, "__anim_cmd", "play");
   };
   DomNodeJS.prototype.stop = function() {
-    __of_set_attr(this._nid, "autoPlay", "false");
+    __of_set_attr(this._nid, "__anim_cmd", "stop");
+  };
+  DomNodeJS.prototype.pause = function() {
+    __of_set_attr(this._nid, "__anim_cmd", "pause");
+  };
+  DomNodeJS.prototype.resume = function() {
+    __of_set_attr(this._nid, "__anim_cmd", "resume");
   };
 
   DomNodeJS.prototype.getBoundingClientRect = function() {
@@ -1056,8 +1108,13 @@ static const char *const kPostVueBootstrapJs = R"JS(
       if (typeof opts === "string") return __of_storage_get(opts);
       var k = opts && opts.key != null ? String(opts.key) : "";
       var v = __of_storage_get(k);
-      if (opts && typeof opts.success === "function") opts.success(v != null ? v : (opts.default || ""));
-      if (opts && typeof opts.complete === "function") opts.complete();
+      if (opts && typeof opts === "object") {
+        var val = v != null ? v : (opts.default || "");
+        Promise.resolve().then(function() {
+          if (typeof opts.success === "function") opts.success(val);
+          if (typeof opts.complete === "function") opts.complete();
+        });
+      }
       return Promise.resolve(v);
     },
     set: function(opts, maybeVal) {
@@ -1088,13 +1145,15 @@ static const char *const kPostVueBootstrapJs = R"JS(
       var res = ok
         ? { success: true, error: 0, code: 0, data: v != null ? v : opts.default }
         : { success: false, error: 1, code: -1, data: "" };
-      if (opts && typeof opts === "object") {
-        if (ok && typeof opts.success === "function") opts.success(res);
-        else if (!ok && typeof opts.fail === "function") opts.fail(res);
-        else if (!ok && typeof opts.success === "function") opts.success(res);
-        if (typeof opts.complete === "function") opts.complete(res);
-      }
-      if (typeof cb === "function") cb(res);
+      Promise.resolve().then(function() {
+        if (opts && typeof opts === "object") {
+          if (ok && typeof opts.success === "function") opts.success(res);
+          else if (!ok && typeof opts.fail === "function") opts.fail(res);
+          else if (!ok && typeof opts.success === "function") opts.success(res);
+          if (typeof opts.complete === "function") opts.complete(res);
+        }
+        if (typeof cb === "function") cb(res);
+      });
       return Promise.resolve(res);
     },
     setStorage: function(opts, maybeVal, cb) {
@@ -1728,6 +1787,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
     this._serviceKey = "";
     this._serviceName = "";
     this._persistent = false;
+    this._hasProvider = false;
   }
   FalconService.prototype.onCreate = function() {};
   FalconService.prototype.onNewOptions = function() {};
@@ -1755,14 +1815,19 @@ static const char *const kPostVueBootstrapJs = R"JS(
     return !!__of_service_has_connection(this._serviceKey);
   };
   FalconService.prototype.hasProvider = function() {
-    return this.hasConnection();
+    return !!this._hasProvider;
   };
-  FalconService.prototype.isProviderLinked = FalconService.prototype.hasProvider;
+  FalconService.prototype.isProviderLinked = function() {
+    return this.hasProvider();
+  };
   FalconService.prototype.hasLinked = FalconService.prototype.hasConnection;
-  FalconService.prototype.removeProvider = function() { return true; };
-  FalconService.prototype.unlinkProvider = function() { return true; };
-  FalconService.prototype.disconnectProvider = function() { return true; };
-  FalconService.prototype.unlinkDLink = function() { return true; };
+  FalconService.prototype.addProvider = function() { this._hasProvider = true; return true; };
+  FalconService.prototype.setProvider = function() { this._hasProvider = true; return true; };
+  FalconService.prototype.linkProvider = function() { this._hasProvider = true; return true; };
+  FalconService.prototype.removeProvider = function(cb) { this._hasProvider = false; if (typeof cb === "function") cb(0); return true; };
+  FalconService.prototype.unlinkProvider = function(cb) { this._hasProvider = false; if (typeof cb === "function") cb(0); return true; };
+  FalconService.prototype.disconnectProvider = function(cb) { this._hasProvider = false; if (typeof cb === "function") cb(0); return true; };
+  FalconService.prototype.unlinkDLink = function(cb) { this._hasProvider = false; if (typeof cb === "function") cb(0); return true; };
   FalconService.prototype.$persistent = function(flag) {
     this._persistent = (flag === undefined) ? true : !!flag;
     if (this._serviceKey && typeof __of_service_set_persistent === "function") {
@@ -1872,6 +1937,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
     : baseCustomEnv;
   Object.defineProperty(customEnv, "$set", {
     value: function(k, v) {
+      var oldVal = customEnv[k];
       if (typeof Vue.set === "function") Vue.set(customEnv, k, v);
       else customEnv[k] = v;
       if (k === "theme" && $falcon) $falcon.theme = v;
@@ -1879,7 +1945,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
         try { __of_sync_custom_env(String(k), v); } catch (_) {}
       }
       if ($falcon && typeof $falcon.trigger === "function") {
-        $falcon.trigger("system_env_custom_" + k, v);
+        $falcon.trigger("system_env_custom_" + k, { o: oldVal, n: v });
       }
       return v;
     },
@@ -1889,11 +1955,12 @@ static const char *const kPostVueBootstrapJs = R"JS(
   });
   g.__of_on_native_custom_env = function(k, v) {
     if (customEnv[k] === v) return;
+    var oldVal = customEnv[k];
     if (typeof Vue.set === "function") Vue.set(customEnv, k, v);
     else customEnv[k] = v;
     if (k === "theme" && $falcon) $falcon.theme = v;
     if ($falcon && typeof $falcon.trigger === "function") {
-      $falcon.trigger("system_env_custom_" + k, v);
+      $falcon.trigger("system_env_custom_" + k, { o: oldVal, n: v });
     }
   };
   Object.defineProperty(customEnv, "$get", {
@@ -1948,6 +2015,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
     ServiceProvider: ServiceProvider,
     runtime: ofRuntimeObj,
     startService: function() { return true; },
+    startProvider: function(url, opts) { return this.startService ? this.startService(url, opts) : true; },
     theme: defaultTheme,
     $_appInfo: { id: g.$appid || "", appid: g.$appid || "" },
     $workspace: g.$workspace || "",
@@ -1985,11 +2053,11 @@ static const char *const kPostVueBootstrapJs = R"JS(
       custom: customEnv,
       options: {}
     },
-    on: function(evt, fn) {
+    on: function(evt, fn, ctx) {
       if (!evt || typeof fn !== "function") return null;
       if (!eventMap[evt]) eventMap[evt] = [];
       var id = nextEventTokenId++;
-      eventMap[evt].push({ id: id, callback: fn });
+      eventMap[evt].push({ id: id, callback: fn, ctx: ctx || null });
       return id;
     },
     off: function(evt, fnOrId) {
@@ -2003,11 +2071,29 @@ static const char *const kPostVueBootstrapJs = R"JS(
     trigger: function(evt, payload) {
       var list = eventMap[evt];
       if (list && list.length) {
+        var envEvt;
+        if (payload && typeof payload === "object" && !Array.isArray(payload) &&
+            payload.type === evt && Object.prototype.hasOwnProperty.call(payload, "data")) {
+          envEvt = payload;
+        } else {
+          envEvt = { type: evt, data: payload, timestamp: Date.now() };
+          if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+            var pkeys = Object.keys(payload);
+            for (var pi = 0; pi < pkeys.length; pi++) {
+              var pk = pkeys[pi];
+              if (pk !== "type" && pk !== "data" && pk !== "timestamp") {
+                envEvt[pk] = payload[pk];
+              }
+            }
+          }
+        }
         var copy = list.slice();
         for (var i = 0; i < copy.length; i++) {
           try {
-            var cb = (typeof copy[i] === "function") ? copy[i] : (copy[i] && copy[i].callback);
-            if (typeof cb === "function") cb(payload);
+            var item = copy[i];
+            var cb = (typeof item === "function") ? item : (item && item.callback);
+            var ctxObj = (item && item.ctx) ? item.ctx : $falcon;
+            if (typeof cb === "function") cb.call(ctxObj, envEvt);
           } catch (e) { g.console.error("$falcon.trigger err:", e); }
         }
       }
@@ -2342,6 +2428,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
         var svcProtoKeys = [
           "sendMessage", "sendDLinkMessage", "sendCommand", "sendDLinkCommand",
           "hasConnection", "hasProvider", "isProviderLinked", "hasLinked",
+          "addProvider", "setProvider", "linkProvider",
           "removeProvider", "unlinkProvider", "disconnectProvider", "unlinkDLink",
           "$persistent", "persistent", "$attachApp", "attachApp", "$detachApp", "detachApp",
           "setTimeout", "setInterval", "clearTimeout", "clearInterval",

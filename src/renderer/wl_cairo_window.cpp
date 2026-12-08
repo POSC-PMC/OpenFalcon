@@ -132,6 +132,53 @@ void roundedRectPath(cairo_t *cr, double x, double y, double w, double h, double
     cairo_close_path(cr);
 }
 
+void roundedRectPath4(cairo_t *cr, double x, double y, double w, double h,
+                      double tl, double tr, double br, double bl) {
+    if (w <= 0 || h <= 0) return;
+    tl = std::max(0.0, tl);
+    tr = std::max(0.0, tr);
+    br = std::max(0.0, br);
+    bl = std::max(0.0, bl);
+    double scale = 1.0;
+    if (tl + tr > w && tl + tr > 0.0) scale = std::min(scale, w / (tl + tr));
+    if (bl + br > w && bl + br > 0.0) scale = std::min(scale, w / (bl + br));
+    if (tl + bl > h && tl + bl > 0.0) scale = std::min(scale, h / (tl + bl));
+    if (tr + br > h && tr + br > 0.0) scale = std::min(scale, h / (tr + br));
+    tl *= scale;
+    tr *= scale;
+    br *= scale;
+    bl *= scale;
+    if (tl <= 0.5 && tr <= 0.5 && br <= 0.5 && bl <= 0.5) {
+        cairo_rectangle(cr, x, y, w, h);
+        return;
+    }
+    const double deg = M_PI / 180.0;
+    cairo_new_sub_path(cr);
+    if (tr > 0.5) cairo_arc(cr, x + w - tr, y + tr, tr, -90 * deg, 0 * deg);
+    else cairo_move_to(cr, x + w, y);
+    if (br > 0.5) cairo_arc(cr, x + w - br, y + h - br, br, 0 * deg, 90 * deg);
+    else cairo_line_to(cr, x + w, y + h);
+    if (bl > 0.5) cairo_arc(cr, x + bl, y + h - bl, bl, 90 * deg, 180 * deg);
+    else cairo_line_to(cr, x, y + h);
+    if (tl > 0.5) cairo_arc(cr, x + tl, y + tl, tl, 180 * deg, 270 * deg);
+    else cairo_line_to(cr, x, y);
+    cairo_close_path(cr);
+}
+
+void nodeRoundedRectPath(cairo_t *cr, double x, double y, double w, double h,
+                         const ComputedStyle &st, double inset = 0.0) {
+    if (st.hasPerCornerRadius) {
+        roundedRectPath4(cr, x, y, w, h,
+                         std::max(0.0, static_cast<double>(st.borderRadiusTL) - inset),
+                         std::max(0.0, static_cast<double>(st.borderRadiusTR) - inset),
+                         std::max(0.0, static_cast<double>(st.borderRadiusBR) - inset),
+                         std::max(0.0, static_cast<double>(st.borderRadiusBL) - inset));
+    } else {
+        roundedRectPath(cr, x, y, w, h,
+                        std::max(0.0, static_cast<double>(st.borderRadius) - inset));
+    }
+}
+
 std::vector<uint8_t> decodeBase64Range(const char *data, size_t len) {
     static const int8_t T[256] = {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -1671,6 +1718,29 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
         }
     }
 
+    const bool transientMultiFrame =
+        ownerNode && ownerNode->tag == "image-frame" && ownerNode->imageFrames.size() > 4 &&
+        !isDataUri && !isHttpUri;
+    if (transientMultiFrame) {
+        if (ownerNode->inlineImgSurface && ownerNode->inlineImgHash == srcHash) {
+            notifyLoad(ownerNode->inlineImgSurface, ownerNode->inlineImgOrigW, ownerNode->inlineImgOrigH);
+            return ownerNode->inlineImgSurface;
+        }
+        ownerNode->clearInlineImage();
+        int origW = 0, origH = 0;
+        cairo_surface_t *loaded = loadImageFileAuto(resolvedLocalPath, &origW, &origH);
+        if (!loaded) {
+            notifyError();
+            return nullptr;
+        }
+        ownerNode->inlineImgSurface = loaded;
+        ownerNode->inlineImgHash = srcHash;
+        ownerNode->inlineImgOrigW = origW;
+        ownerNode->inlineImgOrigH = origH;
+        notifyLoad(loaded, origW, origH);
+        return loaded;
+    }
+
     auto it = mImageCache.find(cacheKey);
     if (it != mImageCache.end()) {
         const bool staleMutable = checkMutableLocalFile && diskSize >= 0 &&
@@ -1916,13 +1986,17 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
     const bool zeroBox = (box.w <= 0.1f || box.h <= 0.1f);
     if (zeroBox) {
         if (isImageTag(node->tag)) {
-            std::string src = resolveNodeImageSrc(node);
-            if (!src.empty()) {
-                (void)resolveImageSurface(src, node);
+            const bool explicitZeroSize =
+                (st.width.unit != UnitType::Auto && st.width.value <= 0.1f) ||
+                (st.height.unit != UnitType::Auto && st.height.value <= 0.1f);
+            const bool parentCollapsed =
+                node->parent && node->parent->layout.w <= 0.1f && node->parent->layout.h <= 0.1f;
+            if (!explicitZeroSize && !parentCollapsed) {
+                std::string src = resolveNodeImageSrc(node);
+                if (!src.empty()) {
+                    (void)resolveImageSurface(src, node);
+                }
             }
-        }
-        if (!st.backgroundImage.empty()) {
-            (void)resolveImageSurface(st.backgroundImage, nullptr);
         }
         if (node->children.empty() || node->tag == "text" || node->tag == "richtext" ||
             (((st.overflowHidden && st.overflowExplicit) || node->isScrollable()) && !node->hasFixedDescendant)) {
@@ -1959,28 +2033,63 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
             cairo_clip(cr);
         }
     }
-    cairo_translate(cr, std::round(box.x + st.translateX), std::round(box.y + st.translateY));
+    cairo_translate(cr, std::round(box.x), std::round(box.y));
     const float effScaleX = st.scaleX * ((actT > 0.0f && st.hasActiveScale)
                                              ? (1.0f + (st.activeScaleX - 1.0f) * actT)
                                              : 1.0f);
     const float effScaleY = st.scaleY * ((actT > 0.0f && st.hasActiveScale)
                                              ? (1.0f + (st.activeScaleY - 1.0f) * actT)
                                              : 1.0f);
-    if (!zeroBox && (std::fabs(effScaleX - 1.0f) > 0.001f || std::fabs(effScaleY - 1.0f) > 0.001f)) {
+    const bool hasScale = (std::fabs(effScaleX - 1.0f) > 0.001f || std::fabs(effScaleY - 1.0f) > 0.001f);
+    const bool hasRotate = (std::fabs(st.rotateDeg) > 0.1f);
+    if (!zeroBox && (hasScale || hasRotate)) {
         const double pivX = box.w * 0.5;
         const double pivY = box.h * 0.5;
         cairo_translate(cr, pivX, pivY);
-        cairo_scale(cr, effScaleX, effScaleY);
+        if (hasRotate) cairo_rotate(cr, st.rotateDeg * (M_PI / 180.0));
+        if (hasScale) cairo_scale(cr, effScaleX, effScaleY);
         cairo_translate(cr, -pivX, -pivY);
     }
     if (useGroup) cairo_push_group(cr);
 
     // Background
     if (!zeroBox && !hideSelf && bgCol.isVisible()) {
-        roundedRectPath(cr, 0, 0, box.w, box.h, st.borderRadius);
+        nodeRoundedRectPath(cr, 0, 0, box.w, box.h, st);
         cairo_set_source_rgba(cr, bgCol.r, bgCol.g,
                               bgCol.b, bgCol.a);
         cairo_fill(cr);
+    }
+    if (!zeroBox && !hideSelf && st.bgGradient.active && st.bgGradient.stops.size() >= 2) {
+        const double rad = static_cast<double>(st.bgGradient.angleDeg) * (M_PI / 180.0);
+        const double dx = std::sin(rad);
+        const double dy = -std::cos(rad);
+        const double halfLen = 0.5 * (std::fabs(box.w * dx) + std::fabs(box.h * dy));
+        const double cx = box.w * 0.5;
+        const double cy = box.h * 0.5;
+        const double bx0 = cx - dx * halfLen;
+        const double by0 = cy - dy * halfLen;
+        const double bx1 = cx + dx * halfLen;
+        const double by1 = cy + dy * halfLen;
+        double minOff = st.bgGradient.stops.front().offset;
+        double maxOff = st.bgGradient.stops.back().offset;
+        for (const auto &gs : st.bgGradient.stops) {
+            minOff = std::min(minOff, static_cast<double>(gs.offset));
+            maxOff = std::max(maxOff, static_cast<double>(gs.offset));
+        }
+        const double offSpan = maxOff - minOff;
+        const double gx0 = (offSpan > 1e-4) ? (bx0 + (bx1 - bx0) * minOff) : bx0;
+        const double gy0 = (offSpan > 1e-4) ? (by0 + (by1 - by0) * minOff) : by0;
+        const double gx1 = (offSpan > 1e-4) ? (bx0 + (bx1 - bx0) * maxOff) : bx1;
+        const double gy1 = (offSpan > 1e-4) ? (by0 + (by1 - by0) * maxOff) : by1;
+        cairo_pattern_t *pat = cairo_pattern_create_linear(gx0, gy0, gx1, gy1);
+        for (const auto &gs : st.bgGradient.stops) {
+            double normOff = (offSpan > 1e-4) ? std::clamp((static_cast<double>(gs.offset) - minOff) / offSpan, 0.0, 1.0) : 0.0;
+            cairo_pattern_add_color_stop_rgba(pat, normOff, gs.color.r, gs.color.g, gs.color.b, gs.color.a);
+        }
+        nodeRoundedRectPath(cr, 0, 0, box.w, box.h, st);
+        cairo_set_source(cr, pat);
+        cairo_fill(cr);
+        cairo_pattern_destroy(pat);
     }
     if (!zeroBox && !hideSelf && !bgImgSrc.empty()) {
         if (cairo_surface_t *bgImg = resolveImageSurface(bgImgSrc, nullptr)) {
@@ -1989,7 +2098,9 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
             if (iw > 0 && ih > 0) {
                 const int tw = std::max(1, static_cast<int>(std::lround(box.w)));
                 const int th = std::max(1, static_cast<int>(std::lround(box.h)));
-                cairo_surface_t *sp = resolveScaledSprite(bgImgSrc, bgImg, tw, th, st.borderRadius, "bg");
+                cairo_surface_t *sp = st.hasPerCornerRadius
+                                          ? nullptr
+                                          : resolveScaledSprite(bgImgSrc, bgImg, tw, th, st.borderRadius, "bg");
                 if (sp) {
                     cairo_save(cr);
                     cairo_set_source_surface(cr, sp, 0.0, 0.0);
@@ -1998,7 +2109,7 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
                     cairo_restore(cr);
                 } else {
                     cairo_save(cr);
-                    roundedRectPath(cr, 0, 0, box.w, box.h, st.borderRadius);
+                    nodeRoundedRectPath(cr, 0, 0, box.w, box.h, st);
                     cairo_clip(cr);
                     cairo_scale(cr, box.w / static_cast<double>(iw), box.h / static_cast<double>(ih));
                     cairo_set_source_surface(cr, bgImg, 0, 0);
@@ -2019,7 +2130,7 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
         if (st.borderRadius <= 0.5f) {
             cairo_rectangle(cr, 0.0, 0.0, std::round(box.w), std::round(box.h));
         } else {
-            roundedRectPath(cr, 0, 0, box.w, box.h, st.borderRadius);
+            nodeRoundedRectPath(cr, 0, 0, box.w, box.h, st);
         }
         cairo_clip(cr);
     }
@@ -2039,7 +2150,10 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
                 const int tw = std::max(1, static_cast<int>(std::lround(box.w)));
                 const int th = std::max(1, static_cast<int>(std::lround(box.h)));
                 const float bakeRadius = (leafImageTag && !doClip) ? st.borderRadius : 0.0f;
-                cairo_surface_t *sp = resolveScaledSprite(src, img, tw, th, bakeRadius, resize);
+                const bool skipScaledCache = st.hasPerCornerRadius || (node->tag == "image-frame" && node->imageFrames.size() > 4);
+                cairo_surface_t *sp = skipScaledCache
+                                          ? nullptr
+                                          : resolveScaledSprite(src, img, tw, th, bakeRadius, resize);
                 if (sp) {
                     cairo_save(cr);
                     cairo_set_source_surface(cr, sp, 0.0, 0.0);
@@ -2063,7 +2177,7 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
                     }
                     cairo_save(cr);
                     if (bakeRadius > 0.5f) {
-                        roundedRectPath(cr, 0, 0, box.w, box.h, bakeRadius);
+                        nodeRoundedRectPath(cr, 0, 0, box.w, box.h, st);
                         cairo_clip(cr);
                     }
                     cairo_translate(cr, dx, dy);
@@ -2408,8 +2522,7 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
             cairo_set_line_width(cr, bw);
             if (st.borderTopWidth > 0 && st.borderRightWidth > 0 &&
                 st.borderBottomWidth > 0 && st.borderLeftWidth > 0) {
-                roundedRectPath(cr, bw * 0.5, bw * 0.5, box.w - bw, box.h - bw,
-                                std::max(0.0f, st.borderRadius - bw * 0.5f));
+                nodeRoundedRectPath(cr, bw * 0.5, bw * 0.5, box.w - bw, box.h - bw, st, bw * 0.5);
                 cairo_stroke(cr);
             } else {
                 if (st.borderTopWidth > 0) {

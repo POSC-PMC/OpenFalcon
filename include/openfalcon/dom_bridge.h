@@ -161,6 +161,7 @@ private:
     int mNextNodeId = 1;
     std::unordered_map<int, std::unique_ptr<DomNode>> mNodes;
     std::unordered_set<int> mAppearNodes;
+    std::unordered_set<int> mImageFrameNodes;
     std::unordered_map<std::string, ComputedStyle> mStyleCache;
     std::unordered_map<int, CanvasDrawState> mCanvasStates;
     std::map<std::string, JQuickCModuleLoaderFn> mCoreCModLoaders;
