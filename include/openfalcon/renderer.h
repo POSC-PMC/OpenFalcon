@@ -202,6 +202,12 @@ private:
 #if defined(OF_DISPLAY_WAYLAND)
     bool createShmBuffer(ShmBuffer &buf, int w, int h);
     void destroyShmBuffer(ShmBuffer &buf);
+    bool bootstrapSelfManagedWeston(int bufW, int bufH);
+    void stopSelfManagedWeston();
+    void initWaylandEvdevFallback();
+    void closeWaylandEvdevFallback();
+    void drainWaylandEvdevEvents();
+    void emitMappedWaylandEvdevTouch(TouchPhase phase, int rawX, int rawY, int64_t eventTimeMs);
 #endif
     void paintScene(cairo_t *cr, DomNode *root, bool flip180 = false);
     void paintNode(cairo_t *cr, DomNode *node);
@@ -298,6 +304,25 @@ private:
     int mCurBuf = 0;
     int64_t mLastShmFrameUs = 0;
     std::unique_ptr<Gles2Renderer> mGlRenderer;
+    int mSelfWestonPid = -1;
+    std::string mSelfWestonRuntimeDir;
+    std::string mSelfWestonSocketPath;
+    int mWlEvdevFd = -1;
+    int mWlEvdevMinX = 0;
+    int mWlEvdevMaxX = 0;
+    int mWlEvdevMinY = 0;
+    int mWlEvdevMaxY = 0;
+    int mWlEvdevSlot = 0;
+    int mWlLastRawX = 0;
+    int mWlLastRawY = 0;
+    int mWlTpDirection = 0;
+    int mWlTpXOffset = 0;
+    int mWlTpYOffset = 0;
+    bool mWlTouchDown = false;
+    bool mWlEvdevHasCoords = false;
+    bool mWlEvdevSyntheticFrame = false;
+    bool mWlFilterSyntheticTap = false;
+    bool mWlScreenPowerOff = false;
 #endif
 #if defined(OF_DISPLAY_KMS)
     std::unique_ptr<KmsDisplayBackend> mKms;

@@ -19,7 +19,7 @@
 
 #include <cstdarg>
 
-#if defined(OF_DISPLAY_WAYLAND) && defined(OF_GLIBC_COMPAT_229)
+#if defined(OF_DISPLAY_WAYLAND) && (defined(OF_GLIBC_COMPAT_229) || defined(OF_GLIBC_COMPAT_236))
 // Wayland < 1.20 (e.g. Youdao P5 Buildroot libwayland-client.so.0) lacks wl_proxy_marshal_flags.
 // Implement it in terms of wl_proxy_marshal_array_constructor[_versioned] + wl_proxy_destroy.
 extern "C" __attribute__((visibility("hidden"))) struct wl_proxy *wl_proxy_marshal_flags(
@@ -74,13 +74,19 @@ extern "C" __attribute__((visibility("hidden"))) struct wl_proxy *wl_proxy_marsh
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <linux/input.h>
 #include <mutex>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #if defined(__GLIBC__)
@@ -920,6 +926,7 @@ void WlCairoWindow::onSeatCapabilities(uint32_t caps) {
     if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !mTouch) {
         mTouch = wl_seat_get_touch(mSeat);
         wl_touch_add_listener(mTouch, &kTouchListener, this);
+        closeWaylandEvdevFallback();
     }
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !mPointer) {
         mPointer = wl_seat_get_pointer(mSeat);
@@ -1036,6 +1043,579 @@ void WlCairoWindow::destroyShmBuffer(ShmBuffer &buf) {
 }
 #endif
 
+#if defined(OF_DISPLAY_WAYLAND)
+namespace {
+
+bool wlTestBit(const unsigned long *bits, int bit) {
+    constexpr int kBits = static_cast<int>(sizeof(unsigned long) * 8);
+    return (bits[bit / kBits] & (1UL << (bit % kBits))) != 0;
+}
+
+std::string findWlTouchEvdevPath(const std::string &configuredPath) {
+    if (!configuredPath.empty() && access(configuredPath.c_str(), R_OK) == 0) {
+        return configuredPath;
+    }
+    for (const char *cand : {
+             "/dev/input/by-path/sitronix_ts_spi",
+             "/dev/input/by-path/platform-4020000.i2c-event",
+             "/dev/input/by-path/platform-ffa00000.i2c-event",
+             "/dev/input/by-path/axs_ts",
+             "/dev/input/touchscreen0"}) {
+        if (access(cand, R_OK) == 0) return cand;
+    }
+    DIR *dir = opendir("/dev/input");
+    if (!dir) return {};
+    std::string fallback;
+    struct dirent *ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (strncmp(ent->d_name, "event", 5) != 0) continue;
+        std::string p = std::string("/dev/input/") + ent->d_name;
+        int fd = open(p.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        unsigned long evBits[(EV_MAX + sizeof(unsigned long) * 8) / (sizeof(unsigned long) * 8)]{};
+        unsigned long absBits[(ABS_MAX + sizeof(unsigned long) * 8) / (sizeof(unsigned long) * 8)]{};
+        if (ioctl(fd, EVIOCGBIT(0, sizeof(evBits)), evBits) >= 0 && wlTestBit(evBits, EV_ABS) &&
+            ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(absBits)), absBits) >= 0) {
+            if (wlTestBit(absBits, ABS_MT_POSITION_X) && wlTestBit(absBits, ABS_MT_POSITION_Y)) {
+                close(fd);
+                closedir(dir);
+                return p;
+            }
+            if (fallback.empty() && wlTestBit(absBits, ABS_X) && wlTestBit(absBits, ABS_Y)) {
+                fallback = p;
+            }
+        }
+        close(fd);
+    }
+    closedir(dir);
+    return fallback;
+}
+
+std::string trimAsciiWhitespace(const std::string &s) {
+    size_t a = 0;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
+std::string readSmallSysfsText(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return {};
+    char buf[256]{};
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return {};
+    buf[n] = '\0';
+    return trimAsciiWhitespace(std::string(buf));
+}
+
+bool isLowerHex16(const std::string &s) {
+    if (s.size() != 16) return false;
+    for (char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+bool loadKernelModuleFile(const std::string &koPath, const char *params, const char *modName) {
+    int fd = open(koPath.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        fprintf(stderr, "[OpenFalcon/GPU] Cannot open %s: %s\n", koPath.c_str(), strerror(errno));
+        return false;
+    }
+    int rc = static_cast<int>(syscall(SYS_finit_module, fd, params ? params : "", 0));
+    int err = errno;
+    close(fd);
+    if (rc != 0 && err != EEXIST) {
+        fprintf(stderr, "[OpenFalcon/GPU] finit_module(%s, '%s') failed: %s\n",
+                modName, params ? params : "", strerror(err));
+        return false;
+    }
+    fprintf(stderr, "[OpenFalcon/GPU] Loaded kernel module %s%s\n",
+            modName, (rc != 0 && err == EEXIST) ? " (already loaded)" : "");
+    return true;
+}
+
+void killStaleSelfWestonProcesses(const std::string &westonBin, const std::string &sockArg) {
+    const pid_t selfPid = getpid();
+    DIR *procDir = opendir("/proc");
+    if (!procDir) return;
+    std::vector<pid_t> stale;
+    struct dirent *ent = nullptr;
+    while ((ent = readdir(procDir)) != nullptr) {
+        if (ent->d_name[0] < '1' || ent->d_name[0] > '9') continue;
+        pid_t pid = static_cast<pid_t>(std::atoi(ent->d_name));
+        if (pid <= 1 || pid == selfPid) continue;
+        std::string cmdPath = std::string("/proc/") + ent->d_name + "/cmdline";
+        int fd = open(cmdPath.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        char buf[1024]{};
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        for (ssize_t i = 0; i < n; ++i) {
+            if (buf[i] == '\0') buf[i] = ' ';
+        }
+        std::string cmd(buf, static_cast<size_t>(n));
+        if (cmd.find(westonBin) != std::string::npos || cmd.find(sockArg) != std::string::npos) {
+            stale.push_back(pid);
+        }
+    }
+    closedir(procDir);
+    if (stale.empty()) return;
+
+    for (pid_t pid : stale) {
+        fprintf(stderr, "[OpenFalcon/Weston] Stopping stale self-managed weston pid=%d\n", static_cast<int>(pid));
+        kill(pid, SIGTERM);
+    }
+    for (int i = 0; i < 15; ++i) {
+        bool anyAlive = false;
+        for (pid_t pid : stale) {
+            if (kill(pid, 0) == 0) {
+                anyAlive = true;
+                break;
+            }
+        }
+        if (!anyAlive) return;
+        usleep(20000);
+    }
+    for (pid_t pid : stale) {
+        if (kill(pid, 0) == 0) {
+            kill(pid, SIGKILL);
+        }
+    }
+    usleep(50000);
+}
+
+} // namespace
+
+bool WlCairoWindow::bootstrapSelfManagedWeston(int bufW, int bufH) {
+    const char *envRoot = getenv("OPENFALCON_GPU_RUNTIME");
+    std::string gpuRoot = (envRoot && envRoot[0]) ? std::string(envRoot) : std::string("/userdisk/openfalcon/gpu-runtime");
+    while (gpuRoot.size() > 1 && gpuRoot.back() == '/') gpuRoot.pop_back();
+
+    const std::string westonBin = gpuRoot + "/bin/weston";
+    if (access(westonBin.c_str(), X_OK) != 0) {
+        return false;
+    }
+
+    // 1. Ensure Mali Bifrost kernel driver & /dev/mali0 are active
+    if (access("/dev/mali0", R_OK | W_OK) != 0) {
+        struct utsname uts{};
+        std::string krel = (uname(&uts) == 0 && uts.release[0]) ? std::string(uts.release) : std::string("5.10.160");
+        std::string modDir = gpuRoot + "/modules/" + krel;
+        struct stat mst{};
+        if (stat(modDir.c_str(), &mst) != 0 || !S_ISDIR(mst.st_mode)) {
+            modDir = gpuRoot + "/modules/5.10.160";
+        }
+
+        if (access("/dev/dma_heap/system", F_OK) != 0 && access("/sys/module/pen_system_heap", F_OK) != 0) {
+            (void)loadKernelModuleFile(modDir + "/pen_system_heap.ko", "", "pen_system_heap");
+        }
+        if (access("/sys/module/pen_gpu_power", F_OK) != 0) {
+            if (!loadKernelModuleFile(modDir + "/pen_gpu_power.ko", "", "pen_gpu_power")) {
+                return false;
+            }
+        }
+        std::string trial = "6f70656e66616c63";
+        if (access("/sys/module/pen_gpu_platform", F_OK) != 0) {
+            std::string platParams = "admit_enabled=1 trial=" + trial;
+            if (!loadKernelModuleFile(modDir + "/pen_gpu_platform.ko", platParams.c_str(), "pen_gpu_platform")) {
+                return false;
+            }
+        } else {
+            std::string ov = readSmallSysfsText("/sys/bus/platform/devices/ff320000.gpu/driver_override");
+            const std::string prefix = "pen-gpu-hold-";
+            if (ov.rfind(prefix, 0) == 0) {
+                std::string tok = ov.substr(prefix.size());
+                if (isLowerHex16(tok)) {
+                    trial = tok;
+                }
+            }
+        }
+        if (access("/sys/module/bifrost_kbase", F_OK) != 0) {
+            std::string kbaseParams = "pen_platform_trial=" + trial;
+            if (!loadKernelModuleFile(modDir + "/bifrost_kbase.ko", kbaseParams.c_str(), "bifrost_kbase")) {
+                return false;
+            }
+        }
+        for (int i = 0; i < 50; ++i) {
+            if (access("/dev/mali0", R_OK | W_OK) == 0) break;
+            usleep(20000);
+        }
+        if (access("/dev/mali0", R_OK | W_OK) != 0) {
+            fprintf(stderr, "[OpenFalcon/GPU] Timed out waiting for /dev/mali0\n");
+            return false;
+        }
+    }
+
+    // 2. Wake stock panel backlight if off so initial DRM/KMS mode probe succeeds cleanly
+    if (access("/usr/bin/hal-screen", X_OK) == 0) {
+        std::string bl = readSmallSysfsText("/sys/class/backlight/backlight/brightness");
+        if (bl == "0") {
+            (void)system("/usr/bin/hal-screen on >/dev/null 2>&1");
+            usleep(60000);
+        }
+    }
+
+    // 3. Reap any stale self-managed weston still holding /dev/dri/card0
+    const std::string sockName = "wayland-of-0";
+    killStaleSelfWestonProcesses(westonBin, "--socket=" + sockName);
+
+    const std::string runtimeDir = "/tmp/of-wayland";
+    mkdir(runtimeDir.c_str(), 0700);
+    chmod(runtimeDir.c_str(), 0700);
+    const std::string sockPath = runtimeDir + "/" + sockName;
+    unlink(sockPath.c_str());
+    unlink((sockPath + ".lock").c_str());
+
+    const auto &prof = activeDeviceProfile();
+    int rot = ((prof.display.panelRotation % 360) + 360) % 360;
+    std::string transform = "normal";
+    // KmsDisplayBackend's 270 deg CW (dx=sy, dy=W-1-sx) corresponds to Weston's WL_OUTPUT_TRANSFORM_90.
+    if (rot == 270) transform = "rotate-90";
+    else if (rot == 90) transform = "rotate-270";
+    else if (rot == 180) transform = "rotate-180";
+    if (const char *envTr = getenv("OPENFALCON_WESTON_TRANSFORM")) {
+        if (envTr[0]) transform = envTr;
+    }
+
+    const std::string cfgPath = runtimeDir + "/weston.ini";
+    if (FILE *fp = fopen(cfgPath.c_str(), "wb")) {
+        fprintf(fp,
+                "[core]\n"
+                "idle-time=0\n"
+                "require-input=false\n\n"
+                "[output]\n"
+                "name=DSI-1\n"
+                "mode=current\n"
+                "transform=%s\n",
+                transform.c_str());
+        fclose(fp);
+    }
+
+    std::string drmCard = "card0";
+    if (!prof.display.drmDevice.empty()) {
+        size_t sl = prof.display.drmDevice.rfind('/');
+        drmCard = (sl != std::string::npos) ? prof.display.drmDevice.substr(sl + 1) : prof.display.drmDevice;
+    }
+
+    const pid_t parentPid = getpid();
+    const pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "[OpenFalcon/Weston] fork failed: %s\n", strerror(errno));
+        return false;
+    }
+
+    if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parentPid) _exit(1);
+
+        int logFd = open("/userdisk/openfalcon/logs/weston.log", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (logFd < 0) {
+            logFd = open((runtimeDir + "/weston.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        }
+        if (logFd >= 0) {
+            dup2(logFd, STDOUT_FILENO);
+            dup2(logFd, STDERR_FILENO);
+            if (logFd > STDERR_FILENO) close(logFd);
+        }
+
+        const std::string ldPreload =
+            gpuRoot + "/mali/lib/libpen-mali-gbm-compat.so:" + gpuRoot + "/mali/lib/libmali.so.1";
+        const std::string ldLibPath = gpuRoot + "/mali/lib:" + gpuRoot + "/lib:/usr/lib:/lib";
+        const std::string modMap =
+            "drm-backend.so=" + gpuRoot + "/weston-modules/drm-backend.so;"
+            "gl-renderer.so=" + gpuRoot + "/weston-modules/gl-renderer.so;"
+            "pen-shell.so=" + gpuRoot + "/weston-modules/pen-shell.so";
+        const std::string xkbRoot = gpuRoot + "/share/X11/xkb";
+
+        char pwBuf[32], phBuf[32];
+        snprintf(pwBuf, sizeof(pwBuf), "%d", bufW);
+        snprintf(phBuf, sizeof(phBuf), "%d", bufH);
+
+        setenv("XDG_RUNTIME_DIR", runtimeDir.c_str(), 1);
+        setenv("LD_PRELOAD", ldPreload.c_str(), 1);
+        setenv("LD_LIBRARY_PATH", ldLibPath.c_str(), 1);
+        setenv("WESTON_MODULE_MAP", modMap.c_str(), 1);
+        setenv("XKB_CONFIG_ROOT", xkbRoot.c_str(), 1);
+        setenv("GBM_DRIVERS_PATH", "/dev/null", 1);
+        setenv("LIBGL_DRIVERS_PATH", "/dev/null", 1);
+        setenv("GBM_BACKENDS_PATH", "/dev/null", 1);
+        setenv("__EGL_VENDOR_LIBRARY_DIRS", "/dev/null", 1);
+        setenv("__EGL_VENDOR_LIBRARY_FILENAMES", "", 1);
+        setenv("CHROMIUM_PANEL_WIDTH", pwBuf, 1);
+        setenv("CHROMIUM_PANEL_HEIGHT", phBuf, 1);
+        setenv("CHROMIUM_CONTENT_X", "0", 1);
+        setenv("CHROMIUM_CONTENT_Y", "0", 1);
+
+        const std::string drmArg = "--drm-device=" + drmCard;
+        const std::string sockArg = "--socket=" + sockName;
+        const std::string cfgArg = "--config=" + cfgPath;
+        execl(westonBin.c_str(),
+              "weston",
+              "--backend=drm-backend.so",
+              drmArg.c_str(),
+              "--tty=1",
+              "--continue-without-input",
+              "--shell=pen-shell.so",
+              "--idle-time=0",
+              sockArg.c_str(),
+              cfgArg.c_str(),
+              static_cast<char *>(nullptr));
+        _exit(127);
+    }
+
+    mSelfWestonPid = static_cast<int>(pid);
+    mSelfWestonRuntimeDir = runtimeDir;
+    mSelfWestonSocketPath = sockPath;
+
+    bool ready = false;
+    for (int i = 0; i < 175; ++i) {
+        int st = 0;
+        pid_t w = waitpid(pid, &st, WNOHANG);
+        if (w == pid) {
+            fprintf(stderr, "[OpenFalcon/Weston] Self-managed weston exited early (status=%d)\n", st);
+            mSelfWestonPid = -1;
+            return false;
+        }
+        struct stat sb{};
+        if (stat(sockPath.c_str(), &sb) == 0) {
+            ready = true;
+            break;
+        }
+        usleep(20000);
+    }
+
+    if (!ready) {
+        fprintf(stderr, "[OpenFalcon/Weston] Timed out waiting for %s\n", sockPath.c_str());
+        stopSelfManagedWeston();
+        return false;
+    }
+
+    setenv("XDG_RUNTIME_DIR", runtimeDir.c_str(), 1);
+    setenv("WAYLAND_DISPLAY", sockName.c_str(), 1);
+    fprintf(stderr, "[OpenFalcon/Weston] Compositor ready pid=%d socket=%s (%dx%d %s)\n",
+            mSelfWestonPid, sockPath.c_str(), bufW, bufH, transform.c_str());
+    return true;
+}
+
+void WlCairoWindow::stopSelfManagedWeston() {
+    if (mSelfWestonPid > 0) {
+        pid_t pid = static_cast<pid_t>(mSelfWestonPid);
+        mSelfWestonPid = -1;
+        kill(pid, SIGTERM);
+        bool reaped = false;
+        for (int i = 0; i < 20; ++i) {
+            int st = 0;
+            pid_t w = waitpid(pid, &st, WNOHANG);
+            if (w == pid || (w < 0 && errno == ECHILD)) {
+                reaped = true;
+                break;
+            }
+            usleep(20000);
+        }
+        if (!reaped) {
+            kill(pid, SIGKILL);
+            int st = 0;
+            (void)waitpid(pid, &st, 0);
+        }
+    }
+    if (!mSelfWestonSocketPath.empty()) {
+        unlink(mSelfWestonSocketPath.c_str());
+        unlink((mSelfWestonSocketPath + ".lock").c_str());
+        mSelfWestonSocketPath.clear();
+    }
+}
+
+void WlCairoWindow::closeWaylandEvdevFallback() {
+    if (mWlEvdevFd >= 0) {
+        close(mWlEvdevFd);
+        mWlEvdevFd = -1;
+    }
+    mWlTouchDown = false;
+    mWlEvdevHasCoords = false;
+    mWlEvdevSyntheticFrame = false;
+}
+
+void WlCairoWindow::initWaylandEvdevFallback() {
+    if (mWlEvdevFd >= 0) return;
+    const auto &prof = activeDeviceProfile();
+    if (prof.display.touchDevice.empty() && mSelfWestonPid <= 0) {
+        return;
+    }
+    std::string dev = findWlTouchEvdevPath(prof.display.touchDevice);
+    if (dev.empty()) return;
+
+    int fd = open(dev.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        fprintf(stderr, "[OpenFalcon/Wayland] Failed to open evdev touch fallback %s: %s\n",
+                dev.c_str(), strerror(errno));
+        return;
+    }
+
+    mWlEvdevFd = fd;
+    mWlTpDirection = ((prof.display.tpDirection % 360) + 360) % 360;
+    mWlTpXOffset = prof.display.tpXOffset;
+    mWlTpYOffset = prof.display.tpYOffset;
+    mWlFilterSyntheticTap = prof.quirks.filterSyntheticKeepAwakeTap;
+    mWlEvdevSlot = 0;
+    mWlTouchDown = false;
+    mWlEvdevHasCoords = false;
+    mWlEvdevSyntheticFrame = false;
+
+    struct input_absinfo absX{}, absY{};
+    if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &absX) == 0 &&
+        ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &absY) == 0 &&
+        absX.maximum > absX.minimum && absY.maximum > absY.minimum) {
+        mWlEvdevMinX = absX.minimum;
+        mWlEvdevMaxX = absX.maximum;
+        mWlEvdevMinY = absY.minimum;
+        mWlEvdevMaxY = absY.maximum;
+    } else if (ioctl(fd, EVIOCGABS(ABS_X), &absX) == 0 &&
+               ioctl(fd, EVIOCGABS(ABS_Y), &absY) == 0 &&
+               absX.maximum > absX.minimum && absY.maximum > absY.minimum) {
+        mWlEvdevMinX = absX.minimum;
+        mWlEvdevMaxX = absX.maximum;
+        mWlEvdevMinY = absY.minimum;
+        mWlEvdevMaxY = absY.maximum;
+    }
+    fprintf(stderr, "[OpenFalcon/Wayland] Direct evdev touch enabled: %s (fd=%d, tpDir=%d, range=[%d..%d]x[%d..%d])\n",
+            dev.c_str(), mWlEvdevFd, mWlTpDirection, mWlEvdevMinX, mWlEvdevMaxX, mWlEvdevMinY, mWlEvdevMaxY);
+}
+
+void WlCairoWindow::emitMappedWaylandEvdevTouch(TouchPhase phase, int rawX, int rawY, int64_t eventTimeMs) {
+    int x = rawX - mWlTpXOffset;
+    int y = rawY - mWlTpYOffset;
+    double sx = 0.0;
+    double sy = 0.0;
+    switch (mWlTpDirection) {
+        case 90:
+            sx = static_cast<double>(y);
+            sy = static_cast<double>(mBufH - 1 - x);
+            break;
+        case 180:
+            sx = static_cast<double>(mBufW - 1 - x);
+            sy = static_cast<double>(mBufH - 1 - y);
+            break;
+        case 270:
+            sx = static_cast<double>(mBufW - 1 - y);
+            sy = static_cast<double>(x);
+            break;
+        default:
+            sx = static_cast<double>(x);
+            sy = static_cast<double>(y);
+            break;
+    }
+    sx = std::clamp(sx, 0.0, static_cast<double>(std::max(1, mBufW) - 1));
+    sy = std::clamp(sy, 0.0, static_cast<double>(std::max(1, mBufH) - 1));
+    onSurfaceInput(phase, sx, sy, eventTimeMs);
+}
+
+void WlCairoWindow::drainWaylandEvdevEvents() {
+    if (mWlEvdevFd < 0) return;
+
+    auto scaleAxis = [](int val, int minV, int maxV, int span, int tpOffset) -> int {
+        if (maxV <= minV || span <= 1) return val;
+        if (minV == 0 && (maxV == span || maxV + 1 == span)) return val;
+        if (minV == 0 && tpOffset > 0 && (maxV + 1 >= span + tpOffset) &&
+            (maxV + 1 <= span + tpOffset * 2 + 32)) {
+            return val;
+        }
+        double norm = static_cast<double>(val - minV) / static_cast<double>(maxV - minV);
+        return static_cast<int>(norm * static_cast<double>(span - 1) + 0.5);
+    };
+
+    const int xTargetSpan = (mWlTpDirection == 90 || mWlTpDirection == 270) ? mBufH : mBufW;
+    const int yTargetSpan = (mWlTpDirection == 90 || mWlTpDirection == 270) ? mBufW : mBufH;
+
+    auto isSyntheticTapCoord = [&](int rawVal, int maxV, int span) -> bool {
+        if (!mWlFilterSyntheticTap) return false;
+        int limit = (maxV > 0) ? maxV : span;
+        return limit > 0 && limit < 1000 && rawVal >= 1000;
+    };
+
+    bool syncPendingDown = false;
+    bool syncPendingUp = false;
+    bool havePendingMove = false;
+    int pendingMoveX = mWlLastRawX;
+    int pendingMoveY = mWlLastRawY;
+    int64_t pendingMoveMs = 0;
+
+    struct input_event ev[64];
+    for (;;) {
+        ssize_t n = read(mWlEvdevFd, ev, sizeof(ev));
+        if (n <= 0) break;
+        size_t count = static_cast<size_t>(n) / sizeof(struct input_event);
+        for (size_t i = 0; i < count; ++i) {
+            const auto &e = ev[i];
+            if (e.type == EV_ABS) {
+                if (e.code == ABS_MT_SLOT) {
+                    mWlEvdevSlot = e.value;
+                } else if (mWlEvdevSlot == 0 && (e.code == ABS_MT_POSITION_X || e.code == ABS_X)) {
+                    if (isSyntheticTapCoord(e.value, mWlEvdevMaxX, xTargetSpan)) {
+                        mWlEvdevSyntheticFrame = true;
+                    } else {
+                        mWlLastRawX = scaleAxis(e.value, mWlEvdevMinX, mWlEvdevMaxX, xTargetSpan, mWlTpXOffset);
+                        mWlEvdevHasCoords = true;
+                    }
+                } else if (mWlEvdevSlot == 0 && (e.code == ABS_MT_POSITION_Y || e.code == ABS_Y)) {
+                    if (isSyntheticTapCoord(e.value, mWlEvdevMaxY, yTargetSpan)) {
+                        mWlEvdevSyntheticFrame = true;
+                    } else {
+                        mWlLastRawY = scaleAxis(e.value, mWlEvdevMinY, mWlEvdevMaxY, yTargetSpan, mWlTpYOffset);
+                        mWlEvdevHasCoords = true;
+                    }
+                } else if (mWlEvdevSlot == 0 && e.code == ABS_MT_TRACKING_ID) {
+                    if (e.value >= 0) syncPendingDown = true;
+                    else syncPendingUp = true;
+                }
+            } else if (e.type == EV_KEY && e.code == BTN_TOUCH) {
+                if (e.value != 0) syncPendingDown = true;
+                else syncPendingUp = true;
+            } else if (e.type == EV_SYN && e.code == SYN_REPORT) {
+                if (mWlEvdevSyntheticFrame) {
+                    if (syncPendingUp && !mWlTouchDown) mWlEvdevSyntheticFrame = false;
+                    else if (!syncPendingDown) mWlEvdevSyntheticFrame = false;
+                    mWlEvdevHasCoords = false;
+                    syncPendingDown = false;
+                    syncPendingUp = false;
+                    continue;
+                }
+                int64_t evMs = monotonicMs();
+                if (syncPendingDown && !mWlTouchDown) {
+                    mWlTouchDown = true;
+                    syncPendingDown = false;
+                    havePendingMove = false;
+                    emitMappedWaylandEvdevTouch(TouchPhase::Down, mWlLastRawX, mWlLastRawY, evMs);
+                } else if (syncPendingUp && mWlTouchDown) {
+                    if (havePendingMove) {
+                        emitMappedWaylandEvdevTouch(TouchPhase::Move, pendingMoveX, pendingMoveY, pendingMoveMs);
+                        havePendingMove = false;
+                    }
+                    mWlTouchDown = false;
+                    syncPendingUp = false;
+                    emitMappedWaylandEvdevTouch(TouchPhase::Up, mWlLastRawX, mWlLastRawY, evMs);
+                } else if (mWlTouchDown && mWlEvdevHasCoords) {
+                    havePendingMove = true;
+                    pendingMoveX = mWlLastRawX;
+                    pendingMoveY = mWlLastRawY;
+                    pendingMoveMs = evMs;
+                }
+                mWlEvdevHasCoords = false;
+                syncPendingDown = false;
+                syncPendingUp = false;
+            }
+        }
+    }
+
+    if (havePendingMove && mWlTouchDown) {
+        emitMappedWaylandEvdevTouch(TouchPhase::Move, pendingMoveX, pendingMoveY, pendingMoveMs);
+    }
+}
+#endif
+
 bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stripOffsetY, bool manageSysConfig) {
     const auto &prof = activeDeviceProfile();
     mStripMode = x3sStripMode;
@@ -1073,9 +1653,16 @@ bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stri
     return true;
 #elif defined(OF_DISPLAY_WAYLAND)
     mDisplay = wl_display_connect(nullptr);
+    if (!mDisplay && bootstrapSelfManagedWeston(mBufW, mBufH)) {
+        for (int attempt = 0; attempt < 5 && !mDisplay; ++attempt) {
+            mDisplay = wl_display_connect(nullptr);
+            if (!mDisplay) usleep(30000);
+        }
+    }
     if (!mDisplay) {
         fprintf(stderr, "[OpenFalcon] Failed to connect to Wayland display (XDG_RUNTIME_DIR=%s)\n",
                 getenv("XDG_RUNTIME_DIR") ? getenv("XDG_RUNTIME_DIR") : "(unset)");
+        stopSelfManagedWeston();
         return false;
     }
 
@@ -1087,7 +1674,12 @@ bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stri
     if (!mCompositor || !mWmBase) {
         fprintf(stderr, "[OpenFalcon] Missing Wayland globals (compositor=%p shm=%p wm_base=%p)\n",
                 (void *)mCompositor, (void *)mShm, (void *)mWmBase);
+        shutdown();
         return false;
+    }
+
+    if (!mTouch) {
+        initWaylandEvdevFallback();
     }
 
     mSurface = wl_compositor_create_surface(mCompositor);
@@ -1157,6 +1749,8 @@ void WlCairoWindow::shutdown() {
     if (mCompositor) { wl_compositor_destroy(mCompositor); mCompositor = nullptr; }
     if (mRegistry) { wl_registry_destroy(mRegistry); mRegistry = nullptr; }
     if (mDisplay) { wl_display_disconnect(mDisplay); mDisplay = nullptr; }
+    closeWaylandEvdevFallback();
+    stopSelfManagedWeston();
 #endif
     clearScaledSprites();
     mConfigured = false;
@@ -1258,6 +1852,10 @@ int64_t WlCairoWindow::nextFrameWaitMs(int64_t nowMs) const {
 void WlCairoWindow::appendPollFds(std::vector<struct pollfd> &pfds) const {
 #if defined(OF_DISPLAY_KMS)
     if (mKms) mKms->appendPollFds(pfds);
+#elif defined(OF_DISPLAY_WAYLAND)
+    if (mWlEvdevFd >= 0) {
+        pfds.push_back(pollfd{mWlEvdevFd, POLLIN, 0});
+    }
 #else
     (void)pfds;
 #endif
@@ -1266,6 +1864,10 @@ void WlCairoWindow::appendPollFds(std::vector<struct pollfd> &pfds) const {
 void WlCairoWindow::processPollEvents(const std::vector<struct pollfd> &pfds, size_t startIdx) {
 #if defined(OF_DISPLAY_KMS)
     if (mKms) mKms->processPollEvents(pfds, startIdx);
+#elif defined(OF_DISPLAY_WAYLAND)
+    if (mWlEvdevFd >= 0 && startIdx < pfds.size() && (pfds[startIdx].revents & POLLIN)) {
+        drainWaylandEvdevEvents();
+    }
 #else
     (void)pfds;
     (void)startIdx;
@@ -1275,6 +1877,18 @@ void WlCairoWindow::processPollEvents(const std::vector<struct pollfd> &pfds, si
 void WlCairoWindow::setScreenPower(bool on) {
 #if defined(OF_DISPLAY_KMS)
     if (mKms) mKms->setScreenPower(on);
+#elif defined(OF_DISPLAY_WAYLAND)
+    if (on && mWlScreenPowerOff) {
+        if (access("/usr/bin/hal-screen", X_OK) == 0) {
+            (void)system("/usr/bin/hal-screen on >/dev/null 2>&1");
+        }
+        mWlScreenPowerOff = false;
+    } else if (!on && !mWlScreenPowerOff) {
+        if (access("/usr/bin/hal-screen", X_OK) == 0) {
+            (void)system("/usr/bin/hal-screen off >/dev/null 2>&1");
+        }
+        mWlScreenPowerOff = true;
+    }
 #else
     (void)on;
 #endif
@@ -3540,9 +4154,14 @@ std::string WlCairoWindow::exportTouchDiagJson() const {
         return mKms->exportTouchDiagJson();
     }
 #endif
+    const char *drv = "wayland";
+#if defined(OF_DISPLAY_WAYLAND)
+    if (mWlEvdevFd >= 0) drv = "wayland-evdev";
+#endif
     char buf[256];
     snprintf(buf, sizeof(buf),
-             "{\"driver\":\"wayland\",\"overlay\":%s,\"hasLastTouch\":%s,\"lx\":%.1f,\"ly\":%.1f,\"tsMs\":%lld}",
+             "{\"driver\":\"%s\",\"overlay\":%s,\"hasLastTouch\":%s,\"lx\":%.1f,\"ly\":%.1f,\"tsMs\":%lld}",
+             drv,
              mTouchDiagOverlay ? "true" : "false",
              mHasLastTouch ? "true" : "false",
              mLastTouchLx, mLastTouchLy,

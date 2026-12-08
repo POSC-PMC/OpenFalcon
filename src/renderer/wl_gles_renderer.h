@@ -21,6 +21,13 @@ public:
     using ImageResolver = std::function<cairo_surface_t *(const std::string &src, DomNode *ownerNode)>;
     using OverlayPainter = std::function<void(cairo_t *cr)>;
 
+    struct Radii4 {
+        float tl = 0.0f;
+        float tr = 0.0f;
+        float br = 0.0f;
+        float bl = 0.0f;
+    };
+
     Gles2Renderer();
     ~Gles2Renderer();
 
@@ -78,12 +85,14 @@ private:
         float x, y, u, v;
         float r, g, b, a;
         float cx, cy, hw, hh;
-        float radius, borderW, mode;
+        float rTL, rTR, rBR, rBL;
+        float borderW, mode;
     };
 
     struct ClipState {
         float x0, y0, x1, y1;
-        float rcx, rcy, rhw, rhh, rrad;
+        float rcx, rcy, rhw, rhh;
+        float rTL, rTR, rBR, rBL;
     };
 
     struct GlTexEntry {
@@ -139,20 +148,29 @@ private:
                      bool isStackingRoot = true);
 
     void applyClipState(const ClipState &cs);
+    void pushClip(float x, float y, float w, float h, const Radii4 &radii);
     void pushClip(float x, float y, float w, float h, float radius);
     void popClip();
     void flushBatch();
 
+    void emitSolidRoundedRect(float x, float y, float w, float h, const Radii4 &radii,
+                              float r, float g, float b, float a);
     void emitSolidRoundedRect(float x, float y, float w, float h, float radius,
                               float r, float g, float b, float a);
+    void emitRoundedBorder(float x, float y, float w, float h, const Radii4 &radii, float borderW,
+                           float r, float g, float b, float a);
     void emitRoundedBorder(float x, float y, float w, float h, float radius, float borderW,
                            float r, float g, float b, float a);
     void emitTexturedQuad(uint32_t tex, float x, float y, float w, float h,
                           float clipBoxX, float clipBoxY, float clipBoxW, float clipBoxH,
-                          float clipRadius, float opacity);
+                          const Radii4 &clipRadii, float opacity, float rotateDeg = 0.0f);
+    void emitTexturedQuad(uint32_t tex, float x, float y, float w, float h,
+                          float clipBoxX, float clipBoxY, float clipBoxW, float clipBoxH,
+                          float clipRadius, float opacity, float rotateDeg = 0.0f);
 
     uint32_t uploadCairoSurface(cairo_surface_t *surf, uint32_t existingTex, int *outW, int *outH);
     const GlTexEntry *resolveImageTex(const std::string &src, DomNode *ownerNode, const ImageResolver &imgResolver);
+    const TextTexEntry *resolveGradientTex(const ComputedStyle &st, float w, float h);
     const TextTexEntry *resolveTextTex(DomNode *node, const std::string &txt, ColorRGBA col,
                                        int logicalW, int logicalH);
     const TextTexEntry *resolveRichTextTex(DomNode *node, int logicalW, int logicalH,
@@ -182,13 +200,14 @@ private:
     int mAttrPosUV = -1;
     int mAttrColor = -1;
     int mAttrBox = -1;
+    int mAttrRadii = -1;
     int mAttrParams = -1;
 
     int mUniScreenSize = -1;
     int mUniFlip180 = -1;
     int mUniTex = -1;
     int mUniClipBox = -1;
-    int mUniClipRadius = -1;
+    int mUniClipRadii = -1;
 
     struct ScaleXfState {
         bool active = false;

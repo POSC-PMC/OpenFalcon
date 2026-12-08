@@ -125,7 +125,7 @@ x7p-stock:
 		-DOF_DEPS_DIR=$(X7P_DEPS_DIR) \
 		-DOF_PLATFORM=youdao_stock \
 		-DOF_BUILD_TARGET=libfalcon_so \
-		-DOF_DISPLAY=kms \
+		-DOF_DISPLAY=wayland \
 		-DOF_STATIC_CAIRO=ON \
 		-DOF_GLIBC_COMPAT_236=ON
 	@cmake --build $(X7P_BUILD_DIR) --parallel

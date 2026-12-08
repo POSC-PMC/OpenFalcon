@@ -8,7 +8,11 @@
 #include <wayland-client.h>
 #include <wayland-egl.h>
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include <GLES2/gl2.h>
+#ifndef EGL_PLATFORM_WAYLAND_KHR
+#define EGL_PLATFORM_WAYLAND_KHR 0x31D8
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -67,7 +71,8 @@ static const char *const kVertShaderSrc = R"GLSL(
 attribute vec4 aPosUV;
 attribute vec4 aColor;
 attribute vec4 aBox;
-attribute vec3 aParams;
+attribute vec4 aRadii;
+attribute vec2 aParams;
 
 uniform vec2 uScreenSize;
 uniform float uFlip180;
@@ -75,7 +80,8 @@ uniform float uFlip180;
 varying vec4 vScreenUV;
 varying vec4 vColor;
 varying vec4 vBox;
-varying vec3 vParams;
+varying vec4 vRadii;
+varying vec2 vParams;
 
 void main() {
     vec2 ndc = vec2((aPosUV.x / uScreenSize.x) * 2.0 - 1.0,
@@ -87,6 +93,7 @@ void main() {
     vScreenUV = aPosUV;
     vColor = aColor;
     vBox = aBox;
+    vRadii = aRadii;
     vParams = aParams;
 }
 )GLSL";
@@ -100,15 +107,17 @@ precision mediump float;
 
 uniform sampler2D uTex;
 uniform vec4 uClipBox;
-uniform float uClipRadius;
+uniform vec4 uClipRadii;
 
 varying vec4 vScreenUV;
 varying vec4 vColor;
 varying vec4 vBox;
-varying vec3 vParams;
+varying vec4 vRadii;
+varying vec2 vParams;
 
-float sdRoundBox(vec2 p, vec2 b, float r) {
-    float rr = min(r, min(b.x, b.y));
+float sdRoundBox4(vec2 p, vec2 b, vec4 r) {
+    vec2 rx = (p.x > 0.0) ? r.yz : r.xw; // (tr, br) vs (tl, bl)
+    float rr = min((p.y > 0.0) ? rx.y : rx.x, min(b.x, b.y));
     vec2 q = abs(p) - b + vec2(rr);
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rr;
 }
@@ -116,30 +125,31 @@ float sdRoundBox(vec2 p, vec2 b, float r) {
 void main() {
     vec2 sp = vScreenUV.xy;
     float clipCov = 1.0;
-    if (uClipRadius > 0.25) {
-        clipCov = clamp(0.5 - sdRoundBox(sp - uClipBox.xy, uClipBox.zw, uClipRadius), 0.0, 1.0);
+    float maxClipR = max(max(uClipRadii.x, uClipRadii.y), max(uClipRadii.z, uClipRadii.w));
+    if (maxClipR > 0.25) {
+        clipCov = clamp(0.5 - sdRoundBox4(sp - uClipBox.xy, uClipBox.zw, uClipRadii), 0.0, 1.0);
         if (clipCov <= 0.001) discard;
     }
 
     vec2 p = sp - vBox.xy;
     vec2 b = vBox.zw;
-    float rad = vParams.x;
-    float bw = vParams.y;
-    float mode = vParams.z;
+    float bw = vParams.x;
+    float mode = vParams.y;
+    float maxR = max(max(vRadii.x, vRadii.y), max(vRadii.z, vRadii.w));
 
     vec4 outCol;
     if (mode < 0.5) {
-        float cov = clamp(0.5 - sdRoundBox(p, b, rad), 0.0, 1.0) * clipCov;
+        float cov = clamp(0.5 - sdRoundBox4(p, b, vRadii), 0.0, 1.0) * clipCov;
         outCol = vColor * cov;
     } else if (mode < 1.5) {
-        float dOut = sdRoundBox(p, b, rad);
-        float dIn = sdRoundBox(p, max(b - vec2(bw), vec2(0.0)), max(rad - bw, 0.0));
+        float dOut = sdRoundBox4(p, b, vRadii);
+        float dIn = sdRoundBox4(p, max(b - vec2(bw), vec2(0.0)), max(vRadii - vec4(bw), vec4(0.0)));
         float cov = clamp(0.5 - dOut, 0.0, 1.0) * clamp(0.5 + dIn, 0.0, 1.0) * clipCov;
         outCol = vColor * cov;
     } else {
         vec4 tex = texture2D(uTex, vScreenUV.zw).bgra;
-        float boxCov = (rad > 0.25)
-            ? clamp(0.5 - sdRoundBox(p, b, rad), 0.0, 1.0)
+        float boxCov = (maxR > 0.25)
+            ? clamp(0.5 - sdRoundBox4(p, b, vRadii), 0.0, 1.0)
             : clamp(0.5 - max(abs(p.x) - b.x, abs(p.y) - b.y), 0.0, 1.0);
         outCol = tex * (vColor.a * boxCov * clipCov);
     }
@@ -189,7 +199,17 @@ bool Gles2Renderer::init(struct wl_display *display, struct wl_surface *surface,
     mBufW = bufW;
     mBufH = bufH;
 
-    EGLDisplay edpy = eglGetDisplay(reinterpret_cast<EGLNativeDisplayType>(display));
+    EGLDisplay edpy = eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, display, nullptr);
+    if (edpy == EGL_NO_DISPLAY) {
+        auto getPlatformDpyExt =
+            reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(eglGetProcAddress("eglGetPlatformDisplayEXT"));
+        if (getPlatformDpyExt) {
+            edpy = getPlatformDpyExt(EGL_PLATFORM_WAYLAND_KHR, display, nullptr);
+        }
+    }
+    if (edpy == EGL_NO_DISPLAY) {
+        edpy = eglGetDisplay(reinterpret_cast<EGLNativeDisplayType>(display));
+    }
     if (edpy == EGL_NO_DISPLAY) {
         fprintf(stderr, "[OpenFalcon/GLES2] eglGetDisplay failed, falling back to Cairo-SHM\n");
         return false;
@@ -311,13 +331,14 @@ bool Gles2Renderer::init(struct wl_display *display, struct wl_surface *surface,
     mAttrPosUV   = glGetAttribLocation(prog, "aPosUV");
     mAttrColor   = glGetAttribLocation(prog, "aColor");
     mAttrBox     = glGetAttribLocation(prog, "aBox");
+    mAttrRadii   = glGetAttribLocation(prog, "aRadii");
     mAttrParams  = glGetAttribLocation(prog, "aParams");
 
     mUniScreenSize = glGetUniformLocation(prog, "uScreenSize");
     mUniFlip180    = glGetUniformLocation(prog, "uFlip180");
     mUniTex        = glGetUniformLocation(prog, "uTex");
     mUniClipBox    = glGetUniformLocation(prog, "uClipBox");
-    mUniClipRadius = glGetUniformLocation(prog, "uClipRadius");
+    mUniClipRadii  = glGetUniformLocation(prog, "uClipRadii");
 
     GLuint vbo = 0;
     glGenBuffers(1, &vbo);
@@ -892,6 +913,87 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveRichTextTex(
     return &res.first->second;
 }
 
+const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveGradientTex(
+    const ComputedStyle &st, float w, float h) {
+    if (!st.bgGradient.active || st.bgGradient.stops.size() < 2 || w <= 0.1f || h <= 0.1f) {
+        return nullptr;
+    }
+    const int texW = std::clamp(static_cast<int>(std::ceil(w)), 2, 256);
+    const int texH = std::clamp(static_cast<int>(std::ceil(h)), 2, 128);
+
+    Hash64 kh;
+    kh.addStr("__GRAD__");
+    kh.addInt(texW);
+    kh.addInt(texH);
+    kh.addInt(static_cast<int32_t>(std::round(st.bgGradient.angleDeg * 10.0f)));
+    kh.addInt(static_cast<int32_t>(st.bgGradient.stops.size()));
+    for (const auto &gs : st.bgGradient.stops) {
+        kh.addInt(static_cast<int32_t>(std::round(gs.offset * 1000.0f)));
+        kh.addInt(static_cast<int32_t>(std::round(gs.color.r * 255.0f)));
+        kh.addInt(static_cast<int32_t>(std::round(gs.color.g * 255.0f)));
+        kh.addInt(static_cast<int32_t>(std::round(gs.color.b * 255.0f)));
+        kh.addInt(static_cast<int32_t>(std::round(gs.color.a * 255.0f)));
+    }
+
+    auto it = mTextTexCache.find(kh.h);
+    if (it != mTextTexCache.end()) {
+        it->second.lastFrame = mFrameSeq;
+        return &it->second;
+    }
+
+    pruneTextCacheIfNeeded();
+
+    cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, texW, texH);
+    if (!surf || cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+        if (surf) cairo_surface_destroy(surf);
+        return nullptr;
+    }
+    cairo_t *cr = cairo_create(surf);
+    const double dw = static_cast<double>(texW);
+    const double dh = static_cast<double>(texH);
+    const double rad = static_cast<double>(st.bgGradient.angleDeg) * (M_PI / 180.0);
+    const double dx = std::sin(rad);
+    const double dy = -std::cos(rad);
+    const double halfLen = 0.5 * (std::fabs(dw * dx) + std::fabs(dh * dy));
+    const double cx = dw * 0.5;
+    const double cy = dh * 0.5;
+    const double bx0 = cx - dx * halfLen;
+    const double by0 = cy - dy * halfLen;
+    const double bx1 = cx + dx * halfLen;
+    const double by1 = cy + dy * halfLen;
+    double minOff = st.bgGradient.stops.front().offset;
+    double maxOff = st.bgGradient.stops.back().offset;
+    for (const auto &gs : st.bgGradient.stops) {
+        minOff = std::min(minOff, static_cast<double>(gs.offset));
+        maxOff = std::max(maxOff, static_cast<double>(gs.offset));
+    }
+    const double offSpan = maxOff - minOff;
+    const double gx0 = (offSpan > 1e-4) ? (bx0 + (bx1 - bx0) * minOff) : bx0;
+    const double gy0 = (offSpan > 1e-4) ? (by0 + (by1 - by0) * minOff) : by0;
+    const double gx1 = (offSpan > 1e-4) ? (bx0 + (bx1 - bx0) * maxOff) : bx1;
+    const double gy1 = (offSpan > 1e-4) ? (by0 + (by1 - by0) * maxOff) : by1;
+    cairo_pattern_t *pat = cairo_pattern_create_linear(gx0, gy0, gx1, gy1);
+    for (const auto &gs : st.bgGradient.stops) {
+        double normOff = (offSpan > 1e-4)
+                             ? std::clamp((static_cast<double>(gs.offset) - minOff) / offSpan, 0.0, 1.0)
+                             : 0.0;
+        cairo_pattern_add_color_stop_rgba(pat, normOff, gs.color.r, gs.color.g, gs.color.b, gs.color.a);
+    }
+    cairo_rectangle(cr, 0.0, 0.0, dw, dh);
+    cairo_set_source(cr, pat);
+    cairo_fill(cr);
+    cairo_pattern_destroy(pat);
+    cairo_destroy(cr);
+
+    int outW = 0, outH = 0;
+    uint32_t tex = uploadCairoSurface(surf, 0, &outW, &outH);
+    cairo_surface_destroy(surf);
+    if (!tex) return nullptr;
+
+    auto res = mTextTexCache.emplace(kh.h, TextTexEntry{tex, outW, outH, mFrameSeq});
+    return &res.first->second;
+}
+
 const Gles2Renderer::CanvasTexEntry *Gles2Renderer::resolveCanvasTex(DomNode *node) {
     if (!node || !node->canvasSurface) return nullptr;
     int cw = cairo_image_surface_get_width(node->canvasSurface);
@@ -930,9 +1032,13 @@ void Gles2Renderer::flushBatch() {
     glVertexAttribPointer(mAttrBox, 4, GL_FLOAT, GL_FALSE, stride,
                           reinterpret_cast<const void *>(offsetof(GlVertex, cx)));
 
+    glEnableVertexAttribArray(mAttrRadii);
+    glVertexAttribPointer(mAttrRadii, 4, GL_FLOAT, GL_FALSE, stride,
+                          reinterpret_cast<const void *>(offsetof(GlVertex, rTL)));
+
     glEnableVertexAttribArray(mAttrParams);
-    glVertexAttribPointer(mAttrParams, 3, GL_FLOAT, GL_FALSE, stride,
-                          reinterpret_cast<const void *>(offsetof(GlVertex, radius)));
+    glVertexAttribPointer(mAttrParams, 2, GL_FLOAT, GL_FALSE, stride,
+                          reinterpret_cast<const void *>(offsetof(GlVertex, borderW)));
 
     glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(mBatch.size()));
     mBatch.clear();
@@ -949,19 +1055,57 @@ void Gles2Renderer::applyClipState(const ClipState &cs) {
     int glY = mActiveFlip180 ? sy0 : (mActiveTargetH - (sy0 + sh));
     glScissor(glX, glY, sw, sh);
     glUniform4f(mUniClipBox, cs.rcx, cs.rcy, cs.rhw, cs.rhh);
-    glUniform1f(mUniClipRadius, cs.rrad);
+    glUniform4f(mUniClipRadii, cs.rTL, cs.rTR, cs.rBR, cs.rBL);
 }
 
-void Gles2Renderer::pushClip(float x, float y, float w, float h, float radius) {
+namespace {
+
+Gles2Renderer::Radii4 normalizeCornerRadii(const Gles2Renderer::Radii4 &in, float w, float h) {
+    Gles2Renderer::Radii4 r{
+        std::max(0.0f, in.tl),
+        std::max(0.0f, in.tr),
+        std::max(0.0f, in.br),
+        std::max(0.0f, in.bl),
+    };
+    float scale = 1.0f;
+    if (r.tl + r.tr > w && r.tl + r.tr > 0.0f) scale = std::min(scale, w / (r.tl + r.tr));
+    if (r.bl + r.br > w && r.bl + r.br > 0.0f) scale = std::min(scale, w / (r.bl + r.br));
+    if (r.tl + r.bl > h && r.tl + r.bl > 0.0f) scale = std::min(scale, h / (r.tl + r.bl));
+    if (r.tr + r.br > h && r.tr + r.br > 0.0f) scale = std::min(scale, h / (r.tr + r.br));
+    r.tl *= scale;
+    r.tr *= scale;
+    r.br *= scale;
+    r.bl *= scale;
+    return r;
+}
+
+Gles2Renderer::Radii4 resolveNodeRadii4(const ComputedStyle &st, float w, float h) {
+    if (st.hasPerCornerRadius) {
+        return normalizeCornerRadii({st.borderRadiusTL, st.borderRadiusTR, st.borderRadiusBR, st.borderRadiusBL}, w, h);
+    }
+    float rr = std::max(0.0f, st.borderRadius);
+    return normalizeCornerRadii({rr, rr, rr, rr}, w, h);
+}
+
+} // namespace
+
+void Gles2Renderer::pushClip(float x, float y, float w, float h, const Radii4 &radii) {
+    Radii4 r = radii;
     if (mScaleXf.active) {
         x = mScaleXf.ox + (x - mScaleXf.ox) * mScaleXf.sx;
         y = mScaleXf.oy + (y - mScaleXf.oy) * mScaleXf.sy;
         w *= mScaleXf.sx;
         h *= mScaleXf.sy;
-        radius *= std::min(mScaleXf.sx, mScaleXf.sy);
+        float sc = std::min(mScaleXf.sx, mScaleXf.sy);
+        r.tl *= sc;
+        r.tr *= sc;
+        r.br *= sc;
+        r.bl *= sc;
     }
+    r = normalizeCornerRadii(r, std::max(0.0f, w), std::max(0.0f, h));
     flushBatch();
     ClipState next{};
+    const float maxR = std::max({r.tl, r.tr, r.br, r.bl});
     if (mClipStack.empty()) {
         next.x0 = x;
         next.y0 = y;
@@ -971,29 +1115,42 @@ void Gles2Renderer::pushClip(float x, float y, float w, float h, float radius) {
         next.rcy = y + h * 0.5f;
         next.rhw = w * 0.5f;
         next.rhh = h * 0.5f;
-        next.rrad = radius;
+        next.rTL = r.tl;
+        next.rTR = r.tr;
+        next.rBR = r.br;
+        next.rBL = r.bl;
     } else {
         const ClipState &prev = mClipStack.back();
         next.x0 = std::max(prev.x0, x);
         next.y0 = std::max(prev.y0, y);
         next.x1 = std::min(prev.x1, x + w);
         next.y1 = std::min(prev.y1, y + h);
-        if (radius > 0.5f) {
+        if (maxR > 0.5f) {
             next.rcx = x + w * 0.5f;
             next.rcy = y + h * 0.5f;
             next.rhw = w * 0.5f;
             next.rhh = h * 0.5f;
-            next.rrad = radius;
+            next.rTL = r.tl;
+            next.rTR = r.tr;
+            next.rBR = r.br;
+            next.rBL = r.bl;
         } else {
             next.rcx = prev.rcx;
             next.rcy = prev.rcy;
             next.rhw = prev.rhw;
             next.rhh = prev.rhh;
-            next.rrad = prev.rrad;
+            next.rTL = prev.rTL;
+            next.rTR = prev.rTR;
+            next.rBR = prev.rBR;
+            next.rBL = prev.rBL;
         }
     }
     mClipStack.push_back(next);
     applyClipState(next);
+}
+
+void Gles2Renderer::pushClip(float x, float y, float w, float h, float radius) {
+    pushClip(x, y, w, h, Radii4{radius, radius, radius, radius});
 }
 
 void Gles2Renderer::popClip() {
@@ -1005,14 +1162,19 @@ void Gles2Renderer::popClip() {
     }
 }
 
-void Gles2Renderer::emitSolidRoundedRect(float x, float y, float w, float h, float radius,
+void Gles2Renderer::emitSolidRoundedRect(float x, float y, float w, float h, const Radii4 &radii,
                                          float r, float g, float b, float a) {
+    Radii4 rr = radii;
     if (mScaleXf.active) {
         x = mScaleXf.ox + (x - mScaleXf.ox) * mScaleXf.sx;
         y = mScaleXf.oy + (y - mScaleXf.oy) * mScaleXf.sy;
         w *= mScaleXf.sx;
         h *= mScaleXf.sy;
-        radius *= std::min(mScaleXf.sx, mScaleXf.sy);
+        float sc = std::min(mScaleXf.sx, mScaleXf.sy);
+        rr.tl *= sc;
+        rr.tr *= sc;
+        rr.br *= sc;
+        rr.bl *= sc;
     }
     if (w <= 0.05f || h <= 0.05f || a <= 0.002f) return;
     if (!mClipStack.empty()) {
@@ -1027,29 +1189,38 @@ void Gles2Renderer::emitSolidRoundedRect(float x, float y, float w, float h, flo
     float cy = y + h * 0.5f;
     float hw = w * 0.5f;
     float hh = h * 0.5f;
-    float rr = std::clamp(radius, 0.0f, std::min(hw, hh));
+    rr = normalizeCornerRadii(rr, w, h);
 
     float x0 = x - 1.0f, y0 = y - 1.0f;
     float x1 = x + w + 1.0f, y1 = y + h + 1.0f;
 
-    GlVertex v0{x0, y0, 0.0f, 0.0f, pr, pg, pb, a, cx, cy, hw, hh, rr, 0.0f, 0.0f};
-    GlVertex v1{x1, y0, 1.0f, 0.0f, pr, pg, pb, a, cx, cy, hw, hh, rr, 0.0f, 0.0f};
-    GlVertex v2{x1, y1, 1.0f, 1.0f, pr, pg, pb, a, cx, cy, hw, hh, rr, 0.0f, 0.0f};
-    GlVertex v3{x0, y1, 0.0f, 1.0f, pr, pg, pb, a, cx, cy, hw, hh, rr, 0.0f, 0.0f};
+    GlVertex v0{x0, y0, 0.0f, 0.0f, pr, pg, pb, a, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, 0.0f};
+    GlVertex v1{x1, y0, 1.0f, 0.0f, pr, pg, pb, a, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, 0.0f};
+    GlVertex v2{x1, y1, 1.0f, 1.0f, pr, pg, pb, a, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, 0.0f};
+    GlVertex v3{x0, y1, 0.0f, 1.0f, pr, pg, pb, a, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, 0.0f};
 
     mBatch.push_back(v0); mBatch.push_back(v1); mBatch.push_back(v2);
     mBatch.push_back(v0); mBatch.push_back(v2); mBatch.push_back(v3);
 }
 
-void Gles2Renderer::emitRoundedBorder(float x, float y, float w, float h, float radius, float borderW,
+void Gles2Renderer::emitSolidRoundedRect(float x, float y, float w, float h, float radius,
+                                         float r, float g, float b, float a) {
+    emitSolidRoundedRect(x, y, w, h, Radii4{radius, radius, radius, radius}, r, g, b, a);
+}
+
+void Gles2Renderer::emitRoundedBorder(float x, float y, float w, float h, const Radii4 &radii, float borderW,
                                       float r, float g, float b, float a) {
+    Radii4 rr = radii;
     if (mScaleXf.active) {
         x = mScaleXf.ox + (x - mScaleXf.ox) * mScaleXf.sx;
         y = mScaleXf.oy + (y - mScaleXf.oy) * mScaleXf.sy;
         w *= mScaleXf.sx;
         h *= mScaleXf.sy;
         float sc = std::min(mScaleXf.sx, mScaleXf.sy);
-        radius *= sc;
+        rr.tl *= sc;
+        rr.tr *= sc;
+        rr.br *= sc;
+        rr.bl *= sc;
         borderW *= sc;
     }
     if (w <= 0.05f || h <= 0.05f || borderW <= 0.05f || a <= 0.002f) return;
@@ -1065,23 +1236,29 @@ void Gles2Renderer::emitRoundedBorder(float x, float y, float w, float h, float 
     float cy = y + h * 0.5f;
     float hw = w * 0.5f;
     float hh = h * 0.5f;
-    float rr = std::clamp(radius, 0.0f, std::min(hw, hh));
+    rr = normalizeCornerRadii(rr, w, h);
 
     float x0 = x - 1.0f, y0 = y - 1.0f;
     float x1 = x + w + 1.0f, y1 = y + h + 1.0f;
 
-    GlVertex v0{x0, y0, 0.0f, 0.0f, pr, pg, pb, a, cx, cy, hw, hh, rr, borderW, 1.0f};
-    GlVertex v1{x1, y0, 1.0f, 0.0f, pr, pg, pb, a, cx, cy, hw, hh, rr, borderW, 1.0f};
-    GlVertex v2{x1, y1, 1.0f, 1.0f, pr, pg, pb, a, cx, cy, hw, hh, rr, borderW, 1.0f};
-    GlVertex v3{x0, y1, 0.0f, 1.0f, pr, pg, pb, a, cx, cy, hw, hh, rr, borderW, 1.0f};
+    GlVertex v0{x0, y0, 0.0f, 0.0f, pr, pg, pb, a, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, borderW, 1.0f};
+    GlVertex v1{x1, y0, 1.0f, 0.0f, pr, pg, pb, a, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, borderW, 1.0f};
+    GlVertex v2{x1, y1, 1.0f, 1.0f, pr, pg, pb, a, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, borderW, 1.0f};
+    GlVertex v3{x0, y1, 0.0f, 1.0f, pr, pg, pb, a, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, borderW, 1.0f};
 
     mBatch.push_back(v0); mBatch.push_back(v1); mBatch.push_back(v2);
     mBatch.push_back(v0); mBatch.push_back(v2); mBatch.push_back(v3);
 }
 
+void Gles2Renderer::emitRoundedBorder(float x, float y, float w, float h, float radius, float borderW,
+                                      float r, float g, float b, float a) {
+    emitRoundedBorder(x, y, w, h, Radii4{radius, radius, radius, radius}, borderW, r, g, b, a);
+}
+
 void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, float h,
                                      float clipBoxX, float clipBoxY, float clipBoxW, float clipBoxH,
-                                     float clipRadius, float opacity) {
+                                     const Radii4 &clipRadii, float opacity, float rotateDeg) {
+    Radii4 rr = clipRadii;
     if (mScaleXf.active) {
         x = mScaleXf.ox + (x - mScaleXf.ox) * mScaleXf.sx;
         y = mScaleXf.oy + (y - mScaleXf.oy) * mScaleXf.sy;
@@ -1091,10 +1268,15 @@ void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, fl
         clipBoxY = mScaleXf.oy + (clipBoxY - mScaleXf.oy) * mScaleXf.sy;
         clipBoxW *= mScaleXf.sx;
         clipBoxH *= mScaleXf.sy;
-        clipRadius *= std::min(mScaleXf.sx, mScaleXf.sy);
+        float sc = std::min(mScaleXf.sx, mScaleXf.sy);
+        rr.tl *= sc;
+        rr.tr *= sc;
+        rr.br *= sc;
+        rr.bl *= sc;
     }
     if (!tex || w <= 0.05f || h <= 0.05f || opacity <= 0.002f) return;
-    if (!mClipStack.empty()) {
+    const bool hasRot = std::fabs(rotateDeg) > 0.1f;
+    if (!hasRot && !mClipStack.empty()) {
         const ClipState &cs = mClipStack.back();
         if (clipBoxX + clipBoxW < cs.x0 || clipBoxX > cs.x1 ||
             clipBoxY + clipBoxH < cs.y0 || clipBoxY > cs.y1) {
@@ -1112,18 +1294,53 @@ void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, fl
     float cy = clipBoxY + clipBoxH * 0.5f;
     float hw = clipBoxW * 0.5f;
     float hh = clipBoxH * 0.5f;
-    float rr = std::clamp(clipRadius, 0.0f, std::min(hw, hh));
+    rr = normalizeCornerRadii(rr, std::max(0.0f, clipBoxW), std::max(0.0f, clipBoxH));
+    const float maxR = std::max({rr.tl, rr.tr, rr.br, rr.bl});
 
     float x0 = x, y0 = y;
     float x1 = x + w, y1 = y + h;
+    float p0x = x0, p0y = y0;
+    float p1x = x1, p1y = y0;
+    float p2x = x1, p2y = y1;
+    float p3x = x0, p3y = y1;
 
-    GlVertex v0{x0, y0, 0.0f, 0.0f, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr, 0.0f, 2.0f};
-    GlVertex v1{x1, y0, 1.0f, 0.0f, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr, 0.0f, 2.0f};
-    GlVertex v2{x1, y1, 1.0f, 1.0f, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr, 0.0f, 2.0f};
-    GlVertex v3{x0, y1, 0.0f, 1.0f, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr, 0.0f, 2.0f};
+    if (hasRot) {
+        const float pivX = x + w * 0.5f;
+        const float pivY = y + h * 0.5f;
+        const float rad = rotateDeg * static_cast<float>(M_PI / 180.0);
+        const float c = std::cos(rad);
+        const float s = std::sin(rad);
+        auto rotPt = [&](float &px, float &py) {
+            float dx = px - pivX;
+            float dy = py - pivY;
+            px = pivX + dx * c - dy * s;
+            py = pivY + dx * s + dy * c;
+        };
+        rotPt(p0x, p0y);
+        rotPt(p1x, p1y);
+        rotPt(p2x, p2y);
+        rotPt(p3x, p3y);
+        if (maxR <= 0.25f) {
+            const float span = hw + hh + 4.0f;
+            hw = span;
+            hh = span;
+        }
+    }
+
+    GlVertex v0{p0x, p0y, 0.0f, 0.0f, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, 2.0f};
+    GlVertex v1{p1x, p1y, 1.0f, 0.0f, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, 2.0f};
+    GlVertex v2{p2x, p2y, 1.0f, 1.0f, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, 2.0f};
+    GlVertex v3{p3x, p3y, 0.0f, 1.0f, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, 2.0f};
 
     mBatch.push_back(v0); mBatch.push_back(v1); mBatch.push_back(v2);
     mBatch.push_back(v0); mBatch.push_back(v2); mBatch.push_back(v3);
+}
+
+void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, float h,
+                                     float clipBoxX, float clipBoxY, float clipBoxW, float clipBoxH,
+                                     float clipRadius, float opacity, float rotateDeg) {
+    emitTexturedQuad(tex, x, y, w, h, clipBoxX, clipBoxY, clipBoxW, clipBoxH,
+                     Radii4{clipRadius, clipRadius, clipRadius, clipRadius}, opacity, rotateDeg);
 }
 
 void Gles2Renderer::prefetchSubtreeImages(DomNode *node,
@@ -1218,7 +1435,7 @@ void collectGlStackingLayers(DomNode *container,
         const bool chZero = (ch->layout.w <= 0.1f || ch->layout.h <= 0.1f);
         bool chClips = ch->isScrollable() ||
                        (!chZero && !ch->children.empty() &&
-                        (ch->style.borderRadius > 0.5f ||
+                        (ch->style.borderRadius > 0.5f || ch->style.hasPerCornerRadius ||
                          (ch->style.overflowHidden && ch->hasOverflowingChild)));
         if (chClips) {
             if (nextHasClip) {
@@ -1372,11 +1589,21 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
     }
     const std::string &bgImgSrc = (actT >= 0.5f && !st.activeBgImage.empty()) ? st.activeBgImage : st.backgroundImage;
 
+    const Radii4 radii4 = resolveNodeRadii4(st, box.w, box.h);
+
     if (!zeroBox && !hideSelf) {
         if (bgCol.isVisible()) {
-            emitSolidRoundedRect(nx, ny, box.w, box.h, st.borderRadius,
+            emitSolidRoundedRect(nx, ny, box.w, box.h, radii4,
                                  bgCol.r, bgCol.g,
                                  bgCol.b, bgCol.a * effOpacity);
+        }
+        if (st.bgGradient.active && st.bgGradient.stops.size() >= 2) {
+            if (const TextTexEntry *gt = resolveGradientTex(st, box.w, box.h)) {
+                emitTexturedQuad(gt->tex,
+                                 nx, ny, box.w, box.h,
+                                 nx, ny, box.w, box.h,
+                                 radii4, effOpacity);
+            }
         }
         if (!bgImgSrc.empty()) {
             const GlTexEntry *bgImg = resolveImageTex(bgImgSrc, nullptr, imgResolver);
@@ -1384,7 +1611,7 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
                 emitTexturedQuad(bgImg->tex,
                                  nx, ny, box.w, box.h,
                                  nx, ny, box.w, box.h,
-                                 st.borderRadius, effOpacity);
+                                 radii4, effOpacity);
             }
         }
     }
@@ -1393,9 +1620,11 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
     // actually has a child extending outside its box!
     bool doClip = node->isScrollable() ||
                   (!zeroBox && !node->children.empty() &&
-                   (st.borderRadius > 0.5f || (st.overflowHidden && node->hasOverflowingChild)));
+                   (st.borderRadius > 0.5f || st.hasPerCornerRadius ||
+                    (st.overflowHidden && node->hasOverflowingChild)));
     if (doClip) {
-        pushClip(nx, ny, std::max(0.0f, box.w), std::max(0.0f, box.h), zeroBox ? 0.0f : st.borderRadius);
+        pushClip(nx, ny, std::max(0.0f, box.w), std::max(0.0f, box.h),
+                 zeroBox ? Radii4{} : radii4);
     }
 
     if (zeroBox || hideSelf) {
@@ -1426,13 +1655,13 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
                              nx + dx, ny + dy,
                              img->w * sx, img->h * sy,
                              nx, ny, box.w, box.h,
-                             st.borderRadius, effOpacity);
+                             radii4, effOpacity, st.rotateDeg);
         }
     } else if (node->tag == "canvas" && node->canvasSurface) {
         const CanvasTexEntry *ct = resolveCanvasTex(node);
         if (ct) {
             emitTexturedQuad(ct->tex, nx, ny, box.w, box.h,
-                             nx, ny, box.w, box.h, st.borderRadius, effOpacity);
+                             nx, ny, box.w, box.h, radii4, effOpacity);
         }
     } else if (node->tag == "seekbar") {
         double minV = 0.0, maxV = 100.0, curV = 0.0;
@@ -1660,7 +1889,7 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
             float ba = borderCol.a * effOpacity;
             if (st.borderTopWidth > 0 && st.borderRightWidth > 0 &&
                 st.borderBottomWidth > 0 && st.borderLeftWidth > 0) {
-                emitRoundedBorder(nx, ny, box.w, box.h, st.borderRadius, bw,
+                emitRoundedBorder(nx, ny, box.w, box.h, radii4, bw,
                                   borderCol.r, borderCol.g, borderCol.b, ba);
             } else {
                 if (st.borderTopWidth > 0) {

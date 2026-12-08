@@ -189,7 +189,7 @@ if(OF_DEPS_DIR)
         set(OF_EXTRA_CXX_FLAGS ${OF_DEP_INC_FLAGS} ${OF_EXTRA_CXX_FLAGS})
     endif()
     if(EXISTS "${OF_DEPS_DIR}/lib")
-        set(OF_EXTRA_LD_FLAGS "-L${OF_DEPS_DIR}/lib" ${OF_EXTRA_LD_FLAGS})
+        set(OF_EXTRA_LD_FLAGS "-L${OF_DEPS_DIR}/lib" "-Wl,-rpath-link,${OF_DEPS_DIR}/lib" ${OF_EXTRA_LD_FLAGS})
     endif()
 endif()
 
@@ -218,6 +218,9 @@ endif()
 
 if(OF_DISPLAY STREQUAL "wayland")
     add_compile_definitions(OF_DISPLAY_WAYLAND=1)
+    if(OF_STATIC_CAIRO)
+        add_compile_definitions(OF_USE_FREETYPE_FONTS=1)
+    endif()
 elseif(OF_DISPLAY STREQUAL "kms")
     add_compile_definitions(OF_DISPLAY_KMS=1 OF_USE_FREETYPE_FONTS=1)
     if(OF_USE_DRM)
@@ -305,6 +308,7 @@ set(OF_RUNTIME_SRCS
 )
 
 set(OF_DISPLAY_LIBS "")
+set(OF_FALCON_RPATH "\$ORIGIN")
 set(OF_EXTRA_TARGET_LINK_OPTS "")
 if(OF_DISPLAY STREQUAL "wayland")
     list(APPEND OF_RUNTIME_SRCS
@@ -312,7 +316,23 @@ if(OF_DISPLAY STREQUAL "wayland")
         src/renderer/wl_gles_renderer.cpp
         src/renderer/wl_cairo_window.cpp
     )
-    list(APPEND OF_DISPLAY_LIBS wayland-egl EGL GLESv2 wayland-client cairo jpeg z)
+    if(OF_STATIC_CAIRO AND OF_DEPS_DIR)
+        set(OF_FALCON_RPATH "\$ORIGIN:/userdisk/openfalcon/gpu-runtime/mali/lib:/userdisk/openfalcon/gpu-runtime/lib")
+        list(APPEND OF_DISPLAY_LIBS
+            wayland-egl EGL GLESv2 wayland-client
+            "${OF_DEPS_DIR}/lib/libcairo.a"
+            "${OF_DEPS_DIR}/lib/libpixman-1.a"
+            "${OF_DEPS_DIR}/lib/libfreetype.a"
+            png16 jpeg z
+        )
+        list(APPEND OF_EXTRA_TARGET_LINK_OPTS
+            "-Wl,--gc-sections"
+            "-Wl,--exclude-libs,ALL"
+            "-Wl,--disable-new-dtags"
+        )
+    else()
+        list(APPEND OF_DISPLAY_LIBS wayland-egl EGL GLESv2 wayland-client cairo jpeg z)
+    endif()
 elseif(OF_DISPLAY STREQUAL "kms")
     list(APPEND OF_RUNTIME_SRCS
         src/renderer/wl_cairo_window.cpp
@@ -355,7 +375,11 @@ endif()
 
 if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
     add_library(falcon SHARED ${OF_RUNTIME_SRCS})
-    set_target_properties(falcon PROPERTIES OUTPUT_NAME "falcon")
+    set_target_properties(falcon PROPERTIES
+        OUTPUT_NAME "falcon"
+        BUILD_WITH_INSTALL_RPATH TRUE
+        INSTALL_RPATH "${OF_FALCON_RPATH}"
+    )
     if(OF_EXTRA_TARGET_LINK_OPTS)
         target_link_options(falcon PRIVATE ${OF_EXTRA_TARGET_LINK_OPTS})
     endif()
