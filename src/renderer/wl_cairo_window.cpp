@@ -76,7 +76,7 @@ extern "C" __attribute__((visibility("hidden"))) struct wl_proxy *wl_proxy_marsh
 #include <deque>
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <linux/input-event-codes.h>
+#include <linux/input.h>
 #include <mutex>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -917,6 +917,12 @@ void WlCairoWindow::injectLogicalTouch(TouchPhase phase, float lx, float ly, int
     lx = std::clamp(lx, 0.0f, static_cast<float>(mLogicalW - 1));
     ly = std::clamp(ly, 0.0f, static_cast<float>(mLogicalH - 1));
     int64_t resolvedMs = (eventTimeMs > 0) ? eventTimeMs : monotonicMs();
+    mHasLastTouch = true;
+    mLastTouchLx = lx;
+    mLastTouchLy = ly;
+    mLastTouchPhase = phase;
+    mLastTouchMs = resolvedMs;
+    if (mTouchDiagOverlay) mDirty = true;
 
     if (mPreTouchCb && !mPreTouchCb(phase)) {
         return;
@@ -3182,6 +3188,33 @@ void WlCairoWindow::paintScene(cairo_t *cr, DomNode *root, bool flip180) {
         }
     }
     paintToastOverlay(cr);
+    if (mTouchDiagOverlay && mHasLastTouch) {
+        cairo_save(cr);
+        const double cx = mLastTouchLx;
+        const double cy = mLastTouchLy;
+        cairo_set_source_rgba(cr, 0.0, 0.95, 0.45, 0.92);
+        cairo_set_line_width(cr, 1.5);
+        cairo_move_to(cr, cx - 14.0, cy);
+        cairo_line_to(cr, cx + 14.0, cy);
+        cairo_move_to(cr, cx, cy - 14.0);
+        cairo_line_to(cr, cx, cy + 14.0);
+        cairo_stroke(cr);
+        cairo_arc(cr, cx, cy, 6.0, 0.0, 2.0 * M_PI);
+        cairo_stroke(cr);
+
+        char tbuf[48];
+        snprintf(tbuf, sizeof(tbuf), "(%.0f,%.0f)", cx, cy);
+        cairo_set_font_size(cr, 12.0);
+        double tx = std::clamp(cx + 10.0, 4.0, std::max(4.0, static_cast<double>(mLogicalW) - 86.0));
+        double ty = (cy > 24.0) ? (cy - 18.0) : (cy + 8.0);
+        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.78);
+        cairo_rectangle(cr, tx - 3.0, ty, 78.0, 16.0);
+        cairo_fill(cr);
+        cairo_set_source_rgba(cr, 0.2, 1.0, 0.55, 1.0);
+        cairo_move_to(cr, tx, ty + 12.0);
+        cairo_show_text(cr, tbuf);
+        cairo_restore(cr);
+    }
     cairo_restore(cr);
     mSceneFlip180 = prevFlip;
 }
@@ -3357,6 +3390,58 @@ bool WlCairoWindow::captureViewportPng(const std::string &outPath, DomNode *root
     cairo_status_t st = cairo_surface_write_to_png(cap, outPath.c_str());
     cairo_surface_destroy(cap);
     return st == CAIRO_STATUS_SUCCESS;
+}
+
+bool WlCairoWindow::captureRawFramebufferPng(const std::string &outPath, DomNode *root) {
+#if defined(OF_DISPLAY_KMS)
+    if (mKms && mKms->captureRawFramebufferPng(outPath)) {
+        return true;
+    }
+#endif
+    return captureViewportPng(outPath, root);
+}
+
+std::string WlCairoWindow::exportDisplayDiagJson() const {
+#if defined(OF_DISPLAY_KMS)
+    if (mKms) {
+        return mKms->exportDisplayDiagJson();
+    }
+#endif
+    char buf[512];
+    snprintf(buf, sizeof(buf),
+             "{\"backend\":\"%s\",\"logicalW\":%d,\"logicalH\":%d,"
+             "\"surfaceW\":%d,\"surfaceH\":%d,\"rotate180\":%s,"
+             "\"gpuAccelerated\":%s,\"glTextureCacheCount\":%zu,\"lastFrameUs\":%lld}",
+             rendererName().c_str(),
+             mLogicalW, mLogicalH, mBufW, mBufH,
+             mRotate180 ? "true" : "false",
+             isGpuAccelerated() ? "true" : "false",
+             glTextureCacheCount(),
+             static_cast<long long>(lastFrameUs()));
+    return buf;
+}
+
+std::string WlCairoWindow::exportTouchDiagJson() const {
+#if defined(OF_DISPLAY_KMS)
+    if (mKms) {
+        return mKms->exportTouchDiagJson();
+    }
+#endif
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+             "{\"driver\":\"wayland\",\"overlay\":%s,\"hasLastTouch\":%s,\"lx\":%.1f,\"ly\":%.1f,\"tsMs\":%lld}",
+             mTouchDiagOverlay ? "true" : "false",
+             mHasLastTouch ? "true" : "false",
+             mLastTouchLx, mLastTouchLy,
+             static_cast<long long>(mLastTouchMs));
+    return buf;
+}
+
+void WlCairoWindow::clearTouchDiag() {
+#if defined(OF_DISPLAY_KMS)
+    if (mKms) mKms->clearTouchDiag();
+#endif
+    mHasLastTouch = false;
 }
 
 } // namespace openfalcon

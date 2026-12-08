@@ -362,6 +362,7 @@ struct DomNode {
 };
 
 const char *defaultUiFontFamily();
+uint64_t layoutFontEpoch();
 void clearLayoutFontCaches();
 
 inline bool isImageTag(const std::string &tag) {

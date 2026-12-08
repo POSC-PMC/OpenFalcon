@@ -245,4 +245,8 @@ private:
     ExitAppCallback mExitAppCb;
 };
 
+bool isVerboseJsLogEnabled();
+void setVerboseJsLogEnabled(bool enabled);
+std::string exportJsLogRingJson(size_t tail = 100, bool clear = false);
+
 } // namespace openfalcon

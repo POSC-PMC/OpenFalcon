@@ -10,20 +10,20 @@
 
 namespace JQuick {
 
-namespace {
-
-static const int kMaxJsonDepth = 200;
-
 struct NullStruct {
     bool operator==(NullStruct) const { return true; }
     bool operator<(NullStruct) const { return false; }
 };
 
-static void dump_null(NullStruct, std::string &out) {
+namespace {
+
+static const int kMaxJsonDepth = 200;
+
+static void dumpValue(NullStruct, std::string &out) {
     out += "null";
 }
 
-static void dump_num_double(double value, std::string &out) {
+static void dumpValue(double value, std::string &out) {
     if (std::isfinite(value)) {
         char buf[32];
         std::snprintf(buf, sizeof(buf), "%.17g", value);
@@ -33,17 +33,17 @@ static void dump_num_double(double value, std::string &out) {
     }
 }
 
-static void dump_num_int(int value, std::string &out) {
+static void dumpValue(int value, std::string &out) {
     char buf[32];
     std::snprintf(buf, sizeof(buf), "%d", value);
     out += buf;
 }
 
-static void dump_bool(bool value, std::string &out) {
+static void dumpValue(bool value, std::string &out) {
     out += value ? "true" : "false";
 }
 
-static void dump_string(const std::string &value, std::string &out) {
+static void dumpValue(const std::string &value, std::string &out) {
     out += '"';
     for (size_t i = 0; i < value.length(); ++i) {
         const unsigned char ch = static_cast<unsigned char>(value[i]);
@@ -82,7 +82,7 @@ static void dump_string(const std::string &value, std::string &out) {
     out += '"';
 }
 
-static void dump_array(const Json::array &values, std::string &out) {
+static void dumpValue(const Json::array &values, std::string &out) {
     bool first = true;
     out += "[";
     for (const auto &value : values) {
@@ -93,12 +93,12 @@ static void dump_array(const Json::array &values, std::string &out) {
     out += "]";
 }
 
-static void dump_object(const Json::object &values, std::string &out) {
+static void dumpValue(const Json::object &values, std::string &out) {
     bool first = true;
     out += "{";
     for (const auto &kv : values) {
         if (!first) out += ", ";
-        dump_string(kv.first, out);
+        dumpValue(kv.first, out);
         out += ": ";
         kv.second.dump(out);
         first = false;
@@ -123,6 +123,7 @@ protected:
     }
 
     const T m_value;
+    void dump(std::string &out) const override { dumpValue(m_value, out); }
 };
 
 class JsonDouble final : public Value<Json::NUMBER, double> {
@@ -130,7 +131,6 @@ class JsonDouble final : public Value<Json::NUMBER, double> {
     int int_value() const override { return static_cast<int>(m_value); }
     bool equals(const JsonValue *other) const override { return m_value == other->number_value(); }
     bool less(const JsonValue *other) const override { return m_value < other->number_value(); }
-    void dump(std::string &out) const override { dump_num_double(m_value, out); }
 public:
     explicit JsonDouble(double value) : Value(value) {}
 };
@@ -140,21 +140,18 @@ class JsonInt final : public Value<Json::NUMBER, int> {
     int int_value() const override { return m_value; }
     bool equals(const JsonValue *other) const override { return m_value == other->number_value(); }
     bool less(const JsonValue *other) const override { return m_value < other->number_value(); }
-    void dump(std::string &out) const override { dump_num_int(m_value, out); }
 public:
     explicit JsonInt(int value) : Value(value) {}
 };
 
 class JsonBoolean final : public Value<Json::BOOL, bool> {
     bool bool_value() const override { return m_value; }
-    void dump(std::string &out) const override { dump_bool(m_value, out); }
 public:
     explicit JsonBoolean(bool value) : Value(value) {}
 };
 
 class JsonString final : public Value<Json::STRING, std::string> {
     const std::string &string_value() const override { return m_value; }
-    void dump(std::string &out) const override { dump_string(m_value, out); }
 public:
     explicit JsonString(const std::string &value) : Value(value) {}
     explicit JsonString(std::string &&value) : Value(std::move(value)) {}
@@ -163,7 +160,6 @@ public:
 class JsonArray final : public Value<Json::ARRAY, Json::array> {
     const Json::array &array_items() const override { return m_value; }
     const Json &operator[](size_t i) const override;
-    void dump(std::string &out) const override { dump_array(m_value, out); }
 public:
     explicit JsonArray(const Json::array &value) : Value(value) {}
     explicit JsonArray(Json::array &&value) : Value(std::move(value)) {}
@@ -172,14 +168,12 @@ public:
 class JsonObject final : public Value<Json::OBJECT, Json::object> {
     const Json::object &object_items() const override { return m_value; }
     const Json &operator[](const std::string &key) const override;
-    void dump(std::string &out) const override { dump_object(m_value, out); }
 public:
     explicit JsonObject(const Json::object &value) : Value(value) {}
     explicit JsonObject(Json::object &&value) : Value(std::move(value)) {}
 };
 
 class JsonNull final : public Value<Json::NUL, NullStruct> {
-    void dump(std::string &out) const override { dump_null(NullStruct(), out); }
 public:
     JsonNull() : Value({}) {}
 };

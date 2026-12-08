@@ -61,7 +61,12 @@ X7P_SYSROOT ?= $(abspath ../build/x7p-sysroot)
 X7P_DEPS_DIR ?= $(abspath ../build/x7p-deps)
 X7P_BUILD_DIR ?= build/x7p-stock
 
-.PHONY: all p5-stock r3-stock x7p-stock clean install
+X5_TOOLCHAIN_BIN ?= $(abspath ../build/x5-toolchain/bin)
+X5_SYSROOT ?= $(abspath ../build/x5-sysroot)
+X5_DEPS_DIR ?= $(abspath ../build/x5-deps)
+X5_BUILD_DIR ?= build/x5-stock
+
+.PHONY: all p5-stock r3-stock x7p-stock x5-stock clean install
 
 all:
 	@cmake -S . -B $(BUILD_DIR) $(CMAKE_GEN) \
@@ -125,6 +130,27 @@ x7p-stock:
 		-DOF_GLIBC_COMPAT_236=ON
 	@cmake --build $(X7P_BUILD_DIR) --parallel
 	@cp -f third_party/vue2/vue.runtime.common.prod.js $(X7P_BUILD_DIR)/vue.runtime.common.prod.js
+
+x5-stock:
+	@cmake -S . -B $(X5_BUILD_DIR) $(CMAKE_GEN) \
+		-DCMAKE_SYSTEM_NAME=Linux \
+		-DCMAKE_SYSTEM_PROCESSOR=arm \
+		-DCMAKE_C_COMPILER=$(X5_TOOLCHAIN_BIN)/arm-linux-gcc \
+		-DCMAKE_CXX_COMPILER=$(X5_TOOLCHAIN_BIN)/arm-linux-g++ \
+		-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
+		-DCMAKE_C_FLAGS="-mcpu=cortex-a53 -mfpu=neon-fp-armv8 -mfloat-abi=hard" \
+		-DCMAKE_CXX_FLAGS="-mcpu=cortex-a53 -mfpu=neon-fp-armv8 -mfloat-abi=hard -Wno-psabi" \
+		-DOF_SYSROOT=$(X5_SYSROOT) \
+		-DOF_DEPS_DIR=$(X5_DEPS_DIR) \
+		-DOF_PLATFORM=youdao_stock \
+		-DOF_BUILD_TARGET=libfalcon_so \
+		-DOF_DISPLAY=kms \
+		-DOF_USE_DRM=OFF \
+		-DOF_USE_TSLIB=OFF \
+		-DOF_STATIC_CAIRO=ON \
+		-DOF_GLIBC_COMPAT_229=OFF
+	@cmake --build $(X5_BUILD_DIR) --parallel
+	@cp -f third_party/vue2/vue.runtime.common.prod.js $(X5_BUILD_DIR)/vue.runtime.common.prod.js
 
 install: all
 	install -d $(DESTDIR)/usr/bin

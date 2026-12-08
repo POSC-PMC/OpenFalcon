@@ -42,10 +42,25 @@ public:
 
     std::string rendererName() const;
     int64_t lastFrameUs() const { return mLastFrameUs; }
+    bool captureRawFramebufferPng(const std::string &outPath) const;
+    std::string exportDisplayDiagJson() const;
+    std::string exportTouchDiagJson() const;
+    void clearTouchDiag();
+    bool lastTouchSample(float &outLx, float &outLy, TouchPhase &outPhase, int64_t &outTsMs) const;
 
     void onPageFlipComplete();
 
 private:
+    struct TouchDiagSample {
+        int64_t tsMs = 0;
+        uint8_t phase = 0;
+        int rawX = 0;
+        int rawY = 0;
+        float logicalX = 0.0f;
+        float logicalY = 0.0f;
+        bool droppedSynthetic = false;
+    };
+
     struct DumbBuffer {
         uint32_t fbId = 0;
         uint32_t handle = 0;
@@ -100,14 +115,21 @@ private:
     bool mNeedSetCrtc = false;
     int64_t mFlipSubmitMs = 0;
 
-    // /dev/fb0 fallback state
+    // /dev/fb0 scanout & double-buffer panning state
     int mFbFd = -1;
     uint8_t *mFbMap = nullptr;
     size_t mFbMapSize = 0;
     uint32_t mFbPitch = 0;
     int mFbW = 0;
     int mFbH = 0;
+    uint32_t mFbYVirt = 0;
     int mFbBpp = 16;
+    bool mFbDoubleBuffered = false;
+    int mFbFrontPage = 0;
+    int64_t mLastFbPresentMs = 0;
+    uint8_t mFbVinfoStorage[160]{};
+    bool mHasFbVinfo = false;
+    std::string mFbName;
 
     // Persistent logical ARGB32 canvas + cached staging buffer for write-combine burst memcpy
     cairo_surface_t *mCanvasSurface = nullptr;
@@ -117,6 +139,7 @@ private:
     // Touch state (tslib + raw evdev fallback)
     struct tsdev *mTs = nullptr;
     int mTouchFd = -1;
+    std::string mTouchDevPath;
     bool mTouchDown = false;
     bool mFilterSyntheticTap = false;
     bool mEvdevSyntheticFrame = false;
@@ -130,7 +153,21 @@ private:
     int mEvdevMinY = 0;
     int mEvdevMaxY = 0;
 
+    static constexpr size_t kTouchRingCap = 32;
+    TouchDiagSample mTouchRing[kTouchRingCap]{};
+    size_t mTouchRingHead = 0;
+    size_t mTouchRingCount = 0;
+    uint64_t mSyntheticDropCount = 0;
+
     int64_t mLastFrameUs = 0;
+    int64_t mLastPaintUs = 0;
+    int64_t mLastBlitRotateUs = 0;
+    int64_t mLastPresentIoctlUs = 0;
+    uint64_t mFrameCount = 0;
+    uint64_t mPanFailCount = 0;
+    static constexpr size_t kFrameHistCap = 60;
+    int64_t mRecentFrameUs[kFrameHistCap]{};
+    size_t mFrameHistCount = 0;
 };
 
 } // namespace openfalcon

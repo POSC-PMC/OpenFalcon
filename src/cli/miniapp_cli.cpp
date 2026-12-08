@@ -76,7 +76,12 @@ void printUsage() {
         "  kill <appID>              Force-close foreground or background MiniApp\n"
         "  ps                        List foreground and background running MiniApps\n"
         "  list                      List installed MiniApps\n"
-        "  capture [out.png]         Capture logical viewport screenshot\n"
+        "  capture [out.png] [--raw-fb] Capture logical viewport (or raw physical framebuffer)\n"
+        "  display                      Query display/FBDEV mode, rotation, and frame timing stats\n"
+        "  touchDiag [on|off|clear]     Inspect touch calibration ring buffer and toggle visual HUD\n"
+        "  services                     Inspect active background/persistent services & Ariver state\n"
+        "  logs [on|off|clear] [--tail N] Control verbose JS console logs & dump JS log ring buffer\n"
+        "  doctor                       Print process memory, stack limit, font fallback & crash summary\n"
         "  tap <x> <y>               Inject logical viewport tap\n"
         "  swipe <x1> <y1> <x2> <y2> Inject logical viewport swipe\n"
         "  grip [left|right]         Query or set pen grip hand (180-deg screen + OCR stitch)\n"
@@ -228,7 +233,50 @@ int main(int argc, char **argv) {
     } else if (cmd == "capture") {
         std::string out = pickArg(2);
         if (out.empty()) out = "/tmp/miniapp_capture.png";
-        body = "{\"path\":\"" + jsonEsc(out) + "\"}";
+        bool rawFb = false;
+        for (int i = argStart + 1; i < argc; ++i) {
+            if (strcmp(argv[i], "--raw-fb") == 0 || strcmp(argv[i], "--raw") == 0) {
+                rawFb = true;
+            }
+        }
+        body = "{\"path\":\"" + jsonEsc(out) + "\",\"rawFb\":" + (rawFb ? "true" : "false") + "}";
+    } else if (cmd == "display" || cmd == "displayDiag") {
+        method = "GET";
+        uri = "/displayDiag";
+        body.clear();
+    } else if (cmd == "touchDiag") {
+        uri = "/touchDiag";
+        std::string sub = (argStart + 1 < argc && argv[argStart + 1][0] != '-') ? argv[argStart + 1] : "";
+        if (sub.empty()) {
+            method = "GET";
+            body.clear();
+        } else {
+            body = "{\"action\":\"" + jsonEsc(sub) + "\"}";
+        }
+    } else if (cmd == "services") {
+        method = "GET";
+        uri = "/services";
+        body.clear();
+    } else if (cmd == "logs") {
+        uri = "/logs";
+        std::string act = "tail";
+        int tail = 100;
+        for (int i = argStart + 1; i < argc; ++i) {
+            std::string a = argv[i];
+            if ((a == "--tail" || a == "-n") && i + 1 < argc) {
+                tail = std::atoi(argv[++i]);
+            } else if (a.rfind("--tail=", 0) == 0) {
+                tail = std::atoi(a.c_str() + 7);
+            } else if (!a.empty() && a[0] != '-') {
+                act = a;
+            }
+        }
+        if (tail <= 0) tail = 100;
+        body = "{\"action\":\"" + jsonEsc(act) + "\",\"tail\":" + std::to_string(tail) + "}";
+    } else if (cmd == "doctor") {
+        method = "GET";
+        uri = "/doctor";
+        body.clear();
     } else if (cmd == "tap" && argc >= argStart + 3) {
         uri = "/touch";
         body = std::string("{\"action\":\"tap\",\"x\":") + argv[argStart + 1] + ",\"y\":" + argv[argStart + 2] + "}";

@@ -524,6 +524,8 @@ void restoreCModuleLoaders(const std::map<std::string, JQuickCModuleLoaderFn> &l
 bool loadNativeJsapiPlugin(const char *so_path);
 bool loadSystemJsapiPlugin(const char *so_path, void **out_handle = nullptr);
 void clearCModuleLoaders();
+void pruneAriverContext(JSContext *ctx);
+std::string exportAriverDiagJson();
 
 } // namespace JQuick
 
@@ -547,6 +549,68 @@ public:
     bool postMessage(void (*cb)(void *, int, char **), void *opaque, int argc, char **argv);
 };
 } // namespace falcon
+
+namespace ariver {
+namespace iot {
+
+enum APIStatus : int {
+    API_OK = 0,
+    API_ERR = 1,
+};
+
+using AriverJsapiHandlerFn = void (*)(const std::string &, const std::string &);
+
+class ExtensionProxyBase {
+public:
+    virtual void registerJSApi(AriverJsapiHandlerFn fn, const std::string &apiName) = 0;
+    virtual void registerJSApi(AriverJsapiHandlerFn fn, const std::string &moduleName, const std::string &apiName) = 0;
+    virtual void postCallback(const std::string &callbackId, APIStatus status, const std::string &resultJson) = 0;
+    virtual void postCallback(const std::string &callbackId, APIStatus status, const std::string &resultJson,
+                              const char *buf, unsigned int len, bool freeBuf) = 0;
+    virtual void sendCustomEvent(const std::string &eventName, const std::string &payloadJson) = 0;
+    virtual void sendCustomEvent(const std::string &moduleName, const std::string &eventName, const std::string &payloadJson) = 0;
+    virtual void sendAppEvent(const std::string &appId, const std::string &eventName, const std::string &payloadJson) = 0;
+    virtual void sendAppEvent(const std::string &appId, const std::string &moduleName,
+                              const std::string &eventName, const std::string &payloadJson) = 0;
+};
+
+class ExtensionProxy : public ExtensionProxyBase {
+public:
+    class IExtensionProxy {
+    public:
+        virtual ~IExtensionProxy() = default;
+    };
+
+    ExtensionProxy();
+    static ExtensionProxy *instance();
+    void registerProxy(IExtensionProxy *proxy);
+
+    void registerJSApi(AriverJsapiHandlerFn fn, const std::string &apiName) override;
+    void registerJSApi(AriverJsapiHandlerFn fn, const std::string &moduleName, const std::string &apiName) override;
+    void postCallback(const std::string &callbackId, APIStatus status, const std::string &resultJson) override;
+    void postCallback(const std::string &callbackId, APIStatus status, const std::string &resultJson,
+                      const char *buf, unsigned int len, bool freeBuf) override;
+    void sendCustomEvent(const std::string &eventName, const std::string &payloadJson) override;
+    void sendCustomEvent(const std::string &moduleName, const std::string &eventName, const std::string &payloadJson) override;
+    void sendAppEvent(const std::string &appId, const std::string &eventName, const std::string &payloadJson) override;
+    void sendAppEvent(const std::string &appId, const std::string &moduleName,
+                      const std::string &eventName, const std::string &payloadJson) override;
+
+private:
+    // Matches stock libjsapi_proxy.so ExtensionProxy object layout (24-byte std::map + mDelegate at +28 on ILP32)
+    uintptr_t mReservedMap[6]{};
+    IExtensionProxy *mDelegate = nullptr;
+};
+
+static_assert(sizeof(void *) != 4 || sizeof(ExtensionProxy) == 32,
+              "X5 stock ExtensionProxy ABI size mismatch");
+
+ExtensionProxyBase *getJSApiExtensionProxy();
+
+} // namespace iot
+} // namespace ariver
+
+ariver::iot::ExtensionProxyBase *getExtensionProxy();
 
 void jq_dump_error(JSContext *ctx);
 bool jq_eval_binary_with_exc(JSContext *ctx, const uint8_t *buf, unsigned long len);

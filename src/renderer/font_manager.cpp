@@ -443,4 +443,18 @@ void shutdownFontManager() {
 #endif
 }
 
+std::string exportFontManagerStatsJson() {
+#if defined(OF_USE_FREETYPE_FONTS)
+    std::lock_guard<std::mutex> lk(g_fontMtx);
+    return std::string("{\"freetype\":true,\"xmlLoaded\":") + (g_xmlLoaded ? "true" : "false") +
+           ",\"familyCount\":" + std::to_string(g_xmlFamilies.size()) +
+           ",\"scannedFileCount\":" + std::to_string(g_scannedFontFiles.size()) +
+           ",\"openFtFaces\":" + std::to_string(g_faceCache.size()) +
+           ",\"epoch\":" + std::to_string(g_fontMgrEpoch.load(std::memory_order_acquire)) + "}";
+#else
+    return std::string("{\"freetype\":false,\"epoch\":") +
+           std::to_string(g_fontMgrEpoch.load(std::memory_order_acquire)) + "}";
+#endif
+}
+
 } // namespace openfalcon

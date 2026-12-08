@@ -16,9 +16,11 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#if defined(OF_HAVE_DRM)
 #include <drm_mode.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
+#endif
 
 #if defined(OF_HAVE_TSLIB)
 #include <tslib.h>
@@ -28,7 +30,10 @@ namespace openfalcon {
 
 namespace {
 
+#if defined(OF_HAVE_DRM)
 static_assert(sizeof(drmModeModeInfo) <= 68, "mModeStorage too small for drmModeModeInfo");
+#endif
+static_assert(sizeof(struct fb_var_screeninfo) <= 160, "mFbVinfoStorage too small for fb_var_screeninfo");
 
 int64_t kmsMonotonicMs() {
     struct timespec ts{};
@@ -42,12 +47,14 @@ int64_t kmsMonotonicUs() {
     return static_cast<int64_t>(ts.tv_sec) * 1000000LL + ts.tv_nsec / 1000LL;
 }
 
+#if defined(OF_HAVE_DRM)
 void drmPageFlipHandler(int /*fd*/, unsigned int /*sequence*/, unsigned int /*tv_sec*/,
                         unsigned int /*tv_usec*/, void *user_data) {
     if (auto *self = static_cast<KmsDisplayBackend *>(user_data)) {
         self->onPageFlipComplete();
     }
 }
+#endif
 
 bool testBit(const unsigned long *bits, int bit) {
     constexpr int bitsPerWord = static_cast<int>(sizeof(unsigned long) * 8);
@@ -57,6 +64,7 @@ bool testBit(const unsigned long *bits, int bit) {
 std::string findTouchEvdevPath() {
     for (const char *cand : {
              "/dev/input/by-path/sitronix_ts_spi",
+             "/dev/input/by-path/platform-4020000.i2c-event",
              "/dev/input/by-path/platform-ffa00000.i2c-event",
              "/dev/input/by-path/axs_ts",
              "/dev/input/touchscreen0"}) {
@@ -107,6 +115,7 @@ void KmsDisplayBackend::onPageFlipComplete() {
     mFlipPending = false;
 }
 
+#if defined(OF_HAVE_DRM)
 bool KmsDisplayBackend::createDumbBuffer(DumbBuffer &buf, uint32_t w, uint32_t h, int bpp) {
     struct drm_mode_create_dumb creq{};
     creq.width = w;
@@ -202,6 +211,9 @@ void KmsDisplayBackend::applyConnectorDpms(int dpmsValue) {
 }
 
 bool KmsDisplayBackend::initDrm(const RuntimePlatformProfile &profile) {
+    if (profile.display.drmDevice == "none") {
+        return false;
+    }
     const char *devPath = profile.display.drmDevice.empty() ? "/dev/dri/card0" : profile.display.drmDevice.c_str();
     mDrmFd = open(devPath, O_RDWR | O_CLOEXEC);
     if (mDrmFd < 0) {
@@ -346,6 +358,13 @@ bool KmsDisplayBackend::initDrm(const RuntimePlatformProfile &profile) {
             devPath, mConnId, mCrtcId, mModeW, mModeH, activeMode.vrefresh, mDrmBpp, mPanelRotation);
     return true;
 }
+#else
+bool KmsDisplayBackend::createDumbBuffer(DumbBuffer &, uint32_t, uint32_t, int) { return false; }
+void KmsDisplayBackend::destroyDumbBuffer(DumbBuffer &) {}
+uint32_t KmsDisplayBackend::findDpmsPropertyId() { return 0; }
+void KmsDisplayBackend::applyConnectorDpms(int) {}
+bool KmsDisplayBackend::initDrm(const RuntimePlatformProfile &) { return false; }
+#endif
 
 bool KmsDisplayBackend::initFbdev(const RuntimePlatformProfile &profile) {
     const char *fbPath = profile.display.fbDevice.empty() ? "/dev/fb0" : profile.display.fbDevice.c_str();
@@ -367,8 +386,15 @@ bool KmsDisplayBackend::initFbdev(const RuntimePlatformProfile &profile) {
     mFbH = static_cast<int>(vinfo.yres);
     mFbBpp = static_cast<int>(vinfo.bits_per_pixel);
     mFbPitch = finfo.line_length ? finfo.line_length : static_cast<uint32_t>(mFbW * (mFbBpp / 8));
-    mFbMapSize = static_cast<size_t>(mFbPitch) * static_cast<size_t>(vinfo.yres_virtual > 0 ? vinfo.yres_virtual : vinfo.yres);
-    if (mFbMapSize == 0) mFbMapSize = finfo.smem_len;
+    const uint32_t yVirt = (vinfo.yres_virtual > 0) ? vinfo.yres_virtual : vinfo.yres;
+    mFbYVirt = yVirt;
+    mFbName = finfo.id[0] ? std::string(finfo.id, strnlen(finfo.id, sizeof(finfo.id))) : std::string("fbdev");
+    memcpy(mFbVinfoStorage, &vinfo, sizeof(vinfo));
+    mHasFbVinfo = true;
+    mFbMapSize = static_cast<size_t>(mFbPitch) * static_cast<size_t>(yVirt);
+    if (mFbMapSize == 0 || (finfo.smem_len > 0 && mFbMapSize > finfo.smem_len)) {
+        mFbMapSize = finfo.smem_len ? finfo.smem_len : (static_cast<size_t>(mFbPitch) * static_cast<size_t>(mFbH));
+    }
     void *mapped = mmap(nullptr, mFbMapSize, PROT_READ | PROT_WRITE, MAP_SHARED, mFbFd, 0);
     if (mapped == MAP_FAILED) {
         fprintf(stderr, "[OpenFalcon/FBDEV] mmap failed: %s\n", strerror(errno));
@@ -377,8 +403,18 @@ bool KmsDisplayBackend::initFbdev(const RuntimePlatformProfile &profile) {
         return false;
     }
     mFbMap = static_cast<uint8_t *>(mapped);
-    fprintf(stderr, "[OpenFalcon/FBDEV] Fallback initialized: %s (%dx%d bpp=%d pitch=%u rot=%d)\n",
-            fbPath, mFbW, mFbH, mFbBpp, mFbPitch, mPanelRotation);
+    mFbDoubleBuffered = (mFbH > 0) &&
+                        (yVirt >= static_cast<uint32_t>(mFbH * 2)) &&
+                        (mFbMapSize >= static_cast<size_t>(mFbPitch) * static_cast<size_t>(mFbH * 2));
+    mFbFrontPage = (mFbDoubleBuffered && vinfo.yoffset >= static_cast<uint32_t>(mFbH)) ? 1 : 0;
+    if (!mFbDoubleBuffered && (vinfo.xoffset != 0 || vinfo.yoffset != 0)) {
+        vinfo.xoffset = 0;
+        vinfo.yoffset = 0;
+        (void)ioctl(mFbFd, FBIOPAN_DISPLAY, &vinfo);
+    }
+    mScreenOn = true;
+    fprintf(stderr, "[OpenFalcon/FBDEV] Initialized: %s (%dx%d yvirt=%u bpp=%d pitch=%u dbuf=%d page=%d rot=%d)\n",
+            fbPath, mFbW, mFbH, yVirt, mFbBpp, mFbPitch, mFbDoubleBuffered ? 1 : 0, mFbFrontPage, mPanelRotation);
     return true;
 }
 
@@ -398,6 +434,7 @@ bool KmsDisplayBackend::initTouch(const RuntimePlatformProfile &profile) {
         setenv("TSLIB_TSDEVICE", dev.c_str(), 0);
         mTs = ts_setup(dev.c_str(), 1 /* nonblock */);
         if (mTs) {
+            mTouchDevPath = dev;
             mTouchFd = ts_fd(mTs);
             fprintf(stderr, "[OpenFalcon/KMS] Touch via tslib: %s (fd=%d, tpDir=%d, offset=(%d,%d))\n",
                     dev.c_str(), mTouchFd, mTpDirection, mTpXOffset, mTpYOffset);
@@ -413,6 +450,7 @@ bool KmsDisplayBackend::initTouch(const RuntimePlatformProfile &profile) {
         return false;
     }
 
+    mTouchDevPath = dev;
     struct input_absinfo absX{}, absY{};
     if (ioctl(mTouchFd, EVIOCGABS(ABS_MT_POSITION_X), &absX) == 0 &&
         ioctl(mTouchFd, EVIOCGABS(ABS_MT_POSITION_Y), &absY) == 0 &&
@@ -495,6 +533,7 @@ void KmsDisplayBackend::shutdown() {
         mCanvasSurface = nullptr;
     }
 
+#if defined(OF_HAVE_DRM)
     if (mDrmFd >= 0) {
         if (mSavedCrtc) {
             auto *saved = static_cast<drmModeCrtc *>(mSavedCrtc);
@@ -511,12 +550,20 @@ void KmsDisplayBackend::shutdown() {
         close(mDrmFd);
         mDrmFd = -1;
     }
+#endif
 
     if (mFbMap && mFbMapSize > 0) {
         munmap(mFbMap, mFbMapSize);
         mFbMap = nullptr;
     }
     mFbMapSize = 0;
+    mFbYVirt = 0;
+    mFbDoubleBuffered = false;
+    mFbFrontPage = 0;
+    mLastFbPresentMs = 0;
+    mHasFbVinfo = false;
+    mFbName.clear();
+    mTouchDevPath.clear();
     if (mFbFd >= 0) {
         close(mFbFd);
         mFbFd = -1;
@@ -533,24 +580,46 @@ void KmsDisplayBackend::shutdown() {
 }
 
 void KmsDisplayBackend::setScreenPower(bool on) {
-    if (mDrmFd < 0) return;
-    if (on && !mScreenOn) {
-        applyConnectorDpms(DRM_MODE_DPMS_ON);
-        mNeedSetCrtc = true;
-    } else if (!on && mScreenOn) {
-        applyConnectorDpms(DRM_MODE_DPMS_OFF);
+#if defined(OF_HAVE_DRM)
+    if (mDrmFd >= 0) {
+        if (on && !mScreenOn) {
+            applyConnectorDpms(DRM_MODE_DPMS_ON);
+            mNeedSetCrtc = true;
+        } else if (!on && mScreenOn) {
+            applyConnectorDpms(DRM_MODE_DPMS_OFF);
+        }
+        mScreenOn = on;
+        return;
     }
-    mScreenOn = on;
+#endif
+    if (mFbFd >= 0 && on != mScreenOn) {
+        (void)ioctl(mFbFd, FBIOBLANK, on ? FB_BLANK_UNBLANK : FB_BLANK_POWERDOWN);
+        mScreenOn = on;
+    }
 }
 
 bool KmsDisplayBackend::canPresentFrame(int64_t nowMs) const {
-    if (mDrmFd < 0) return true;
+    if (mDrmFd < 0) {
+        if (mFbFd >= 0 && mLastFbPresentMs > 0) {
+            return (nowMs - mLastFbPresentMs) >= 15;
+        }
+        return true;
+    }
     if (!mFlipPending) return true;
     // Safety fallback if vblank event wasn't delivered (e.g. DPMS transition)
     return (nowMs - mFlipSubmitMs) >= 100;
 }
 
 int64_t KmsDisplayBackend::nextFrameWaitMs(int64_t nowMs) const {
+    if (mDrmFd < 0) {
+        if (mFbFd >= 0 && mLastFbPresentMs > 0) {
+            int64_t elapsed = nowMs - mLastFbPresentMs;
+            if (elapsed < 15) {
+                return std::clamp<int64_t>(16 - elapsed, 1, 16);
+            }
+        }
+        return 0;
+    }
     if (!mFlipPending) return 0;
     int64_t elapsed = nowMs - mFlipSubmitMs;
     if (elapsed >= 100) return 0;
@@ -624,9 +693,9 @@ void KmsDisplayBackend::blitCanvasToTarget(uint8_t *dst, uint32_t dstPitch, int 
             const int copyH = std::min(srcH, dstH);
             for (int sy = 0; sy < copyH; ++sy) {
                 const uint32_t *__restrict srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
-                uint16_t *__restrict dstRow = stage16 + static_cast<uint32_t>(srcH - 1 - sy) * dstStride16;
+                uint16_t *__restrict dstRow = stage16 + static_cast<uint32_t>(copyH - 1 - sy) * dstStride16;
                 for (int sx = 0; sx < copyW; ++sx) {
-                    dstRow[srcW - 1 - sx] = argb8888ToRgb565(srcRow[sx]);
+                    dstRow[copyW - 1 - sx] = argb8888ToRgb565(srcRow[sx]);
                 }
             }
         } else {
@@ -707,9 +776,9 @@ void KmsDisplayBackend::blitCanvasToTarget(uint8_t *dst, uint32_t dstPitch, int 
             const int copyH = std::min(srcH, dstH);
             for (int sy = 0; sy < copyH; ++sy) {
                 const uint32_t *__restrict srcRow = reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
-                uint32_t *__restrict dstRow = stage32 + static_cast<uint32_t>(srcH - 1 - sy) * dstStride32;
+                uint32_t *__restrict dstRow = stage32 + static_cast<uint32_t>(copyH - 1 - sy) * dstStride32;
                 for (int sx = 0; sx < copyW; ++sx) {
-                    dstRow[srcW - 1 - sx] = srcRow[sx];
+                    dstRow[copyW - 1 - sx] = srcRow[sx];
                 }
             }
         }
@@ -723,12 +792,24 @@ void KmsDisplayBackend::renderAndPresent(const std::function<void(cairo_t *cr)> 
     int64_t t0 = kmsMonotonicUs();
     paintFn(mCanvasCr);
     cairo_surface_flush(mCanvasSurface);
+    int64_t tPaint = kmsMonotonicUs();
+    mLastPaintUs = tPaint - t0;
 
+    auto recordFrameTiming = [&](int64_t totalUs) {
+        mLastFrameUs = totalUs;
+        mRecentFrameUs[mFrameCount % kFrameHistCap] = totalUs;
+        ++mFrameCount;
+        if (mFrameHistCount < kFrameHistCap) ++mFrameHistCount;
+    };
+
+#if defined(OF_HAVE_DRM)
     if (mDrmFd >= 0) {
         int backIdx = 1 - mFrontBuf;
         DumbBuffer &back = mBuffers[backIdx];
         blitCanvasToTarget(back.map, back.pitch, static_cast<int>(back.width),
                            static_cast<int>(back.height), mDrmBpp);
+        int64_t tBlit = kmsMonotonicUs();
+        mLastBlitRotateUs = tBlit - tPaint;
 
         if (mNeedSetCrtc) {
             applyConnectorDpms(DRM_MODE_DPMS_ON);
@@ -756,16 +837,59 @@ void KmsDisplayBackend::renderAndPresent(const std::function<void(cairo_t *cr)> 
                 mFlipPending = false;
             }
         }
-    } else if (mFbMap) {
-        blitCanvasToTarget(mFbMap, mFbPitch, mFbW, mFbH, mFbBpp);
+        int64_t tEnd = kmsMonotonicUs();
+        mLastPresentIoctlUs = tEnd - tBlit;
+        recordFrameTiming(tEnd - t0);
+        return;
+    }
+#endif
+    if (mFbMap) {
+        if (mFbDoubleBuffered && mFbFd >= 0) {
+            const int backPage = 1 - mFbFrontPage;
+            const size_t pageBytes = static_cast<size_t>(mFbPitch) * static_cast<size_t>(mFbH);
+            blitCanvasToTarget(mFbMap + static_cast<size_t>(backPage) * pageBytes, mFbPitch, mFbW, mFbH, mFbBpp);
+            int64_t tBlit = kmsMonotonicUs();
+            mLastBlitRotateUs = tBlit - tPaint;
+
+            struct fb_var_screeninfo vinfo{};
+            bool haveVinfo = mHasFbVinfo;
+            if (haveVinfo) {
+                memcpy(&vinfo, mFbVinfoStorage, sizeof(vinfo));
+            } else if (ioctl(mFbFd, FBIOGET_VSCREENINFO, &vinfo) == 0) {
+                memcpy(mFbVinfoStorage, &vinfo, sizeof(vinfo));
+                mHasFbVinfo = true;
+                haveVinfo = true;
+            }
+            if (haveVinfo) {
+                vinfo.xoffset = 0;
+                vinfo.yoffset = static_cast<uint32_t>(backPage * mFbH);
+                if (ioctl(mFbFd, FBIOPAN_DISPLAY, &vinfo) == 0) {
+                    mFbFrontPage = backPage;
+                    memcpy(mFbVinfoStorage, &vinfo, sizeof(vinfo));
+                } else {
+                    ++mPanFailCount;
+                    mFbDoubleBuffered = false;
+                    vinfo.yoffset = 0;
+                    (void)ioctl(mFbFd, FBIOPAN_DISPLAY, &vinfo);
+                    memcpy(mFbVinfoStorage, &vinfo, sizeof(vinfo));
+                    blitCanvasToTarget(mFbMap, mFbPitch, mFbW, mFbH, mFbBpp);
+                }
+            } else {
+                blitCanvasToTarget(mFbMap, mFbPitch, mFbW, mFbH, mFbBpp);
+            }
+            mLastPresentIoctlUs = kmsMonotonicUs() - tBlit;
+        } else {
+            blitCanvasToTarget(mFbMap, mFbPitch, mFbW, mFbH, mFbBpp);
+            mLastBlitRotateUs = kmsMonotonicUs() - tPaint;
+            mLastPresentIoctlUs = 0;
+        }
+        mLastFbPresentMs = kmsMonotonicMs();
     }
 
-    mLastFrameUs = kmsMonotonicUs() - t0;
+    recordFrameTiming(kmsMonotonicUs() - t0);
 }
 
 void KmsDisplayBackend::emitMappedTouch(TouchPhase phase, int rawX, int rawY, int64_t eventTimeMs) {
-    if (!mTouchCb) return;
-
     int x = rawX - mTpXOffset;
     int y = rawY - mTpYOffset;
     double sx = 0.0;
@@ -792,6 +916,20 @@ void KmsDisplayBackend::emitMappedTouch(TouchPhase phase, int rawX, int rawY, in
 
     sx = std::clamp(sx, 0.0, static_cast<double>(mLogicalW - 1));
     sy = std::clamp(sy, 0.0, static_cast<double>(mLogicalH - 1));
+
+    TouchDiagSample sample;
+    sample.tsMs = eventTimeMs;
+    sample.phase = static_cast<uint8_t>(phase);
+    sample.rawX = rawX;
+    sample.rawY = rawY;
+    sample.logicalX = static_cast<float>(sx);
+    sample.logicalY = static_cast<float>(sy);
+    sample.droppedSynthetic = false;
+    mTouchRing[mTouchRingHead] = sample;
+    mTouchRingHead = (mTouchRingHead + 1) % kTouchRingCap;
+    if (mTouchRingCount < kTouchRingCap) ++mTouchRingCount;
+
+    if (!mTouchCb) return;
     mTouchCb(phase, sx, sy, eventTimeMs);
 }
 
@@ -879,9 +1017,14 @@ void KmsDisplayBackend::drainTslibEvents() {
 void KmsDisplayBackend::drainEvdevEvents() {
     if (mTouchFd < 0) return;
 
-    auto scaleAxis = [](int val, int minV, int maxV, int span) -> int {
+    auto scaleAxis = [](int val, int minV, int maxV, int span, int tpOffset) -> int {
         if (maxV <= minV || span <= 1) return val;
         if (minV == 0 && (maxV == span || maxV + 1 == span)) return val;
+        // Uncropped 1:1 touch sensor over an offset strip viewport (e.g. X5 480px sensor over 254px strip, tpXOffset=113)
+        if (minV == 0 && tpOffset > 0 && (maxV + 1 >= span + tpOffset) &&
+            (maxV + 1 <= span + tpOffset * 2 + 32)) {
+            return val;
+        }
         double norm = static_cast<double>(val - minV) / static_cast<double>(maxV - minV);
         return static_cast<int>(norm * static_cast<double>(span - 1) + 0.5);
     };
@@ -916,14 +1059,14 @@ void KmsDisplayBackend::drainEvdevEvents() {
                     if (isSyntheticTapCoord(e.value, mEvdevMaxX, xTargetSpan)) {
                         mEvdevSyntheticFrame = true;
                     } else {
-                        mLastRawX = scaleAxis(e.value, mEvdevMinX, mEvdevMaxX, xTargetSpan);
+                        mLastRawX = scaleAxis(e.value, mEvdevMinX, mEvdevMaxX, xTargetSpan, mTpXOffset);
                         mEvdevHasCoords = true;
                     }
                 } else if (mEvdevSlot == 0 && (e.code == ABS_MT_POSITION_Y || e.code == ABS_Y)) {
                     if (isSyntheticTapCoord(e.value, mEvdevMaxY, yTargetSpan)) {
                         mEvdevSyntheticFrame = true;
                     } else {
-                        mLastRawY = scaleAxis(e.value, mEvdevMinY, mEvdevMaxY, yTargetSpan);
+                        mLastRawY = scaleAxis(e.value, mEvdevMinY, mEvdevMaxY, yTargetSpan, mTpYOffset);
                         mEvdevHasCoords = true;
                     }
                 } else if (mEvdevSlot == 0 && e.code == ABS_MT_TRACKING_ID) {
@@ -936,6 +1079,16 @@ void KmsDisplayBackend::drainEvdevEvents() {
             } else if (e.type == EV_SYN && e.code == SYN_REPORT) {
                 if (mEvdevSyntheticFrame) {
                     // Drop synthetic yd_hal_tap() keep-awake pulses (e.g. (1024,1024) / (1025,1025))
+                    ++mSyntheticDropCount;
+                    TouchDiagSample dropSample;
+                    dropSample.tsMs = kmsMonotonicMs();
+                    dropSample.phase = static_cast<uint8_t>(syncPendingDown ? TouchPhase::Down : (syncPendingUp ? TouchPhase::Up : TouchPhase::Move));
+                    dropSample.rawX = mLastRawX;
+                    dropSample.rawY = mLastRawY;
+                    dropSample.droppedSynthetic = true;
+                    mTouchRing[mTouchRingHead] = dropSample;
+                    mTouchRingHead = (mTouchRingHead + 1) % kTouchRingCap;
+                    if (mTouchRingCount < kTouchRingCap) ++mTouchRingCount;
                     if (syncPendingUp && !mTouchDown) {
                         mEvdevSyntheticFrame = false;
                     } else if (!syncPendingDown) {
@@ -990,12 +1143,14 @@ void KmsDisplayBackend::appendPollFds(std::vector<struct pollfd> &pfds) const {
 void KmsDisplayBackend::processPollEvents(const std::vector<struct pollfd> &pfds, size_t startIdx) {
     size_t idx = startIdx;
     if (mDrmFd >= 0) {
+#if defined(OF_HAVE_DRM)
         if (idx < pfds.size() && (pfds[idx].revents & POLLIN)) {
             drmEventContext evCtx{};
             evCtx.version = DRM_EVENT_CONTEXT_VERSION;
             evCtx.page_flip_handler = drmPageFlipHandler;
             drmHandleEvent(mDrmFd, &evCtx);
         }
+#endif
         ++idx;
     }
     if (mTouchFd >= 0) {
@@ -1015,6 +1170,167 @@ std::string KmsDisplayBackend::rendererName() const {
         return "Cairo-FBDEV(" + std::to_string(mFbW) + "x" + std::to_string(mFbH) + ")";
     }
     return "Cairo-KMS";
+}
+
+bool KmsDisplayBackend::captureRawFramebufferPng(const std::string &outPath) const {
+    if (outPath.empty()) return false;
+    const uint8_t *src = nullptr;
+    uint32_t pitch = 0;
+    int w = 0;
+    int h = 0;
+    int bpp = 0;
+    if (mDrmFd >= 0) {
+        const DumbBuffer &front = mBuffers[mFrontBuf];
+        src = front.map;
+        pitch = front.pitch;
+        w = static_cast<int>(front.width);
+        h = static_cast<int>(front.height);
+        bpp = mDrmBpp;
+    } else if (mFbMap && mFbW > 0 && mFbH > 0) {
+        const size_t pageBytes = static_cast<size_t>(mFbPitch) * static_cast<size_t>(mFbH);
+        const size_t offset = mFbDoubleBuffered ? (static_cast<size_t>(mFbFrontPage) * pageBytes) : 0;
+        if (offset + static_cast<size_t>(mFbPitch) * static_cast<size_t>(mFbH) <= mFbMapSize) {
+            src = mFbMap + offset;
+            pitch = mFbPitch;
+            w = mFbW;
+            h = mFbH;
+            bpp = mFbBpp;
+        }
+    }
+    if (!src || w <= 0 || h <= 0 || pitch == 0) return false;
+
+    cairo_surface_t *snap = cairo_image_surface_create(CAIRO_FORMAT_RGB24, w, h);
+    if (!snap || cairo_surface_status(snap) != CAIRO_STATUS_SUCCESS) {
+        if (snap) cairo_surface_destroy(snap);
+        return false;
+    }
+    uint8_t *dstBase = cairo_image_surface_get_data(snap);
+    const int dstStride = cairo_image_surface_get_stride(snap);
+    for (int y = 0; y < h; ++y) {
+        if (bpp == 16) {
+            const uint16_t *srow = reinterpret_cast<const uint16_t *>(src + static_cast<size_t>(y) * pitch);
+            uint32_t *drow = reinterpret_cast<uint32_t *>(dstBase + y * dstStride);
+            for (int x = 0; x < w; ++x) {
+                uint16_t px = srow[x];
+                uint32_t r = ((px >> 11) & 0x1Fu) * 255u / 31u;
+                uint32_t g = ((px >> 5) & 0x3Fu) * 255u / 63u;
+                uint32_t b = (px & 0x1Fu) * 255u / 31u;
+                drow[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+        } else {
+            const uint32_t *srow = reinterpret_cast<const uint32_t *>(src + static_cast<size_t>(y) * pitch);
+            uint32_t *drow = reinterpret_cast<uint32_t *>(dstBase + y * dstStride);
+            for (int x = 0; x < w; ++x) {
+                drow[x] = srow[x] | 0xFF000000u;
+            }
+        }
+    }
+    cairo_surface_mark_dirty(snap);
+    cairo_status_t st = cairo_surface_write_to_png(snap, outPath.c_str());
+    cairo_surface_destroy(snap);
+    return st == CAIRO_STATUS_SUCCESS;
+}
+
+std::string KmsDisplayBackend::exportDisplayDiagJson() const {
+    int64_t avgFrameUs = 0;
+    int64_t maxFrameUs = 0;
+    if (mFrameHistCount > 0) {
+        int64_t sum = 0;
+        for (size_t i = 0; i < mFrameHistCount; ++i) {
+            sum += mRecentFrameUs[i];
+            if (mRecentFrameUs[i] > maxFrameUs) maxFrameUs = mRecentFrameUs[i];
+        }
+        avgFrameUs = sum / static_cast<int64_t>(mFrameHistCount);
+    }
+    char buf[768];
+    snprintf(buf, sizeof(buf),
+             "{\"backend\":\"%s\",\"screenOn\":%s,"
+             "\"logicalW\":%d,\"logicalH\":%d,\"panelRotation\":%d,"
+             "\"fbName\":\"%s\",\"fbW\":%d,\"fbH\":%d,\"fbYVirt\":%u,\"fbPitch\":%u,\"fbBpp\":%d,"
+             "\"fbDoubleBuffered\":%s,\"fbFrontPage\":%d,\"panFailCount\":%llu,"
+             "\"drmW\":%u,\"drmH\":%u,\"drmBpp\":%d,\"flipPending\":%s,"
+             "\"frameCount\":%llu,\"lastFrameUs\":%lld,\"lastPaintUs\":%lld,"
+             "\"lastBlitRotateUs\":%lld,\"lastPresentIoctlUs\":%lld,"
+             "\"avgFrameUs\":%lld,\"maxFrameUs\":%lld}",
+             (mDrmFd >= 0) ? "drm" : ((mFbFd >= 0) ? "fbdev" : "none"),
+             mScreenOn ? "true" : "false",
+             mLogicalW, mLogicalH, mPanelRotation,
+             mFbName.c_str(), mFbW, mFbH, mFbYVirt, mFbPitch, mFbBpp,
+             mFbDoubleBuffered ? "true" : "false", mFbFrontPage,
+             static_cast<unsigned long long>(mPanFailCount),
+             mModeW, mModeH, mDrmBpp, mFlipPending ? "true" : "false",
+             static_cast<unsigned long long>(mFrameCount),
+             static_cast<long long>(mLastFrameUs),
+             static_cast<long long>(mLastPaintUs),
+             static_cast<long long>(mLastBlitRotateUs),
+             static_cast<long long>(mLastPresentIoctlUs),
+             static_cast<long long>(avgFrameUs),
+             static_cast<long long>(maxFrameUs));
+    return buf;
+}
+
+void KmsDisplayBackend::clearTouchDiag() {
+    mTouchRingHead = 0;
+    mTouchRingCount = 0;
+    mSyntheticDropCount = 0;
+}
+
+bool KmsDisplayBackend::lastTouchSample(float &outLx, float &outLy, TouchPhase &outPhase, int64_t &outTsMs) const {
+    for (size_t off = 0; off < mTouchRingCount; ++off) {
+        size_t idx = (mTouchRingHead + kTouchRingCap - 1 - off) % kTouchRingCap;
+        const auto &s = mTouchRing[idx];
+        if (s.droppedSynthetic) continue;
+        outLx = s.logicalX;
+        outLy = s.logicalY;
+        outPhase = static_cast<TouchPhase>(s.phase);
+        outTsMs = s.tsMs;
+        return true;
+    }
+    return false;
+}
+
+std::string KmsDisplayBackend::exportTouchDiagJson() const {
+    auto phaseName = [](uint8_t p) -> const char * {
+        switch (static_cast<TouchPhase>(p)) {
+            case TouchPhase::Down: return "down";
+            case TouchPhase::Move: return "move";
+            case TouchPhase::Up: return "up";
+            case TouchPhase::Cancel: return "cancel";
+            default: return "unknown";
+        }
+    };
+    std::string out;
+    char hdr[512];
+    snprintf(hdr, sizeof(hdr),
+             "{\"driver\":\"%s\",\"device\":\"%s\",\"mt\":%s,"
+             "\"minX\":%d,\"maxX\":%d,\"minY\":%d,\"maxY\":%d,"
+             "\"tpDirection\":%d,\"tpXOffset\":%d,\"tpYOffset\":%d,"
+             "\"filterSyntheticTap\":%s,\"syntheticDropCount\":%llu,\"samples\":[",
+             mTs ? "tslib" : ((mTouchFd >= 0) ? "evdev" : "none"),
+             mTouchDevPath.c_str(),
+             mEvdevMtActive ? "true" : "false",
+             mEvdevMinX, mEvdevMaxX, mEvdevMinY, mEvdevMaxY,
+             mTpDirection, mTpXOffset, mTpYOffset,
+             mFilterSyntheticTap ? "true" : "false",
+             static_cast<unsigned long long>(mSyntheticDropCount));
+    out = hdr;
+    const size_t startIdx = (mTouchRingHead + kTouchRingCap - mTouchRingCount) % kTouchRingCap;
+    for (size_t i = 0; i < mTouchRingCount; ++i) {
+        if (i > 0) out += ",";
+        const auto &s = mTouchRing[(startIdx + i) % kTouchRingCap];
+        char sbuf[192];
+        snprintf(sbuf, sizeof(sbuf),
+                 "{\"tsMs\":%lld,\"phase\":\"%s\",\"rawX\":%d,\"rawY\":%d,"
+                 "\"lx\":%.1f,\"ly\":%.1f,\"droppedSynthetic\":%s}",
+                 static_cast<long long>(s.tsMs),
+                 phaseName(s.phase),
+                 s.rawX, s.rawY,
+                 s.logicalX, s.logicalY,
+                 s.droppedSynthetic ? "true" : "false");
+        out += sbuf;
+    }
+    out += "]}";
+    return out;
 }
 
 } // namespace openfalcon

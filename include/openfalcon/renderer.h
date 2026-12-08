@@ -154,8 +154,9 @@ public:
     void clearSlideOverlay();
     bool hasSlideOverlay() const { return mSlideOverlay.root != nullptr; }
 
-    // Save current 800x254 logical viewport to PNG
+    // Save current 800x254 logical viewport to PNG (or raw physical framebuffer on KMS/FBDEV)
     bool captureViewportPng(const std::string &outPath, DomNode *root);
+    bool captureRawFramebufferPng(const std::string &outPath, DomNode *root);
 
     // Image cache management (for miniapp_cli trimImageCache & <image>.reload())
     void trimImageCache();
@@ -172,6 +173,11 @@ public:
     std::string rendererName() const;
     size_t glTextureCacheCount() const;
     int64_t lastFrameUs() const;
+    std::string exportDisplayDiagJson() const;
+    std::string exportTouchDiagJson() const;
+    void clearTouchDiag();
+    void setTouchDiagOverlay(bool enabled) { mTouchDiagOverlay = enabled; mDirty = true; }
+    bool touchDiagOverlay() const { return mTouchDiagOverlay; }
 
     // Pen grip hand (Left = 0 deg, Right = 180 deg screen/touch rotation + reversed OCR stitch axis)
     PenGripHand gripHand() const { return mGripHand; }
@@ -280,6 +286,12 @@ private:
     double mPointerX = 0.0;
     double mPointerY = 0.0;
     bool mPointerDown = false;
+    bool mTouchDiagOverlay = false;
+    bool mHasLastTouch = false;
+    float mLastTouchLx = 0.0f;
+    float mLastTouchLy = 0.0f;
+    TouchPhase mLastTouchPhase = TouchPhase::Up;
+    int64_t mLastTouchMs = 0;
 
 #if defined(OF_DISPLAY_WAYLAND)
     ShmBuffer mBuffers[2];

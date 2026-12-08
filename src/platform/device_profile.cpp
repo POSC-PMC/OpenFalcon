@@ -78,6 +78,7 @@ constexpr StockModelPreset kKnownYoudaoModels[] = {
     {"Y02",     936,  "youdao-x7pro", "popcorn_platform", "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
     {"POPCORN", 936,  "youdao-x7pro", "popcorn_platform", "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
     {"X7",      936,  "youdao-x7pro", "popcorn_platform", "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
+    {"X5",      0,    "youdao-x5",    "coco_platform",    "Youdao Dictionary Pen X5",     "Youdao X5",     true,  false},
     {"P6",      0,    "youdao-p6",    "coco_platform",    "Youdao Dictionary Pen P6",     "Youdao P6",     true,  true},
     {"X3S",     800,  "youdao-x3s",   "x3s_platform",     "Youdao Dictionary Pen X3S",    "Youdao X3S",    true,  true},
 };
@@ -91,6 +92,10 @@ void applyStockCfgJson(const JQuick::Json &cfg, RuntimePlatformProfile &prof) {
     if (scr.is_object()) {
         int w = scr["width"].int_value();
         int h = scr["height"].int_value();
+        int dir = scr["direction"].is_number() ? scr["direction"].int_value() : 0;
+        if ((dir == 90 || dir == 270) && w > 0 && w < h) {
+            std::swap(w, h);
+        }
         if (w >= 200 && h >= 100) {
             prof.screenWidth = w;
             prof.screenHeight = h;
@@ -150,6 +155,25 @@ void inferModelFromSkuAndScreen(const std::string &sku, RuntimePlatformProfile &
             prof.gripRightRotates180 = m.gripRightRotates180;
             prof.theme = deriveThemeFromPlatformId(prof.platformId);
             return;
+        }
+    }
+    {
+        std::string dtModel = readWholeFile("/proc/device-tree/model");
+        if (dtModel.find("Cv1826") != std::string::npos ||
+            dtModel.find("cv182") != std::string::npos ||
+            dtModel.find("Youdao Cherry") != std::string::npos) {
+            for (const auto &m : kKnownYoudaoModels) {
+                if (std::strcmp(m.skuToken, "X5") == 0) {
+                    prof.boardId = m.boardId;
+                    prof.platformId = m.platformId;
+                    prof.deviceModel = m.deviceModel;
+                    prof.shortModel = m.shortModel;
+                    prof.supportsLeftHandMode = m.supportsLeftHandMode;
+                    prof.gripRightRotates180 = m.gripRightRotates180;
+                    prof.theme = deriveThemeFromPlatformId(prof.platformId);
+                    return;
+                }
+            }
         }
     }
     for (const auto &m : kKnownYoudaoModels) {

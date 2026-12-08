@@ -14,6 +14,8 @@ set_property(CACHE OF_DISPLAY PROPERTY STRINGS wayland kms)
 option(OF_GLIBC_COMPAT_229 "Emit hidden shims for Buildroot glibc <= 2.29 / GLIBCXX <= 3.4.27" OFF)
 option(OF_GLIBC_COMPAT_236 "Emit hidden shims for Buildroot glibc <= 2.36 / GLIBCXX <= 3.4.29" OFF)
 option(OF_STATIC_CAIRO "Link Cairo/Pixman/FreeType statically with hidden visibility" OFF)
+option(OF_USE_DRM "Enable libdrm KMS dumb-buffer scanout in kms_display.cpp" ON)
+option(OF_USE_TSLIB "Enable tslib touchscreen filtering in kms_display.cpp" ON)
 set(OF_SYSROOT "" CACHE PATH "Explicit sysroot path for cross toolchains built without --with-sysroot")
 set(OF_DEPS_DIR "" CACHE PATH "Optional staging prefix for cross-compiled static deps & headers")
 
@@ -217,7 +219,13 @@ endif()
 if(OF_DISPLAY STREQUAL "wayland")
     add_compile_definitions(OF_DISPLAY_WAYLAND=1)
 elseif(OF_DISPLAY STREQUAL "kms")
-    add_compile_definitions(OF_DISPLAY_KMS=1 OF_USE_FREETYPE_FONTS=1 OF_HAVE_TSLIB=1)
+    add_compile_definitions(OF_DISPLAY_KMS=1 OF_USE_FREETYPE_FONTS=1)
+    if(OF_USE_DRM)
+        add_compile_definitions(OF_HAVE_DRM=1)
+    endif()
+    if(OF_USE_TSLIB)
+        add_compile_definitions(OF_HAVE_TSLIB=1)
+    endif()
 else()
     message(FATAL_ERROR "Unsupported OF_DISPLAY='${OF_DISPLAY}'. Expected 'wayland' or 'kms'.")
 endif()
@@ -310,16 +318,23 @@ elseif(OF_DISPLAY STREQUAL "kms")
         src/renderer/wl_cairo_window.cpp
         src/renderer/kms_display.cpp
     )
+    set(OF_KMS_OPT_LIBS "")
+    if(OF_USE_DRM)
+        list(APPEND OF_KMS_OPT_LIBS drm)
+    endif()
+    if(OF_USE_TSLIB)
+        list(APPEND OF_KMS_OPT_LIBS ts)
+    endif()
     if(OF_STATIC_CAIRO AND OF_DEPS_DIR)
         list(APPEND OF_DISPLAY_LIBS
             "${OF_DEPS_DIR}/lib/libcairo.a"
             "${OF_DEPS_DIR}/lib/libpixman-1.a"
             "${OF_DEPS_DIR}/lib/libfreetype.a"
-            drm ts png16 jpeg z
+            ${OF_KMS_OPT_LIBS} png16 jpeg z
         )
         list(APPEND OF_EXTRA_TARGET_LINK_OPTS "-Wl,--gc-sections" "-Wl,--exclude-libs,ALL")
     else()
-        list(APPEND OF_DISPLAY_LIBS drm ts cairo freetype png16 jpeg z)
+        list(APPEND OF_DISPLAY_LIBS ${OF_KMS_OPT_LIBS} cairo freetype png16 jpeg z)
     endif()
 endif()
 

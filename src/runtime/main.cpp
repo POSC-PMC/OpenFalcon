@@ -10,6 +10,7 @@
 #include "openfalcon/system_jsapis.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
@@ -25,6 +26,7 @@
 #else
 #define OF_HAS_EXECINFO 0
 #endif
+#include <fcntl.h>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -40,6 +42,7 @@
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
+#include <sys/resource.h>
 
 namespace {
 
@@ -95,48 +98,322 @@ void onSignal(int) {
     }
 }
 
-void printSymAddr(const char *prefix, const void *addr) {
-    Dl_info info{};
-    if (addr && dladdr(addr, &info) && info.dli_fname) {
-        uintptr_t off = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(info.dli_fbase);
-        fprintf(stderr, "  %s %p (%s + 0x%lx) [%s]\n",
-                prefix, addr, info.dli_fname, static_cast<unsigned long>(off),
-                info.dli_sname ? info.dli_sname : "?");
-    } else {
-        fprintf(stderr, "  %s %p\n", prefix, addr);
+struct CrashBreadcrumbs {
+    char appId[64];
+    char phase[24];
+    char detail[96];
+};
+CrashBreadcrumbs g_crashBreadcrumbs{};
+
+void copyBoundedStr(char *dst, size_t dstCap, const char *src) {
+    if (!dst || dstCap == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t i = 0;
+    while (i + 1 < dstCap && src[i] != '\0') {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+}
+
+void setCrashBreadcrumb(const char *appId, const char *phase, const char *detail = "") {
+    copyBoundedStr(g_crashBreadcrumbs.appId, sizeof(g_crashBreadcrumbs.appId), appId ? appId : "");
+    copyBoundedStr(g_crashBreadcrumbs.phase, sizeof(g_crashBreadcrumbs.phase), phase ? phase : "");
+    copyBoundedStr(g_crashBreadcrumbs.detail, sizeof(g_crashBreadcrumbs.detail), detail ? detail : "");
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+}
+
+void writeAllFd(int fd, const char *data, size_t len) {
+    if (fd < 0 || !data || len == 0) return;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = ::write(fd, data + off, len - off);
+        if (n <= 0) break;
+        off += static_cast<size_t>(n);
     }
 }
 
+struct CrashSink {
+    int logFd = -1;
+
+    void writeRaw(const char *s, size_t len) const {
+        writeAllFd(STDERR_FILENO, s, len);
+        if (logFd >= 0) writeAllFd(logFd, s, len);
+    }
+    void writeStr(const char *s) const {
+        if (!s) return;
+        size_t len = 0;
+        while (s[len] != '\0') ++len;
+        writeRaw(s, len);
+    }
+    void writeChar(char c) const {
+        writeRaw(&c, 1);
+    }
+    void writeHex(uintptr_t v) const {
+        char buf[2 + sizeof(uintptr_t) * 2];
+        buf[0] = '0';
+        buf[1] = 'x';
+        static constexpr char kHex[] = "0123456789abcdef";
+        constexpr int digits = static_cast<int>(sizeof(uintptr_t) * 2);
+        int firstNonZero = digits - 1;
+        for (int i = 0; i < digits; ++i) {
+            unsigned nib = static_cast<unsigned>((v >> ((digits - 1 - i) * 4)) & 0xFU);
+            buf[2 + i] = kHex[nib];
+            if (nib != 0 && firstNonZero == digits - 1) firstNonZero = i;
+        }
+        size_t outLen = 2 + static_cast<size_t>(digits - firstNonZero);
+        char compact[2 + sizeof(uintptr_t) * 2];
+        compact[0] = '0';
+        compact[1] = 'x';
+        for (int i = firstNonZero; i < digits; ++i) {
+            compact[2 + (i - firstNonZero)] = buf[2 + i];
+        }
+        writeRaw(compact, outLen);
+    }
+    void writeDec(int64_t v) const {
+        char buf[32];
+        if (v < 0) {
+            writeChar('-');
+            uint64_t uv = static_cast<uint64_t>(-(v + 1)) + 1ULL;
+            int pos = sizeof(buf);
+            do {
+                buf[--pos] = static_cast<char>('0' + (uv % 10ULL));
+                uv /= 10ULL;
+            } while (uv > 0 && pos > 0);
+            writeRaw(buf + pos, sizeof(buf) - static_cast<size_t>(pos));
+            return;
+        }
+        uint64_t uv = static_cast<uint64_t>(v);
+        int pos = sizeof(buf);
+        do {
+            buf[--pos] = static_cast<char>('0' + (uv % 10ULL));
+            uv /= 10ULL;
+        } while (uv > 0 && pos > 0);
+        writeRaw(buf + pos, sizeof(buf) - static_cast<size_t>(pos));
+    }
+    void writeHexReg(const char *name, uintptr_t val) const {
+        writeStr(name);
+        writeChar('=');
+        writeHex(val);
+    }
+};
+
+bool parseHexSpan(const char *s, size_t len, uintptr_t &outVal, size_t &outConsumed) {
+    uintptr_t val = 0;
+    size_t i = 0;
+    while (i < len) {
+        char c = s[i];
+        uintptr_t d = 0;
+        if (c >= '0' && c <= '9') d = static_cast<uintptr_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') d = static_cast<uintptr_t>(10 + (c - 'a'));
+        else if (c >= 'A' && c <= 'F') d = static_cast<uintptr_t>(10 + (c - 'A'));
+        else break;
+        val = (val << 4) | d;
+        ++i;
+    }
+    if (i == 0) return false;
+    outVal = val;
+    outConsumed = i;
+    return true;
+}
+
+void dumpProcMapsForCrashAddrs(const CrashSink &sink, const uintptr_t *addrs, size_t addrCount) {
+    int fd = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    sink.writeStr("  maps:\n");
+    char buf[2048];
+    char line[512];
+    size_t lineLen = 0;
+    ssize_t n = 0;
+    while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
+        for (ssize_t i = 0; i < n; ++i) {
+            char c = buf[i];
+            if (c == '\n') {
+                uintptr_t start = 0, end = 0;
+                size_t c1 = 0, c2 = 0;
+                if (parseHexSpan(line, lineLen, start, c1) &&
+                    c1 + 1 < lineLen && line[c1] == '-' &&
+                    parseHexSpan(line + c1 + 1, lineLen - c1 - 1, end, c2)) {
+                    bool match = false;
+                    for (size_t a = 0; a < addrCount; ++a) {
+                        if (addrs[a] != 0 && addrs[a] >= start && addrs[a] < end) {
+                            match = true;
+                            break;
+                        }
+                    }
+                    if (match) {
+                        sink.writeStr("    ");
+                        sink.writeRaw(line, lineLen);
+                        sink.writeChar('\n');
+                    }
+                }
+                lineLen = 0;
+            } else if (lineLen < sizeof(line) - 1) {
+                line[lineLen++] = c;
+            }
+        }
+    }
+    if (lineLen > 0) {
+        uintptr_t start = 0, end = 0;
+        size_t c1 = 0, c2 = 0;
+        if (parseHexSpan(line, lineLen, start, c1) &&
+            c1 + 1 < lineLen && line[c1] == '-' &&
+            parseHexSpan(line + c1 + 1, lineLen - c1 - 1, end, c2)) {
+            for (size_t a = 0; a < addrCount; ++a) {
+                if (addrs[a] != 0 && addrs[a] >= start && addrs[a] < end) {
+                    sink.writeStr("    ");
+                    sink.writeRaw(line, lineLen);
+                    sink.writeChar('\n');
+                    break;
+                }
+            }
+        }
+    }
+    ::close(fd);
+}
+
+void printSymAddrSafe(const CrashSink &sink, const char *prefix, const void *addr) {
+    Dl_info info{};
+    sink.writeStr("  ");
+    sink.writeStr(prefix);
+    sink.writeChar(' ');
+    sink.writeHex(reinterpret_cast<uintptr_t>(addr));
+    if (addr && dladdr(addr, &info) && info.dli_fname) {
+        uintptr_t off = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(info.dli_fbase);
+        sink.writeStr(" (");
+        sink.writeStr(info.dli_fname);
+        sink.writeStr(" + ");
+        sink.writeHex(off);
+        sink.writeStr(") [");
+        sink.writeStr(info.dli_sname ? info.dli_sname : "?");
+        sink.writeChar(']');
+    }
+    sink.writeChar('\n');
+}
+
 void onCrashSignal(int sig, siginfo_t *si, void *ucontext) {
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    CrashSink sink;
+    sink.logFd = ::open("/userdisk/openfalcon/last_crash.log",
+                        O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (sink.logFd < 0) {
+        sink.logFd = ::open("/tmp/openfalcon_last_crash.log",
+                            O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    }
+
     char tname[32] = {0};
     pthread_getname_np(pthread_self(), tname, sizeof(tname));
-    fprintf(stderr, "\n[OpenFalcon] CRASH signal %d code=%d addr=%p thread='%s':\n",
-            sig, si ? si->si_code : 0, si ? si->si_addr : nullptr, tname);
+
+    sink.writeStr("\n[OpenFalcon] CRASH signal ");
+    sink.writeDec(sig);
+    sink.writeStr(" code=");
+    sink.writeDec(si ? si->si_code : 0);
+    sink.writeStr(" addr=");
+    sink.writeHex(reinterpret_cast<uintptr_t>(si ? si->si_addr : nullptr));
+    sink.writeStr(" thread='");
+    sink.writeStr(tname);
+    sink.writeStr("'\n");
+
+    sink.writeStr("  breadcrumb: app='");
+    sink.writeStr(g_crashBreadcrumbs.appId);
+    sink.writeStr("' phase='");
+    sink.writeStr(g_crashBreadcrumbs.phase);
+    sink.writeStr("' detail='");
+    sink.writeStr(g_crashBreadcrumbs.detail);
+    sink.writeStr("'\n");
+
+    uintptr_t pc = 0, lr = 0, sp = 0, fp = 0;
 #if defined(__aarch64__)
     if (ucontext) {
         auto *uc = static_cast<ucontext_t *>(ucontext);
-        uintptr_t pc = uc->uc_mcontext.pc;
-        uintptr_t lr = uc->uc_mcontext.regs[30];
-        uintptr_t fp = uc->uc_mcontext.regs[29];
-        uintptr_t sp = uc->uc_mcontext.sp;
-        fprintf(stderr, "  regs: sp=0x%lx fp=0x%lx x0=0x%lx x1=0x%lx x2=0x%lx x19=0x%lx x20=0x%lx\n",
-                static_cast<unsigned long>(sp), static_cast<unsigned long>(fp),
-                static_cast<unsigned long>(uc->uc_mcontext.regs[0]),
-                static_cast<unsigned long>(uc->uc_mcontext.regs[1]),
-                static_cast<unsigned long>(uc->uc_mcontext.regs[2]),
-                static_cast<unsigned long>(uc->uc_mcontext.regs[19]),
-                static_cast<unsigned long>(uc->uc_mcontext.regs[20]));
-        printSymAddr("PC", reinterpret_cast<const void *>(pc));
-        printSymAddr("LR", reinterpret_cast<const void *>(lr));
-        for (int depth = 0; depth < 24 && fp >= sp && fp < sp + (8UL << 20) && (fp & 0x7) == 0; ++depth) {
-            auto *frame = reinterpret_cast<const uintptr_t *>(fp);
-            uintptr_t nextFp = frame[0];
-            uintptr_t retPc = frame[1];
-            char tag[16];
-            snprintf(tag, sizeof(tag), "FP#%02d", depth);
-            printSymAddr(tag, reinterpret_cast<const void *>(retPc));
-            if (nextFp <= fp) break;
-            fp = nextFp;
+        pc = uc->uc_mcontext.pc;
+        lr = uc->uc_mcontext.regs[30];
+        fp = uc->uc_mcontext.regs[29];
+        sp = uc->uc_mcontext.sp;
+        sink.writeStr("  regs: ");
+        sink.writeHexReg("pc", pc); sink.writeChar(' ');
+        sink.writeHexReg("lr", lr); sink.writeChar(' ');
+        sink.writeHexReg("sp", sp); sink.writeChar(' ');
+        sink.writeHexReg("fp", fp); sink.writeChar(' ');
+        sink.writeHexReg("x0", uc->uc_mcontext.regs[0]); sink.writeChar(' ');
+        sink.writeHexReg("x1", uc->uc_mcontext.regs[1]); sink.writeChar(' ');
+        sink.writeHexReg("x2", uc->uc_mcontext.regs[2]); sink.writeChar(' ');
+        sink.writeHexReg("x19", uc->uc_mcontext.regs[19]); sink.writeChar(' ');
+        sink.writeHexReg("x20", uc->uc_mcontext.regs[20]);
+        sink.writeChar('\n');
+    }
+#elif defined(__arm__)
+    if (ucontext) {
+        auto *uc = static_cast<ucontext_t *>(ucontext);
+        pc = uc->uc_mcontext.arm_pc;
+        lr = uc->uc_mcontext.arm_lr;
+        sp = uc->uc_mcontext.arm_sp;
+        fp = uc->uc_mcontext.arm_fp;
+        sink.writeStr("  regs: ");
+        sink.writeHexReg("pc", pc); sink.writeChar(' ');
+        sink.writeHexReg("lr", lr); sink.writeChar(' ');
+        sink.writeHexReg("sp", sp); sink.writeChar(' ');
+        sink.writeHexReg("fp", fp); sink.writeChar(' ');
+        sink.writeHexReg("ip", uc->uc_mcontext.arm_ip); sink.writeChar(' ');
+        sink.writeHexReg("cpsr", uc->uc_mcontext.arm_cpsr); sink.writeChar(' ');
+        sink.writeHexReg("fault", uc->uc_mcontext.fault_address);
+        sink.writeStr("\n        ");
+        sink.writeHexReg("r0", uc->uc_mcontext.arm_r0); sink.writeChar(' ');
+        sink.writeHexReg("r1", uc->uc_mcontext.arm_r1); sink.writeChar(' ');
+        sink.writeHexReg("r2", uc->uc_mcontext.arm_r2); sink.writeChar(' ');
+        sink.writeHexReg("r3", uc->uc_mcontext.arm_r3); sink.writeChar(' ');
+        sink.writeHexReg("r4", uc->uc_mcontext.arm_r4); sink.writeChar(' ');
+        sink.writeHexReg("r5", uc->uc_mcontext.arm_r5);
+        sink.writeStr("\n        ");
+        sink.writeHexReg("r6", uc->uc_mcontext.arm_r6); sink.writeChar(' ');
+        sink.writeHexReg("r7", uc->uc_mcontext.arm_r7); sink.writeChar(' ');
+        sink.writeHexReg("r8", uc->uc_mcontext.arm_r8); sink.writeChar(' ');
+        sink.writeHexReg("r9", uc->uc_mcontext.arm_r9); sink.writeChar(' ');
+        sink.writeHexReg("r10", uc->uc_mcontext.arm_r10);
+        sink.writeChar('\n');
+    }
+#endif
+
+    // Write /proc/self/maps match BEFORE dladdr in case dynamic linker lock is contended
+    uintptr_t crashAddrs[4] = {
+        pc, lr, sp, reinterpret_cast<uintptr_t>(si ? si->si_addr : nullptr)
+    };
+    dumpProcMapsForCrashAddrs(sink, crashAddrs, 4);
+
+    if (pc) printSymAddrSafe(sink, "PC", reinterpret_cast<const void *>(pc));
+    if (lr) printSymAddrSafe(sink, "LR", reinterpret_cast<const void *>(lr));
+
+#if defined(__aarch64__)
+    for (int depth = 0; depth < 24 && fp >= sp && fp < sp + (8UL << 20) && (fp & 0x7) == 0; ++depth) {
+        auto *frame = reinterpret_cast<const uintptr_t *>(fp);
+        uintptr_t nextFp = frame[0];
+        uintptr_t retPc = frame[1];
+        char tag[10] = {'F', 'P', '#',
+                        static_cast<char>('0' + (depth / 10)),
+                        static_cast<char>('0' + (depth % 10)), '\0'};
+        printSymAddrSafe(sink, tag, reinterpret_cast<const void *>(retPc));
+        if (nextFp <= fp) break;
+        fp = nextFp;
+    }
+#elif defined(__arm__)
+    // Heuristic scan of ARM stack words [sp, sp + 256) that resolve inside a loaded shared object
+    if (sp != 0 && (sp & 0x3) == 0) {
+        auto *words = reinterpret_cast<const uintptr_t *>(sp);
+        int printed = 0;
+        for (int i = 0; i < 64 && printed < 16; ++i) {
+            uintptr_t w = words[i];
+            if (w < 0x10000U) continue;
+            Dl_info info{};
+            if (dladdr(reinterpret_cast<const void *>(w), &info) && info.dli_fname && w >= reinterpret_cast<uintptr_t>(info.dli_fbase)) {
+                char tag[10] = {'S', 'T', '#',
+                                static_cast<char>('0' + (printed / 10)),
+                                static_cast<char>('0' + (printed % 10)), '\0'};
+                printSymAddrSafe(sink, tag, reinterpret_cast<const void *>(w));
+                ++printed;
+            }
         }
     }
 #endif
@@ -144,12 +421,13 @@ void onCrashSignal(int sig, siginfo_t *si, void *ucontext) {
     void *frames[32];
     int n = backtrace(frames, 32);
     for (int i = 0; i < n; ++i) {
-        char tag[16];
-        snprintf(tag, sizeof(tag), "BT#%02d", i);
-        printSymAddr(tag, frames[i]);
+        char tag[10] = {'B', 'T', '#',
+                        static_cast<char>('0' + (i / 10)),
+                        static_cast<char>('0' + (i % 10)), '\0'};
+        printSymAddrSafe(sink, tag, frames[i]);
     }
 #endif
-    fflush(stderr);
+    if (sink.logFd >= 0) ::close(sink.logFd);
     _exit(128 + sig);
 }
 
@@ -455,6 +733,18 @@ public:
             if (!g_activeHost || appid.empty()) return;
             g_activeHost->requestCloseFromPlugin(appid, force);
         });
+        falcon::setPostMessageFunction([](void (*cb)(void *, int, char **), void *opaque,
+                                            int argc, char **argv) -> bool {
+            return g_activeHost && g_activeHost->enqueueHostJsMessage(cb, opaque, argc, argv);
+        });
+        mNormalizedBootServices.clear();
+        for (const auto &bs : mProfile.bootServices) {
+            if (!bs.empty()) {
+                mNormalizedBootServices.insert(bs);
+                std::string norm = normalizeServiceUrl(bs);
+                if (!norm.empty()) mNormalizedBootServices.insert(norm);
+            }
+        }
         JQuick::addCustomEnvChangeListener(&RuntimeHost::onNativeCustomEnvChanged);
 
         openfalcon::PlatformHostCallbacks hostCbs;
@@ -635,6 +925,7 @@ public:
 
     void shutdown() {
         JQuick::removeCustomEnvChangeListener(&RuntimeHost::onNativeCustomEnvChanged);
+        falcon::setPostMessageFunction(nullptr);
         g_activeHost = nullptr;
         JQuick::registerStartAppFunc(nullptr);
         JQuick::registerStartAppServiceFunc(nullptr);
@@ -764,6 +1055,7 @@ public:
                 }
 
                 mSession = std::move(target);
+                setCrashBreadcrumb(mSession->appId.c_str(), "resume", entryPage.c_str());
                 mSession->lastActiveMs = monotonicNowMs();
                 mRt = mSession->rt;
                 mCtx = mSession->ctx;
@@ -779,6 +1071,9 @@ public:
                 JQuick::Looper::setMainLooper(mSession->rtOpaque.mainLooper);
                 if (mBackend) mBackend->onActiveDomChanged(mSession->domBridge.get());
                 mSession->domBridge->setForeground(true);
+                if (mCtx) {
+                    openfalcon::flushDeferredServiceMessagesForContext(mCtx);
+                }
                 if (mSession->hasNativeJsapi) {
                     mLastNativePluginAppId = mCurrentAppId;
                 }
@@ -888,6 +1183,7 @@ public:
 
         mCurrentAppId = appId;
         mCurrentWorkspace = workspaceDir;
+        setCrashBreadcrumb(appId.c_str(), "launch", entryPage.c_str());
         std::string dataDir = openfalcon::resolveAppDataDirectory(appId, workspaceDir);
 
         mSession = std::make_unique<JsSession>();
@@ -942,6 +1238,7 @@ public:
             mBackend->registerSessionJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
         }
         mSession->hasNativeJsapi = loadAppNativeLibraries(workspaceDir + "/libs");
+        falcon::setJSModuleContext("");
         if (mSession->hasNativeJsapi) {
             mLastNativePluginAppId = appId;
         }
@@ -988,6 +1285,7 @@ public:
         }
 
         // Boot app entry
+        setCrashBreadcrumb(appId.c_str(), "boot_js", entryPage.c_str());
         bool bootExc = false;
         std::string bootCall = "__of_boot_app('" + jsonEscapeStr(entryPage.empty() ? "index" : entryPage) + "');";
         JSValue r = JS_Eval(mCtx, bootCall.c_str(), bootCall.size(), "<boot>", JS_EVAL_TYPE_GLOBAL);
@@ -1037,6 +1335,7 @@ public:
             int64_t nextReapMs = reapRetiredSessions(false);
             drainCustomEnvUpdates();
             drainAidEvents();
+            drainPendingHostJsMsgs();
             drainJobs();
             checkPendingServicesAndCommands();
             checkPendingNavigation();
@@ -1045,6 +1344,7 @@ public:
             int64_t nextLooperMs = drainAllLoopersAndJobs();
             drainCustomEnvUpdates();
             drainAidEvents();
+            drainPendingHostJsMsgs();
             drainJobs();
             checkPendingServicesAndCommands();
             checkPendingNavigation();
@@ -1125,6 +1425,7 @@ public:
                         mDeferredLaunchCleanupDueMs = now + 600;
                     } else {
                         mDeferredLaunchCleanupPending = false;
+                        pruneIdleHeadlessServiceSessions(now);
                         mLastIdleMemTrimMs = now;
                         runGcAcrossAllSessions();
                         if (mRt) {
@@ -1138,6 +1439,7 @@ public:
             }
 
             now = monotonicNowMs();
+            int64_t nextIdleSvcMs = nextIdleHeadlessServiceReapMs(now);
             int timeoutMs = -1;
             auto mergeTimeout = [&](int64_t t) {
                 if (t < 0) return;
@@ -1150,6 +1452,7 @@ public:
             mergeTimeout(nextToastMs);
             mergeTimeout(nextPowerMs);
             mergeTimeout(nextReapMs);
+            mergeTimeout(nextIdleSvcMs);
             if (mTopPanelPrewarmPending) {
                 mergeTimeout(std::max<int64_t>(0, mTopPanelPrewarmDueMs - now));
             }
@@ -1221,15 +1524,18 @@ public:
                                                 fgDom->hasActiveAnimation());
                 if (!idleBusy && !mWindow.isDirty() && (idleNow - mLastIdleMemTrimMs) >= 15000) {
                     mLastIdleMemTrimMs = idleNow;
+                    bool reapedSvc = pruneIdleHeadlessServiceSessions(idleNow);
                     if (mRt) {
                         JSMemoryUsage imu{};
                         JS_ComputeMemoryUsage(mRt, &imu);
-                        if (imu.malloc_size != mLastIdleGcMallocSize) {
+                        if (reapedSvc || imu.malloc_size != mLastIdleGcMallocSize) {
                             JS_RunGC(mRt);
                             JS_ComputeMemoryUsage(mRt, &imu);
                             mLastIdleGcMallocSize = imu.malloc_size;
                             trimProcessHeap();
                         }
+                    } else if (reapedSvc) {
+                        trimProcessHeap();
                     }
                 }
                 continue;
@@ -1361,6 +1667,7 @@ private:
             });
         }
         if (s->domBridge) {
+            s->domBridge->setActiveRoot(0);
             s->domBridge->setForeground(false);
             s->domBridge->flushKvStoreNow();
         }
@@ -1439,6 +1746,17 @@ private:
         hooks.requestStartService = [this](const std::string &serviceKey) {
             enqueueStartService(serviceKey);
         };
+        hooks.requestStopService = [this](const std::string &serviceKey) {
+            if (serviceKey.empty()) return;
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                if (std::find(mPendingFinishedServices.begin(), mPendingFinishedServices.end(), serviceKey) ==
+                    mPendingFinishedServices.end()) {
+                    mPendingFinishedServices.push_back(serviceKey);
+                }
+            }
+            wakeMainLooper();
+        };
         hooks.scheduleProxyConnected = [this](uint64_t proxyId) {
             {
                 std::lock_guard<std::mutex> lk(mControlMutex);
@@ -1459,6 +1777,8 @@ private:
             if (!parseServiceKey(serviceKey, appId, svcName)) return;
             JsSession *sess = findLiveSession(appId);
             if (!sess || !sess->ctx || sess->activeServices.count(serviceKey) == 0) return;
+            sess->lastActiveMs = monotonicNowMs();
+            setCrashBreadcrumb(appId.c_str(), "svc_link", connected ? "connect" : "disconnect");
             withSessionLooperScope(sess, [&]() {
                 std::string js = "__of_dispatch_service_link('" + jsonEscapeStr(serviceKey) + "'," +
                                  (connected ? "true" : "false") + ");";
@@ -1558,10 +1878,9 @@ private:
         sess->ctxOpaque.dataDir = sess->dataDir;
         JS_SetContextOpaque(sess->ctx, &sess->ctxOpaque);
 
+        setCrashBreadcrumb(appId.c_str(), "svc_boot", serviceName.c_str());
         JQuick::setTopApp(appId);
         JQuick::Looper::setMainLooper(sess->rtOpaque.mainLooper);
-        JQuick::clearCModuleLoaders();
-        falcon::setJSModuleContext(appId);
         JQuick::clearCModuleLoaders();
         falcon::setJSModuleContext(appId);
         openfalcon::registerCoreSystemJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
@@ -1570,6 +1889,7 @@ private:
             mBackend->registerSessionJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
         }
         sess->hasNativeJsapi = loadAppNativeLibraries(workspaceDir + "/libs");
+        falcon::setJSModuleContext("");
         if (sess->hasNativeJsapi && mLastNativePluginAppId.empty()) {
             mLastNativePluginAppId = appId;
         }
@@ -1599,7 +1919,7 @@ private:
         // Restore foreground JQuick globals after app boot / microtasks bind to this session's looper
         JQuick::restoreCModuleLoaders(savedLoaders);
         JQuick::setTopApp(savedTopApp);
-        if (!savedTopApp.empty()) falcon::setJSModuleContext(savedTopApp);
+        falcon::setJSModuleContext(savedTopApp);
         JQuick::Looper::setMainLooper(savedMainLooper);
 
         JsSession *rawPtr = sess.get();
@@ -1653,6 +1973,7 @@ private:
             mBackend->registerSessionJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
         }
         sess->hasNativeJsapi = loadAppNativeLibraries(info.pkgDir + "/libs");
+        falcon::setJSModuleContext("");
         sess->domBridge->setCModuleLoaders(JQuick::snapshotCModuleLoaders());
 
         JQuick::notifyAppLifecycle(JQuick::LifecycleOnCreate, appId);
@@ -1689,7 +2010,7 @@ private:
 
         JQuick::restoreCModuleLoaders(savedLoaders);
         JQuick::setTopApp(savedTopApp);
-        if (!savedTopApp.empty()) falcon::setJSModuleContext(savedTopApp);
+        falcon::setJSModuleContext(savedTopApp);
         JQuick::Looper::setMainLooper(savedMainLooper);
 
         if (bootExc || !sess->domBridge->activeRoot()) {
@@ -1706,10 +2027,12 @@ private:
         if (!parseServiceKey(serviceKey, appId, svcName)) return;
         JsSession *sess = ensureBackgroundAppSessionForService(appId, svcName);
         if (!sess || !sess->ctx) return;
+        sess->lastActiveMs = monotonicNowMs();
         sess->hasActiveServices = true;
         if (sess->domBridge) sess->domBridge->setHasActiveServices(true);
         sess->activeServices.insert(serviceKey);
         withSessionLooperScope(sess, [&]() {
+            setCrashBreadcrumb(appId.c_str(), "svc_start", svcName.c_str());
             if (!sess->appId.empty()) falcon::setJSModuleContext(sess->appId);
             std::string call = "__of_start_service('" + jsonEscapeStr(serviceKey) + "','" +
                                jsonEscapeStr(svcName) + "',{});";
@@ -1724,19 +2047,119 @@ private:
             JS_FreeValue(sess->ctx, r);
             drainRuntimeJobs(sess->rt);
             if (sess->rt) JS_RunGC(sess->rt);
-            if (!mCurrentAppId.empty()) falcon::setJSModuleContext(mCurrentAppId);
+            falcon::setJSModuleContext(mCurrentAppId);
         });
     }
 
+    static bool hasAnyServiceConnection(const JsSession *s) {
+        if (!s) return false;
+        for (const std::string &sk : s->activeServices) {
+            if (openfalcon::serviceHasConnection(sk)) return true;
+        }
+        return false;
+    }
+
+    bool isProtectedServiceSession(const JsSession *s) const {
+        if (!s) return false;
+        for (const std::string &sk : s->activeServices) {
+            if (openfalcon::isServicePersistent(sk)) return true;
+            if (mNormalizedBootServices.count(sk) > 0) return true;
+        }
+        return false;
+    }
+
+    bool isIdleHeadlessServiceReapable(const JsSession *s) const {
+        if (!s) return false;
+        if (s->domBridge && s->domBridge->activeRoot()) return false;
+        if (!s->hasActiveServices) return false;
+        if (isProtectedResidentApp(s->appId) || isProtectedServiceSession(s) || isAppPlayingAudio(s->appId)) {
+            return false;
+        }
+        if (hasAnyServiceConnection(s)) return false;
+        return true;
+    }
+
+    int64_t nextIdleHeadlessServiceReapMs(int64_t nowMs) const {
+        int64_t minWait = -1;
+        for (const auto &s : mBackgroundSessions) {
+            if (!isIdleHeadlessServiceReapable(s.get())) continue;
+            int64_t age = std::max<int64_t>(0, nowMs - s->lastActiveMs);
+            int64_t wait = (age >= 15000) ? 0 : (15000 - age);
+            if (minWait < 0 || wait < minWait) minWait = wait;
+        }
+        return minWait;
+    }
+
+    bool pruneIdleHeadlessServiceSessions(int64_t nowMs) {
+        bool reapedAny = false;
+        for (size_t i = 0; i < mBackgroundSessions.size(); ) {
+            JsSession *s = mBackgroundSessions[i].get();
+            if (!isIdleHeadlessServiceReapable(s) || (nowMs - s->lastActiveMs) < 15000) {
+                ++i;
+                continue;
+            }
+            if (s->ctx) {
+                withSessionLooperScope(s, [&]() {
+                    const char *stopJs =
+                        "if (typeof __of_stop_all_services === 'function') __of_stop_all_services();";
+                    JSValue r = JS_Eval(s->ctx, stopJs, strlen(stopJs), "<stop_svcs>", JS_EVAL_TYPE_GLOBAL);
+                    JS_FreeValue(s->ctx, r);
+                    drainRuntimeJobs(s->rt);
+                });
+            }
+            auto dead = std::move(mBackgroundSessions[i]);
+            mBackgroundSessions.erase(mBackgroundSessions.begin() + static_cast<std::ptrdiff_t>(i));
+            fprintf(stderr, "[OpenFalcon] Reaping idle unconnected headless service '%s'\n",
+                    dead->appId.c_str());
+            destroySession(std::move(dead));
+            reapedAny = true;
+        }
+        return reapedAny;
+    }
+
     void checkPendingServicesAndCommands() {
+        std::vector<std::string> finishedSvcs;
         std::vector<std::string> pendingSvcs;
         std::vector<uint64_t> pendingConns;
         std::vector<PendingSvcCmd> pendingCmds;
         {
             std::lock_guard<std::mutex> lk(mControlMutex);
+            if (!mPendingFinishedServices.empty()) finishedSvcs.swap(mPendingFinishedServices);
             if (!mPendingServices.empty()) pendingSvcs.swap(mPendingServices);
             if (!mPendingProxyConnects.empty()) pendingConns.swap(mPendingProxyConnects);
             if (!mPendingServiceCommands.empty()) pendingCmds.swap(mPendingServiceCommands);
+        }
+        bool needPruneBg = false;
+        for (const std::string &sk : finishedSvcs) {
+            std::string appId, svcName;
+            if (!parseServiceKey(sk, appId, svcName)) continue;
+            JsSession *sess = findLiveSession(appId);
+            if (!sess) continue;
+            sess->activeServices.erase(sk);
+            if (sess->activeServices.empty()) {
+                sess->hasActiveServices = false;
+                if (sess->domBridge) sess->domBridge->setHasActiveServices(false);
+                if (sess != mSession.get()) {
+                    const bool headless = (!sess->domBridge || !sess->domBridge->activeRoot());
+                    if (headless && !isProtectedResidentApp(sess->appId) && !isAppPlayingAudio(sess->appId)) {
+                        for (size_t bi = 0; bi < mBackgroundSessions.size(); ++bi) {
+                            if (mBackgroundSessions[bi].get() == sess) {
+                                auto dead = std::move(mBackgroundSessions[bi]);
+                                mBackgroundSessions.erase(mBackgroundSessions.begin() + static_cast<std::ptrdiff_t>(bi));
+                                fprintf(stderr, "[OpenFalcon] Destroying finished headless service '%s'\n",
+                                        dead->appId.c_str());
+                                destroySession(std::move(dead));
+                                break;
+                            }
+                        }
+                    } else {
+                        needPruneBg = true;
+                    }
+                }
+            }
+        }
+        if (needPruneBg) {
+            pruneBackgroundSessions();
         }
         bool coldBooted = false;
         std::vector<std::string> deferredSvcs;
@@ -1779,6 +2202,8 @@ private:
                 openfalcon::deliverServiceCommandReply(cmd.reqId, 50, "");
                 continue;
             }
+            sess->lastActiveMs = monotonicNowMs();
+            setCrashBreadcrumb(appId.c_str(), "svc_cmd", cmd.action.c_str());
             withSessionLooperScope(sess, [&]() {
                 std::string js = "__of_dispatch_service_command('" + jsonEscapeStr(cmd.serviceKey) + "'," +
                                  std::to_string(cmd.reqId) + ",'" + jsonEscapeStr(cmd.action) + "','" +
@@ -2440,13 +2865,14 @@ private:
                 const auto &s = mBackgroundSessions[i];
                 if (!s) continue;
                 if (isProtectedResidentApp(s->appId)) continue;
-                if (s->hasActiveServices) continue;
+                const bool hasMountedUi = s->domBridge && (s->domBridge->activeRoot() != nullptr);
+                if (s->hasActiveServices && !hasMountedUi) continue;
                 if (isAppPlayingAudio(s->appId)) continue;
                 ++idleCount;
                 if (oldestAnyIdx == mBackgroundSessions.size()) {
                     oldestAnyIdx = i;
                 }
-                if (!s->hasNativeJsapi && oldestPureJsIdx == mBackgroundSessions.size()) {
+                if (!s->hasNativeJsapi && !s->hasActiveServices && oldestPureJsIdx == mBackgroundSessions.size()) {
                     oldestPureJsIdx = i;
                 }
             }
@@ -2455,6 +2881,17 @@ private:
                                        : oldestAnyIdx;
             if (idleCount <= kMaxIdleMiniApps || oldestIdleIdx >= mBackgroundSessions.size()) {
                 break;
+            }
+            if (mBackgroundSessions[oldestIdleIdx]->hasActiveServices) {
+                JsSession *svcSess = mBackgroundSessions[oldestIdleIdx].get();
+                eraseFromBackStack(svcSess->appId);
+                fprintf(stderr, "[OpenFalcon] Unmounting idle background UI of service session '%s'\n",
+                        svcSess->appId.c_str());
+                closeUiPagesKeepServices(svcSess);
+                if (svcSess->domBridge && svcSess->domBridge->activeRoot() != nullptr) {
+                    svcSess->domBridge->setActiveRoot(0);
+                }
+                continue;
             }
             auto evicted = std::move(mBackgroundSessions[oldestIdleIdx]);
             mBackgroundSessions.erase(mBackgroundSessions.begin() + static_cast<std::ptrdiff_t>(oldestIdleIdx));
@@ -2465,6 +2902,7 @@ private:
     }
 
     void runGcAcrossAllSessions() {
+        setCrashBreadcrumb(mCurrentAppId.c_str(), "gc");
         if (mRt) JS_RunGC(mRt);
         for (const auto &bg : mBackgroundSessions) {
             if (bg && bg->rt) JS_RunGC(bg->rt);
@@ -2476,6 +2914,7 @@ private:
 
     void destroySession(std::unique_ptr<JsSession> s) {
         if (!s) return;
+        setCrashBreadcrumb(s->appId.c_str(), "destroy");
         if (mBackend) mBackend->onSessionClosing(s->domBridge.get(), s->appId);
         if (!s->appId.empty()) {
             if (mBackend) mBackend->stopAudioForApp(s->appId);
@@ -2499,6 +2938,7 @@ private:
             s->hasNativeJsapi || (mProfile.quirks.useStockJsapiExport && usedExternalCMod);
         if (s->ctx) {
             openfalcon::cleanupServiceProxiesForContext(s->ctx);
+            JQuick::pruneAriverContext(s->ctx);
             for (const std::string &sk : s->activeServices) {
                 openfalcon::unregisterServiceKey(sk);
             }
@@ -2634,6 +3074,7 @@ private:
                 --compactedCount;
                 freedAny = true;
                 if (s->ctx) {
+                    JQuick::pruneAriverContext(s->ctx);
                     JS_FreeContext(s->ctx);
                     s->ctx = nullptr;
                 }
@@ -2791,6 +3232,7 @@ private:
     }
 
     std::string handleControlCommand(const std::string & /*method*/, const std::string &uri, const std::string &body) {
+        setCrashBreadcrumb(mCurrentAppIdCopy.c_str(), "ipc", uri.c_str());
         TempJsParser parser;
         if (!parser.ctx) {
             return "{\"ret\":-1,\"code\":-1,\"message\":\"parser init failed\"}";
@@ -3019,6 +3461,7 @@ private:
 
         if (uri == "/capture") {
             std::string outPath = parseField("path");
+            bool rawFb = jsonExtractFieldBool(body, "rawFb", false);
             if (outPath.empty()) {
                 const std::string &tmpDir = mProfile.storage.tempDir.empty()
                                                 ? std::string("/tmp")
@@ -3027,11 +3470,19 @@ private:
             }
             bool ok = false;
             bool ran = runOnMainThreadTimed([&]() {
-                ok = renderOrCaptureScene(&outPath);
+                if (rawFb) {
+                    openfalcon::DomBridge *fgDom = activeDom();
+                    if (fgDom) fgDom->ensureLayout();
+                    ok = mWindow.captureRawFramebufferPng(outPath, fgDom ? fgDom->activeRoot() : nullptr);
+                } else {
+                    ok = renderOrCaptureScene(&outPath);
+                }
             });
             if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
             if (!ok) return "{\"ret\":-1,\"code\":-1,\"message\":\"capture failed\"}";
-            return "{\"ret\":0,\"code\":0,\"success\":true,\"path\":\"" + jsonEscapeStr(outPath) + "\"}";
+            return "{\"ret\":0,\"code\":0,\"success\":true,\"rawFb\":" +
+                   std::string(rawFb ? "true" : "false") +
+                   ",\"path\":\"" + jsonEscapeStr(outPath) + "\"}";
         }
 
         if (uri == "/memoryUsage") {
@@ -3419,6 +3870,209 @@ private:
             return JQuick::exportJsapiTraceStatusJson();
         }
 
+        if (uri == "/displayDiag") {
+            std::string resp;
+            bool ran = runOnMainThreadTimed([&]() {
+                resp = "{\"ret\":0,\"code\":0,\"display\":" + mWindow.exportDisplayDiagJson() + "}";
+            });
+            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            return resp;
+        }
+
+        if (uri == "/touchDiag") {
+            std::string act = parseField("action");
+            std::string resp;
+            bool ran = runOnMainThreadTimed([&]() {
+                if (act == "on") {
+                    mWindow.setTouchDiagOverlay(true);
+                    mWindow.markDirty();
+                } else if (act == "off") {
+                    mWindow.setTouchDiagOverlay(false);
+                    mWindow.markDirty();
+                } else if (act == "clear") {
+                    mWindow.clearTouchDiag();
+                    mWindow.markDirty();
+                }
+                resp = "{\"ret\":0,\"code\":0,\"overlay\":" +
+                       std::string(mWindow.touchDiagOverlay() ? "true" : "false") +
+                       ",\"touch\":" + mWindow.exportTouchDiagJson() + "}";
+            });
+            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            return resp;
+        }
+
+        if (uri == "/services") {
+            std::string resp;
+            bool ran = runOnMainThreadTimed([&]() {
+                int64_t nowMs = monotonicNowMs();
+                std::string out = "{\"ret\":0,\"code\":0,\"pendingCommands\":" +
+                                  std::to_string(openfalcon::countPendingServiceCommands());
+                {
+                    std::lock_guard<std::mutex> lk(mControlMutex);
+                    out += ",\"pendingHostJsMsgs\":" + std::to_string(mPendingHostJsMsgs.size());
+                }
+                out += ",\"sessions\":[";
+                bool firstSess = true;
+                auto emitSess = [&](const JsSession *s, bool isFg) {
+                    if (!s) return;
+                    const bool hasMounted = s->domBridge && s->domBridge->activeRoot() != nullptr;
+                    const bool protRes = isProtectedResidentApp(s->appId);
+                    const bool protSvc = isProtectedServiceSession(s);
+                    if (!isFg && !s->hasActiveServices && s->activeServices.empty() && !protRes) return;
+                    if (!firstSess) out += ",";
+                    firstSess = false;
+                    int64_t idleAge = std::max<int64_t>(0, nowMs - s->lastActiveMs);
+                    bool reapable = !isFg && isIdleHeadlessServiceReapable(s);
+                    int64_t reapIn = reapable ? std::max<int64_t>(0, 15000 - idleAge) : -1;
+                    out += "{\"appId\":\"" + jsonEscapeStr(s->appId) +
+                           "\",\"foreground\":" + (isFg ? "true" : "false") +
+                           ",\"hasMountedUi\":" + (hasMounted ? "true" : "false") +
+                           ",\"protectedResident\":" + (protRes ? "true" : "false") +
+                           ",\"protectedService\":" + (protSvc ? "true" : "false") +
+                           ",\"idleAgeMs\":" + std::to_string(idleAge) +
+                           ",\"reapable\":" + (reapable ? "true" : "false") +
+                           ",\"reapInMs\":" + std::to_string(reapIn) +
+                           ",\"deferredMessages\":" + std::to_string(openfalcon::countDeferredServiceMessages(s->ctx)) +
+                           ",\"services\":[";
+                    bool firstSvc = true;
+                    for (const std::string &sk : s->activeServices) {
+                        if (!firstSvc) out += ",";
+                        firstSvc = false;
+                        out += "{\"key\":\"" + jsonEscapeStr(sk) +
+                               "\",\"persistent\":" + (openfalcon::isServicePersistent(sk) ? "true" : "false") +
+                               ",\"bootService\":" + (mNormalizedBootServices.count(sk) ? "true" : "false") +
+                               ",\"connections\":" + std::to_string(openfalcon::countServiceConnections(sk)) + "}";
+                    }
+                    out += "]}";
+                };
+                emitSess(mSession.get(), true);
+                for (const auto &bg : mBackgroundSessions) {
+                    emitSess(bg.get(), false);
+                }
+                out += "],\"ariver\":" + JQuick::exportAriverDiagJson() + "}";
+                resp = std::move(out);
+            });
+            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            return resp;
+        }
+
+        if (uri == "/logs") {
+            std::string act = parseField("action");
+            int tail = std::clamp(static_cast<int>(parseNumField("tail", 100.0)), 1, 500);
+            if (act == "on" || act == "off") {
+                const bool on = (act == "on");
+                openfalcon::setVerboseJsLogEnabled(on);
+                bool ran = runOnMainThreadTimed([&]() {
+                    auto syncCtx = [&](JSContext *c) {
+                        if (!c) return;
+                        JSValue g = JS_GetGlobalObject(c);
+                        JS_SetPropertyStr(c, g, "__of_js_log_verbose", JS_NewBool(c, on));
+                        JS_FreeValue(c, g);
+                    };
+                    if (mSession) syncCtx(mSession->ctx);
+                    for (const auto &bg : mBackgroundSessions) {
+                        if (bg) syncCtx(bg->ctx);
+                    }
+                });
+                if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            }
+            return "{\"ret\":0,\"code\":0,\"logs\":" +
+                   openfalcon::exportJsLogRingJson(static_cast<size_t>(tail), act == "clear") + "}";
+        }
+
+        if (uri == "/doctor") {
+            std::string resp;
+            bool ran = runOnMainThreadTimed([&]() {
+                long vmSizeKb = 0, vmRssKb = 0, rssAnonKb = 0, rssFileKb = 0, vmStkKb = 0, threads = 0;
+                if (std::ifstream sifs("/proc/self/status"); sifs.is_open()) {
+                    std::string line;
+                    while (std::getline(sifs, line)) {
+                        if (line.rfind("VmSize:", 0) == 0) vmSizeKb = std::atol(line.c_str() + 7);
+                        else if (line.rfind("VmRSS:", 0) == 0) vmRssKb = std::atol(line.c_str() + 6);
+                        else if (line.rfind("RssAnon:", 0) == 0) rssAnonKb = std::atol(line.c_str() + 8);
+                        else if (line.rfind("RssFile:", 0) == 0) rssFileKb = std::atol(line.c_str() + 8);
+                        else if (line.rfind("VmStk:", 0) == 0) vmStkKb = std::atol(line.c_str() + 6);
+                        else if (line.rfind("Threads:", 0) == 0) threads = std::atol(line.c_str() + 8);
+                    }
+                }
+                long long stackLimitKb = -1;
+                struct rlimit rl{};
+                if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+                    stackLimitKb = static_cast<long long>(rl.rlim_cur / 1024);
+                }
+                int64_t totalJsMalloc = 0, totalJsUsed = 0;
+                if (mRt) {
+                    JSMemoryUsage mu{};
+                    JS_ComputeMemoryUsage(mRt, &mu);
+                    totalJsMalloc += mu.malloc_size;
+                    totalJsUsed += mu.memory_used_size;
+                }
+                for (const auto &bg : mBackgroundSessions) {
+                    if (bg && bg->rt) {
+                        JSMemoryUsage bmu{};
+                        JS_ComputeMemoryUsage(bg->rt, &bmu);
+                        totalJsMalloc += bmu.malloc_size;
+                        totalJsUsed += bmu.memory_used_size;
+                    }
+                }
+                for (const auto &rs : mRetiredSessions) {
+                    if (rs && rs->rt) {
+                        JSMemoryUsage rmu{};
+                        JS_ComputeMemoryUsage(rs->rt, &rmu);
+                        totalJsMalloc += rmu.malloc_size;
+                        totalJsUsed += rmu.memory_used_size;
+                    }
+                }
+                long long arenaBytes = 0, uordblksBytes = 0, fordblksBytes = 0, hblkhdBytes = 0;
+#if defined(__GLIBC__) && !defined(__UCLIBC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+                struct mallinfo mi = mallinfo();
+                arenaBytes = static_cast<unsigned int>(mi.arena);
+                uordblksBytes = static_cast<unsigned int>(mi.uordblks);
+                fordblksBytes = static_cast<unsigned int>(mi.fordblks);
+                hblkhdBytes = static_cast<unsigned int>(mi.hblkhd);
+#pragma GCC diagnostic pop
+#endif
+                std::string lastCrashPath;
+                struct stat cst{};
+                if (stat("/userdisk/openfalcon/last_crash.log", &cst) == 0 && cst.st_size > 0) {
+                    lastCrashPath = "/userdisk/openfalcon/last_crash.log";
+                } else if (stat("/tmp/openfalcon_last_crash.log", &cst) == 0 && cst.st_size > 0) {
+                    lastCrashPath = "/tmp/openfalcon_last_crash.log";
+                }
+                std::string out = "{\"ret\":0,\"code\":0";
+                out += ",\"device\":{\"boardId\":\"" + jsonEscapeStr(mProfile.boardId) +
+                       "\",\"shortModel\":\"" + jsonEscapeStr(mProfile.shortModel) +
+                       "\",\"platformId\":\"" + jsonEscapeStr(mProfile.platformId) +
+                       "\",\"bits\":" + std::to_string(static_cast<int>(sizeof(void *) * 8)) + "}";
+                out += ",\"process\":{\"vmSizeKB\":" + std::to_string(vmSizeKb) +
+                       ",\"vmRssKB\":" + std::to_string(vmRssKb) +
+                       ",\"rssAnonKB\":" + std::to_string(rssAnonKb) +
+                       ",\"rssFileKB\":" + std::to_string(rssFileKb) +
+                       ",\"vmStkKB\":" + std::to_string(vmStkKb) +
+                       ",\"stackLimitKB\":" + std::to_string(stackLimitKb) +
+                       ",\"threads\":" + std::to_string(threads) +
+                       ",\"glibcArenaBytes\":" + std::to_string(arenaBytes) +
+                       ",\"glibcUsedBytes\":" + std::to_string(uordblksBytes) +
+                       ",\"glibcFreeBytes\":" + std::to_string(fordblksBytes) +
+                       ",\"glibcMmapBytes\":" + std::to_string(hblkhdBytes) + "}";
+                out += ",\"sessions\":{\"activeApp\":\"" + jsonEscapeStr(mCurrentAppId) +
+                       "\",\"backgroundCount\":" + std::to_string(mBackgroundSessions.size()) +
+                       ",\"retiredCount\":" + std::to_string(mRetiredSessions.size()) +
+                       ",\"totalJsMallocBytes\":" + std::to_string(totalJsMalloc) +
+                       ",\"totalJsUsedBytes\":" + std::to_string(totalJsUsed) +
+                       ",\"lastCrashLog\":\"" + jsonEscapeStr(lastCrashPath) + "\"}";
+                out += ",\"fonts\":" + openfalcon::exportFontFallbackDiagJson();
+                out += ",\"display\":" + mWindow.exportDisplayDiagJson();
+                out += ",\"ariver\":" + JQuick::exportAriverDiagJson();
+                out += "}";
+                resp = std::move(out);
+            });
+            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            return resp;
+        }
+
         return "{\"ret\":-1,\"code\":-1,\"message\":\"unknown endpoint\"}";
     }
 
@@ -3709,10 +4363,64 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
         int64_t animDurationMs = 180;
     };
 
+    bool enqueueHostJsMessage(void (*cb)(void *, int, char **), void *opaque, int argc, char **argv) {
+        if (!cb) return false;
+        PendingHostJsMsg msg;
+        msg.cb = cb;
+        msg.opaque = opaque;
+        int safeArgc = (argc > 0 && argc <= 64 && argv != nullptr) ? argc : 0;
+        msg.args.reserve(static_cast<size_t>(safeArgc));
+        msg.hasArg.reserve(static_cast<size_t>(safeArgc));
+        for (int i = 0; i < safeArgc; ++i) {
+            if (argv[i]) {
+                msg.args.emplace_back(argv[i]);
+                msg.hasArg.push_back(1);
+            } else {
+                msg.args.emplace_back();
+                msg.hasArg.push_back(0);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            mPendingHostJsMsgs.push_back(std::move(msg));
+        }
+        wakeMainLooper();
+        return true;
+    }
+
+    void drainPendingHostJsMsgs() {
+        std::vector<PendingHostJsMsg> batch;
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            if (mPendingHostJsMsgs.empty()) return;
+            batch.swap(mPendingHostJsMsgs);
+        }
+        for (auto &msg : batch) {
+            if (!msg.cb) continue;
+            std::vector<char *> argvPtrs;
+            argvPtrs.reserve(msg.args.size());
+            for (size_t i = 0; i < msg.args.size(); ++i) {
+                argvPtrs.push_back(msg.hasArg[i] ? const_cast<char *>(msg.args[i].c_str()) : nullptr);
+            }
+            auto runInvoke = [&]() {
+                msg.cb(msg.opaque, static_cast<int>(argvPtrs.size()),
+                       argvPtrs.empty() ? nullptr : argvPtrs.data());
+            };
+            if (mSession) {
+                withSessionLooperScope(mSession.get(), runInvoke);
+            } else {
+                runInvoke();
+            }
+            drainJobs();
+        }
+        mWindow.markDirty();
+    }
+
     bool hasPendingServiceWork() {
         std::lock_guard<std::mutex> lk(mControlMutex);
-        return !mPendingServices.empty() || !mPendingProxyConnects.empty() ||
-               !mPendingServiceCommands.empty();
+        return !mPendingFinishedServices.empty() || !mPendingServices.empty() ||
+               !mPendingProxyConnects.empty() || !mPendingServiceCommands.empty() ||
+               !mPendingHostJsMsgs.empty();
     }
 
     void scheduleDeferredLaunchCleanup() {
@@ -3777,7 +4485,7 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
                 (void)panelSess->rtOpaque.mainLooper->drainDueTasks();
             }
             drainRuntimeJobs(panelSess->rt);
-            if (!mCurrentAppId.empty()) falcon::setJSModuleContext(mCurrentAppId);
+            falcon::setJSModuleContext(mCurrentAppId);
         });
         if (visible && panelSess->domBridge->activeRoot()) {
             panelSess->domBridge->ensureLayout();
@@ -3954,7 +4662,9 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     bool renderOrCaptureScene(const std::string *captureOutPath) {
         openfalcon::DomBridge *fgDom = activeDom();
         if (!fgDom) return false;
+        setCrashBreadcrumb(mCurrentAppId.c_str(), "layout");
         fgDom->ensureLayout();
+        setCrashBreadcrumb(mCurrentAppId.c_str(), captureOutPath ? "capture" : "paint");
 
         if (mPanelSlide.active) {
             if (mPanelSlide.pullingToShow && !mProfile.topPanelAppId.empty() &&
@@ -4036,14 +4746,48 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
         std::string action;
         std::string paramsJson;
     };
+    std::vector<std::string> mPendingFinishedServices;
     std::vector<std::string> mPendingServices;
     std::vector<uint64_t> mPendingProxyConnects;
     std::vector<PendingSvcCmd> mPendingServiceCommands;
+    struct PendingHostJsMsg {
+        void (*cb)(void *, int, char **) = nullptr;
+        void *opaque = nullptr;
+        std::vector<std::string> args;
+        std::vector<uint8_t> hasArg;
+    };
+    std::vector<PendingHostJsMsg> mPendingHostJsMsgs;
+    std::set<std::string> mNormalizedBootServices;
 };
 
 } // namespace
 
 extern "C" __attribute__((visibility("default"))) int falcon_entry(int argc, char **argv) {
+#if defined(__GLIBC__) && !defined(__UCLIBC__)
+#ifdef M_MMAP_THRESHOLD
+    mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+#endif
+#ifdef M_TRIM_THRESHOLD
+    mallopt(M_TRIM_THRESHOLD, 64 * 1024);
+#endif
+#if INTPTR_MAX == INT32_MAX
+#ifdef M_ARENA_MAX
+    if (sysconf(_SC_NPROCESSORS_ONLN) <= 2) {
+        mallopt(M_ARENA_MAX, 1);
+    }
+#endif
+    {
+        struct rlimit rl{};
+        if (getrlimit(RLIMIT_STACK, &rl) == 0) {
+            constexpr rlim_t kStackCap = 2 * 1024 * 1024;
+            if (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur > kStackCap) {
+                rl.rlim_cur = kStackCap;
+                (void)setrlimit(RLIMIT_STACK, &rl);
+            }
+        }
+    }
+#endif
+#endif
     g_quitSignal = 0;
     g_quitWakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     struct sigaction sa{};

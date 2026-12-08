@@ -20,5 +20,7 @@ std::vector<std::string> listRegisteredFontFamilies(
 uint64_t fontManagerEpoch();
 void reloadFontManager();
 void shutdownFontManager();
+std::string exportFontManagerStatsJson();
+std::string exportFontFallbackDiagJson();
 
 } // namespace openfalcon

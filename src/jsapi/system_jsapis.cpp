@@ -4921,11 +4921,19 @@ struct PendingServiceCmd {
     JSValue cbFn = JS_UNDEFINED;
 };
 
+struct DeferredSvcMsg {
+    std::string serviceKey;
+    std::string topic;
+    std::string payloadJson;
+};
+
 struct ServiceHub {
     std::mutex mtx;
     std::unordered_map<uint64_t, ServiceProxyEntry> proxies;
     std::unordered_map<int32_t, PendingServiceCmd> pendingCmds;
     std::unordered_set<std::string> readyServices;
+    std::unordered_set<std::string> persistentServices;
+    std::unordered_map<JSContext *, std::vector<DeferredSvcMsg>> deferredMsgs;
     uint64_t nextProxyId = 1;
     int32_t nextCmdSeq = 1;
     int32_t nextListenerToken = 1;
@@ -5679,6 +5687,33 @@ JSValue js_of_service_has_connection(JSContext *ctx, JSValueConst, int argc, JSV
     return JS_NewBool(ctx, has);
 }
 
+JSValue js_of_service_finish(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_UNDEFINED;
+    const char *sk = JS_ToCString(ctx, argv[0]);
+    if (sk && sk[0]) {
+        std::string key(sk);
+        unregisterServiceKey(key);
+        if (g_hooks.requestStopService) {
+            g_hooks.requestStopService(key);
+        }
+    }
+    if (sk) JS_FreeCString(ctx, sk);
+    return JS_UNDEFINED;
+}
+
+JSValue js_of_service_set_persistent(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 2) return JS_UNDEFINED;
+    const char *sk = JS_ToCString(ctx, argv[0]);
+    bool persist = JS_ToBool(ctx, argv[1]) > 0;
+    if (sk && sk[0]) {
+        std::lock_guard<std::mutex> lk(serviceHub().mtx);
+        if (persist) serviceHub().persistentServices.insert(sk);
+        else serviceHub().persistentServices.erase(sk);
+    }
+    if (sk) JS_FreeCString(ctx, sk);
+    return JS_UNDEFINED;
+}
+
 struct ScopedServiceCallbackContext {
     JQuick::sp<JQuick::Looper> prevLooper;
     explicit ScopedServiceCallbackContext(JSContext *ctx)
@@ -5716,6 +5751,10 @@ void registerServiceRuntimeGlobals(JSContext *ctx) {
                       JS_NewCFunction(ctx, js_of_service_command_reply, "__of_service_command_reply", 3));
     JS_SetPropertyStr(ctx, g, "__of_service_has_connection",
                       JS_NewCFunction(ctx, js_of_service_has_connection, "__of_service_has_connection", 1));
+    JS_SetPropertyStr(ctx, g, "__of_service_finish",
+                      JS_NewCFunction(ctx, js_of_service_finish, "__of_service_finish", 1));
+    JS_SetPropertyStr(ctx, g, "__of_service_set_persistent",
+                      JS_NewCFunction(ctx, js_of_service_set_persistent, "__of_service_set_persistent", 2));
     JS_FreeValue(ctx, g);
 }
 
@@ -5771,6 +5810,45 @@ void notifyServiceReady(const std::string &serviceKey) {
     }
 }
 
+static void deliverServiceMessageToProxyObj(JSContext *ctx,
+                                            JSValue obj,
+                                            const std::string &topic,
+                                            const std::string &payloadJson) {
+    ScopedServiceCallbackContext scope(ctx);
+    JSValue map = JS_GetPropertyStr(ctx, obj, "_ofListeners");
+    if (JS_IsObject(map)) {
+        JSValue arr = JS_GetPropertyStr(ctx, map, topic.c_str());
+        if (JS_IsArray(ctx, arr)) {
+            uint32_t len = 0;
+            JSValue lv = JS_GetPropertyStr(ctx, arr, "length");
+            JS_ToUint32(ctx, &len, lv);
+            JS_FreeValue(ctx, lv);
+            std::vector<JSValue> fns;
+            fns.reserve(len);
+            for (uint32_t i = 0; i < len; ++i) {
+                JSValue item = JS_GetPropertyUint32(ctx, arr, i);
+                JSValue fn = JS_GetPropertyStr(ctx, item, "fn");
+                if (JS_IsFunction(ctx, fn)) fns.push_back(fn);
+                else JS_FreeValue(ctx, fn);
+                JS_FreeValue(ctx, item);
+            }
+            if (!fns.empty()) {
+                JSValue payload = parseJsonOrString(ctx, payloadJson);
+                for (JSValue fn : fns) {
+                    JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &payload);
+                    if (JS_IsException(r)) dumpQJSException(ctx);
+                    JS_FreeValue(ctx, r);
+                    JS_FreeValue(ctx, fn);
+                }
+                JS_FreeValue(ctx, payload);
+                drainContextPendingJobs(ctx);
+            }
+        }
+        JS_FreeValue(ctx, arr);
+    }
+    JS_FreeValue(ctx, map);
+}
+
 void deliverServiceMessage(const std::string &serviceKey, const std::string &topic,
                            const std::string &payloadJson) {
     if (serviceKey.empty() || topic.empty()) return;
@@ -5783,43 +5861,62 @@ void deliverServiceMessage(const std::string &serviceKey, const std::string &top
             }
         }
     }
+    std::unordered_set<JSContext *> deferredCtxs;
     for (auto &t : targets) {
         JSContext *ctx = t.first;
         JSValue obj = t.second;
-        ScopedServiceCallbackContext scope(ctx);
-        JSValue map = JS_GetPropertyStr(ctx, obj, "_ofListeners");
-        if (JS_IsObject(map)) {
-            JSValue arr = JS_GetPropertyStr(ctx, map, topic.c_str());
-            if (JS_IsArray(ctx, arr)) {
-                uint32_t len = 0;
-                JSValue lv = JS_GetPropertyStr(ctx, arr, "length");
-                JS_ToUint32(ctx, &len, lv);
-                JS_FreeValue(ctx, lv);
-                std::vector<JSValue> fns;
-                fns.reserve(len);
-                for (uint32_t i = 0; i < len; ++i) {
-                    JSValue item = JS_GetPropertyUint32(ctx, arr, i);
-                    JSValue fn = JS_GetPropertyStr(ctx, item, "fn");
-                    if (JS_IsFunction(ctx, fn)) fns.push_back(fn);
-                    else JS_FreeValue(ctx, fn);
-                    JS_FreeValue(ctx, item);
-                }
-                if (!fns.empty()) {
-                    JSValue payload = parseJsonOrString(ctx, payloadJson);
-                    for (JSValue fn : fns) {
-                        JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &payload);
-                        if (JS_IsException(r)) dumpQJSException(ctx);
-                        JS_FreeValue(ctx, r);
-                        JS_FreeValue(ctx, fn);
+        DomBridge *b = DomBridge::fromContext(ctx);
+        if (b && !b->isForeground() && !b->hasActiveServices()) {
+            JS_FreeValue(ctx, obj);
+            if (deferredCtxs.insert(ctx).second) {
+                std::lock_guard<std::mutex> lk(serviceHub().mtx);
+                auto &q = serviceHub().deferredMsgs[ctx];
+                const bool adjDup = !q.empty() &&
+                                    q.back().serviceKey == serviceKey &&
+                                    q.back().topic == topic &&
+                                    q.back().payloadJson == payloadJson;
+                if (!adjDup) {
+                    if (q.size() >= 64) {
+                        q.erase(q.begin());
                     }
-                    JS_FreeValue(ctx, payload);
-                    drainContextPendingJobs(ctx);
+                    q.push_back(DeferredSvcMsg{serviceKey, topic, payloadJson});
                 }
             }
-            JS_FreeValue(ctx, arr);
+            continue;
         }
-        JS_FreeValue(ctx, map);
+        deliverServiceMessageToProxyObj(ctx, obj, topic, payloadJson);
         JS_FreeValue(ctx, obj);
+    }
+}
+
+void flushDeferredServiceMessagesForContext(JSContext *ctx) {
+    if (!ctx) return;
+    std::vector<DeferredSvcMsg> queue;
+    std::vector<std::pair<std::string, JSValue>> proxiesForCtx;
+    {
+        std::lock_guard<std::mutex> lk(serviceHub().mtx);
+        auto dit = serviceHub().deferredMsgs.find(ctx);
+        if (dit == serviceHub().deferredMsgs.end() || dit->second.empty()) {
+            if (dit != serviceHub().deferredMsgs.end()) serviceHub().deferredMsgs.erase(dit);
+            return;
+        }
+        queue.swap(dit->second);
+        serviceHub().deferredMsgs.erase(dit);
+        for (const auto &kv : serviceHub().proxies) {
+            if (kv.second.ctx == ctx && kv.second.connected) {
+                proxiesForCtx.emplace_back(kv.second.serviceKey, JS_DupValue(ctx, kv.second.jsObj));
+            }
+        }
+    }
+    for (const auto &msg : queue) {
+        for (const auto &p : proxiesForCtx) {
+            if (p.first == msg.serviceKey) {
+                deliverServiceMessageToProxyObj(ctx, p.second, msg.topic, msg.payloadJson);
+            }
+        }
+    }
+    for (auto &p : proxiesForCtx) {
+        JS_FreeValue(ctx, p.second);
     }
 }
 
@@ -5848,12 +5945,35 @@ void deliverServiceCommandReply(int32_t reqId, int32_t code, const std::string &
 }
 
 bool serviceHasConnection(const std::string &serviceKey) {
+    return countServiceConnections(serviceKey) > 0;
+}
+
+bool isServicePersistent(const std::string &serviceKey) {
     if (serviceKey.empty()) return false;
     std::lock_guard<std::mutex> lk(serviceHub().mtx);
+    return serviceHub().persistentServices.count(serviceKey) > 0;
+}
+
+size_t countServiceConnections(const std::string &serviceKey) {
+    if (serviceKey.empty()) return 0;
+    std::lock_guard<std::mutex> lk(serviceHub().mtx);
+    size_t n = 0;
     for (const auto &kv : serviceHub().proxies) {
-        if (kv.second.connected && kv.second.serviceKey == serviceKey) return true;
+        if (kv.second.connected && kv.second.serviceKey == serviceKey) ++n;
     }
-    return false;
+    return n;
+}
+
+size_t countDeferredServiceMessages(JSContext *ctx) {
+    if (!ctx) return 0;
+    std::lock_guard<std::mutex> lk(serviceHub().mtx);
+    auto it = serviceHub().deferredMsgs.find(ctx);
+    return (it != serviceHub().deferredMsgs.end()) ? it->second.size() : 0;
+}
+
+size_t countPendingServiceCommands() {
+    std::lock_guard<std::mutex> lk(serviceHub().mtx);
+    return serviceHub().pendingCmds.size();
 }
 
 void unregisterServiceKey(const std::string &serviceKey) {
@@ -5862,6 +5982,7 @@ void unregisterServiceKey(const std::string &serviceKey) {
     {
         std::lock_guard<std::mutex> lk(serviceHub().mtx);
         serviceHub().readyServices.erase(serviceKey);
+        serviceHub().persistentServices.erase(serviceKey);
         for (auto &kv : serviceHub().proxies) {
             if (kv.second.serviceKey == serviceKey && kv.second.connected && kv.second.ctx) {
                 kv.second.connected = false;
@@ -5881,6 +6002,7 @@ void cleanupServiceProxiesForContext(JSContext *ctx) {
     std::vector<std::string> maybeDisconnectedKeys;
     {
         std::lock_guard<std::mutex> lk(serviceHub().mtx);
+        serviceHub().deferredMsgs.erase(ctx);
         for (auto it = serviceHub().proxies.begin(); it != serviceHub().proxies.end(); ) {
             if (it->second.ctx == ctx) {
                 if (it->second.connected && !it->second.serviceKey.empty()) {

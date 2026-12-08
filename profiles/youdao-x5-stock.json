@@ -1,0 +1,99 @@
+{
+  "boardId": "youdao-x5",
+  "platformId": "coco_platform",
+  "theme": "theme-coco",
+  "deviceModel": "Youdao Dictionary Pen X5",
+  "shortModel": "Youdao X5",
+  "osName": "YoudaoOS",
+  "osVersion": "YoudaoOS",
+  "fallbackSn": "YOUDAO-X5",
+  "fallbackSku": "OVERHEAD_X51_SKU_CHN_PLUS",
+  "defaultFontFamily": "PuHuiTi",
+  "defaultHomeAppId": "8080222437664451",
+  "topPanelAppId": "8080222501178405",
+  "protectedResidentAppIds": [],
+  "bootServices": ["falcon://8080252464522508/lookup"],
+  "desktopFallbackPlatforms": [
+    "coco_platform",
+    "almond_platform",
+    "x3s_platform",
+    "apollo_platform"
+  ],
+  "iconFallbackKeys": [
+    "coco_platform",
+    "theme-coco",
+    "almond_platform",
+    "theme-almond",
+    "x3s_platform",
+    "theme-x3s",
+    "apollo_platform",
+    "theme-apollo",
+    "default"
+  ],
+  "screen": {
+    "width": 800,
+    "height": 254,
+    "xOffset": 0,
+    "yOffset": 0,
+    "surfaceWidth": 800,
+    "surfaceHeight": 254,
+    "stripMode": true,
+    "supportsLeftHandMode": true,
+    "gripRightRotates180": false
+  },
+  "display": {
+    "drmDevice": "",
+    "fbDevice": "/dev/fb0",
+    "drmConnectorId": -1,
+    "bpp": 32,
+    "rotation": 270,
+    "useTslib": false,
+    "touchDevice": "/dev/input/by-path/platform-4020000.i2c-event",
+    "tpDirection": 270,
+    "tpXOffset": 113,
+    "tpYOffset": 0
+  },
+  "memory": {
+    "jsHeapLimitMB": 24,
+    "jsStackLimitKB": 512,
+    "maxIdleBackgroundApps": 0,
+    "imageCacheMaxBytes": 4194304,
+    "maxImageDecodeWidth": 800,
+    "maxImageDecodeHeight": 320
+  },
+  "storage": {
+    "tempDir": "/tmp",
+    "fontsXmlPath": "/etc/miniapp/resources/fonts/fonts.xml",
+    "packageRegistryFiles": [
+      "/etc/miniapp/resources/local_packages.json",
+      "/etc/miniapp/resources/local_packages_thirdparty.json",
+      "/userdata/miniapp/data/mini_app/pkg/packages.json",
+      "/userdisk/miniapp/data/mini_app/pkg/packages.json"
+    ],
+    "packageSearchRoots": [
+      "/userdata/miniapp/data/mini_app/pkg",
+      "/userdisk/miniapp/data/mini_app/pkg"
+    ],
+    "presetPackageDirs": [
+      "/etc/miniapp/resources/presetpkgs"
+    ],
+    "appDataRoot": "/userdata/miniapp/data/mini_app/data",
+    "extraAppDataRoots": [
+      "/userdisk/miniapp/data/mini_app/data"
+    ],
+    "stockJsapiLibs": [
+      "/etc/miniapp/jsapis/libjsapi_export_core.so",
+      "/etc/miniapp/jsapis/libjsapi_export.so"
+    ]
+  },
+  "quirks": {
+    "readOnlyStockFs": true,
+    "useStockJsapiExport": true,
+    "useStockPackageBridge": true,
+    "resolveHomeAliasFromRegistry": true,
+    "suppressSliderEcho": true,
+    "interceptStockTextEdit": true,
+    "filterSyntheticKeepAwakeTap": true,
+    "enableStockEdgeGestures": true
+  }
+}

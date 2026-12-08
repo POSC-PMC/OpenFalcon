@@ -6,7 +6,7 @@ It executes `.amr` MiniApp packages (including community stores such as `PStore`
 
 ## Key Features
 
-- **Data-Driven Multi-Platform Architecture (`RuntimePlatformProfile` + `IPlatformBackend`)**: Separates hardware/distro policies via `profiles/*.json` and platform backends (`openpenos`, `youdao_stock`, `host`), isolating per-device quirks, screen geometry, memory limits, storage paths, and `supportsLeftHandMode`. Builds either as the standalone `miniapp` runtime executable or as a drop-in `libfalcon.so` (`OF_PLATFORM=youdao_stock`) that coexists directly on stock Youdao Dictionary Pen firmware (e.g. P5 / X7 Pro / R3) alongside `libjsapi_export.so` and OEM hardware daemons.
+- **Data-Driven Multi-Platform Architecture (`RuntimePlatformProfile` + `IPlatformBackend`)**: Separates hardware/distro policies via `profiles/*.json` and platform backends (`openpenos`, `youdao_stock`, `host`), isolating per-device quirks, screen geometry, memory limits, storage paths, and `supportsLeftHandMode`. Builds either as the standalone `miniapp` runtime executable or as a drop-in `libfalcon.so` (`OF_PLATFORM=youdao_stock`) that coexists directly on stock Youdao Dictionary Pen firmware (e.g. P5 / X7 Pro / X5 / R3) alongside `libjsapi_export.so` and OEM hardware daemons.
 - **Security-Hardened QuickJS Engine (`2025-09-13`)**: Backports 2025–2026 QuickJS memory-safety fixes while seamlessly deserializing legacy QuickJS `2020-07-05` (`BC_VERSION = 1`) `.js.bin` ES modules and preserving the 64-bit `JSValue` C ABI.
 - **32-bit `ILP32` & 64-bit `LP64` Clean-Room Native Plugin ABI (`libJQuickBase.so`, `libjsapi_proxy.so`, `libfalcon.so`)**: Supports both `aarch64` (`glibc`) and `armv7l` (`uClibc-ng`) stock system & per-app `libjsapi_*.so` native extensions with `RTLD_LOCAL` symbol isolation (`JQuick::ObjectTemplate`, `JQuick::Json`, `JQuick::IotPackageManager`, `JQuick::Looper`, `JQuick::Handler`, `JQuick::ThreadPool`, `JQuick::sp<T>`), plus built-in Falcon SDK JSAPIs.
 - **Dual Display Backends (`OF_DISPLAY=wayland` & `OF_DISPLAY=kms`) & FontManager**:
@@ -18,7 +18,7 @@ It executes `.amr` MiniApp packages (including community stores such as `PStore`
 
 ## Building
 
-OpenFalcon uses CMake (`CMakeLists.txt`) with a compatibility `Makefile` wrapper supporting five target profiles:
+OpenFalcon uses CMake (`CMakeLists.txt`) with a compatibility `Makefile` wrapper supporting six target profiles:
 
 ### 1. Host (`x86_64` Wayland desktop window & multi-device simulation)
 ```bash
@@ -53,6 +53,12 @@ make r3-stock -j$(nproc)
 ../scripts/setup-x7p-sdk.sh
 make x7p-stock -j$(nproc)
 ../scripts/deploy-x7p-stock.sh deploy   # reversible staging under /userdisk/openfalcon ('restore' returns to stock)
+```
+
+### 6. Stock Youdao X5 (`armv7l` CV1826 `glibc 2.23` / `GLIBCXX 3.4.22` + Direct Double-Buffered FBDEV + Static Cairo/FreeType)
+```bash
+../scripts/setup-x5-sdk.sh
+make x5-stock -j$(nproc)
 ```
 
 ## License

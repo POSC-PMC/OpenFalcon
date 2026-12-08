@@ -37,6 +37,7 @@ struct SystemSessionHooks {
     std::function<SessionAudioSnapshot()> queryAudioStatus;
     std::function<std::string(const std::string &rawUrl)> normalizeServiceUrl;
     std::function<void(const std::string &serviceKey)> requestStartService;
+    std::function<void(const std::string &serviceKey)> requestStopService;
     std::function<void(uint64_t proxyId)> scheduleProxyConnected;
     std::function<void(const std::string &serviceKey, int32_t reqId, const std::string &action,
                        const std::string &paramsJson)>
@@ -48,8 +49,13 @@ void notifyServiceReady(const std::string &serviceKey);
 void notifyProxyConnectedById(uint64_t proxyId);
 void deliverServiceMessage(const std::string &serviceKey, const std::string &topic,
                            const std::string &payloadJson);
+void flushDeferredServiceMessagesForContext(JSContext *ctx);
 void deliverServiceCommandReply(int32_t reqId, int32_t code, const std::string &resultJson);
 bool serviceHasConnection(const std::string &serviceKey);
+bool isServicePersistent(const std::string &serviceKey);
+size_t countServiceConnections(const std::string &serviceKey);
+size_t countDeferredServiceMessages(JSContext *ctx);
+size_t countPendingServiceCommands();
 void unregisterServiceKey(const std::string &serviceKey);
 void cleanupServiceProxiesForContext(JSContext *ctx);
 void registerServiceRuntimeGlobals(JSContext *ctx);

@@ -7,10 +7,12 @@
 #include "jsfm_bootstrap.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <fstream>
 #include <mutex>
 #include <sys/stat.h>
@@ -145,9 +147,10 @@ public:
     int mTimerId;
     int64_t mIntervalMs;
     bool mRepeat;
+    bool mIsPageTimer;
 
-    JsTimerTask(JSContext *ctx, int id, int64_t ms, bool repeat)
-        : mCtx(ctx), mTimerId(id), mIntervalMs(ms), mRepeat(repeat) {}
+    JsTimerTask(JSContext *ctx, int id, int64_t ms, bool repeat, bool isPageTimer = false)
+        : mCtx(ctx), mTimerId(id), mIntervalMs(ms), mRepeat(repeat), mIsPageTimer(isPageTimer) {}
 
     void run() override {
         DomBridge *bridge = DomBridge::fromContext(mCtx);
@@ -155,13 +158,13 @@ public:
         if (bridge->consumeCancelledTimer(mTimerId)) {
             return;
         }
-        if (mRepeat && !bridge->isForeground() && !bridge->hasActiveServices()) {
+        if (mRepeat && !bridge->isForeground() && (mIsPageTimer || !bridge->hasActiveServices())) {
             // Pause repeating UI timers while suspended in background so idle resident apps
             // never steal main-thread CPU mid-interaction; keep timer queued to resume on foreground.
             auto looper = JQuick::getJSLooper(JS_GetRuntime(mCtx));
             if (looper.get()) {
                 const int64_t parkedDelayMs = std::max<int64_t>(mIntervalMs, 1000);
-                looper->enqueueAt(new JsTimerTask(mCtx, mTimerId, mIntervalMs, true),
+                looper->enqueueAt(new JsTimerTask(mCtx, mTimerId, mIntervalMs, true, mIsPageTimer),
                                   jquick_get_current_time() + parkedDelayMs, mTimerId);
             }
             return;
@@ -183,18 +186,112 @@ public:
         if (mRepeat && !bridge->consumeCancelledTimer(mTimerId)) {
             auto looper = JQuick::getJSLooper(JS_GetRuntime(mCtx));
             if (looper.get()) {
-                looper->enqueueAt(new JsTimerTask(mCtx, mTimerId, mIntervalMs, true),
+                looper->enqueueAt(new JsTimerTask(mCtx, mTimerId, mIntervalMs, true, mIsPageTimer),
                                   jquick_get_current_time() + mIntervalMs, mTimerId);
             }
         }
     }
 };
 
+struct JsLogRingEntry {
+    int64_t tsMs = 0;
+    char lvl = 'I';
+    std::string appId;
+    std::string msg;
+};
+
+struct JsLogRingState {
+    std::atomic<bool> verbose{false};
+    std::once_flag initOnce;
+    std::mutex mtx;
+    std::deque<JsLogRingEntry> entries;
+    size_t totalBytes = 0;
+    uint64_t dropped = 0;
+};
+
+JsLogRingState &jsLogRing() {
+    static JsLogRingState st;
+    std::call_once(st.initOnce, [&]() {
+        const char *env = std::getenv("OPENFALCON_JS_LOG");
+        bool en = env && env[0] &&
+                  (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 ||
+                   std::strcmp(env, "debug") == 0);
+        st.verbose.store(en, std::memory_order_release);
+    });
+    return st;
+}
+
+void appendJsLogRing(char lvl, const std::string &appId, const char *msg) {
+    if (!msg) msg = "";
+    constexpr size_t kMaxRingBytes = 65536;
+    constexpr size_t kMaxRingEntries = 200;
+    constexpr size_t kMaxEntryMsgBytes = 1024;
+    size_t len = std::strlen(msg);
+    std::string clipped = (len > kMaxEntryMsgBytes) ? (std::string(msg, kMaxEntryMsgBytes) + "...") : std::string(msg, len);
+    int64_t nowMs = bridgeMonotonicMs();
+
+    auto &ring = jsLogRing();
+    std::lock_guard<std::mutex> lk(ring.mtx);
+    ring.totalBytes += clipped.size() + appId.size();
+    ring.entries.push_back(JsLogRingEntry{nowMs, lvl, appId, std::move(clipped)});
+    while (ring.entries.size() > kMaxRingEntries || ring.totalBytes > kMaxRingBytes) {
+        if (ring.entries.empty()) break;
+        const auto &front = ring.entries.front();
+        size_t sz = front.msg.size() + front.appId.size();
+        ring.totalBytes = (ring.totalBytes >= sz) ? (ring.totalBytes - sz) : 0;
+        ring.entries.pop_front();
+        ++ring.dropped;
+    }
+}
+
+std::string jsonEscapeLogStr(const std::string &s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char b[8];
+                    snprintf(b, sizeof(b), "\\u%04x", c);
+                    out += b;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
 // QuickJS C bindings
 JSValue js_of_log(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     const char *lvl = argc > 0 ? JS_ToCString(ctx, argv[0]) : nullptr;
+    const char lvlChar = (lvl && lvl[0]) ? lvl[0] : 'I';
+    const bool verbose = isVerboseJsLogEnabled();
+    if (!verbose && lvlChar != 'W' && lvlChar != 'E') {
+        if (lvl) JS_FreeCString(ctx, lvl);
+        return JS_UNDEFINED;
+    }
     const char *msg = argc > 1 ? JS_ToCString(ctx, argv[1]) : nullptr;
-    fprintf(stderr, "[JS/%s] %s\n", lvl ? lvl : "I", msg ? msg : "");
+    const char *safeMsg = msg ? msg : "";
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    appendJsLogRing(lvlChar, bridge ? bridge->appId() : std::string(), safeMsg);
+    if (!verbose) {
+        constexpr size_t kMaxLogBytes = 1024;
+        const size_t msgLen = std::strlen(safeMsg);
+        if (msgLen > kMaxLogBytes) {
+            fprintf(stderr, "[JS/%s] %.1024s...(truncated)\n", lvl ? lvl : "I", safeMsg);
+        } else {
+            fprintf(stderr, "[JS/%s] %s\n", lvl ? lvl : "I", safeMsg);
+        }
+    } else {
+        fprintf(stderr, "[JS/%s] %s\n", lvl ? lvl : "I", safeMsg);
+    }
     if (lvl) JS_FreeCString(ctx, lvl);
     if (msg) JS_FreeCString(ctx, msg);
     return JS_UNDEFINED;
@@ -207,11 +304,12 @@ JSValue js_of_schedule_timer(JSContext *ctx, JSValueConst, int argc, JSValueCons
     JS_ToInt32(ctx, &id, argv[0]);
     JS_ToInt32(ctx, &ms, argv[1]);
     bool repeat = argc > 2 && JS_ToBool(ctx, argv[2]);
+    bool isPageTimer = argc > 3 && JS_ToBool(ctx, argv[3]);
     int64_t delayMs = repeat ? std::max<int32_t>(4, ms) : std::max<int32_t>(0, ms);
     bridge->uncancelTimer(id);
     auto looper = JQuick::getJSLooper(JS_GetRuntime(ctx));
     if (looper.get()) {
-        looper->enqueueAt(new JsTimerTask(ctx, id, delayMs, repeat),
+        looper->enqueueAt(new JsTimerTask(ctx, id, delayMs, repeat, isPageTimer),
                           jquick_get_current_time() + delayMs, id);
     }
     return JS_UNDEFINED;
@@ -1557,6 +1655,7 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     JS_SetPropertyStr(ctx, global, "__of_engineVersion", JS_NewString(ctx, kOpenFalconVersion));
     JS_SetPropertyStr(ctx, global, "__of_apiLevel", JS_NewInt32(ctx, kOpenFalconApiLevel));
     JS_SetPropertyStr(ctx, global, "__of_tier", JS_NewString(ctx, runtimeDeviceTier(prof).c_str()));
+    JS_SetPropertyStr(ctx, global, "__of_js_log_verbose", JS_NewBool(ctx, isVerboseJsLogEnabled()));
 
     static std::mutex sEnvJsonMtx;
     static bool sEnvJsonLoaded = false;
@@ -1588,7 +1687,7 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
         JS_SetPropertyStr(ctx, global, name, JS_NewCFunction(ctx, fn, name, nargs));
     };
     regFn("__of_log", js_of_log, 2);
-    regFn("__of_schedule_timer", js_of_schedule_timer, 3);
+    regFn("__of_schedule_timer", js_of_schedule_timer, 4);
     regFn("__of_cancel_timer", js_of_cancel_timer, 1);
     regFn("__of_create_node", js_of_create_node, 1);
     regFn("__of_create_text", js_of_create_text, 1);
@@ -3768,6 +3867,44 @@ void DomBridge::dispatchLifecycleAppShow(bool visible) {
     }
     JS_FreeValue(mCtx, fn);
     JS_FreeValue(mCtx, global);
+}
+
+bool isVerboseJsLogEnabled() {
+    return jsLogRing().verbose.load(std::memory_order_acquire);
+}
+
+void setVerboseJsLogEnabled(bool enabled) {
+    (void)jsLogRing();
+    jsLogRing().verbose.store(enabled, std::memory_order_release);
+}
+
+std::string exportJsLogRingJson(size_t tail, bool clear) {
+    auto &ring = jsLogRing();
+    std::lock_guard<std::mutex> lk(ring.mtx);
+    std::string out = "{\"verbose\":";
+    out += ring.verbose.load(std::memory_order_acquire) ? "true" : "false";
+    out += ",\"buffered\":" + std::to_string(ring.entries.size());
+    out += ",\"bytes\":" + std::to_string(ring.totalBytes);
+    out += ",\"dropped\":" + std::to_string(ring.dropped);
+    out += ",\"entries\":[";
+    const size_t n = ring.entries.size();
+    const size_t start = (tail > 0 && tail < n) ? (n - tail) : 0;
+    for (size_t i = start; i < n; ++i) {
+        if (i > start) out += ",";
+        const auto &e = ring.entries[i];
+        char lbuf[2] = {e.lvl, '\0'};
+        out += "{\"tsMs\":" + std::to_string(e.tsMs) +
+               ",\"lvl\":\"" + std::string(lbuf) + "\"" +
+               ",\"appId\":\"" + jsonEscapeLogStr(e.appId) + "\"" +
+               ",\"msg\":\"" + jsonEscapeLogStr(e.msg) + "\"}";
+    }
+    out += "]}";
+    if (clear) {
+        ring.entries.clear();
+        ring.totalBytes = 0;
+        ring.dropped = 0;
+    }
+    return out;
 }
 
 } // namespace openfalcon

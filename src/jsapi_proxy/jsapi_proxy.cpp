@@ -9,6 +9,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -897,6 +898,513 @@ bool QJSModuleExtension::postMessage(void (*cb)(void *, int, char **), void *opa
 
 extern "C" void postJSMessage(void (*cb)(void *, int, char **), void *opaque, int argc, char **argv) {
     falcon::QJSModuleExtension::singleton()->postMessage(cb, opaque, argc, argv);
+}
+
+namespace {
+
+struct AriverPendingCb {
+    JSContext *ctx = nullptr;
+    std::string appId;
+    std::string fullApiName;
+    int64_t createdMs = 0;
+    JSValue resolveFn = JS_UNDEFINED;
+    JSValue userCb = JS_UNDEFINED;
+};
+
+using AriverApiMap = std::map<std::string, ariver::iot::AriverJsapiHandlerFn>;
+std::mutex g_ariver_mutex;
+std::map<std::string, AriverApiMap> g_ariver_sys_modules;
+std::map<std::string, std::map<std::string, AriverApiMap>> g_ariver_app_modules;
+std::map<std::string, AriverPendingCb> g_ariver_pending;
+std::map<JSContext *, std::string> g_ariver_contexts;
+std::atomic<uint64_t> g_ariver_cb_seq{1};
+
+struct ScopedAriverLooper {
+    JQuick::sp<JQuick::Looper> prev;
+    explicit ScopedAriverLooper(JSContext *ctx) : prev(JQuick::Looper::getMainLooper()) {
+        if (ctx) {
+            auto looper = JQuick::getJSLooper(JS_GetRuntime(ctx));
+            if (looper.get()) JQuick::Looper::setMainLooper(looper);
+        }
+    }
+    ~ScopedAriverLooper() {
+        JQuick::Looper::setMainLooper(prev);
+    }
+};
+
+void drainAriverMicrotasks(JSContext *ctx) {
+    JSRuntime *rt = ctx ? JS_GetRuntime(ctx) : nullptr;
+    if (!rt) return;
+    JSContext *pctx = nullptr;
+    int guard = 0;
+    while (guard++ < 128) {
+        int r = JS_ExecutePendingJob(rt, &pctx);
+        if (r <= 0) break;
+    }
+}
+
+std::string jsonEscAriver(const std::string &s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+struct AriverCallbackTask {
+    std::string callbackId;
+    int status = 0;
+    std::string resultJson;
+    std::vector<uint8_t> rawBuf;
+    bool hasBuf = false;
+};
+
+struct AriverEventTask {
+    std::string appId;
+    std::string eventName;
+    std::string payloadJson;
+};
+
+void dispatchAriverCallbackOnMain(void *opaque, int, char **) {
+    std::unique_ptr<AriverCallbackTask> task(static_cast<AriverCallbackTask *>(opaque));
+    if (!task) return;
+
+    AriverPendingCb pending;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(g_ariver_mutex);
+        auto it = g_ariver_pending.find(task->callbackId);
+        if (it != g_ariver_pending.end()) {
+            pending = it->second;
+            g_ariver_pending.erase(it);
+            found = (pending.ctx != nullptr && g_ariver_contexts.find(pending.ctx) != g_ariver_contexts.end());
+        }
+    }
+    if (!found || !pending.ctx) return;
+
+    JSContext *ctx = pending.ctx;
+    ScopedAriverLooper looperScope(ctx);
+    JSValue parsed = JS_UNDEFINED;
+    if (!task->resultJson.empty()) {
+        parsed = JS_ParseJSON(ctx, task->resultJson.c_str(), task->resultJson.size(), "<ariver_cb>");
+        if (JS_IsException(parsed)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            parsed = JS_NewStringLen(ctx, task->resultJson.c_str(), task->resultJson.size());
+        }
+    } else {
+        parsed = JS_NewObject(ctx);
+    }
+    if (task->hasBuf) {
+        if (!JS_IsObject(parsed)) {
+            JSValue wrap = JS_NewObject(ctx);
+            JS_SetPropertyStr(ctx, wrap, "result", parsed);
+            parsed = wrap;
+        }
+        JSValue ab = JS_NewArrayBufferCopy(ctx, task->rawBuf.data(), task->rawBuf.size());
+        JS_SetPropertyStr(ctx, parsed, "_bufferData", JS_DupValue(ctx, ab));
+        JS_SetPropertyStr(ctx, parsed, "arrayBuffer", ab);
+    }
+
+    if (JS_IsFunction(ctx, pending.userCb)) {
+        JSValue r = JS_Call(ctx, pending.userCb, JS_UNDEFINED, 1, &parsed);
+        if (JS_IsException(r)) dumpQJSException(ctx);
+        JS_FreeValue(ctx, r);
+    }
+    if (JS_IsFunction(ctx, pending.resolveFn)) {
+        JSValue r = JS_Call(ctx, pending.resolveFn, JS_UNDEFINED, 1, &parsed);
+        if (JS_IsException(r)) dumpQJSException(ctx);
+        JS_FreeValue(ctx, r);
+    }
+
+    JS_FreeValue(ctx, parsed);
+    JS_FreeValue(ctx, pending.userCb);
+    JS_FreeValue(ctx, pending.resolveFn);
+    drainAriverMicrotasks(ctx);
+}
+
+void dispatchAriverEventOnMain(void *opaque, int, char **) {
+    std::unique_ptr<AriverEventTask> task(static_cast<AriverEventTask *>(opaque));
+    if (!task || task->eventName.empty()) return;
+
+    std::vector<std::pair<JSContext *, std::string>> ctxs;
+    {
+        std::lock_guard<std::mutex> lk(g_ariver_mutex);
+        ctxs.assign(g_ariver_contexts.begin(), g_ariver_contexts.end());
+    }
+    for (const auto &kv : ctxs) {
+        JSContext *ctx = kv.first;
+        if (!ctx) continue;
+        if (!task->appId.empty() && kv.second != task->appId) continue;
+        {
+            std::lock_guard<std::mutex> lk(g_ariver_mutex);
+            if (g_ariver_contexts.find(ctx) == g_ariver_contexts.end()) continue;
+        }
+        ScopedAriverLooper looperScope(ctx);
+        JSValue global = JS_GetGlobalObject(ctx);
+        JSValue falconObj = JS_GetPropertyStr(ctx, global, "$falcon");
+        if (JS_IsObject(falconObj)) {
+            JSValue trig = JS_GetPropertyStr(ctx, falconObj, "trigger");
+            if (JS_IsFunction(ctx, trig)) {
+                JSValue evName = JS_NewStringLen(ctx, task->eventName.c_str(), task->eventName.size());
+                JSValue payload = JS_UNDEFINED;
+                if (!task->payloadJson.empty()) {
+                    payload = JS_ParseJSON(ctx, task->payloadJson.c_str(), task->payloadJson.size(), "<ariver_ev>");
+                    if (JS_IsException(payload)) {
+                        JS_FreeValue(ctx, JS_GetException(ctx));
+                        payload = JS_NewStringLen(ctx, task->payloadJson.c_str(), task->payloadJson.size());
+                    }
+                }
+                JSValue args[2] = {evName, payload};
+                JSValue r = JS_Call(ctx, trig, falconObj, 2, args);
+                if (JS_IsException(r)) dumpQJSException(ctx);
+                JS_FreeValue(ctx, r);
+                JS_FreeValue(ctx, evName);
+                JS_FreeValue(ctx, payload);
+            }
+            JS_FreeValue(ctx, trig);
+        }
+        JS_FreeValue(ctx, falconObj);
+        JS_FreeValue(ctx, global);
+        drainAriverMicrotasks(ctx);
+    }
+}
+
+JSValue js_ariver_invoke(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv, int, JSValue *funcData) {
+    const char *modC = JS_ToCString(ctx, funcData[0]);
+    std::string modName = modC ? modC : "custom";
+    if (modC) JS_FreeCString(ctx, modC);
+
+    const char *apiC = JS_ToCString(ctx, funcData[1]);
+    std::string apiName = apiC ? apiC : "";
+    if (apiC) JS_FreeCString(ctx, apiC);
+
+    std::string curApp = JQuick::getAppid(ctx);
+    ariver::iot::AriverJsapiHandlerFn handler = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_ariver_mutex);
+        if (!curApp.empty()) {
+            auto ait = g_ariver_app_modules.find(curApp);
+            if (ait != g_ariver_app_modules.end()) {
+                auto mit = ait->second.find(modName);
+                if (mit != ait->second.end()) {
+                    auto fit = mit->second.find(apiName);
+                    if (fit != mit->second.end()) handler = fit->second;
+                }
+            }
+        }
+        if (!handler) {
+            auto smit = g_ariver_sys_modules.find(modName);
+            if (smit != g_ariver_sys_modules.end()) {
+                auto fit = smit->second.find(apiName);
+                if (fit != smit->second.end()) handler = fit->second;
+            }
+        }
+    }
+    if (!handler) return JS_UNDEFINED;
+
+    std::string paramsJson = "{}";
+    if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0]) && !JS_IsFunction(ctx, argv[0])) {
+        if (JS_IsString(argv[0])) {
+            const char *s = JS_ToCString(ctx, argv[0]);
+            if (s) {
+                paramsJson = s;
+                JS_FreeCString(ctx, s);
+            }
+        } else {
+            JSValue jstr = JS_JSONStringify(ctx, argv[0], JS_UNDEFINED, JS_UNDEFINED);
+            if (JS_IsString(jstr)) {
+                const char *s = JS_ToCString(ctx, jstr);
+                if (s) {
+                    paramsJson = s;
+                    JS_FreeCString(ctx, s);
+                }
+            } else if (JS_IsException(jstr)) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            }
+            JS_FreeValue(ctx, jstr);
+        }
+    }
+
+    JSValue userCb = JS_UNDEFINED;
+    if (argc >= 2 && JS_IsFunction(ctx, argv[1])) {
+        userCb = JS_DupValue(ctx, argv[1]);
+    } else if (argc >= 1 && JS_IsFunction(ctx, argv[0])) {
+        userCb = JS_DupValue(ctx, argv[0]);
+    } else if (argc >= 1 && JS_IsObject(argv[0])) {
+        JSValue scb = JS_GetPropertyStr(ctx, argv[0], "success");
+        if (JS_IsFunction(ctx, scb)) {
+            userCb = scb;
+        } else {
+            JS_FreeValue(ctx, scb);
+            JSValue ccb = JS_GetPropertyStr(ctx, argv[0], "callback");
+            if (JS_IsFunction(ctx, ccb)) userCb = ccb;
+            else JS_FreeValue(ctx, ccb);
+        }
+    }
+
+    JSValue resolvingFuncs[2] = {JS_UNDEFINED, JS_UNDEFINED};
+    JSValue promise = JS_NewPromiseCapability(ctx, resolvingFuncs);
+    JS_FreeValue(ctx, resolvingFuncs[1]);
+
+    std::string cbId = "ariver_cb_" + std::to_string(g_ariver_cb_seq.fetch_add(1, std::memory_order_relaxed));
+    {
+        std::lock_guard<std::mutex> lk(g_ariver_mutex);
+        g_ariver_contexts[ctx] = curApp;
+        g_ariver_pending[cbId] = AriverPendingCb{
+            ctx, curApp, modName + "." + apiName, jquick_get_current_time(), resolvingFuncs[0], userCb};
+    }
+
+    handler(cbId, paramsJson);
+    return promise;
+}
+
+void collectAriverModuleApiNamesLocked(const std::string &curApp,
+                                       const std::string &modName,
+                                       std::vector<std::string> &outNames) {
+    outNames.clear();
+    std::map<std::string, bool> merged;
+    auto smit = g_ariver_sys_modules.find(modName);
+    if (smit != g_ariver_sys_modules.end()) {
+        for (const auto &kv : smit->second) merged[kv.first] = true;
+    }
+    if (!curApp.empty()) {
+        auto ait = g_ariver_app_modules.find(curApp);
+        if (ait != g_ariver_app_modules.end()) {
+            auto mit = ait->second.find(modName);
+            if (mit != ait->second.end()) {
+                for (const auto &kv : mit->second) merged[kv.first] = true;
+            }
+        }
+    }
+    outNames.reserve(merged.size());
+    for (const auto &kv : merged) outNames.push_back(kv.first);
+}
+
+int initAriverCustomModule(JSContext *ctx, JSModuleDef *m) {
+    JSAtom modAtom = JS_GetModuleName(ctx, m);
+    const char *modC = JS_AtomToCString(ctx, modAtom);
+    std::string modName = (modC && modC[0]) ? modC : "custom";
+    if (modC) JS_FreeCString(ctx, modC);
+    JS_FreeAtom(ctx, modAtom);
+
+    std::vector<std::string> names;
+    std::string curApp = JQuick::getAppid(ctx);
+    {
+        std::lock_guard<std::mutex> lk(g_ariver_mutex);
+        g_ariver_contexts[ctx] = curApp;
+        collectAriverModuleApiNamesLocked(curApp, modName, names);
+    }
+    JSValue defObj = JS_NewObject(ctx);
+    JSValue modVal = JS_NewStringLen(ctx, modName.c_str(), modName.size());
+    for (const std::string &n : names) {
+        JSValue nameVal = JS_NewStringLen(ctx, n.c_str(), n.size());
+        JSValue fnData[2] = {modVal, nameVal};
+        JSValue fn = JS_NewCFunctionData(ctx, js_ariver_invoke, 2, 0, 2, fnData);
+        JS_FreeValue(ctx, nameVal);
+        JS_SetPropertyStr(ctx, defObj, n.c_str(), JS_DupValue(ctx, fn));
+        JS_SetModuleExport(ctx, m, n.c_str(), fn);
+    }
+    JS_FreeValue(ctx, modVal);
+    JS_SetModuleExport(ctx, m, "default", defObj);
+    return 0;
+}
+
+JSModuleDef *loadAriverCustomModule(JSContext *ctx, const char *moduleName) {
+    std::string effMod = (moduleName && moduleName[0]) ? moduleName : "custom";
+    std::string curApp = JQuick::getAppid(ctx);
+    std::vector<std::string> names;
+    {
+        std::lock_guard<std::mutex> lk(g_ariver_mutex);
+        collectAriverModuleApiNamesLocked(curApp, effMod, names);
+    }
+    if (names.empty()) return nullptr;
+    JSModuleDef *m = JS_NewCModule(ctx, effMod.c_str(), initAriverCustomModule);
+    if (!m) return nullptr;
+    JS_AddModuleExport(ctx, m, "default");
+    for (const std::string &n : names) {
+        JS_AddModuleExport(ctx, m, n.c_str());
+    }
+    return m;
+}
+
+} // namespace
+
+namespace JQuick {
+void pruneAriverContext(JSContext *ctx) {
+    if (!ctx) return;
+    std::vector<AriverPendingCb> dropped;
+    {
+        std::lock_guard<std::mutex> lk(g_ariver_mutex);
+        g_ariver_contexts.erase(ctx);
+        for (auto it = g_ariver_pending.begin(); it != g_ariver_pending.end(); ) {
+            if (it->second.ctx == ctx) {
+                dropped.push_back(it->second);
+                it = g_ariver_pending.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto &p : dropped) {
+        JS_FreeValue(ctx, p.userCb);
+        JS_FreeValue(ctx, p.resolveFn);
+    }
+}
+
+std::string exportAriverDiagJson() {
+    const int64_t nowMs = jquick_get_current_time();
+    std::lock_guard<std::mutex> lk(g_ariver_mutex);
+    std::string out = "{\"modules\":[";
+    bool firstMod = true;
+    auto emitModList = [&](const std::string &scope, const std::map<std::string, AriverApiMap> &mods) {
+        for (const auto &mkv : mods) {
+            if (!firstMod) out += ",";
+            firstMod = false;
+            out += "{\"scope\":\"" + jsonEscAriver(scope) + "\",\"module\":\"" + jsonEscAriver(mkv.first) +
+                   "\",\"apis\":[";
+            bool firstApi = true;
+            for (const auto &akv : mkv.second) {
+                if (!firstApi) out += ",";
+                firstApi = false;
+                out += "\"" + jsonEscAriver(akv.first) + "\"";
+            }
+            out += "]}";
+        }
+    };
+    emitModList("system", g_ariver_sys_modules);
+    for (const auto &akv : g_ariver_app_modules) {
+        emitModList(akv.first, akv.second);
+    }
+    out += "],\"contextCount\":" + std::to_string(g_ariver_contexts.size()) + ",\"pendingCallbacks\":[";
+    bool firstCb = true;
+    for (const auto &ckv : g_ariver_pending) {
+        if (!firstCb) out += ",";
+        firstCb = false;
+        int64_t ageMs = (ckv.second.createdMs > 0) ? std::max<int64_t>(0, nowMs - ckv.second.createdMs) : 0;
+        out += "{\"callbackId\":\"" + jsonEscAriver(ckv.first) +
+               "\",\"appId\":\"" + jsonEscAriver(ckv.second.appId) +
+               "\",\"api\":\"" + jsonEscAriver(ckv.second.fullApiName) +
+               "\",\"ageMs\":" + std::to_string(ageMs) + "}";
+    }
+    out += "]}";
+    return out;
+}
+} // namespace JQuick
+
+namespace ariver {
+namespace iot {
+
+ExtensionProxy::ExtensionProxy() = default;
+
+ExtensionProxy *ExtensionProxy::instance() {
+    static ExtensionProxy sInst;
+    return &sInst;
+}
+
+void ExtensionProxy::registerProxy(IExtensionProxy *proxy) {
+    mDelegate = proxy;
+}
+
+void ExtensionProxy::registerJSApi(AriverJsapiHandlerFn fn, const std::string &apiName) {
+    registerJSApi(fn, "custom", apiName);
+}
+
+void ExtensionProxy::registerJSApi(AriverJsapiHandlerFn fn, const std::string &moduleName, const std::string &apiName) {
+    if (!fn || apiName.empty()) return;
+    const std::string effMod = moduleName.empty() ? std::string("custom") : moduleName;
+    std::string ownerApp;
+    {
+        std::lock_guard<std::mutex> mlk(g_falcon_mod_mutex);
+        ownerApp = g_falcon_js_ctx;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_ariver_mutex);
+        if (ownerApp.empty()) {
+            g_ariver_sys_modules[effMod][apiName] = fn;
+        } else {
+            g_ariver_app_modules[ownerApp][effMod][apiName] = fn;
+        }
+    }
+    if (!JQuick::findCModuleLoader(effMod.c_str())) {
+        ::registerCModuleLoader(effMod.c_str(), loadAriverCustomModule);
+    }
+}
+
+void ExtensionProxy::postCallback(const std::string &callbackId, APIStatus status, const std::string &resultJson) {
+    postCallback(callbackId, status, resultJson, nullptr, 0, false);
+}
+
+void ExtensionProxy::postCallback(const std::string &callbackId, APIStatus status, const std::string &resultJson,
+                                  const char *buf, unsigned int len, bool freeBuf) {
+    auto *task = new AriverCallbackTask();
+    task->callbackId = callbackId;
+    task->status = static_cast<int>(status);
+    task->resultJson = resultJson;
+    if (buf && len > 0) {
+        task->rawBuf.assign(reinterpret_cast<const uint8_t *>(buf),
+                            reinterpret_cast<const uint8_t *>(buf) + len);
+        task->hasBuf = true;
+    }
+    if (freeBuf && buf) {
+        std::free(const_cast<char *>(buf));
+    }
+    if (!falcon::QJSModuleExtension::singleton()->postMessage(dispatchAriverCallbackOnMain, task, 0, nullptr)) {
+        delete task;
+    }
+}
+
+void ExtensionProxy::sendCustomEvent(const std::string &eventName, const std::string &payloadJson) {
+    sendCustomEvent(std::string(), eventName, payloadJson);
+}
+
+void ExtensionProxy::sendCustomEvent(const std::string &moduleName, const std::string &eventName, const std::string &payloadJson) {
+    if (eventName.empty()) return;
+    std::string fullEv = moduleName.empty() ? eventName : (moduleName + "." + eventName);
+    auto *task = new AriverEventTask{std::string(), fullEv, payloadJson};
+    if (!falcon::QJSModuleExtension::singleton()->postMessage(dispatchAriverEventOnMain, task, 0, nullptr)) {
+        delete task;
+    }
+}
+
+void ExtensionProxy::sendAppEvent(const std::string &appId, const std::string &eventName, const std::string &payloadJson) {
+    sendAppEvent(appId, std::string(), eventName, payloadJson);
+}
+
+void ExtensionProxy::sendAppEvent(const std::string &appId, const std::string &moduleName,
+                                  const std::string &eventName, const std::string &payloadJson) {
+    if (eventName.empty()) return;
+    std::string fullEv = moduleName.empty() ? eventName : (moduleName + "." + eventName);
+    auto *task = new AriverEventTask{appId, fullEv, payloadJson};
+    if (!falcon::QJSModuleExtension::singleton()->postMessage(dispatchAriverEventOnMain, task, 0, nullptr)) {
+        delete task;
+    }
+}
+
+ExtensionProxyBase *getJSApiExtensionProxy() {
+    return ExtensionProxy::instance();
+}
+
+} // namespace iot
+} // namespace ariver
+
+ariver::iot::ExtensionProxyBase *getExtensionProxy() {
+    return ariver::iot::ExtensionProxy::instance();
 }
 
 void jq_dump_error(JSContext *ctx) {

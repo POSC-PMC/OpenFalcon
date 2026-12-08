@@ -34,6 +34,7 @@ bool isSecondaryPath(const std::string &p) {
 }
 
 WlCairoWindow *g_stockWin = nullptr;
+bool g_stockGripRightRotates180 = true;
 
 class YoudaoStockBackend final : public IPlatformBackend {
 public:
@@ -58,13 +59,15 @@ public:
         setenv("LANG", "zh_CN.utf8", 0);
 
         g_stockWin = window;
+        g_stockGripRightRotates180 = mProfile.gripRightRotates180;
 
         JQuick::registerScreenFlippedCallback([](bool flipped) {
+            const bool isRightHand = g_stockGripRightRotates180 ? flipped : !flipped;
             if (g_stockWin) {
-                g_stockWin->setGripHand(flipped ? PenGripHand::Right : PenGripHand::Left);
+                g_stockWin->setGripHand(isRightHand ? PenGripHand::Right : PenGripHand::Left);
                 g_stockWin->markDirty();
             }
-            JQuick::setCustomEnvBool("IsRightHandMode", flipped);
+            JQuick::setCustomEnvBool("IsRightHandMode", isRightHand);
         });
 
         JQuick::registerInjectKeyEventFunc([](JQuick::KeyAction action, KeyCode /*code*/, int /*flags*/) -> bool {
@@ -93,8 +96,10 @@ public:
         mSystemLoaders.clear();
         void *exportHandle = nullptr;
         if (mProfile.quirks.useStockJsapiExport) {
-#if defined(__arm__)
-            // uClibc ld.so does not expose main binary DT_NEEDED libs into RTLD_GLOBAL for plugin dlopen()
+#if defined(__UCLIBC__)
+            // uClibc ld.so does not expose main binary DT_NEEDED libs into RTLD_GLOBAL for plugin dlopen().
+            // Do NOT promote libyddal_*.so to RTLD_GLOBAL on glibc (e.g. X5), or their older weak C++
+            // template instantiations (such as rapidjson::GenericValue) will interpose per-app plugins!
             for (const char *yLib : {"libyddal_base.so", "libyddal_base_core.so",
                                      "libyddal_business_core.so", "libyddal_base_nmt.so"}) {
                 (void)dlopen(yLib, RTLD_LAZY | RTLD_GLOBAL);
@@ -177,7 +182,21 @@ public:
     }
 
     int64_t checkTimers(int64_t nowMs) override {
-        const int64_t pollIntervalMs = mSecondaryInitialized ? 250 : 100;
+#if defined(OF_DISPLAY_WAYLAND)
+        const int64_t spinIntervalMs = 1000;
+#else
+        if (mSecondaryInitialized) {
+            return -1;
+        }
+#endif
+        const int64_t pollIntervalMs = mSecondaryInitialized
+#if defined(OF_DISPLAY_WAYLAND)
+                                           ? spinIntervalMs
+#else
+                                           ? -1
+#endif
+                                           : 100;
+        if (pollIntervalMs < 0) return -1;
         if (mLastPollCheckMs > 0 && (nowMs - mLastPollCheckMs) < pollIntervalMs) {
             return pollIntervalMs - (nowMs - mLastPollCheckMs);
         }
@@ -186,12 +205,16 @@ public:
         if (!mSecondaryInitialized && isSecondaryMountedNow()) {
             completeSecondaryStartup();
         }
+#if defined(OF_DISPLAY_WAYLAND)
         if (mProfile.supportsLeftHandMode && mWindow) {
             pollWestonSpinConfig();
         }
+#endif
 
         if (!mSecondaryInitialized) return 100;
-        if (mProfile.supportsLeftHandMode) return 250;
+#if defined(OF_DISPLAY_WAYLAND)
+        if (mProfile.supportsLeftHandMode) return spinIntervalMs;
+#endif
         return -1;
     }
 
@@ -253,6 +276,7 @@ private:
 
         void *secondaryExportHandle = nullptr;
         if (!mDeferredSecondaryLibs.empty()) {
+            falcon::setJSModuleContext("");
             auto savedLoaders = JQuick::snapshotCModuleLoaders();
             JQuick::clearCModuleLoaders();
             JQuick::restoreCModuleLoaders(mSystemLoaders);
@@ -340,8 +364,29 @@ private:
         if (instFn && flipFn) {
             if (void *inst = instFn()) {
                 bool flipped = flipFn(inst);
-                mWindow->setGripHand(flipped ? PenGripHand::Right : PenGripHand::Left);
-                JQuick::setCustomEnvBool("IsRightHandMode", flipped);
+                const bool isRightHand = mProfile.gripRightRotates180 ? flipped : !flipped;
+                mWindow->setGripHand(isRightHand ? PenGripHand::Right : PenGripHand::Left);
+                JQuick::setCustomEnvBool("IsRightHandMode", isRightHand);
+                return;
+            }
+        }
+
+        // Fallback for coco_platform (e.g. X5): YSettingManagerModule::instance()->isRightHandMode()
+        auto setMgrInstFn = reinterpret_cast<SysInfoInstFn>(
+            dlsym(lookupHandle, "_ZN11YDALBASEAPI10YSingletonIN7YDALAPI21YSettingManagerModuleEE8instanceEv"));
+        auto isRightFn = reinterpret_cast<GetScreenFlipedFn>(
+            dlsym(lookupHandle, "_ZNK7YDALAPI21YSettingManagerModule15isRightHandModeEv"));
+        if (!setMgrInstFn || !isRightFn) {
+            setMgrInstFn = reinterpret_cast<SysInfoInstFn>(
+                dlsym(RTLD_DEFAULT, "_ZN11YDALBASEAPI10YSingletonIN7YDALAPI21YSettingManagerModuleEE8instanceEv"));
+            isRightFn = reinterpret_cast<GetScreenFlipedFn>(
+                dlsym(RTLD_DEFAULT, "_ZNK7YDALAPI21YSettingManagerModule15isRightHandModeEv"));
+        }
+        if (setMgrInstFn && isRightFn) {
+            if (void *inst = setMgrInstFn()) {
+                bool isRightHand = isRightFn(inst);
+                mWindow->setGripHand(isRightHand ? PenGripHand::Right : PenGripHand::Left);
+                JQuick::setCustomEnvBool("IsRightHandMode", isRightHand);
             }
         }
     }

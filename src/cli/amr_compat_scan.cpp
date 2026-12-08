@@ -272,7 +272,12 @@ bool isOpenFalconHostAbiSymbol(const std::string &sym) {
            startsWith(sym, "_ZN7JQValue") ||
            startsWith(sym, "_ZN8JQObject") ||
            startsWith(sym, "_ZN21JQAsyncCallbackInfo") ||
-           startsWith(sym, "_ZN22JQFunctionCallbackInfo");
+           startsWith(sym, "_ZN22JQFunctionCallbackInfo") ||
+           startsWith(sym, "_ZN6ariver") ||
+           startsWith(sym, "_ZNK6ariver") ||
+           startsWith(sym, "_ZTIN6ariver") ||
+           startsWith(sym, "_ZTVN6ariver") ||
+           sym == "_Z17getExtensionProxyv";
 }
 
 bool parseElfDynamic(const std::string &relPath, const std::vector<uint8_t> &buf,
@@ -435,6 +440,352 @@ struct HostExportSets {
     std::unordered_set<std::string> exports64;
     std::unordered_set<std::string> exports32;
 };
+
+struct ElfSymDef {
+    std::string name;
+    uint64_t addr = 0;
+    uint64_t size = 0;
+    uint8_t type = 0;
+    uint8_t bind = 0;
+};
+
+struct ElfAbiDetails {
+    bool valid = false;
+    bool is64Bit = false;
+    uint64_t wordSize = 4;
+    std::map<std::string, ElfSymDef> definedObjects;
+    std::map<std::string, ElfSymDef> definedVtables;
+    std::unordered_map<uint64_t, std::string> relocTargetSym;
+};
+
+bool parseElfAbiDetails(const std::vector<uint8_t> &buf, ElfAbiDetails &out) {
+    if (buf.size() < 64 || buf[0] != 0x7f || buf[1] != 'E' || buf[2] != 'L' || buf[3] != 'F') {
+        return false;
+    }
+    if (buf[5] != ELFDATA2LSB) return false;
+
+    const uint8_t elfClass = buf[4];
+    out.is64Bit = (elfClass == ELFCLASS64);
+    out.wordSize = out.is64Bit ? 8 : 4;
+
+    struct SecHdr {
+        uint32_t type = 0;
+        uint64_t flags = 0;
+        uint64_t addr = 0;
+        uint64_t off = 0;
+        uint64_t size = 0;
+        uint32_t link = 0;
+        uint64_t entSize = 0;
+    };
+    std::vector<SecHdr> secs;
+
+    if (out.is64Bit) {
+        uint64_t shoff = rdLe64(&buf[40]);
+        uint16_t shentsize = rdLe16(&buf[58]);
+        uint16_t shnum = rdLe16(&buf[60]);
+        if (shoff == 0 || shentsize < 64 || shoff + static_cast<uint64_t>(shentsize) * shnum > buf.size()) {
+            return false;
+        }
+        secs.resize(shnum);
+        for (uint16_t i = 0; i < shnum; ++i) {
+            const uint8_t *sh = &buf[static_cast<size_t>(shoff) + static_cast<size_t>(i) * shentsize];
+            secs[i].type = rdLe32(sh + 4);
+            secs[i].flags = rdLe64(sh + 8);
+            secs[i].addr = rdLe64(sh + 16);
+            secs[i].off = rdLe64(sh + 24);
+            secs[i].size = rdLe64(sh + 32);
+            secs[i].link = rdLe32(sh + 40);
+            secs[i].entSize = rdLe64(sh + 56);
+        }
+    } else if (elfClass == ELFCLASS32) {
+        uint32_t shoff = rdLe32(&buf[32]);
+        uint16_t shentsize = rdLe16(&buf[46]);
+        uint16_t shnum = rdLe16(&buf[48]);
+        if (shoff == 0 || shentsize < 40 || static_cast<uint64_t>(shoff) + static_cast<uint64_t>(shentsize) * shnum > buf.size()) {
+            return false;
+        }
+        secs.resize(shnum);
+        for (uint16_t i = 0; i < shnum; ++i) {
+            const uint8_t *sh = &buf[static_cast<size_t>(shoff) + static_cast<size_t>(i) * shentsize];
+            secs[i].type = rdLe32(sh + 4);
+            secs[i].flags = rdLe32(sh + 8);
+            secs[i].addr = rdLe32(sh + 12);
+            secs[i].off = rdLe32(sh + 16);
+            secs[i].size = rdLe32(sh + 20);
+            secs[i].link = rdLe32(sh + 24);
+            secs[i].entSize = rdLe32(sh + 36);
+        }
+    } else {
+        return false;
+    }
+
+    auto vaddrToFileOff = [&](uint64_t va, size_t needBytes, size_t &outOff) -> bool {
+        for (const auto &s : secs) {
+            if (s.type == SHT_NOBITS || (s.flags & SHF_ALLOC) == 0 || s.size == 0) continue;
+            if (va >= s.addr && va + needBytes <= s.addr + s.size) {
+                uint64_t foff = s.off + (va - s.addr);
+                if (foff + needBytes <= buf.size()) {
+                    outOff = static_cast<size_t>(foff);
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    std::vector<ElfSymDef> dynsyms;
+    std::unordered_map<uint64_t, std::string> symByAddr;
+    size_t dynsymSecIdx = secs.size();
+
+    for (size_t i = 0; i < secs.size(); ++i) {
+        if (secs[i].type != SHT_DYNSYM) continue;
+        dynsymSecIdx = i;
+        if (secs[i].link >= secs.size()) break;
+        const auto &strSec = secs[secs[i].link];
+        if (strSec.off + strSec.size > buf.size() || secs[i].off + secs[i].size > buf.size()) break;
+        const char *strTab = reinterpret_cast<const char *>(&buf[static_cast<size_t>(strSec.off)]);
+        auto safeStr = [&](uint32_t off) -> std::string {
+            if (off >= strSec.size) return {};
+            size_t maxLen = static_cast<size_t>(strSec.size - off);
+            return std::string(strTab + off, strnlen(strTab + off, maxLen));
+        };
+
+        size_t minEnt = out.is64Bit ? 24 : 16;
+        size_t step = (secs[i].entSize >= minEnt) ? static_cast<size_t>(secs[i].entSize) : minEnt;
+        for (size_t p = 0; p + minEnt <= secs[i].size; p += step) {
+            const uint8_t *sym = &buf[static_cast<size_t>(secs[i].off) + p];
+            ElfSymDef d;
+            uint16_t shndx = 0;
+            if (out.is64Bit) {
+                d.name = safeStr(rdLe32(sym));
+                uint8_t info = sym[4];
+                d.bind = ELF64_ST_BIND(info);
+                d.type = ELF64_ST_TYPE(info);
+                shndx = rdLe16(sym + 6);
+                d.addr = rdLe64(sym + 8);
+                d.size = rdLe64(sym + 16);
+            } else {
+                d.name = safeStr(rdLe32(sym));
+                d.addr = rdLe32(sym + 4);
+                d.size = rdLe32(sym + 8);
+                uint8_t info = sym[12];
+                d.bind = ELF32_ST_BIND(info);
+                d.type = ELF32_ST_TYPE(info);
+                shndx = rdLe16(sym + 14);
+            }
+            dynsyms.push_back(d);
+            if (shndx == SHN_UNDEF || d.name.empty()) continue;
+            if ((d.bind == STB_GLOBAL || d.bind == STB_WEAK) && d.addr != 0) {
+                uint64_t canonAddr = out.is64Bit ? d.addr : (d.addr & ~1ULL);
+                auto it = symByAddr.find(canonAddr);
+                if (it == symByAddr.end() || d.bind == STB_GLOBAL) {
+                    symByAddr[canonAddr] = d.name;
+                }
+            }
+            if ((d.bind == STB_GLOBAL || d.bind == STB_WEAK) && d.type == STT_OBJECT && d.size > 0) {
+                out.definedObjects[d.name] = d;
+                if (startsWith(d.name, "_ZTV")) {
+                    out.definedVtables[d.name] = d;
+                }
+            }
+        }
+        break;
+    }
+
+    // Fallback to SHT_SYMTAB so local/hidden functions resolved via R_*_RELATIVE get real names
+    for (size_t i = 0; i < secs.size(); ++i) {
+        if (secs[i].type != SHT_SYMTAB) continue;
+        if (secs[i].link >= secs.size()) continue;
+        const auto &strSec = secs[secs[i].link];
+        if (strSec.off + strSec.size > buf.size() || secs[i].off + secs[i].size > buf.size()) continue;
+        const char *strTab = reinterpret_cast<const char *>(&buf[static_cast<size_t>(strSec.off)]);
+        auto safeStr = [&](uint32_t off) -> std::string {
+            if (off >= strSec.size) return {};
+            size_t maxLen = static_cast<size_t>(strSec.size - off);
+            return std::string(strTab + off, strnlen(strTab + off, maxLen));
+        };
+        size_t minEnt = out.is64Bit ? 24 : 16;
+        size_t step = (secs[i].entSize >= minEnt) ? static_cast<size_t>(secs[i].entSize) : minEnt;
+        for (size_t p = 0; p + minEnt <= secs[i].size; p += step) {
+            const uint8_t *sym = &buf[static_cast<size_t>(secs[i].off) + p];
+            std::string sname = safeStr(rdLe32(sym));
+            uint64_t saddr = out.is64Bit ? rdLe64(sym + 8) : rdLe32(sym + 4);
+            uint8_t sinfo = out.is64Bit ? sym[4] : sym[12];
+            uint16_t shndx = out.is64Bit ? rdLe16(sym + 6) : rdLe16(sym + 14);
+            uint8_t stype = out.is64Bit ? ELF64_ST_TYPE(sinfo) : ELF32_ST_TYPE(sinfo);
+            if (shndx == SHN_UNDEF || sname.empty() || saddr == 0) continue;
+            if (stype != STT_FUNC && stype != STT_OBJECT && stype != STT_NOTYPE) continue;
+            uint64_t canonAddr = out.is64Bit ? saddr : (saddr & ~1ULL);
+            if (symByAddr.find(canonAddr) == symByAddr.end()) {
+                symByAddr[canonAddr] = std::move(sname);
+            }
+        }
+        break;
+    }
+
+    if (dynsymSecIdx < secs.size()) {
+        for (const auto &sec : secs) {
+            if (sec.type != SHT_REL && sec.type != SHT_RELA) continue;
+            if (sec.link != dynsymSecIdx || sec.off + sec.size > buf.size()) continue;
+            if (out.is64Bit) {
+                size_t minEnt = (sec.type == SHT_RELA) ? 24 : 16;
+                size_t step = (sec.entSize >= minEnt) ? static_cast<size_t>(sec.entSize) : minEnt;
+                for (size_t p = 0; p + minEnt <= sec.size; p += step) {
+                    const uint8_t *rp = &buf[static_cast<size_t>(sec.off) + p];
+                    uint64_t rOffset = rdLe64(rp);
+                    uint64_t rInfo = rdLe64(rp + 8);
+                    uint32_t symIdx = static_cast<uint32_t>(rInfo >> 32);
+                    if (symIdx > 0 && symIdx < dynsyms.size() && !dynsyms[symIdx].name.empty()) {
+                        out.relocTargetSym[rOffset] = dynsyms[symIdx].name;
+                    } else if (symIdx == 0 && sec.type == SHT_RELA) {
+                        uint64_t targetVa = rdLe64(rp + 16);
+                        auto it = symByAddr.find(targetVa);
+                        if (it != symByAddr.end()) {
+                            out.relocTargetSym[rOffset] = it->second;
+                        }
+                    }
+                }
+            } else {
+                size_t minEnt = (sec.type == SHT_RELA) ? 12 : 8;
+                size_t step = (sec.entSize >= minEnt) ? static_cast<size_t>(sec.entSize) : minEnt;
+                for (size_t p = 0; p + minEnt <= sec.size; p += step) {
+                    const uint8_t *rp = &buf[static_cast<size_t>(sec.off) + p];
+                    uint32_t rOffset = rdLe32(rp);
+                    uint32_t rInfo = rdLe32(rp + 4);
+                    uint32_t symIdx = (rInfo >> 8);
+                    if (symIdx > 0 && symIdx < dynsyms.size() && !dynsyms[symIdx].name.empty()) {
+                        out.relocTargetSym[rOffset] = dynsyms[symIdx].name;
+                    } else if (symIdx == 0) {
+                        uint64_t targetVa = 0;
+                        if (sec.type == SHT_RELA) {
+                            targetVa = rdLe32(rp + 8);
+                        } else {
+                            size_t foff = 0;
+                            if (vaddrToFileOff(rOffset, 4, foff)) {
+                                targetVa = rdLe32(&buf[foff]);
+                            }
+                        }
+                        if (targetVa != 0) {
+                            auto it = symByAddr.find(targetVa & ~1ULL);
+                            if (it != symByAddr.end()) {
+                                out.relocTargetSym[rOffset] = it->second;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out.valid = true;
+    return true;
+}
+
+struct StockAbiCheckResult {
+    int checkedLibs = 0;
+    int comparedObjects = 0;
+    int comparedVtables = 0;
+    int checkedExportLibs = 0;
+    std::vector<std::string> sizeMismatches;
+    std::vector<std::string> vtableSlotMismatches;
+    std::vector<std::string> missingExportSymbols;
+    bool passed() const {
+        return sizeMismatches.empty() && vtableSlotMismatches.empty() && missingExportSymbols.empty();
+    }
+};
+
+StockAbiCheckResult runVerifyStockAbi(const std::string &stockSyslibsDir,
+                                      const std::string &buildExportsDir,
+                                      const HostExportSets &hostExports) {
+    StockAbiCheckResult res;
+    const char *kHostLibs[] = {
+        "libJQuickBase.so", "libjsapi_proxy.so", "libquickjs.so", "libfalcon.so"
+    };
+    for (const char *libName : kHostLibs) {
+        std::vector<uint8_t> stockBuf, ofBuf;
+        if (!readBinaryFile(stockSyslibsDir + "/" + libName, stockBuf)) continue;
+        if (!readBinaryFile(buildExportsDir + "/" + libName, ofBuf)) continue;
+        ElfAbiDetails stockElf, ofElf;
+        if (!parseElfAbiDetails(stockBuf, stockElf) || !parseElfAbiDetails(ofBuf, ofElf)) continue;
+        if (stockElf.is64Bit != ofElf.is64Bit) {
+            res.sizeMismatches.push_back(std::string(libName) + ": ELF class mismatch (32-bit vs 64-bit)");
+            continue;
+        }
+        ++res.checkedLibs;
+
+        for (const auto &kv : stockElf.definedObjects) {
+            auto oit = ofElf.definedObjects.find(kv.first);
+            if (oit == ofElf.definedObjects.end()) continue;
+            // Skip typeinfo name strings (_ZTS*), whose length/padding may legitimately vary or match identically; check _ZTV* and data objects
+            if (startsWith(kv.first, "_ZTS")) continue;
+            ++res.comparedObjects;
+            if (kv.second.size != oit->second.size) {
+                res.sizeMismatches.push_back(
+                    std::string(libName) + " " + kv.first + ": stock=" +
+                    std::to_string(kv.second.size) + "B openfalcon=" + std::to_string(oit->second.size) + "B");
+            }
+        }
+
+        for (const auto &kv : stockElf.definedVtables) {
+            auto oit = ofElf.definedVtables.find(kv.first);
+            if (oit == ofElf.definedVtables.end()) continue;
+            if (kv.second.size != oit->second.size) continue; // already reported above
+            ++res.comparedVtables;
+            const uint64_t step = stockElf.wordSize;
+            const uint64_t slots = kv.second.size / step;
+            for (uint64_t s = 0; s < slots; ++s) {
+                uint64_t sOff = kv.second.addr + s * step;
+                uint64_t oOff = oit->second.addr + s * step;
+                auto srt = stockElf.relocTargetSym.find(sOff);
+                auto ort = ofElf.relocTargetSym.find(oOff);
+                std::string sSym = (srt != stockElf.relocTargetSym.end()) ? srt->second : "";
+                std::string oSym = (ort != ofElf.relocTargetSym.end()) ? ort->second : "";
+                if (sSym.empty() && oSym.empty()) continue;
+                // Pure-virtual or RTTI slots may differ cleanly only if both are non-empty and match
+                if (sSym != oSym) {
+                    res.vtableSlotMismatches.push_back(
+                        std::string(libName) + " " + kv.first + " slot[" + std::to_string(s) + "] (+0x" +
+                        [&]() {
+                            char hb[16];
+                            std::snprintf(hb, sizeof(hb), "%llx", static_cast<unsigned long long>(s * step));
+                            return std::string(hb);
+                        }() + "): stock=" + (sSym.empty() ? "<none>" : sSym) +
+                        " vs openfalcon=" + (oSym.empty() ? "<none>" : oSym));
+                }
+            }
+        }
+    }
+
+    // Check stock export/plugin libraries inside stockSyslibsDir for any unresolved host ABI symbols
+    DIR *d = opendir(stockSyslibsDir.c_str());
+    if (d) {
+        std::vector<std::string> files;
+        struct dirent *ent;
+        while ((ent = readdir(d)) != nullptr) {
+            std::string fn = ent->d_name;
+            if (endsWith(fn, ".so") &&
+                (startsWith(fn, "libjsapi_") || startsWith(fn, "libcustom_"))) {
+                files.push_back(fn);
+            }
+        }
+        closedir(d);
+        std::sort(files.begin(), files.end());
+        for (const auto &fn : files) {
+            std::vector<uint8_t> buf;
+            if (!readBinaryFile(stockSyslibsDir + "/" + fn, buf)) continue;
+            ElfAnalysis ea;
+            if (!parseElfDynamic(fn, buf, /*collectAllExports=*/false, ea)) continue;
+            ++res.checkedExportLibs;
+            const auto &expSet = ea.is64Bit ? hostExports.exports64 : hostExports.exports32;
+            for (const auto &u : ea.undefinedHostSymbols) {
+                if (expSet.count(u) == 0) {
+                    res.missingExportSymbols.push_back(fn + ": missing " + u);
+                }
+            }
+        }
+    }
+    return res;
+}
 
 void loadHostExportsFromDir(const std::string &dir, HostExportSets &out) {
     const char *kHostBins[] = {
@@ -775,19 +1126,21 @@ void discoverTargets(const std::string &path, std::vector<std::pair<std::string,
     if (stat(path.c_str(), &st) != 0) return;
     if (S_ISREG(st.st_mode)) {
         if (endsWith(path, ".amr") || endsWith(path, ".zip") ||
-            endsWith(path, ".js.bin") || endsWith(path, ".js")) {
+            endsWith(path, ".js.bin") || endsWith(path, ".js") ||
+            endsWith(path, ".so")) {
             outTargets.emplace_back(path, endsWith(path, ".amr") || endsWith(path, ".zip"));
         }
         return;
     }
     if (!S_ISDIR(st.st_mode)) return;
 
-    // Check if this directory itself is an unpacked MiniApp directory
+    // Check if this directory itself is an unpacked MiniApp directory (or bare libs/ native plugin dir)
     struct stat mfSt{};
     if (stat((path + "/manifest.json").c_str(), &mfSt) == 0 ||
         stat((path + "/app.js.bin").c_str(), &mfSt) == 0 ||
         stat((path + "/b/manifest.json").c_str(), &mfSt) == 0 ||
-        stat((path + "/a/manifest.json").c_str(), &mfSt) == 0) {
+        stat((path + "/a/manifest.json").c_str(), &mfSt) == 0 ||
+        (stat((path + "/libs").c_str(), &mfSt) == 0 && S_ISDIR(mfSt.st_mode))) {
         outTargets.emplace_back(path, false);
         return;
     }
@@ -822,7 +1175,9 @@ void printUsage() {
         "  --json                   Output structured JSON compatibility report\n"
         "  --disasm <file.js.bin>   Disassemble a .js.bin (BC_VERSION=1/5) or .js file offline and exit\n"
         "  --exports-dir <dir>      Additional OpenFalcon build dir (e.g. build/r3-stock, build/p5-stock)\n"
-        "                           to verify 32-bit/64-bit ELF native plugin symbols against\n");
+        "                           to verify 32-bit/64-bit ELF native plugin symbols against\n"
+        "  --verify-stock-abi <dir> Compare OpenFalcon .so OBJECT sizes, _ZTV* vtable slots, and\n"
+        "                           libjsapi_export*.so UND symbols against pulled stock syslibs dir\n");
 }
 
 } // namespace
@@ -830,6 +1185,7 @@ void printUsage() {
 int main(int argc, char **argv) {
     bool jsonMode = false;
     std::string disasmFile;
+    std::string verifyStockAbiDir;
     std::vector<std::string> exportDirs = {executableDir()};
     std::vector<std::string> inputPaths;
 
@@ -844,6 +1200,8 @@ int main(int argc, char **argv) {
             disasmFile = argv[++i];
         } else if (a == "--exports-dir" && i + 1 < argc) {
             exportDirs.emplace_back(argv[++i]);
+        } else if (a == "--verify-stock-abi" && i + 1 < argc) {
+            verifyStockAbiDir = argv[++i];
         } else {
             inputPaths.push_back(a);
         }
@@ -900,16 +1258,70 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    HostExportSets hostExports;
+    for (const auto &ed : exportDirs) {
+        loadHostExportsFromDir(ed, hostExports);
+    }
+
+    if (!verifyStockAbiDir.empty()) {
+        std::string targetExportsDir = exportDirs.back();
+        StockAbiCheckResult abi = runVerifyStockAbi(verifyStockAbiDir, targetExportsDir, hostExports);
+        if (jsonMode) {
+            auto emitVec = [](const std::vector<std::string> &v) -> std::string {
+                std::string o = "[";
+                for (size_t i = 0; i < v.size(); ++i) {
+                    if (i > 0) o += ",";
+                    o += "\"" + jsonEsc(v[i]) + "\"";
+                }
+                o += "]";
+                return o;
+            };
+            std::printf("{\"passed\":%s,\"stockDir\":\"%s\",\"exportsDir\":\"%s\","
+                        "\"checkedLibs\":%d,\"comparedObjects\":%d,\"comparedVtables\":%d,"
+                        "\"checkedExportLibs\":%d,\"sizeMismatches\":%s,"
+                        "\"vtableSlotMismatches\":%s,\"missingExportSymbols\":%s}\n",
+                        abi.passed() ? "true" : "false",
+                        jsonEsc(verifyStockAbiDir).c_str(),
+                        jsonEsc(targetExportsDir).c_str(),
+                        abi.checkedLibs, abi.comparedObjects, abi.comparedVtables,
+                        abi.checkedExportLibs,
+                        emitVec(abi.sizeMismatches).c_str(),
+                        emitVec(abi.vtableSlotMismatches).c_str(),
+                        emitVec(abi.missingExportSymbols).c_str());
+        } else {
+            std::printf("=== OpenFalcon Stock Binary ABI Verification ===\n");
+            std::printf("  Stock syslibs : %s\n", verifyStockAbiDir.c_str());
+            std::printf("  OpenFalcon dir: %s\n", targetExportsDir.c_str());
+            std::printf("  Checked libs  : %d (objects=%d, vtables=%d, export/plugin libs=%d)\n",
+                        abi.checkedLibs, abi.comparedObjects, abi.comparedVtables, abi.checkedExportLibs);
+            for (const auto &m : abi.sizeMismatches) {
+                std::printf("  [SIZE MISMATCH] %s\n", m.c_str());
+            }
+            for (const auto &m : abi.vtableSlotMismatches) {
+                std::printf("  [VTABLE MISMATCH] %s\n", m.c_str());
+            }
+            for (const auto &m : abi.missingExportSymbols) {
+                std::printf("  [MISSING EXPORT] %s\n", m.c_str());
+            }
+            if (abi.passed()) {
+                std::printf("  Result: PASS (0 ABI mismatches)\n");
+            } else {
+                std::printf("  Result: FAIL (sizes=%zu, vtables=%zu, missingExports=%zu)\n",
+                            abi.sizeMismatches.size(),
+                            abi.vtableSlotMismatches.size(),
+                            abi.missingExportSymbols.size());
+            }
+        }
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        return abi.passed() ? 0 : 2;
+    }
+
     if (inputPaths.empty()) {
         printUsage();
         JS_FreeContext(ctx);
         JS_FreeRuntime(rt);
         return 1;
-    }
-
-    HostExportSets hostExports;
-    for (const auto &ed : exportDirs) {
-        loadHostExportsFromDir(ed, hostExports);
     }
 
     std::vector<std::pair<std::string, bool>> targets;

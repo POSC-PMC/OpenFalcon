@@ -6,9 +6,12 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace openfalcon {
@@ -73,6 +76,123 @@ const std::vector<const char *> &registeredFallbackFamilies(cairo_font_slant_t s
     return sLists[idx];
 }
 
+inline uint32_t decodeUtf8Codepoint(const char *s, size_t len) {
+    if (!s || len == 0) return 0;
+    const unsigned char b0 = static_cast<unsigned char>(s[0]);
+    if (b0 < 0x80 || len == 1) return b0;
+    if ((b0 & 0xE0) == 0xC0 && len >= 2) {
+        return ((static_cast<uint32_t>(b0 & 0x1F) << 6) |
+                static_cast<uint32_t>(static_cast<unsigned char>(s[1]) & 0x3F));
+    }
+    if ((b0 & 0xF0) == 0xE0 && len >= 3) {
+        return ((static_cast<uint32_t>(b0 & 0x0F) << 12) |
+                (static_cast<uint32_t>(static_cast<unsigned char>(s[1]) & 0x3F) << 6) |
+                static_cast<uint32_t>(static_cast<unsigned char>(s[2]) & 0x3F));
+    }
+    if ((b0 & 0xF8) == 0xF0 && len >= 4) {
+        return ((static_cast<uint32_t>(b0 & 0x07) << 18) |
+                (static_cast<uint32_t>(static_cast<unsigned char>(s[1]) & 0x3F) << 12) |
+                (static_cast<uint32_t>(static_cast<unsigned char>(s[2]) & 0x3F) << 6) |
+                static_cast<uint32_t>(static_cast<unsigned char>(s[3]) & 0x3F));
+    }
+    return b0;
+}
+
+inline bool isIgnorableOrZeroWidthCodepoint(uint32_t cp) {
+    return cp < 0x20 ||
+           (cp >= 0x7F && cp <= 0x9F) ||
+           cp == 0x00AD ||
+           (cp >= 0x200B && cp <= 0x200F) ||
+           (cp >= 0x2028 && cp <= 0x202F) ||
+           (cp >= 0x2060 && cp <= 0x206F) ||
+           (cp >= 0xFE00 && cp <= 0xFE0F) ||
+           cp == 0xFEFF ||
+           (cp >= 0xFFF9 && cp <= 0xFFFB);
+}
+
+inline bool isCjkIdeographCodepoint(uint32_t cp) {
+    return (cp >= 0x3400 && cp <= 0x9FFF) ||
+           (cp >= 0xF900 && cp <= 0xFAFF) ||
+           (cp >= 0x20000 && cp <= 0x2FA1F);
+}
+
+const char *scriptSubstrForCodepoint(uint32_t cp) {
+    if (cp >= 0x0530 && cp <= 0x058F) return "armenian";
+    if (cp >= 0x0590 && cp <= 0x05FF) return "hebrew";
+    if ((cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0x0750 && cp <= 0x077F) ||
+        (cp >= 0xFB50 && cp <= 0xFDFF) || (cp >= 0xFE70 && cp <= 0xFEFF)) return "arabic";
+    if (cp >= 0x0900 && cp <= 0x097F) return "devanagari";
+    if (cp >= 0x0980 && cp <= 0x09FF) return "bengali";
+    if (cp >= 0x0A00 && cp <= 0x0A7F) return "gurmukhi";
+    if (cp >= 0x0A80 && cp <= 0x0AFF) return "gujarati";
+    if (cp >= 0x0B80 && cp <= 0x0BFF) return "tamil";
+    if (cp >= 0x0C00 && cp <= 0x0C7F) return "telugu";
+    if (cp >= 0x0C80 && cp <= 0x0CFF) return "kannada";
+    if (cp >= 0x0D00 && cp <= 0x0D7F) return "malayalam";
+    if (cp >= 0x0D80 && cp <= 0x0DFF) return "sinhala";
+    if (cp >= 0x0E00 && cp <= 0x0E7F) return "thai";
+    if (cp >= 0x0E80 && cp <= 0x0EFF) return "lao";
+    if (cp >= 0x1000 && cp <= 0x109F) return "myanmar";
+    if (cp >= 0x10A0 && cp <= 0x10FF) return "georgian";
+    if (cp >= 0x1200 && cp <= 0x137F) return "ethiopic";
+    if (cp >= 0x1780 && cp <= 0x17FF) return "khmer";
+    if ((cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF)) return "jp";
+    if ((cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0x1100 && cp <= 0x11FF) ||
+        (cp >= 0x3130 && cp <= 0x318F)) return "kr";
+    return nullptr;
+}
+
+inline uint32_t hashFamilyPtr(const char *s) {
+    uint32_t h = 2166136261u;
+    if (!s) return h;
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(s); *p; ++p) {
+        h ^= *p;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+bool isRegionalScriptFontName(const char *fam) {
+    if (!fam || !*fam) return false;
+    for (const char *sub : {
+             "arabic", "hebrew", "thai", "lao", "devanagari", "bengali",
+             "gurmukhi", "gujarati", "tamil", "telugu", "kannada",
+             "malayalam", "sinhala", "myanmar", "georgian", "armenian",
+             "ethiopic", "khmer"}) {
+        if (std::strstr(fam, sub) != nullptr) return true;
+    }
+    return false;
+}
+
+struct MissingGlyphEntry {
+    uint32_t hits = 0;
+    std::string primaryFamily;
+};
+
+struct FontFallbackDiagState {
+    std::mutex mtx;
+    std::vector<std::unique_ptr<std::string>> internPool;
+    uint64_t cacheHits = 0;
+    uint64_t cacheMisses = 0;
+    uint64_t missingTotal = 0;
+    std::unordered_map<uint32_t, MissingGlyphEntry> missingCodepoints;
+};
+
+FontFallbackDiagState &fallbackDiagState() {
+    static FontFallbackDiagState st;
+    return st;
+}
+
+const char *internFallbackFamilyLocked(const char *fam) {
+    if (!fam || !*fam) return "";
+    auto &pool = fallbackDiagState().internPool;
+    for (const auto &p : pool) {
+        if (*p == fam) return p->c_str();
+    }
+    pool.push_back(std::make_unique<std::string>(fam));
+    return pool.back()->c_str();
+}
+
 const char *pickFallbackFamilyForCodepoint(cairo_t *cr,
                                            const char *cpStart,
                                            size_t cpLen,
@@ -81,30 +201,119 @@ const char *pickFallbackFamilyForCodepoint(cairo_t *cr,
                                            float fontSize,
                                            const char *primaryFamily,
                                            const std::vector<const char *> &regFams) {
-    if (cpLen == 1 && static_cast<unsigned char>(cpStart[0]) < 0x80) {
+    const uint32_t cp = decodeUtf8Codepoint(cpStart, cpLen);
+    if (cp < 0x80 || isIgnorableOrZeroWidthCodepoint(cp)) {
         return primaryFamily;
     }
-    selectUiFontFace(cr, primaryFamily, slant, weight);
-    cairo_set_font_size(cr, fontSize);
-    if (scaledFontHasAllGlyphs(cr, cpStart, cpLen)) {
-        return primaryFamily;
+
+    struct CpFallbackCacheEntry {
+        uint64_t epoch = 0;
+        uint32_t cp = 0;
+        uint32_t primHash = 0;
+        uint8_t styleIdx = 0;
+        const char *resolved = nullptr;
+    };
+    constexpr size_t kCacheSize = 512;
+    static CpFallbackCacheEntry sCpCache[kCacheSize];
+
+    const uint64_t ep = (fontManagerEpoch() << 32) ^ (layoutFontEpoch() & 0xFFFFFFFFULL);
+    const uint8_t styleIdx = static_cast<uint8_t>(
+        ((slant != CAIRO_FONT_SLANT_NORMAL) ? 2 : 0) +
+        ((weight == CAIRO_FONT_WEIGHT_BOLD) ? 1 : 0));
+    const uint32_t primHash = hashFamilyPtr(primaryFamily);
+    const size_t slotIdx = (cp ^ (cp >> 9) ^ (primHash * 31u) ^ styleIdx) & (kCacheSize - 1);
+    {
+        std::lock_guard<std::mutex> lk(fallbackDiagState().mtx);
+        CpFallbackCacheEntry &slot = sCpCache[slotIdx];
+        if (slot.resolved && slot.epoch == ep && slot.cp == cp &&
+            slot.primHash == primHash && slot.styleIdx == styleIdx) {
+            ++fallbackDiagState().cacheHits;
+            return slot.resolved;
+        }
+        ++fallbackDiagState().cacheMisses;
     }
-    if (!regFams.empty()) {
-        for (const char *fb : regFams) {
-            selectUiFontFace(cr, fb, slant, weight);
-            cairo_set_font_size(cr, fontSize);
-            if (scaledFontHasAllGlyphs(cr, cpStart, cpLen)) {
-                return fb;
+
+    auto storeCache = [&](const char *res, bool foundGlyph) -> const char * {
+        std::lock_guard<std::mutex> lk(fallbackDiagState().mtx);
+        const char *interned = internFallbackFamilyLocked(res);
+        CpFallbackCacheEntry &slot = sCpCache[slotIdx];
+        slot.epoch = ep;
+        slot.cp = cp;
+        slot.primHash = primHash;
+        slot.styleIdx = styleIdx;
+        slot.resolved = interned;
+        if (!foundGlyph) {
+            ++fallbackDiagState().missingTotal;
+            auto &mm = fallbackDiagState().missingCodepoints;
+            if (mm.size() < 64 || mm.count(cp) > 0) {
+                auto &ent = mm[cp];
+                ++ent.hits;
+                ent.primaryFamily = primaryFamily ? primaryFamily : "";
             }
         }
-        return primaryFamily;
+        return interned;
+    };
+
+    auto probeFamily = [&](const char *fb) -> bool {
+        if (!fb || !*fb) return false;
+        selectUiFontFace(cr, fb, slant, weight);
+        cairo_set_font_size(cr, fontSize);
+        return scaledFontHasAllGlyphs(cr, cpStart, cpLen);
+    };
+
+    if (probeFamily(primaryFamily)) {
+        return storeCache(primaryFamily, true);
     }
+
+    if (!regFams.empty()) {
+        auto probeRegisteredExact = [&](const char *exactKey) -> const char * {
+            for (const char *fb : regFams) {
+                if (std::strcmp(fb, exactKey) == 0 && probeFamily(fb)) return fb;
+            }
+            return nullptr;
+        };
+        auto probeRegisteredMatch = [&](const char *sub) -> const char * {
+            for (const char *fb : regFams) {
+                if (std::strstr(fb, sub) != nullptr && probeFamily(fb)) return fb;
+            }
+            return nullptr;
+        };
+
+        if (cp >= 0xE000 && cp <= 0xF8FF) {
+            if (const char *hit = probeRegisteredExact("falcon-icons")) return storeCache(hit, true);
+        }
+        if (const char *scriptSub = scriptSubstrForCodepoint(cp)) {
+            if (const char *hit = probeRegisteredMatch(scriptSub)) return storeCache(hit, true);
+        }
+        static const char *const kCoreRegFams[] = {
+            "harmonyos sans sc",
+            "noto sans",
+            "puhuiti",
+            "noto sans sc",
+            "falcon-icons",
+        };
+        for (const char *cf : kCoreRegFams) {
+            if (const char *hit = probeRegisteredExact(cf)) return storeCache(hit, true);
+        }
+        if (isCjkIdeographCodepoint(cp)) {
+            for (const char *cjkSub : {"stxihei", "gkai00m", "adobe", "jp", "kr"}) {
+                if (const char *hit = probeRegisteredMatch(cjkSub)) return storeCache(hit, true);
+            }
+        }
+        // Final fallback pass for IPA phonetics, math/symbols, and app-bundled icon fonts:
+        // scan remaining non-regional fonts so glyphs never silently turn into tofu boxes.
+        for (const char *fb : regFams) {
+            if (isRegionalScriptFontName(fb)) continue;
+            if (probeFamily(fb)) return storeCache(fb, true);
+        }
+        return storeCache(primaryFamily, false);
+    }
+
     static const char *const kFallbackFamilies[] = {
         "Noto Sans",
         "HarmonyOS Sans SC",
         "PuHuiTi",
         "Noto Sans SC",
-        "STXihei",
         "falcon-icons",
         "DejaVu Sans",
         "Noto Sans Math",
@@ -114,13 +323,11 @@ const char *pickFallbackFamilyForCodepoint(cairo_t *cr,
     };
     for (const char *fb : kFallbackFamilies) {
         if (std::strcmp(fb, primaryFamily) == 0) continue;
-        selectUiFontFace(cr, fb, slant, weight);
-        cairo_set_font_size(cr, fontSize);
-        if (scaledFontHasAllGlyphs(cr, cpStart, cpLen)) {
-            return fb;
+        if (probeFamily(fb)) {
+            return storeCache(fb, true);
         }
     }
-    return primaryFamily;
+    return storeCache(primaryFamily, false);
 }
 
 template <typename Callback>
@@ -1266,6 +1473,34 @@ std::string resolveNodeImageSrc(const DomNode *node) {
     }
     if (idx >= frames.size()) idx = frames.size() - 1;
     return frames[idx];
+}
+
+std::string exportFontFallbackDiagJson() {
+    std::string mgrStats = exportFontManagerStatsJson();
+    auto &st = fallbackDiagState();
+    std::lock_guard<std::mutex> lk(st.mtx);
+    std::vector<std::pair<uint32_t, MissingGlyphEntry>> missing(
+        st.missingCodepoints.begin(), st.missingCodepoints.end());
+    std::sort(missing.begin(), missing.end(), [](const auto &a, const auto &b) {
+        return a.second.hits > b.second.hits;
+    });
+
+    std::string out = "{\"fontManager\":" + mgrStats +
+                      ",\"cacheHits\":" + std::to_string(st.cacheHits) +
+                      ",\"cacheMisses\":" + std::to_string(st.cacheMisses) +
+                      ",\"missingGlyphTotal\":" + std::to_string(st.missingTotal) +
+                      ",\"missingCodepoints\":[";
+    const size_t limit = std::min<size_t>(missing.size(), 16);
+    for (size_t i = 0; i < limit; ++i) {
+        if (i > 0) out += ",";
+        char cpBuf[16];
+        snprintf(cpBuf, sizeof(cpBuf), "U+%04X", missing[i].first);
+        out += "{\"codepoint\":\"" + std::string(cpBuf) +
+               "\",\"hits\":" + std::to_string(missing[i].second.hits) +
+               ",\"primaryFamily\":\"" + missing[i].second.primaryFamily + "\"}";
+    }
+    out += "]}";
+    return out;
 }
 
 } // namespace openfalcon

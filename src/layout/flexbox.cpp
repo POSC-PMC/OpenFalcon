@@ -1726,6 +1726,10 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
 
 } // namespace
 
+uint64_t layoutFontEpoch() {
+    return g_layoutFontEpoch.load(std::memory_order_acquire);
+}
+
 void clearLayoutFontCaches() {
     g_layoutFontEpoch.fetch_add(1, std::memory_order_acq_rel);
 }
