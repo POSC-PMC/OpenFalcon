@@ -1117,6 +1117,19 @@ JSValue js_of_open_element_ime(JSContext *ctx, JSValueConst, int argc, JSValueCo
     if (val) JS_FreeCString(ctx, val);
     if (ph) JS_FreeCString(ctx, ph);
 
+    int initialPage = 0;
+    if (DomNode *n = bridge->getNode(nid)) {
+        auto it = n->attrs.find("type");
+        if (it != n->attrs.end()) {
+            const std::string &t = it->second;
+            if (t == "number" || t == "digit" || t == "tel" || t == "phone") {
+                initialPage = 2;
+            } else if (t == "password" || t == "email" || t == "url") {
+                initialPage = 3;
+            }
+        }
+    }
+
     bridge->window()->openIme(
         "dom-ime-" + std::to_string(nid), initVal, placeholder, maxLen,
         [ctx, nid](const std::string &, const std::string &finalText, bool confirmed) {
@@ -1148,7 +1161,8 @@ JSValue js_of_open_element_ime(JSContext *ctx, JSValueConst, int argc, JSValueCo
             }
             JS_FreeValue(ctx, fn);
             JS_FreeValue(ctx, global);
-        });
+        },
+        initialPage);
     return JS_UNDEFINED;
 }
 

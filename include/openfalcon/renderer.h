@@ -35,6 +35,10 @@ struct xdg_toplevel;
 
 namespace openfalcon {
 
+namespace ime {
+class ImeController;
+} // namespace ime
+
 #if defined(OF_DISPLAY_WAYLAND)
 class Gles2Renderer;
 
@@ -130,12 +134,12 @@ public:
                  const std::string &placeholder, int maxLen, ImeFinishCallback cb,
                  int initialPage = 0);
     void closeIme(const std::string &uuid, bool invokeCancel = false);
-    bool isImeActive() const { return mIme.active; }
-    void setImeVoiceCallback(ImeVoiceCallback cb) { mImeVoiceCb = std::move(cb); }
+    bool isImeActive() const;
+    void setImeVoiceCallback(ImeVoiceCallback cb);
     void setImeScanState(bool scanning);
     void setImeVoiceState(bool recording, bool transcribing);
     void appendImeText(const std::string &str);
-    bool isImeVoiceRecording() const { return mIme.voiceRecording; }
+    bool isImeVoiceRecording() const;
 
     // Pure-black Hardware Power Menu
     void openPowerMenu(PowerActionCallback cb);
@@ -364,24 +368,7 @@ private:
         std::string action;
     };
 
-    struct ImeState {
-        bool active = false;
-        bool scanning = false;
-        bool voiceRecording = false;
-        bool voiceTranscribing = false;
-        std::string uuid;
-        std::string initialText;
-        std::string text;
-        std::string placeholder;
-        int maxLen = -1;
-        int page = 0; // 0 = lower, 1 = upper, 2 = num/sym
-        uint64_t openSeq = 0;
-        float downX = 0.0f;
-        float downY = 0.0f;
-        std::string pressedAction;
-        ImeFinishCallback cb;
-        std::vector<KeyRect> keys;
-    } mIme;
+    std::unique_ptr<ime::ImeController> mIme;
 
     struct PowerMenuState {
         bool active = false;

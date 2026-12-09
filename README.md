@@ -63,4 +63,4 @@ make x5-stock -j$(nproc)
 
 ## License
 
-MIT License. Bundled third-party components (`third_party/quickjs` and `third_party/vue2`) are distributed under their respective MIT licenses.
+MIT License. Bundled third-party components (`third_party/quickjs` and `third_party/vue2`) are distributed under their respective MIT licenses, and `third_party/googlepinyin` (AOSP PinyinIME) is distributed under the Apache License 2.0.

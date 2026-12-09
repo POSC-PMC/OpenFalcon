@@ -371,6 +371,7 @@ JSValue js_global_startTextEdit(JSContext *ctx, JSValueConst, int argc, JSValueC
     std::string initText;
     std::string placeholder = "输入文字...";
     int32_t maxLen = -1;
+    int initialPage = 0;
 
     JSValue opts = JS_UNDEFINED;
     bool freeOpts = false;
@@ -404,6 +405,37 @@ JSValue js_global_startTextEdit(JSContext *ctx, JSValueConst, int argc, JSValueC
         JSValue mv = JS_GetPropertyStr(ctx, opts, "maxlength");
         if (JS_IsNumber(mv)) JS_ToInt32(ctx, &maxLen, mv);
         JS_FreeValue(ctx, mv);
+
+        JSValue caps = JS_GetPropertyStr(ctx, opts, "capsLockSwitchOn");
+        if (JS_ToBool(ctx, caps) > 0) initialPage = 1;
+        JS_FreeValue(ctx, caps);
+
+        JSValue itv = JS_GetPropertyStr(ctx, opts, "inputType");
+        if (JS_IsString(itv)) {
+            const char *s = JS_ToCString(ctx, itv);
+            if (s) {
+                if (std::strcmp(s, "number") == 0 || std::strcmp(s, "digit") == 0 ||
+                    std::strcmp(s, "phone") == 0 || std::strcmp(s, "tel") == 0) {
+                    initialPage = 2;
+                } else if (std::strcmp(s, "password") == 0 || std::strcmp(s, "ascii") == 0 ||
+                           std::strcmp(s, "email") == 0 || std::strcmp(s, "url") == 0) {
+                    initialPage = 3;
+                }
+                JS_FreeCString(ctx, s);
+            }
+        }
+        JS_FreeValue(ctx, itv);
+
+        JSValue kmv = JS_GetPropertyStr(ctx, opts, "keyboardMode");
+        if (JS_IsString(kmv)) {
+            const char *s = JS_ToCString(ctx, kmv);
+            if (s) {
+                if (std::strcmp(s, "pinyin9") == 0) initialPage = 4;
+                else if (std::strcmp(s, "pinyin26") == 0) initialPage = 5;
+                JS_FreeCString(ctx, s);
+            }
+        }
+        JS_FreeValue(ctx, kmv);
     }
     if (freeOpts) JS_FreeValue(ctx, opts);
 
@@ -468,7 +500,8 @@ JSValue js_global_startTextEdit(JSContext *ctx, JSValueConst, int argc, JSValueC
             JSContext *c1 = nullptr;
             while (JS_ExecutePendingJob(JS_GetRuntime(ctx), &c1) > 0) {}
             dom->markWindowDirty();
-        });
+        },
+        initialPage);
 
     return JS_NewString(ctx, uuid.c_str());
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/renderer.h"
 #include "openfalcon/font_manager.h"
+#include "openfalcon/ime/ime_controller.h"
 #include "openfalcon/platform_config.h"
 #include "openfalcon/qrcode_gen.h"
 #include "openfalcon/richtext.h"
@@ -878,6 +879,7 @@ const struct wl_registry_listener kRegistryListener = {
 WlCairoWindow::WlCairoWindow() {
     mMeasureSurface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 16, 16);
     mMeasureCr = cairo_create(mMeasureSurface);
+    mIme = std::make_unique<ime::ImeController>();
 }
 
 WlCairoWindow::~WlCairoWindow() {
@@ -986,7 +988,7 @@ void WlCairoWindow::injectLogicalTouch(TouchPhase phase, float lx, float ly, int
         handlePowerMenuTouch(phase, lx, ly);
         return;
     }
-    if (mIme.active) {
+    if (isImeActive()) {
         handleImeTouch(phase, lx, ly);
         return;
     }
@@ -1667,6 +1669,7 @@ bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stri
     mStripMode = x3sStripMode;
     mLogicalW = logicalW;
     mLogicalH = logicalH;
+    if (mIme) mIme->setViewportHint(mLogicalW, mLogicalH);
     mOffsetY = x3sStripMode ? stripOffsetY : 0;
     mBufW = x3sStripMode ? std::max(logicalW, prof.surfaceWidth) : logicalW;
     mBufH = x3sStripMode
@@ -1958,16 +1961,30 @@ void WlCairoWindow::showToast(const std::string &msg, int64_t durationMs) {
 }
 
 int64_t WlCairoWindow::checkTimers(int64_t nowMs) {
+    int64_t nextWait = -1;
+    auto mergeWait = [&](int64_t t) {
+        if (t < 0) return;
+        if (nextWait < 0 || t < nextWait) nextWait = t;
+    };
+
     if (!mToast.text.empty()) {
         if (nowMs >= mToast.expireMs) {
             mToast.text.clear();
             mToast.expireMs = 0;
             mDirty = true;
         } else {
-            return mToast.expireMs - nowMs;
+            mergeWait(mToast.expireMs - nowMs);
         }
     }
-    return -1;
+    if (mIme && mIme->isActive()) {
+        std::string beforeSig = mIme->modalSignature();
+        int64_t imeWait = mIme->checkTimers(nowMs);
+        if (mIme->modalSignature() != beforeSig) {
+            mDirty = true;
+        }
+        mergeWait(imeWait);
+    }
+    return nextWait;
 }
 
 void WlCairoWindow::clearScaledSprites() {
@@ -3223,411 +3240,68 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
 void WlCairoWindow::openIme(const std::string &uuid, const std::string &initialText,
                             const std::string &placeholder, int maxLen, ImeFinishCallback cb,
                             int initialPage) {
-    mIme.active = true;
-    ++mIme.openSeq;
-    mIme.scanning = false;
-    mIme.voiceTranscribing = false;
-    mIme.uuid = uuid;
-    mIme.initialText = initialText;
-    mIme.text = initialText;
-    mIme.placeholder = placeholder.empty() ? "输入或直接提笔扫入..." : placeholder;
-    mIme.maxLen = maxLen;
-    mIme.page = std::clamp(initialPage, 0, 2);
-    mIme.pressedAction.clear();
-    mIme.cb = std::move(cb);
+    if (!mIme) return;
+    mIme->setViewportHint(mLogicalW, mLogicalH);
+    mIme->setVoiceCallback(mImeVoiceCb);
+    mIme->open(uuid, initialText, placeholder, maxLen, std::move(cb), initialPage);
     mDirty = true;
 }
 
 void WlCairoWindow::closeIme(const std::string &uuid, bool invokeCancel) {
-    if (!mIme.active) return;
-    if (!uuid.empty() && mIme.uuid != uuid) return;
-    if (mIme.voiceRecording && mImeVoiceCb) {
-        mImeVoiceCb(/*cancelOnly=*/true);
-    }
-    auto cb = std::move(mIme.cb);
-    std::string id = mIme.uuid;
-    std::string initTxt = mIme.initialText;
-    mIme.active = false;
-    mIme.scanning = false;
-    mIme.voiceRecording = false;
-    mIme.voiceTranscribing = false;
-    mIme.keys.clear();
+    if (!mIme || !mIme->isActive()) return;
+    mIme->close(uuid, invokeCancel);
     mDirty = true;
-    if (invokeCancel && cb) {
-        cb(id, initTxt, false);
-    }
+}
+
+bool WlCairoWindow::isImeActive() const {
+    return mIme && mIme->isActive();
+}
+
+void WlCairoWindow::setImeVoiceCallback(ImeVoiceCallback cb) {
+    mImeVoiceCb = std::move(cb);
+    if (mIme) mIme->setVoiceCallback(mImeVoiceCb);
 }
 
 void WlCairoWindow::setImeScanState(bool scanning) {
-    if (mIme.scanning == scanning) return;
-    mIme.scanning = scanning;
-    if (mIme.active) mDirty = true;
+    if (!mIme) return;
+    bool wasActive = mIme->isActive();
+    std::string before = mIme->modalSignature();
+    mIme->setScanState(scanning);
+    if (wasActive && mIme->modalSignature() != before) mDirty = true;
 }
 
 void WlCairoWindow::setImeVoiceState(bool recording, bool transcribing) {
-    if (mIme.voiceRecording == recording && mIme.voiceTranscribing == transcribing) return;
-    mIme.voiceRecording = recording;
-    mIme.voiceTranscribing = transcribing;
-    if (mIme.active) mDirty = true;
+    if (!mIme) return;
+    bool wasActive = mIme->isActive();
+    std::string before = mIme->modalSignature();
+    mIme->setVoiceState(recording, transcribing);
+    if (wasActive && mIme->modalSignature() != before) mDirty = true;
 }
 
 void WlCairoWindow::appendImeText(const std::string &str) {
-    if (!mIme.active || str.empty()) return;
-    std::string add = str;
-    // Strip newlines for single-line input box comfort
-    for (char &c : add) {
-        if (c == '\r' || c == '\n') c = ' ';
-    }
-    while (!add.empty() && add.front() == ' ') add.erase(add.begin());
-    while (!add.empty() && add.back() == ' ') add.pop_back();
-    if (add.empty()) return;
+    if (!mIme || !mIme->isActive()) return;
+    std::string before = mIme->modalSignature();
+    mIme->appendExternalText(str);
+    if (mIme->modalSignature() != before) mDirty = true;
+}
 
-    // Auto-space between two ASCII alphanumeric words
-    if (!mIme.text.empty()) {
-        unsigned char lastC = static_cast<unsigned char>(mIme.text.back());
-        unsigned char firstC = static_cast<unsigned char>(add.front());
-        if (lastC < 128 && firstC < 128 && std::isalnum(lastC) && std::isalnum(firstC)) {
-            add.insert(add.begin(), ' ');
-        }
-    }
-
-    if (mIme.maxLen > 0) {
-        int avail = mIme.maxLen - static_cast<int>(mIme.text.size());
-        if (avail <= 0) return;
-        if (static_cast<int>(add.size()) > avail) {
-            // Trim safely at UTF-8 codepoint boundary
-            int cut = avail;
-            while (cut > 0 && (static_cast<unsigned char>(add[cut]) & 0xC0) == 0x80) --cut;
-            add.resize(static_cast<size_t>(cut));
-        }
-    }
-    mIme.text += add;
-    mDirty = true;
+bool WlCairoWindow::isImeVoiceRecording() const {
+    return mIme && mIme->isVoiceRecording();
 }
 
 void WlCairoWindow::paintImeOverlay(cairo_t *cr) {
-    if (!mIme.active) return;
-    mIme.keys.clear();
-
-    const float W = static_cast<float>(std::max(320, mLogicalW));
-    const float H = static_cast<float>(std::max(140, mLogicalH));
-    const bool compact = (H < 210.0f);
-
-    // Pure-black #000000 backdrop across entire logical viewport
-    cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 1.0);
-    cairo_rectangle(cr, 0, 0, W, H);
-    cairo_fill(cr);
-
-    selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
-
-    // Top bar: [取消] [ #111113 text input box + live cursor ] [确定]
-    auto addKey = [&](float x, float y, float w, float h, const std::string &lbl, const std::string &act,
-                      bool accent = false, bool subtle = false, bool recording = false) {
-        mIme.keys.push_back(KeyRect{x, y, w, h, lbl, act});
-        bool pressed = (mIme.pressedAction == act);
-        roundedRectPath(cr, x, y, w, h, compact ? 6.0 : 8.0);
-        if (recording) {
-            cairo_set_source_rgba(cr, pressed ? 0.62 : 0.78, pressed ? 0.12 : 0.16, pressed ? 0.12 : 0.16, 1.0);
-        } else if (accent) {
-            cairo_set_source_rgba(cr, pressed ? 0.02 : 0.04, pressed ? 0.40 : 0.52, pressed ? 0.82 : 1.0, 1.0);
-        } else if (pressed) {
-            cairo_set_source_rgba(cr, 0.22, 0.23, 0.26, 1.0);
-        } else if (subtle) {
-            cairo_set_source_rgba(cr, 0.10, 0.10, 0.12, 1.0);
-        } else {
-            cairo_set_source_rgba(cr, 0.067, 0.067, 0.075, 1.0); // #111113
-        }
-        cairo_fill_preserve(cr);
-        if (recording) {
-            cairo_set_source_rgba(cr, 0.96, 0.32, 0.32, 1.0);
-        } else {
-            cairo_set_source_rgba(cr, 0.16, 0.16, 0.18, 1.0); // #28282E 1px crisp border
-        }
-        cairo_set_line_width(cr, 1.0);
-        cairo_stroke(cr);
-
-        const double keyFont = compact ? (lbl.size() > 3 ? 14.0 : 17.0) : (lbl.size() > 3 ? 17.0 : 20.0);
-        cairo_set_font_size(cr, keyFont);
-        cairo_text_extents_t ext{};
-        cairo_text_extents(cr, lbl.c_str(), &ext);
-        cairo_font_extents_t fext{};
-        cairo_font_extents(cr, &fext);
-        cairo_set_source_rgba(cr, 0.96, 0.96, 0.98, 1.0);
-        double tx = x + (w - (ext.x_advance > 0 ? ext.x_advance : ext.width)) * 0.5;
-        double ty = y + (h + fext.ascent - fext.descent) * 0.5;
-        cairo_move_to(cr, tx, ty);
-        cairo_show_text(cr, lbl.c_str());
-    };
-
-    const float topY = compact ? 2.0f : 4.0f;
-    const float topH = compact ? 32.0f : 40.0f;
-    const float btnW = 76.0f;
-    const float boxX = 88.0f;
-    const float boxW = std::max(120.0f, W - 176.0f);
-    addKey(6.0f, topY, btnW, topH, "取消", "__CANCEL__", false, true);
-    addKey(W - 6.0f - btnW, topY, btnW, topH, "确定", "__CONFIRM__", true, false);
-
-    // Input preview box (border highlights green when pen-tip scanning, red when listening)
-    roundedRectPath(cr, boxX, topY, boxW, topH, compact ? 6.0 : 8.0);
-    cairo_set_source_rgba(cr, 0.05, 0.05, 0.06, 1.0);
-    cairo_fill_preserve(cr);
-    if (mIme.voiceRecording) {
-        cairo_set_source_rgba(cr, 0.95, 0.26, 0.26, 0.95);
-    } else if (mIme.scanning) {
-        cairo_set_source_rgba(cr, 0.06, 0.78, 0.52, 0.95);
-    } else {
-        cairo_set_source_rgba(cr, 0.04, 0.52, 1.0, 0.85);
-    }
-    cairo_set_line_width(cr, (mIme.voiceRecording || mIme.scanning) ? 1.6 : 1.2);
-    cairo_stroke(cr);
-
-    std::string statusBadge;
-    if (mIme.voiceRecording) statusBadge = "● 正在聆听 · 再按结束";
-    else if (mIme.voiceTranscribing) statusBadge = "正在识别语音…";
-    else if (mIme.scanning) statusBadge = "正在提笔扫入…";
-
-    double badgeReservedW = statusBadge.empty() ? 0.0 : (compact ? 164.0 : 186.0);
-
-    cairo_save(cr);
-    cairo_rectangle(cr, boxX + 8.0, topY + 2.0, std::max(40.0, boxW - 16.0 - badgeReservedW), topH - 4.0);
-    cairo_clip(cr);
-    cairo_set_font_size(cr, compact ? 17.0 : 20.0);
-    cairo_font_extents_t fext{};
-    cairo_font_extents(cr, &fext);
-    double baseY = topY + (topH + fext.ascent - fext.descent) * 0.5;
-    const double curY = topY + (compact ? 5.0 : 7.0);
-    const double curH = topH - (compact ? 10.0 : 14.0);
-    if (mIme.text.empty()) {
-        cairo_set_source_rgba(cr, 0.45, 0.46, 0.49, 1.0);
-        cairo_move_to(cr, boxX + 12.0, baseY);
-        cairo_show_text(cr, mIme.placeholder.c_str());
-        // Cursor bar at start
-        cairo_set_source_rgba(cr, 0.04, 0.52, 1.0, 1.0);
-        cairo_rectangle(cr, boxX + 10.0, curY, 2.0, curH);
-        cairo_fill(cr);
-    } else {
-        cairo_text_extents_t ext{};
-        cairo_text_extents(cr, mIme.text.c_str(), &ext);
-        double tw = ext.x_advance > 0 ? ext.x_advance : ext.width;
-        double maxTextSpan = std::max(40.0, static_cast<double>(boxW) - 34.0 - badgeReservedW);
-        double startX = (tw > maxTextSpan) ? (boxX + 8.0 + maxTextSpan - tw) : (boxX + 12.0);
-        cairo_set_source_rgba(cr, 0.97, 0.97, 0.99, 1.0);
-        cairo_move_to(cr, startX, baseY);
-        cairo_show_text(cr, mIme.text.c_str());
-        cairo_set_source_rgba(cr, 0.04, 0.52, 1.0, 1.0);
-        cairo_rectangle(cr, startX + tw + 2.0, curY, 2.0, curH);
-        cairo_fill(cr);
-    }
-    cairo_restore(cr);
-
-    if (!statusBadge.empty()) {
-        cairo_save(cr);
-        cairo_set_font_size(cr, compact ? 13.0 : 15.0);
-        cairo_text_extents_t bext{};
-        cairo_text_extents(cr, statusBadge.c_str(), &bext);
-        if (mIme.voiceRecording) cairo_set_source_rgba(cr, 0.98, 0.42, 0.42, 1.0);
-        else if (mIme.scanning) cairo_set_source_rgba(cr, 0.20, 0.90, 0.65, 1.0);
-        else cairo_set_source_rgba(cr, 0.45, 0.72, 1.0, 1.0);
-        cairo_move_to(cr, (boxX + boxW - 8.0) - bext.width, baseY - 1.0);
-        cairo_show_text(cr, statusBadge.c_str());
-        cairo_restore(cr);
-    }
-
-    // 4-row responsive keyboard grid across y0..H-bottomPad
-    static const char *kRow0Lower[10] = {"q","w","e","r","t","y","u","i","o","p"};
-    static const char *kRow1Lower[9]  = {"a","s","d","f","g","h","j","k","l"};
-    static const char *kRow2Lower[7]  = {"z","x","c","v","b","n","m"};
-
-    static const char *kRow0Upper[10] = {"Q","W","E","R","T","Y","U","I","O","P"};
-    static const char *kRow1Upper[9]  = {"A","S","D","F","G","H","J","K","L"};
-    static const char *kRow2Upper[7]  = {"Z","X","C","V","B","N","M"};
-
-    static const char *kRow0Num[10]   = {"1","2","3","4","5","6","7","8","9","0"};
-    static const char *kRow1Num[10]   = {"-","/",":",";","(",")","$","&","@","\""};
-    static const char *kRow2Num[8]    = {"#","%","?","!","+","=","*","~"};
-
-    const float usableW = W - 12.0f;
-    const float gapX = 4.0f;
-    const float gapY = compact ? 3.0f : 4.0f;
-    const float y0 = topY + topH + (compact ? 4.0f : 6.0f);
-    const float bottomPad = compact ? 2.0f : 4.0f;
-    const float kh = std::clamp((H - y0 - bottomPad - 3.0f * gapY) / 4.0f,
-                                compact ? 24.0f : 38.0f, 54.0f);
-    const float kw = (usableW - 9.0f * gapX) / 10.0f;
-    const float sideW = std::round(W * 0.128f);
-
-    if (mIme.page == 0 || mIme.page == 1) {
-        const char *const *r0 = (mIme.page == 1) ? kRow0Upper : kRow0Lower;
-        const char *const *r1 = (mIme.page == 1) ? kRow1Upper : kRow1Lower;
-        const char *const *r2 = (mIme.page == 1) ? kRow2Upper : kRow2Lower;
-
-        // Row 0: 10 keys
-        for (int i = 0; i < 10; ++i) {
-            addKey(6.0f + i * (kw + gapX), y0, kw, kh, r0[i], std::string("INS:") + r0[i]);
-        }
-        // Row 1: 9 keys centered
-        float y1 = y0 + kh + gapY;
-        float r1Start = 6.0f + (kw + gapX) * 0.5f;
-        for (int i = 0; i < 9; ++i) {
-            addKey(r1Start + i * (kw + gapX), y1, kw, kh, r1[i], std::string("INS:") + r1[i]);
-        }
-        // Row 2: Shift + 7 keys + Backspace
-        float y2 = y1 + kh + gapY;
-        addKey(6.0f, y2, sideW, kh, mIme.page == 1 ? "⇧ 大写" : "⇧ 小写", "__SHIFT__", false, true);
-        float r2Start = 6.0f + sideW + 6.0f;
-        float r2Span = usableW - 2.0f * (sideW + 6.0f);
-        float kw2 = (r2Span - 6.0f * gapX) / 7.0f;
-        for (int i = 0; i < 7; ++i) {
-            addKey(r2Start + i * (kw2 + gapX), y2, kw2, kh, r2[i], std::string("INS:") + r2[i]);
-        }
-        addKey(W - 6.0f - sideW, y2, sideW, kh, "⌫ 退格", "__BACKSPACE__", false, true);
-    } else {
-        for (int i = 0; i < 10; ++i) {
-            addKey(6.0f + i * (kw + gapX), y0, kw, kh, kRow0Num[i], std::string("INS:") + kRow0Num[i]);
-        }
-        float y1 = y0 + kh + gapY;
-        for (int i = 0; i < 10; ++i) {
-            addKey(6.0f + i * (kw + gapX), y1, kw, kh, kRow1Num[i], std::string("INS:") + kRow1Num[i]);
-        }
-        float y2 = y1 + kh + gapY;
-        float r2Span = usableW - (sideW + 6.0f);
-        float kw2 = (r2Span - 7.0f * gapX) / 8.0f;
-        for (int i = 0; i < 8; ++i) {
-            addKey(6.0f + i * (kw2 + gapX), y2, kw2, kh, kRow2Num[i], std::string("INS:") + kRow2Num[i]);
-        }
-        addKey(W - 6.0f - sideW, y2, sideW, kh, "⌫ 退格", "__BACKSPACE__", false, true);
-    }
-
-    // Row 3: Mode toggle, Voice (tap-once start / tap-again stop), '_', '.', Space, '/', '@', Clear
-    // Note: No Scan button — pressing the pen-tip switch directly scans into the active IME!
-    float y3 = y0 + 3.0f * (kh + gapY);
-    std::string voiceLabel = mIme.voiceRecording ? "● 结束"
-                           : (mIme.voiceTranscribing ? "识别中" : "语音");
-    float modeW = std::round(W * 0.110f);
-    float voiceW = std::round(W * 0.135f);
-    float symW = std::round(W * 0.068f);
-    float clearW = std::round(W * 0.152f);
-    float spaceW = std::max(80.0f, usableW - 7.0f * gapX - modeW - voiceW - 4.0f * symW - clearW);
-
-    float cx = 6.0f;
-    addKey(cx, y3, modeW, kh, (mIme.page == 2) ? "ABC" : "123#", "__MODE__", false, true);
-    cx += modeW + gapX;
-    addKey(cx, y3, voiceW, kh, voiceLabel, "__VOICE_TOGGLE__", false, true, mIme.voiceRecording);
-    cx += voiceW + gapX;
-    addKey(cx, y3, symW, kh, "_", "INS:_");
-    cx += symW + gapX;
-    addKey(cx, y3, symW, kh, ".", "INS:.");
-    cx += symW + gapX;
-    addKey(cx, y3, spaceW, kh, "空格", "INS: ");
-    cx += spaceW + gapX;
-    addKey(cx, y3, symW, kh, "/", "INS:/");
-    cx += symW + gapX;
-    addKey(cx, y3, symW, kh, "@", "INS:@");
-    cx += symW + gapX;
-    addKey(cx, y3, clearW, kh, "清空", "__CLEAR__", false, true);
+    if (!mIme || !mIme->isActive()) return;
+    mIme->paint(cr, mLogicalW, mLogicalH);
 }
 
 bool WlCairoWindow::handleImeTouch(TouchPhase phase, float lx, float ly) {
-    auto findNearestKey = [&](float px, float py, float gapTolerance) -> std::string {
-        std::string bestAct;
-        float bestDistSq = gapTolerance * gapTolerance;
-        for (const auto &k : mIme.keys) {
-            if (px >= k.x && px <= k.x + k.w && py >= k.y && py <= k.y + k.h) {
-                return k.action;
-            }
-            float cx = std::clamp(px, k.x, k.x + k.w);
-            float cy = std::clamp(py, k.y, k.y + k.h);
-            float d2 = (px - cx) * (px - cx) + (py - cy) * (py - cy);
-            if (d2 <= bestDistSq) {
-                bestDistSq = d2;
-                bestAct = k.action;
-            }
-        }
-        return bestAct;
-    };
-
-    if (phase == TouchPhase::Cancel) {
-        mIme.pressedAction.clear();
+    if (!mIme || !mIme->isActive()) return false;
+    std::string before = mIme->modalSignature();
+    bool handled = mIme->handleTouch(static_cast<int>(phase), lx, ly, mLastTouchMs);
+    if (mIme->modalSignature() != before) {
         mDirty = true;
-        return true;
     }
-    if (phase == TouchPhase::Down) {
-        mIme.downX = lx;
-        mIme.downY = ly;
-        mIme.pressedAction = findNearestKey(lx, ly, 7.0f);
-        if (!mIme.pressedAction.empty()) {
-            mDirty = true;
-        }
-        return true;
-    }
-    if (phase == TouchPhase::Move) {
-        // Keep initial key locked during small thumb roll; allow slide-to-correct if moved > 18px
-        if (std::hypot(lx - mIme.downX, ly - mIme.downY) > 18.0f) {
-            std::string hoverAct = findNearestKey(lx, ly, 5.0f);
-            if (hoverAct != mIme.pressedAction) {
-                mIme.pressedAction = hoverAct;
-                mDirty = true;
-            }
-        }
-        return true;
-    }
-    if (phase == TouchPhase::Up) {
-        std::string act;
-        if (std::hypot(lx - mIme.downX, ly - mIme.downY) <= 18.0f && !mIme.pressedAction.empty()) {
-            act = mIme.pressedAction;
-        } else {
-            act = findNearestKey(lx, ly, 6.0f);
-            if (act != mIme.pressedAction) act.clear();
-        }
-        mIme.pressedAction.clear();
-        mDirty = true;
-        if (act.empty()) return true;
-
-        if (act == "__CANCEL__") {
-            if (mIme.voiceRecording && mImeVoiceCb) {
-                mImeVoiceCb(/*cancelOnly=*/true);
-            }
-            auto cb = std::move(mIme.cb);
-            std::string id = mIme.uuid;
-            std::string initTxt = mIme.initialText;
-            mIme.active = false;
-            mIme.scanning = false;
-            mIme.voiceRecording = false;
-            mIme.voiceTranscribing = false;
-            if (cb) cb(id, initTxt, false);
-        } else if (act == "__CONFIRM__") {
-            if (mIme.voiceRecording && mImeVoiceCb) {
-                mImeVoiceCb(/*cancelOnly=*/true);
-            }
-            auto cb = std::move(mIme.cb);
-            std::string id = mIme.uuid;
-            std::string finalTxt = mIme.text;
-            mIme.active = false;
-            mIme.scanning = false;
-            mIme.voiceRecording = false;
-            mIme.voiceTranscribing = false;
-            if (cb) cb(id, finalTxt, true);
-        } else if (act == "__VOICE_TOGGLE__") {
-            if (!mIme.voiceTranscribing && mImeVoiceCb) {
-                mImeVoiceCb(/*cancelOnly=*/false);
-            }
-        } else if (act == "__SHIFT__") {
-            mIme.page = (mIme.page == 1) ? 0 : 1;
-        } else if (act == "__MODE__") {
-            mIme.page = (mIme.page == 2) ? 0 : 2;
-        } else if (act == "__BACKSPACE__") {
-            popLastUtf8(mIme.text);
-        } else if (act == "__CLEAR__") {
-            mIme.text.clear();
-        } else if (act.rfind("INS:", 0) == 0) {
-            std::string ch = act.substr(4);
-            if (mIme.maxLen <= 0 || static_cast<int>(mIme.text.size() + ch.size()) <= mIme.maxLen) {
-                mIme.text += ch;
-            }
-        }
-        return true;
-    }
-    return true;
+    return handled;
 }
 
 namespace {
@@ -3918,7 +3592,7 @@ void WlCairoWindow::paintScene(cairo_t *cr, DomNode *root, bool flip180) {
 
     if (mPowerMenu.active) {
         paintPowerMenuOverlay(cr);
-    } else if (mIme.active) {
+    } else if (isImeActive()) {
         paintImeOverlay(cr);
     } else {
         const bool overlayCoversAll = (mSlideOverlay.root != nullptr && mSlideOverlay.offsetY >= -0.5f);
@@ -4015,17 +3689,12 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
     };
 
     if (mGlRenderer && mGlRenderer->isReady()) {
-        bool hasModal = mPowerMenu.active || mIme.active;
+        bool hasModal = mPowerMenu.active || isImeActive();
         std::string modalSig;
         if (mPowerMenu.active) {
             modalSig = "PWR:" + std::to_string(mPowerMenu.openSeq) + ":" + mPowerMenu.pressedAction;
-        } else if (mIme.active) {
-            modalSig = "IME:" + std::to_string(mIme.openSeq) + ":" +
-                       std::to_string(mIme.page) + ":" + mIme.pressedAction +
-                       ":" + std::to_string(mIme.scanning ? 1 : 0) +
-                       ":" + std::to_string(mIme.voiceRecording ? 1 : 0) +
-                       ":" + std::to_string(mIme.voiceTranscribing ? 1 : 0) +
-                       ":" + mIme.text + ":" + mIme.placeholder;
+        } else if (isImeActive()) {
+            modalSig = mIme->modalSignature();
         }
         auto overlayResolver = [this](const std::string &src, DomNode *owner) -> cairo_surface_t * {
             if (mSlideOverlay.workspaceDir.empty()) return resolveImageSurface(src, owner);
@@ -4054,7 +3723,7 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
             modalSig,
             [this](cairo_t *cr) {
                 if (mPowerMenu.active) paintPowerMenuOverlay(cr);
-                else if (mIme.active) paintImeOverlay(cr);
+                else if (isImeActive()) paintImeOverlay(cr);
             },
             mToast.text,
             [this](cairo_t *cr) { paintToastOverlay(cr); },
@@ -4103,17 +3772,12 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
 bool WlCairoWindow::captureViewportPng(const std::string &outPath, DomNode *root) {
 #if defined(OF_DISPLAY_WAYLAND)
     if (mGlRenderer && mGlRenderer->isReady()) {
-        bool hasModal = mPowerMenu.active || mIme.active;
+        bool hasModal = mPowerMenu.active || isImeActive();
         std::string modalSig;
         if (mPowerMenu.active) {
             modalSig = "PWR:" + std::to_string(mPowerMenu.openSeq) + ":" + mPowerMenu.pressedAction;
-        } else if (mIme.active) {
-            modalSig = "IME:" + std::to_string(mIme.openSeq) + ":" +
-                       std::to_string(mIme.page) + ":" + mIme.pressedAction +
-                       ":" + std::to_string(mIme.scanning ? 1 : 0) +
-                       ":" + std::to_string(mIme.voiceRecording ? 1 : 0) +
-                       ":" + std::to_string(mIme.voiceTranscribing ? 1 : 0) +
-                       ":" + mIme.text + ":" + mIme.placeholder;
+        } else if (isImeActive()) {
+            modalSig = mIme->modalSignature();
         }
         auto overlayResolver = [this](const std::string &src, DomNode *owner) -> cairo_surface_t * {
             if (mSlideOverlay.workspaceDir.empty()) return resolveImageSurface(src, owner);
@@ -4140,7 +3804,7 @@ bool WlCairoWindow::captureViewportPng(const std::string &outPath, DomNode *root
                 modalSig,
                 [this](cairo_t *cr) {
                     if (mPowerMenu.active) paintPowerMenuOverlay(cr);
-                    else if (mIme.active) paintImeOverlay(cr);
+                    else if (isImeActive()) paintImeOverlay(cr);
                 },
                 mToast.text,
                 [this](cairo_t *cr) { paintToastOverlay(cr); },

@@ -724,13 +724,29 @@ JSValue JQObjectTemplate::Caller(JSContext *ctx, JSValueConst this_val, int argc
                     JSValue itv = JS_GetPropertyStr(ctx, opts, "inputType");
                     if (JS_IsString(itv)) {
                         const char *s = JS_ToCString(ctx, itv);
-                        if (s && (std::strcmp(s, "number") == 0 || std::strcmp(s, "digit") == 0 ||
-                                  std::strcmp(s, "phone") == 0)) {
-                            initialPage = 2;
+                        if (s) {
+                            if (std::strcmp(s, "number") == 0 || std::strcmp(s, "digit") == 0 ||
+                                std::strcmp(s, "phone") == 0 || std::strcmp(s, "tel") == 0) {
+                                initialPage = 2;
+                            } else if (std::strcmp(s, "password") == 0 || std::strcmp(s, "ascii") == 0 ||
+                                       std::strcmp(s, "email") == 0 || std::strcmp(s, "url") == 0) {
+                                initialPage = 3;
+                            }
+                            JS_FreeCString(ctx, s);
                         }
-                        if (s) JS_FreeCString(ctx, s);
                     }
                     JS_FreeValue(ctx, itv);
+
+                    JSValue kmv = JS_GetPropertyStr(ctx, opts, "keyboardMode");
+                    if (JS_IsString(kmv)) {
+                        const char *s = JS_ToCString(ctx, kmv);
+                        if (s) {
+                            if (std::strcmp(s, "pinyin9") == 0) initialPage = 4;
+                            else if (std::strcmp(s, "pinyin26") == 0) initialPage = 5;
+                            JS_FreeCString(ctx, s);
+                        }
+                    }
+                    JS_FreeValue(ctx, kmv);
                 }
                 if (freeOpts) JS_FreeValue(ctx, opts);
 

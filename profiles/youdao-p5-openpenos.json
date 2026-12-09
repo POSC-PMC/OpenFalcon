@@ -17,12 +17,13 @@
   "iconFallbackKeys": ["almond_platform", "x3s_platform", "theme-coco", "default"],
   "screen": {
     "width": 960,
-    "height": 280,
+    "height": 266,
     "xOffset": 0,
-    "yOffset": 0,
+    "yOffset": 107,
     "surfaceWidth": 960,
-    "surfaceHeight": 280,
+    "surfaceHeight": 480,
     "stripMode": true,
+    "supportsLeftHandMode": true,
     "gripRightRotates180": true
   },
   "quirks": {
@@ -45,12 +46,12 @@
       "/sys/class/power_supply/rk817-battery"
     ],
     "wifiIface": "wlan0",
-    "alsaCard": 0,
-    "alsaVolumeControl": "DAC Playback Volume",
-    "alsaFallbackControl": "DAC",
+    "alsaCard": 1,
+    "alsaVolumeControl": "Master Playback Volume",
+    "alsaFallbackControl": "Master",
     "volumeCurve": "rk817_db",
-    "volumeRawMin": 148,
-    "volumeRawMax": 252,
+    "volumeRawMin": 120,
+    "volumeRawMax": 255,
     "powerKeyCode": 116,
     "penTipKeyCodes": [183, 184],
     "funcKeyCodes": [115, 1, 158]

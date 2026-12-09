@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.16)
-project(OpenFalcon LANGUAGES C CXX)
+project(OpenFalcon LANGUAGES C CXX ASM)
 
 set(OF_PLATFORM "openpenos" CACHE STRING "Target OS platform: openpenos | youdao_stock | host")
 set_property(CACHE OF_PLATFORM PROPERTY STRINGS openpenos youdao_stock host)
@@ -291,6 +291,36 @@ add_library(jsapi_proxy SHARED
 set_target_properties(jsapi_proxy PROPERTIES OUTPUT_NAME "jsapi_proxy")
 target_link_libraries(jsapi_proxy PRIVATE JQuickBase quickjs dl pthread)
 
+# 3.5. Static googlepinyin core (Apache-2.0, hidden visibility inside runtime)
+add_library(googlepinyin_core STATIC
+    third_party/googlepinyin/share/dictlist.cpp
+    third_party/googlepinyin/share/dicttrie.cpp
+    third_party/googlepinyin/share/lpicache.cpp
+    third_party/googlepinyin/share/matrixsearch.cpp
+    third_party/googlepinyin/share/mystdlib.cpp
+    third_party/googlepinyin/share/ngram.cpp
+    third_party/googlepinyin/share/pinyinime.cpp
+    third_party/googlepinyin/share/searchutility.cpp
+    third_party/googlepinyin/share/spellingtable.cpp
+    third_party/googlepinyin/share/spellingtrie.cpp
+    third_party/googlepinyin/share/splparser.cpp
+    third_party/googlepinyin/share/userdict.cpp
+    third_party/googlepinyin/share/utf16char.cpp
+)
+target_include_directories(googlepinyin_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/googlepinyin/include"
+)
+set_target_properties(googlepinyin_core PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    C_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+)
+target_link_libraries(googlepinyin_core PRIVATE m pthread)
+
+set_source_files_properties(src/ime/pinyin_dict_blob.S PROPERTIES
+    COMPILE_OPTIONS "-I${CMAKE_CURRENT_SOURCE_DIR}/third_party/googlepinyin/data"
+)
+
 # 4. Core runtime sources (platform-agnostic core + runtime JSON DeviceProfile)
 set(OF_RUNTIME_SRCS
     src/abi/jquick_json.cpp
@@ -302,6 +332,10 @@ set(OF_RUNTIME_SRCS
     src/jsapi/system_jsapis.cpp
     src/platform/device_profile.cpp
     src/renderer/font_manager.cpp
+    src/ime/pinyin_dict_blob.S
+    src/ime/pinyin_engine.cpp
+    src/ime/ime_controller.cpp
+    src/ime/ime_painter.cpp
     src/runtime/compat_audit.cpp
     src/runtime/main.cpp
     ${OF_COMPAT_SRCS}
@@ -380,11 +414,9 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
         BUILD_WITH_INSTALL_RPATH TRUE
         INSTALL_RPATH "${OF_FALCON_RPATH}"
     )
-    if(OF_EXTRA_TARGET_LINK_OPTS)
-        target_link_options(falcon PRIVATE ${OF_EXTRA_TARGET_LINK_OPTS})
-    endif()
+    target_link_options(falcon PRIVATE ${OF_EXTRA_TARGET_LINK_OPTS} "-Wl,--exclude-libs,libgooglepinyin_core.a")
     target_link_libraries(falcon PRIVATE
-        jsapi_proxy JQuickBase quickjs
+        jsapi_proxy JQuickBase quickjs googlepinyin_core
         ${OF_DISPLAY_LIBS} ${OF_PLATFORM_LIBS}
         dl pthread m
     )
@@ -393,10 +425,11 @@ else()
     target_link_options(miniapp PRIVATE
         "-rdynamic"
         "-Wl,-rpath,\$ORIGIN/../lib/${OF_MULTIARCH}:\$ORIGIN"
+        "-Wl,--exclude-libs,libgooglepinyin_core.a"
         ${OF_EXTRA_TARGET_LINK_OPTS}
     )
     target_link_libraries(miniapp PRIVATE
-        jsapi_proxy JQuickBase quickjs
+        jsapi_proxy JQuickBase quickjs googlepinyin_core
         ${OF_DISPLAY_LIBS} ${OF_PLATFORM_LIBS}
         dl pthread m
     )
@@ -418,4 +451,15 @@ if(NOT CMAKE_CROSSCOMPILING)
         "-Wl,-rpath,\$ORIGIN"
     )
     target_link_libraries(amr_compat_scan PRIVATE quickjs z dl pthread m)
+
+    # 7. IME engine & controller unit test
+    add_executable(ime_engine_test
+        src/ime/ime_engine_test.cpp
+        src/ime/pinyin_dict_blob.S
+        src/ime/pinyin_engine.cpp
+        src/ime/ime_controller.cpp
+        src/ime/ime_painter.cpp
+        src/renderer/font_manager.cpp
+    )
+    target_link_libraries(ime_engine_test PRIVATE googlepinyin_core cairo freetype fontconfig m pthread)
 endif()

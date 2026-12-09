@@ -130,7 +130,7 @@ export default {
       globalMod.on("textEditFinished", onDone);
       this.imeUuid = globalMod.startTextEdit({
         text: this.inputPreview,
-        placeholder: "直接提笔扫描文字，或点「语音」短按开始/再按结束..."
+        placeholder: "支持拼音26键/9键、直接提笔扫入或点「语音」输入..."
       });
     },
     goBack() {
@@ -154,7 +154,7 @@ export default {
       this.gripHand = hand;
       $falcon.toast(hand === "right"
         ? "已切换为右手握笔（屏幕旋转 180° · 右手拼图方向）"
-        : "已切换为左手握笔（默认方向 · 左手拼图方向）");
+        : "已切换为左手握笔（默认方向 · 左手 OCR 拼图方向）");
     },
     scanWifi(silent) {
       if (this.scanning) return;
@@ -256,6 +256,7 @@ export default {
       globalMod.on("textEditFinished", onDone);
       this.imeUuid = globalMod.startTextEdit({
         text: "",
+        inputType: "password",
         placeholder: sec === "EAP"
           ? ("输入 账号:密码 连接企业网 " + ssid)
           : ("输入 " + ssid + " 密码（至少 8 位）")
