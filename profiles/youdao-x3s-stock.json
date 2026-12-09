@@ -1,0 +1,60 @@
+{
+  "boardId": "youdao-x3s",
+  "platformId": "x3s_platform",
+  "theme": "theme-x3s",
+  "deviceModel": "Youdao Dictionary Pen X3S",
+  "shortModel": "Youdao X3S",
+  "osName": "YoudaoOS",
+  "osVersion": "YoudaoOS",
+  "fallbackSn": "YOUDAO-X3S",
+  "fallbackSku": "OVERHEAD_X3S_SKU_CHN_STD",
+  "defaultFontFamily": "HarmonyOS Sans SC",
+  "defaultHomeAppId": "8080222437664451",
+  "topPanelAppId": "8080222501178405",
+  "protectedResidentAppIds": ["8080222501178405"],
+  "bootServices": ["falcon://8080252464522508/lookup", "falcon://8080282263329158/userCenter"],
+  "desktopFallbackPlatforms": ["x3s_platform", "almond_platform", "coco_platform"],
+  "iconFallbackKeys": ["x3s_platform", "theme-x3s", "almond_platform", "theme-coco", "default"],
+  "screen": {
+    "width": 800,
+    "height": 254,
+    "xOffset": 0,
+    "yOffset": 113,
+    "surfaceWidth": 800,
+    "surfaceHeight": 480,
+    "stripMode": true,
+    "supportsLeftHandMode": true,
+    "gripRightRotates180": false
+  },
+  "storage": {
+    "tempDir": "/tmp",
+    "fontsXmlPath": "/etc/miniapp/resources/fonts/fonts.xml",
+    "packageRegistryFiles": [
+      "/etc/miniapp/resources/local_packages.json",
+      "/userdisk/miniapp/data/mini_app/pkg/packages.json"
+    ],
+    "packageSearchRoots": [
+      "/userdisk/miniapp/data/mini_app/pkg"
+    ],
+    "presetPackageDirs": [
+      "/etc/miniapp/resources/presetpkgs"
+    ],
+    "appDataRoot": "/userdisk/miniapp/data/mini_app/data",
+    "extraAppDataRoots": [
+      "/userdata/miniapp/data/mini_app/data"
+    ],
+    "stockJsapiLibs": [
+      "/etc/miniapp/jsapis/libjsapi_export.so"
+    ]
+  },
+  "quirks": {
+    "readOnlyStockFs": true,
+    "useStockJsapiExport": true,
+    "useStockPackageBridge": true,
+    "resolveHomeAliasFromRegistry": true,
+    "suppressSliderEcho": true,
+    "interceptStockTextEdit": true,
+    "filterSyntheticKeepAwakeTap": true,
+    "enableStockEdgeGestures": true
+  }
+}

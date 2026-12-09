@@ -792,6 +792,13 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
             prof.yOffset = 107;
             prof.surfaceHeight = 480;
         }
+    } else if (prof.platformId == "x3s_platform") {
+        // X3S runs an 800x254 strip centered inside an 800x480 Weston fullscreen surface
+        if (prof.screenWidth == 800 && prof.screenHeight == 254 && prof.surfaceHeight == 0) {
+            if (prof.yOffset == 0) prof.yOffset = 113;
+            prof.surfaceWidth = 800;
+            prof.surfaceHeight = 480;
+        }
     } else if (prof.platformId == "popcorn_platform" || prof.platformId == "y02_1_platform") {
         prof.defaultFontFamily = "HarmonyOS Sans SC";
         prof.desktopFallbackPlatforms = {

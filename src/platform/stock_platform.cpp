@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
 #include <fstream>
 #include <limits.h>
@@ -13,6 +14,8 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <sys/ipc.h>
+#include <sys/shm.h>
 #include <sys/stat.h>
 
 namespace openfalcon {
@@ -31,6 +34,68 @@ bool dirExists(const char *path) {
 
 bool isSecondaryPath(const std::string &p) {
     return p.rfind("/oem/secondary/", 0) == 0 || p.rfind("/userdisk/secondary/", 0) == 0;
+}
+
+void ensureStockDbusSessionEnv() {
+    if (const char *cur = std::getenv("DBUS_SESSION_BUS_ADDRESS"); cur && cur[0]) {
+        return;
+    }
+
+    static constexpr const char *kDbusConf = "/oem/YoudaoDictPen/output/configs/yd_dbus_session.conf";
+    if (fileExists(kDbusConf)) {
+        key_t key = ftok(kDbusConf, 1);
+        if (key != static_cast<key_t>(-1)) {
+            int shmid = shmget(key, 0, 0);
+            if (shmid >= 0) {
+                struct shmid_ds ds{};
+                size_t maxLen = 524;
+                if (shmctl(shmid, IPC_STAT, &ds) == 0 && ds.shm_segsz < maxLen) {
+                    maxLen = ds.shm_segsz;
+                }
+                const void *ptr = shmat(shmid, nullptr, SHM_RDONLY);
+                if (ptr != reinterpret_cast<const void *>(-1)) {
+                    const auto *buf = static_cast<const unsigned char *>(ptr);
+                    std::string addr;
+                    for (size_t off = 0; off <= 16 && off + 5 <= maxLen; ++off) {
+                        if (std::memcmp(buf + off, "unix:", 5) == 0) {
+                            for (size_t i = off; i < maxLen && addr.size() < 511; ++i) {
+                                unsigned char c = buf[i];
+                                if (c >= 0x21 && c < 0x7f) {
+                                    addr.push_back(static_cast<char>(c));
+                                } else {
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    shmdt(ptr);
+                    if (addr.size() > 5) {
+                        setenv("DBUS_SESSION_BUS_ADDRESS", addr.c_str(), 1);
+                        fprintf(stderr, "[OpenFalcon/Stock] Seeded DBUS_SESSION_BUS_ADDRESS from YDbusEnv shm: %s\n",
+                                addr.c_str());
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    void *ipcHandle = dlopen("libyddal_base_ipc.so", RTLD_LAZY | RTLD_NOLOAD);
+    if (!ipcHandle) {
+        ipcHandle = RTLD_DEFAULT;
+    }
+    using YDbusEnvFn = void (*)(void *);
+    auto ctor = reinterpret_cast<YDbusEnvFn>(dlsym(ipcHandle, "_ZN11YDALBASEAPI8YDbusEnvC1Ev"));
+    auto initFn = reinterpret_cast<YDbusEnvFn>(dlsym(ipcHandle, "_ZN11YDALBASEAPI8YDbusEnv4initEv"));
+    if (ctor && initFn) {
+        alignas(16) unsigned char dummy[64] = {};
+        ctor(dummy);
+        initFn(dummy);
+        if (const char *addr = std::getenv("DBUS_SESSION_BUS_ADDRESS"); addr && addr[0]) {
+            fprintf(stderr, "[OpenFalcon/Stock] Seeded DBUS_SESSION_BUS_ADDRESS via YDbusEnv::init()\n");
+        }
+    }
 }
 
 WlCairoWindow *g_stockWin = nullptr;
@@ -57,6 +122,7 @@ public:
         // Ensure fontconfig/libc have zh_CN UTF-8 locale even when launched from minimal daemon env
         setenv("LC_ALL", "zh_CN.utf8", 0);
         setenv("LANG", "zh_CN.utf8", 0);
+        ensureStockDbusSessionEnv();
 
         g_stockWin = window;
         g_stockGripRightRotates180 = mProfile.gripRightRotates180;
