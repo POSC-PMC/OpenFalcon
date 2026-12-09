@@ -704,6 +704,168 @@ JSValue js_global_falseStub(JSContext *ctx, JSValueConst, int, JSValueConst *) {
     return JS_FALSE;
 }
 
+bool queryDenialDesktopStatus(std::string &outVersion) {
+    outVersion.clear();
+    if (access("/mnt/userdisk/denial/current/run-denial-openpenos.sh", X_OK) != 0 ||
+        access("/mnt/userdisk/denial/current/deniald", X_OK) != 0) {
+        return false;
+    }
+    std::ifstream vf("/mnt/userdisk/denial/current/openpenos-release-version");
+    if (vf.is_open()) {
+        std::getline(vf, outVersion);
+        while (!outVersion.empty() && (outVersion.back() == '\r' || outVersion.back() == '\n' || outVersion.back() == ' ')) {
+            outVersion.pop_back();
+        }
+    }
+    if (outVersion.empty()) outVersion = "0.1.x";
+    return true;
+}
+
+std::string queryDefaultDesktopEnv() {
+    std::ifstream fp("/userdata/cfg/sys_config.conf");
+    if (!fp.is_open()) return "openfalcon";
+    std::string line;
+    while (std::getline(fp, line)) {
+        if (line.rfind("desktop_env=", 0) == 0) {
+            std::string v = line.substr(12);
+            while (!v.empty() && (v.back() == '\r' || v.back() == '\n' || v.back() == ' ')) v.pop_back();
+            if (v == "denial") return "denial";
+            return "openfalcon";
+        }
+    }
+    return "openfalcon";
+}
+
+bool writeDefaultDesktopEnv(const std::string &target) {
+    if (target != "openfalcon" && target != "denial") return false;
+    mkdir("/userdata", 0755);
+    mkdir("/userdata/cfg", 0755);
+    const std::string cfgPath = "/userdata/cfg/sys_config.conf";
+    const std::string tmpPath = cfgPath + ".desktop.tmp";
+    std::vector<std::string> lines;
+    bool found = false;
+    {
+        std::ifstream in(cfgPath);
+        std::string line;
+        while (in.is_open() && std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.rfind("desktop_env=", 0) == 0) {
+                lines.push_back("desktop_env=" + target);
+                found = true;
+            } else {
+                lines.push_back(line);
+            }
+        }
+    }
+    if (!found) lines.push_back("desktop_env=" + target);
+    {
+        std::ofstream out(tmpPath, std::ios::trunc);
+        if (!out.is_open()) return false;
+        for (const auto &l : lines) out << l << "\n";
+        out.flush();
+        if (!out.good()) return false;
+    }
+    chmod(tmpPath.c_str(), 0644);
+    return rename(tmpPath.c_str(), cfgPath.c_str()) == 0;
+}
+
+JSValue js_global_getDesktopInfo(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string ver;
+    bool installed = queryDenialDesktopStatus(ver);
+    std::string defEnv = queryDefaultDesktopEnv();
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "current", JS_NewString(ctx, "openfalcon"));
+    JS_SetPropertyStr(ctx, obj, "defaultDesktop", JS_NewString(ctx, defEnv.c_str()));
+    JS_SetPropertyStr(ctx, obj, "denialInstalled", JS_NewBool(ctx, installed));
+    JS_SetPropertyStr(ctx, obj, "denialVersion", JS_NewString(ctx, ver.c_str()));
+    JS_SetPropertyStr(ctx, obj, "denialRoot", JS_NewString(ctx, "/mnt/userdisk/denial"));
+    invokeSuccessIfPresent(ctx, argc, argv, obj);
+    return obj;
+}
+
+JSValue js_global_setDefaultDesktop(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string target;
+    if (argc > 0) {
+        if (JS_IsString(argv[0])) {
+            const char *s = JS_ToCString(ctx, argv[0]);
+            if (s) { target = s; JS_FreeCString(ctx, s); }
+        } else if (JS_IsObject(argv[0])) {
+            target = extractOptStrProp(ctx, argv[0], "desktop",
+                     extractOptStrProp(ctx, argv[0], "target", ""));
+        }
+    }
+    JSValue res = JS_NewObject(ctx);
+    std::string ver;
+    bool installed = queryDenialDesktopStatus(ver);
+    if (target != "openfalcon" && target != "denial") {
+        JS_SetPropertyStr(ctx, res, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, res, "error", JS_NewString(ctx, "未知桌面类型"));
+        return res;
+    }
+    if (target == "denial" && !installed) {
+        JS_SetPropertyStr(ctx, res, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, res, "error", JS_NewString(ctx, "Denial 桌面尚未部署到 /mnt/userdisk/denial"));
+        return res;
+    }
+    bool ok = writeDefaultDesktopEnv(target);
+    JS_SetPropertyStr(ctx, res, "ok", JS_NewBool(ctx, ok));
+    JS_SetPropertyStr(ctx, res, "defaultDesktop", JS_NewString(ctx, target.c_str()));
+    invokeSuccessIfPresent(ctx, argc, argv, res);
+    return res;
+}
+
+JSValue js_global_switchDesktop(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string target = "denial";
+    bool persist = false;
+    if (argc > 0) {
+        if (JS_IsString(argv[0])) {
+            const char *s = JS_ToCString(ctx, argv[0]);
+            if (s) { target = s; JS_FreeCString(ctx, s); }
+        } else if (JS_IsObject(argv[0])) {
+            target = extractOptStrProp(ctx, argv[0], "desktop",
+                     extractOptStrProp(ctx, argv[0], "target", "denial"));
+            JSValue pv = JS_GetPropertyStr(ctx, argv[0], "persist");
+            if (JS_IsBool(pv)) persist = (JS_ToBool(ctx, pv) != 0);
+            JS_FreeValue(ctx, pv);
+        }
+    }
+    if (argc > 1 && JS_IsBool(argv[1])) {
+        persist = (JS_ToBool(ctx, argv[1]) != 0);
+    }
+    JSValue res = JS_NewObject(ctx);
+    std::string ver;
+    bool installed = queryDenialDesktopStatus(ver);
+    if (target == "denial" && !installed) {
+        JS_SetPropertyStr(ctx, res, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, res, "error", JS_NewString(ctx, "Denial 桌面尚未安装 (/mnt/userdisk/denial)"));
+        return res;
+    }
+    if (target != "denial" && target != "openfalcon") {
+        JS_SetPropertyStr(ctx, res, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, res, "error", JS_NewString(ctx, "不支持的目标桌面"));
+        return res;
+    }
+    if (persist) {
+        writeDefaultDesktopEnv(target);
+    }
+    if (access("/usr/local/sbin/openpenos-desktop", X_OK) != 0) {
+        JS_SetPropertyStr(ctx, res, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, res, "error", JS_NewString(ctx, "缺少 /usr/local/sbin/openpenos-desktop 切换器"));
+        return res;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        execl("/usr/local/sbin/openpenos-desktop", "openpenos-desktop",
+              "switch", target.c_str(), static_cast<char *>(nullptr));
+        _exit(127);
+    }
+    JS_SetPropertyStr(ctx, res, "ok", JS_NewBool(ctx, pid > 0));
+    JS_SetPropertyStr(ctx, res, "target", JS_NewString(ctx, target.c_str()));
+    invokeSuccessIfPresent(ctx, argc, argv, res);
+    return res;
+}
+
 JSValue js_sysinfo_getHandedness(JSContext *ctx, JSValueConst, int, JSValueConst *) {
     return JS_NewBool(ctx, currentGripHand() == PenGripHand::Right);
 }
@@ -4281,6 +4443,9 @@ JSModuleDef *loadGlobalModule(JSContext *ctx, const char *name) {
         {"getAiStatus", js_ai_getStatus, 1},
         {"getAiModels", js_ai_getModels, 1},
         {"selectAiModel", js_ai_selectModel, 2},
+        {"getDesktopInfo", js_global_getDesktopInfo, 1},
+        {"setDefaultDesktop", js_global_setDefaultDesktop, 1},
+        {"switchDesktop", js_global_switchDesktop, 2},
     };
     return buildSimpleCModule(ctx, name, kEntries, "Global");
 }

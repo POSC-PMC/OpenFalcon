@@ -12,6 +12,9 @@ export default {
       brightness: 65,
       vol: 60,
       gripHand: "right",
+      defaultDesktop: "openfalcon",
+      denialInstalled: false,
+      denialVersion: "",
       ocrModel: "ppocrv5-mobile",
       asrModel: "sense-voice-zh-en-ja-ko-yue",
       ocrModels: [],
@@ -45,6 +48,16 @@ export default {
       try {
         const gh = globalMod.getGripHand();
         if (gh === "left" || gh === "right") this.gripHand = gh;
+      } catch (_) {}
+      try {
+        if (globalMod.getDesktopInfo) {
+          const d = globalMod.getDesktopInfo();
+          if (d) {
+            this.defaultDesktop = d.defaultDesktop || "openfalcon";
+            this.denialInstalled = !!d.denialInstalled;
+            this.denialVersion = d.denialVersion || "";
+          }
+        }
       } catch (_) {}
       try {
         const v = volume.getVolume();
@@ -155,6 +168,33 @@ export default {
       $falcon.toast(hand === "right"
         ? "已切换为右手握笔（屏幕旋转 180° · 右手拼图方向）"
         : "已切换为左手握笔（默认方向 · 左手 OCR 拼图方向）");
+    },
+    setDefaultDesktopEnv(target) {
+      if (!globalMod.setDefaultDesktop) {
+        $falcon.toast("当前运行时未启用桌面切换接口");
+        return;
+      }
+      const res = globalMod.setDefaultDesktop(target);
+      if (res && res.ok) {
+        this.defaultDesktop = target;
+        $falcon.toast(target === "denial"
+          ? "已将开机默认桌面设为 Denial（重启后自动进入）"
+          : "已将开机默认桌面设为 OpenFalcon");
+      } else {
+        $falcon.toast((res && res.error) || "设置默认桌面失败");
+      }
+    },
+    switchToDenialNow() {
+      if (!this.denialInstalled) {
+        $falcon.toast("未检测到 /mnt/userdisk/denial，请先执行 scripts/deploy-denial.sh 部署");
+        return;
+      }
+      if (!globalMod.switchDesktop) return;
+      $falcon.toast("正在热切换至 Denial 桌面...");
+      const res = globalMod.switchDesktop("denial");
+      if (res && res.ok === false) {
+        $falcon.toast(res.error || "切换失败");
+      }
     },
     scanWifi(silent) {
       if (this.scanning) return;
@@ -529,6 +569,32 @@ export default {
               staticClass: [this.gripHand === "left" ? "chipActive" : "chip"],
               on: { click: () => this.setGrip("left") }
             }, [h("text", { staticClass: ["chipTxt"] }, ["左手握笔"])])
+          ])
+        ]),
+        h("div", { staticClass: ["gripSection"] }, [
+          h("div", { staticClass: ["gripInfoCol"] }, [
+            h("text", { staticClass: ["label"] }, ["桌面环境 (OpenFalcon / Denial)"]),
+            h("text", { staticClass: ["hintTxt"] }, [
+              this.denialInstalled
+                ? ("已部署 Denial " + (this.denialVersion || "") + " · 开机默认: " + (this.defaultDesktop === "denial" ? "Denial" : "OpenFalcon"))
+                : "Denial 未部署 · 可在宿主机运行 ./scripts/deploy-denial.sh 安装至 userdisk"
+            ])
+          ]),
+          h("div", { staticClass: ["btnGroup"] }, [
+            h("div", {
+              staticClass: [this.defaultDesktop === "openfalcon" ? "chipActive" : "chip"],
+              on: { click: () => this.setDefaultDesktopEnv("openfalcon") }
+            }, [h("text", { staticClass: ["chipTxt"] }, ["默认Falcon"])]),
+            h("div", {
+              staticClass: [this.defaultDesktop === "denial" ? "chipActive" : "chip"],
+              on: { click: () => this.setDefaultDesktopEnv("denial") }
+            }, [h("text", { staticClass: ["chipTxt"] }, ["默认Denial"])]),
+            ...(this.denialInstalled ? [
+              h("div", {
+                staticClass: ["chipActive"],
+                on: { click: () => this.switchToDenialNow() }
+              }, [h("text", { staticClass: ["chipTxt"] }, ["进入Denial"])])
+            ] : [])
           ])
         ]),
         h("div", { staticClass: ["gripSection"] }, [

@@ -28,6 +28,8 @@ export default {
       audioPaused: false,
       audioAppId: "",
       audioAppName: "",
+      denialInstalled: false,
+      denialVersion: "",
       tickTimer: 0
     };
   },
@@ -76,6 +78,15 @@ export default {
           this.wifiText = w.ssid;
         } else {
           this.wifiText = "未连接";
+        }
+      } catch (_) {}
+      try {
+        if (globalMod.getDesktopInfo) {
+          const d = globalMod.getDesktopInfo();
+          if (d) {
+            this.denialInstalled = !!d.denialInstalled;
+            this.denialVersion = d.denialVersion || "";
+          }
         }
       } catch (_) {}
       this.refreshRunningState();
@@ -130,6 +141,15 @@ export default {
       } catch (_) {
         this.apps = [];
       }
+      try {
+        if (globalMod.getDesktopInfo) {
+          const d = globalMod.getDesktopInfo();
+          if (d) {
+            this.denialInstalled = !!d.denialInstalled;
+            this.denialVersion = d.denialVersion || "";
+          }
+        }
+      } catch (_) {}
       this.refreshRunningState();
     },
     launchApp(app) {
@@ -146,6 +166,15 @@ export default {
         if (pm.stopApp) pm.stopApp(app.appid);
         $falcon.toast("已关闭 " + (app.appName || app.appid));
       } catch (_) {}
+      try {
+        if (globalMod.getDesktopInfo) {
+          const d = globalMod.getDesktopInfo();
+          if (d) {
+            this.denialInstalled = !!d.denialInstalled;
+            this.denialVersion = d.denialVersion || "";
+          }
+        }
+      } catch (_) {}
       this.refreshRunningState();
     },
     openTasks() {
@@ -153,6 +182,17 @@ export default {
     },
     openSettings() {
       $falcon.navTo("settings");
+    },
+    enterDenialDesktop() {
+      if (!globalMod.switchDesktop) {
+        $falcon.toast("当前运行时未启用桌面切换接口");
+        return;
+      }
+      $falcon.toast("正在切换至 Denial 桌面...");
+      const r = globalMod.switchDesktop("denial");
+      if (r && r.ok === false) {
+        $falcon.toast(r.error || "无法切换至 Denial 桌面");
+      }
     },
     openPower() {
       globalMod.openPowerMenu();
@@ -436,6 +476,25 @@ export default {
         on: { click: () => this.launchApp(app) }
       }, cardChildren);
     });
+
+    // Optional second desktop environment card (Denial Flutter/Wayland ecosystem)
+    if (this.denialInstalled) {
+      cards.push(
+        h("div", {
+          key: "__denial_desktop__",
+          staticClass: ["cardResident"],
+          on: { click: () => this.enterDenialDesktop() }
+        }, [
+          h("div", { staticClass: ["iconWrap"] }, [
+            h("text", { staticClass: ["iconGlyph"] }, ["D"])
+          ]),
+          h("text", { staticClass: ["appTitle"] }, ["Denial 桌面"]),
+          h("text", { staticClass: ["appSubResident"] }, [
+            "Flutter 生态 · " + (this.denialVersion || "点击切换")
+          ])
+        ])
+      );
+    }
 
     // Built-in pure-black System Settings card
     cards.push(
