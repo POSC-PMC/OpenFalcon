@@ -784,7 +784,10 @@ FailedPluginDiag inspectFailedPluginElf(const std::string &fullPath,
                        std::to_string(hostBits) + "位）";
         diag.uiDetail = "此应用依赖 " + std::to_string(diag.elfBits) + " 位 " + diag.elfArch +
                         (diag.libcKind == "uClibc" ? " (uClibc)" : "") + " 插件 " + diag.fileName +
-                        "，无法在 " + std::to_string(hostBits) + " 位 " + hostModel + " 上加载";
+                        "，无法在 " + std::to_string(hostBits) + " 位 " + hostModel + " 上直接加载";
+        if (hostBits == 64 && diag.elfBits == 32 && diag.libcKind == "uClibc") {
+            diag.uiDetail += "（可在 OpenFalcon Hub 更新页安装 32 位兼容引擎）";
+        }
     } else if (diag.libcKind == "uClibc") {
 #if !defined(__UCLIBC__)
         diag.uiTitle = "插件运行库不兼容（uClibc）";
@@ -929,12 +932,36 @@ SubEngineCandidate detectSubEngineForApp(const std::string &workspaceDir) {
         if (const char *eb = std::getenv("OPENFALCON_COMPAT32_UCLIBC_BIN")) {
             if (eb[0]) bin = eb;
         }
-        if (bin.empty()) bin = "/userdisk/openfalcon/compat32-uclibc/bin/miniapp32";
+        if (bin.empty()) {
+            const char *kCands[] = {
+                "/userdisk/openfalcon/compat32-uclibc/bin/miniapp32",
+                "/userdata/openfalcon/compat32-uclibc/bin/miniapp32",
+            };
+            for (const char *c : kCands) {
+                if (::access(c, X_OK) == 0) {
+                    bin = c;
+                    break;
+                }
+            }
+            if (bin.empty()) bin = kCands[0];
+        }
     } else {
         if (const char *eb = std::getenv("OPENFALCON_COMPAT32_GLIBC_BIN")) {
             if (eb[0]) bin = eb;
         }
-        if (bin.empty()) bin = "/userdisk/openfalcon/compat32-glibc/bin/miniapp32";
+        if (bin.empty()) {
+            const char *kCands[] = {
+                "/userdisk/openfalcon/compat32-glibc/bin/miniapp32",
+                "/userdata/openfalcon/compat32-glibc/bin/miniapp32",
+            };
+            for (const char *c : kCands) {
+                if (::access(c, X_OK) == 0) {
+                    bin = c;
+                    break;
+                }
+            }
+            if (bin.empty()) bin = kCands[0];
+        }
     }
 
     if (::access(bin.c_str(), X_OK) != 0) {

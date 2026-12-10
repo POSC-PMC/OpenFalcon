@@ -655,7 +655,9 @@ void *vhal_dlopen(const char *filename, int flag) {
         !hasDirPrefix(canon, "/lib") &&
         !hasDirPrefix(canon, "/lib64") &&
         !hasDirPrefix(canon, "/userdisk/openfalcon/compat32-uclibc/lib") &&
-        !hasDirPrefix(canon, "/userdisk/openfalcon/compat32-glibc/lib")) {
+        !hasDirPrefix(canon, "/userdisk/openfalcon/compat32-glibc/lib") &&
+        canon.find("/compat32-uclibc/lib/") == std::string::npos &&
+        canon.find("/compat32-glibc/lib/") == std::string::npos) {
         installPluginVhalHooks(canon);
     }
     return h;

@@ -61,6 +61,15 @@ make x7p-stock -j$(nproc)
 make x5-stock -j$(nproc)
 ```
 
+### 7. 32-bit `uClibc-ng` Compatibility Sub-Engine (`OF_DISPLAY=shm_proxy` for 64-bit Stock Targets)
+```bash
+# Build 32-bit uClibc dependencies (sqlite3 + mbedTLS libcurl), sub-engine binary, and self-contained runtime pack
+make compat32-uclibc-pack -j$(nproc)
+
+# Or build all stock flavors (r3, x5, p5/x3s, x7p) + compat32-uclibc-pack in one command
+make stock-all -j$(nproc)
+```
+
 ## License
 
 MIT License. Bundled third-party components (`third_party/quickjs` and `third_party/vue2`) are distributed under their respective MIT licenses, and `third_party/googlepinyin` (AOSP PinyinIME) is distributed under the Apache License 2.0.

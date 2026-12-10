@@ -57,6 +57,7 @@ R3_SYSROOT ?= $(abspath ../build/r3-sysroot)
 R3_DEPS_DIR ?= $(abspath ../build/r3-deps)
 R3_BUILD_DIR ?= build/r3-stock
 COMPAT32_UCLIBC_BUILD_DIR ?= build/compat32-uclibc
+COMPAT32_UCLIBC_PACK_DIR ?= build/compat32-uclibc-pack
 
 X7P_SYSROOT ?= $(abspath ../build/x7p-sysroot)
 X7P_DEPS_DIR ?= $(abspath ../build/x7p-deps)
@@ -67,7 +68,7 @@ X5_SYSROOT ?= $(abspath ../build/x5-sysroot)
 X5_DEPS_DIR ?= $(abspath ../build/x5-deps)
 X5_BUILD_DIR ?= build/x5-stock
 
-.PHONY: all p5-stock r3-stock compat32-uclibc x7p-stock x5-stock clean install
+.PHONY: all p5-stock x3s-stock r3-stock compat32-uclibc-deps compat32-uclibc compat32-uclibc-pack x7p-stock x5-stock stock-all clean install
 
 all:
 	@cmake -S . -B $(BUILD_DIR) $(CMAKE_GEN) \
@@ -94,6 +95,10 @@ p5-stock:
 	@cmake --build $(P5_BUILD_DIR) --parallel
 	@cp -f third_party/vue2/vue.runtime.common.prod.js $(P5_BUILD_DIR)/vue.runtime.common.prod.js
 
+# X3S stock firmware shares the AArch64 Buildroot glibc 2.29 Wayland runtime binary with P5
+# paired with profiles/youdao-x3s-stock.json at packaging/deployment time.
+x3s-stock: p5-stock
+
 r3-stock:
 	@cmake -S . -B $(R3_BUILD_DIR) $(CMAKE_GEN) \
 		-DCMAKE_SYSTEM_NAME=Linux \
@@ -113,7 +118,10 @@ r3-stock:
 	@cmake --build $(R3_BUILD_DIR) --parallel
 	@cp -f third_party/vue2/vue.runtime.common.prod.js $(R3_BUILD_DIR)/vue.runtime.common.prod.js
 
-compat32-uclibc:
+compat32-uclibc-deps:
+	@R3_SYSROOT=$(R3_SYSROOT) R3_DEPS_DIR=$(R3_DEPS_DIR) ./tools/build-compat32.sh deps
+
+compat32-uclibc: compat32-uclibc-deps
 	@cmake -S . -B $(COMPAT32_UCLIBC_BUILD_DIR) $(CMAKE_GEN) \
 		-DCMAKE_SYSTEM_NAME=Linux \
 		-DCMAKE_SYSTEM_PROCESSOR=arm \
@@ -134,6 +142,12 @@ compat32-uclibc:
 		-DOF_CUSTOM_RPATH=/userdisk/openfalcon/compat32-uclibc/lib
 	@cmake --build $(COMPAT32_UCLIBC_BUILD_DIR) --parallel
 	@cp -f third_party/vue2/vue.runtime.common.prod.js $(COMPAT32_UCLIBC_BUILD_DIR)/vue.runtime.common.prod.js
+
+compat32-uclibc-pack: compat32-uclibc
+	@R3_SYSROOT=$(R3_SYSROOT) R3_DEPS_DIR=$(R3_DEPS_DIR) \
+		COMPAT32_UCLIBC_BUILD_DIR=$(abspath $(COMPAT32_UCLIBC_BUILD_DIR)) \
+		COMPAT32_UCLIBC_PACK_DIR=$(abspath $(COMPAT32_UCLIBC_PACK_DIR)) \
+		./tools/build-compat32.sh package
 
 x7p-stock:
 	@cmake -S . -B $(X7P_BUILD_DIR) $(CMAKE_GEN) \
@@ -174,6 +188,8 @@ x5-stock:
 		-DOF_GLIBC_COMPAT_229=OFF
 	@cmake --build $(X5_BUILD_DIR) --parallel
 	@cp -f third_party/vue2/vue.runtime.common.prod.js $(X5_BUILD_DIR)/vue.runtime.common.prod.js
+
+stock-all: r3-stock x5-stock p5-stock x7p-stock compat32-uclibc-pack
 
 install: all
 	install -d $(DESTDIR)/usr/bin

@@ -463,7 +463,7 @@ else()
     add_executable(miniapp ${OF_RUNTIME_SRCS})
     set(OF_BIN_RPATH "\$ORIGIN/../lib/${OF_MULTIARCH}:\$ORIGIN")
     if(OF_CUSTOM_RPATH)
-        set(OF_BIN_RPATH "${OF_CUSTOM_RPATH}:\$ORIGIN")
+        set(OF_BIN_RPATH "\$ORIGIN/../lib:${OF_CUSTOM_RPATH}:\$ORIGIN")
         set_target_properties(miniapp PROPERTIES
             BUILD_WITH_INSTALL_RPATH TRUE
             INSTALL_RPATH "${OF_BIN_RPATH}"
