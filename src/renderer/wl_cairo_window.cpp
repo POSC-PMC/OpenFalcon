@@ -3010,8 +3010,10 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
     const LayoutBox &box = node->layout;
     const ComputedStyle &st = node->style;
 
+    const bool selfViewportFixed = isViewportFixedNode(node);
+
     // O(1) subtree culling in Cairo user-space against active clip extents
-    if (!node->hasFixedDescendant && st.position != PositionType::Fixed) {
+    if (!node->hasFixedDescendant && !selfViewportFixed) {
         double cx1 = 0, cy1 = 0, cx2 = 0, cy2 = 0;
         cairo_clip_extents(cr, &cx1, &cy1, &cx2, &cy2);
         if (box.x + node->visualMaxX < cx1 || box.x + node->visualMinX > cx2 ||
@@ -3060,7 +3062,7 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
     const std::string &bgImgSrc = (actT >= 0.5f && !st.activeBgImage.empty()) ? st.activeBgImage : st.backgroundImage;
 
     cairo_save(cr);
-    if (st.position == PositionType::Fixed) {
+    if (selfViewportFixed) {
         // Reset transform & clip to logical viewport origin for position: fixed
         cairo_reset_clip(cr);
         cairo_identity_matrix(cr);
@@ -3087,8 +3089,12 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
     const bool hasScale = (std::fabs(effScaleX - 1.0f) > 0.001f || std::fabs(effScaleY - 1.0f) > 0.001f);
     const bool hasRotate = (std::fabs(st.rotateDeg) > 0.1f);
     if (!zeroBox && (hasScale || hasRotate)) {
-        const double pivX = box.w * 0.5;
-        const double pivY = box.h * 0.5;
+        float pivXf = 0.0f, pivYf = 0.0f;
+        resolveTransformOrigin(st, box.w, box.h,
+                               static_cast<float>(mLogicalW), static_cast<float>(mLogicalH),
+                               pivXf, pivYf);
+        const double pivX = pivXf;
+        const double pivY = pivYf;
         cairo_translate(cr, pivX, pivY);
         if (hasRotate) cairo_rotate(cr, st.rotateDeg * (M_PI / 180.0));
         if (hasScale) cairo_scale(cr, effScaleX, effScaleY);
@@ -4199,6 +4205,25 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
             return res;
         };
         attachFrameCallback();
+        mGlRenderer->setSubtreePainter([this](cairo_t *rcr, DomNode *subRoot) {
+            if (!rcr || !subRoot) return;
+            const float sx = subRoot->layout.x;
+            const float sy = subRoot->layout.y;
+            const float sRot = subRoot->style.rotateDeg;
+            const float sSx = subRoot->style.scaleX;
+            const float sSy = subRoot->style.scaleY;
+            subRoot->layout.x = 0.0f;
+            subRoot->layout.y = 0.0f;
+            subRoot->style.rotateDeg = 0.0f;
+            subRoot->style.scaleX = 1.0f;
+            subRoot->style.scaleY = 1.0f;
+            paintNode(rcr, subRoot);
+            subRoot->layout.x = sx;
+            subRoot->layout.y = sy;
+            subRoot->style.rotateDeg = sRot;
+            subRoot->style.scaleX = sSx;
+            subRoot->style.scaleY = sSy;
+        });
         mGlRenderer->renderAndPresent(
             root,
             mStripMode,
@@ -4281,6 +4306,25 @@ bool WlCairoWindow::captureViewportPng(const std::string &outPath, DomNode *root
             mAppId = std::move(savedApp);
             return res;
         };
+        mGlRenderer->setSubtreePainter([this](cairo_t *rcr, DomNode *subRoot) {
+            if (!rcr || !subRoot) return;
+            const float sx = subRoot->layout.x;
+            const float sy = subRoot->layout.y;
+            const float sRot = subRoot->style.rotateDeg;
+            const float sSx = subRoot->style.scaleX;
+            const float sSy = subRoot->style.scaleY;
+            subRoot->layout.x = 0.0f;
+            subRoot->layout.y = 0.0f;
+            subRoot->style.rotateDeg = 0.0f;
+            subRoot->style.scaleX = 1.0f;
+            subRoot->style.scaleY = 1.0f;
+            paintNode(rcr, subRoot);
+            subRoot->layout.x = sx;
+            subRoot->layout.y = sy;
+            subRoot->style.rotateDeg = sRot;
+            subRoot->style.scaleX = sSx;
+            subRoot->style.scaleY = sSy;
+        });
         if (mGlRenderer->captureViewportPng(
                 outPath,
                 root,

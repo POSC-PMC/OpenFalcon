@@ -1275,7 +1275,23 @@ static const char *const kPostVueBootstrapJs = R"JS(
       };
       vm._ofWrappedC = true;
     }
-    return origRender.call(vm);
+    var vnode = origRender.call(vm);
+    if (vnode && vnode.componentOptions && vm.$vnode && !vm.$options.props && vm.$attrs) {
+      var cOpts = vnode.componentOptions;
+      var cProps = cOpts.Ctor && cOpts.Ctor.options && cOpts.Ctor.options.props;
+      if (cProps) {
+        var pd = cOpts.propsData || (cOpts.propsData = {});
+        var attrKeys = Object.keys(vm.$attrs);
+        for (var ai = 0; ai < attrKeys.length; ai++) {
+          var ak = attrKeys[ai];
+          if (Object.prototype.hasOwnProperty.call(cProps, ak) &&
+              !Object.prototype.hasOwnProperty.call(pd, ak)) {
+            pd[ak] = vm.$attrs[ak];
+          }
+        }
+      }
+    }
+    return vnode;
   };
 
   var origUpdate = Vue.prototype._update;

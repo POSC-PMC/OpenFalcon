@@ -1175,6 +1175,51 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
         if (isCompatAuditEnabled() && !parsedAny && !val.empty() && toLowerCopy(val) != "none") {
             recordCompatIssue("unhandled_css_transform", val, rawKey);
         }
+    } else if (key == "transformOrigin") {
+        st.transformOriginX = CssLength{UnitType::Percent, 50.0f};
+        st.transformOriginY = CssLength{UnitType::Percent, 50.0f};
+        std::string spaced = val;
+        for (char &c : spaced) {
+            if (c == ',') c = ' ';
+        }
+        auto toks = splitWs(spaced);
+        auto isXKw = [](const std::string &k) { return k == "left" || k == "right"; };
+        auto isYKw = [](const std::string &k) { return k == "top" || k == "bottom"; };
+        auto parseOriginX = [&](const std::string &tok) -> CssLength {
+            std::string lk = toLowerCopy(tok);
+            if (lk == "left") return CssLength{UnitType::Percent, 0.0f};
+            if (lk == "center") return CssLength{UnitType::Percent, 50.0f};
+            if (lk == "right") return CssLength{UnitType::Percent, 100.0f};
+            return parseLen(tok);
+        };
+        auto parseOriginY = [&](const std::string &tok) -> CssLength {
+            std::string lk = toLowerCopy(tok);
+            if (lk == "top") return CssLength{UnitType::Percent, 0.0f};
+            if (lk == "center") return CssLength{UnitType::Percent, 50.0f};
+            if (lk == "bottom") return CssLength{UnitType::Percent, 100.0f};
+            return parseLen(tok);
+        };
+        if (toks.size() == 1) {
+            std::string lk = toLowerCopy(toks[0]);
+            if (isYKw(lk)) {
+                st.transformOriginY = parseOriginY(lk);
+            } else {
+                CssLength lx = parseOriginX(toks[0]);
+                if (!lx.isAuto()) st.transformOriginX = lx;
+            }
+        } else if (toks.size() >= 2) {
+            std::string t0 = toks[0];
+            std::string t1 = toks[1];
+            std::string l0 = toLowerCopy(t0);
+            std::string l1 = toLowerCopy(t1);
+            if (isYKw(l0) || isXKw(l1)) {
+                std::swap(t0, t1);
+            }
+            CssLength lx = parseOriginX(t0);
+            CssLength ly = parseOriginY(t1);
+            if (!lx.isAuto()) st.transformOriginX = lx;
+            if (!ly.isAuto()) st.transformOriginY = ly;
+        }
     } else if (isCompatAuditEnabled()) {
         // Ignore benign defaults/hints that match OpenFalcon's layout, transition, or border model
         if (!((key == "boxSizing" && toLowerCopy(val) == "border-box") ||
@@ -1858,7 +1903,7 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
     // Place Absolute & Fixed children
     for (DomNode *ch : absChildren) {
         const ComputedStyle &cs = ch->style;
-        bool isFixed = (cs.position == PositionType::Fixed);
+        bool isFixed = isViewportFixedNode(ch);
         float refW = isFixed ? vw : (w - st.borderLeftWidth - st.borderRightWidth);
         float refH = isFixed ? vh : (h - st.borderTopWidth - st.borderBottomWidth);
         float baseX = isFixed ? 0.0f : st.borderLeftWidth;
@@ -1982,28 +2027,15 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
     }
 
     // Compute subtree visual bounding box (in node-local coords) & descendant flags for O(1) culling
-    node->hasFixedDescendant = (st.position == PositionType::Fixed);
+    node->hasFixedDescendant = isViewportFixedNode(node);
     node->hasImageDescendant = (isImageTag(node->tag) || !st.backgroundImage.empty() || richTextHasImg);
     node->hasOverflowingChild = false;
     node->minSubtreeZ = 0;
     node->maxSubtreeZ = 0;
-    float vMinX = -2.0f;
-    float vMinY = -2.0f;
-    float vMaxX = node->layout.w + 2.0f;
-    float vMaxY = node->layout.h + 2.0f;
-    if (std::fabs(st.rotateDeg) > 0.1f && node->layout.w > 0.0f && node->layout.h > 0.0f) {
-        const float rad = st.rotateDeg * static_cast<float>(M_PI / 180.0);
-        const float cs = std::fabs(std::cos(rad));
-        const float sn = std::fabs(std::sin(rad));
-        const float cx = node->layout.w * 0.5f;
-        const float cy = node->layout.h * 0.5f;
-        const float hx = 0.5f * (node->layout.w * cs + node->layout.h * sn) + 2.0f;
-        const float hy = 0.5f * (node->layout.w * sn + node->layout.h * cs) + 2.0f;
-        vMinX = std::min(vMinX, cx - hx);
-        vMinY = std::min(vMinY, cy - hy);
-        vMaxX = std::max(vMaxX, cx + hx);
-        vMaxY = std::max(vMaxY, cy + hy);
-    }
+    float rawMinX = -2.0f;
+    float rawMinY = -2.0f;
+    float rawMaxX = node->layout.w + 2.0f;
+    float rawMaxY = node->layout.h + 2.0f;
     const bool zeroAreaSelf = (node->layout.w <= 0.1f || node->layout.h <= 0.1f);
     const bool clipsChildren = node->isScrollable() ||
                                (st.overflowHidden && (!zeroAreaSelf || st.overflowExplicit));
@@ -2019,7 +2051,7 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
             node->minSubtreeZ = std::min(node->minSubtreeZ, ch->minSubtreeZ);
             node->maxSubtreeZ = std::max(node->maxSubtreeZ, ch->maxSubtreeZ);
         }
-        if (ch->style.position != PositionType::Fixed &&
+        if (!isViewportFixedNode(ch) &&
             (ch->visualMaxX > ch->visualMinX) && (ch->visualMaxY > ch->visualMinY)) {
             const float cMinX = ch->layout.x + ch->visualMinX;
             const float cMinY = ch->layout.y + ch->visualMinY;
@@ -2034,12 +2066,37 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
                 node->hasOverflowingChild = true;
             }
             if (!clipsChildren) {
-                vMinX = std::min(vMinX, cMinX);
-                vMinY = std::min(vMinY, cMinY);
-                vMaxX = std::max(vMaxX, cMaxX);
-                vMaxY = std::max(vMaxY, cMaxY);
+                rawMinX = std::min(rawMinX, cMinX);
+                rawMinY = std::min(rawMinY, cMinY);
+                rawMaxX = std::max(rawMaxX, cMaxX);
+                rawMaxY = std::max(rawMaxY, cMaxY);
             }
         }
+    }
+
+    float vMinX = rawMinX;
+    float vMinY = rawMinY;
+    float vMaxX = rawMaxX;
+    float vMaxY = rawMaxY;
+    if (styleHas2DTransform(st) && rawMaxX > rawMinX && rawMaxY > rawMinY) {
+        float pivX = 0.0f, pivY = 0.0f;
+        resolveTransformOrigin(st, node->layout.w, node->layout.h, vw, vh, pivX, pivY);
+        const float cx[4] = {rawMinX, rawMaxX, rawMaxX, rawMinX};
+        const float cy[4] = {rawMinY, rawMinY, rawMaxY, rawMaxY};
+        float tMinX = 1e9f, tMinY = 1e9f, tMaxX = -1e9f, tMaxY = -1e9f;
+        for (int k = 0; k < 4; ++k) {
+            float tx = 0.0f, ty = 0.0f;
+            transformLocalToParent2D(cx[k], cy[k], 0.0f, 0.0f, pivX, pivY,
+                                     st.rotateDeg, st.scaleX, st.scaleY, tx, ty);
+            tMinX = std::min(tMinX, tx);
+            tMinY = std::min(tMinY, ty);
+            tMaxX = std::max(tMaxX, tx);
+            tMaxY = std::max(tMaxY, ty);
+        }
+        vMinX = tMinX - 1.0f;
+        vMinY = tMinY - 1.0f;
+        vMaxX = tMaxX + 1.0f;
+        vMaxY = tMaxY + 1.0f;
     }
 
     node->visualMinX = vMinX;

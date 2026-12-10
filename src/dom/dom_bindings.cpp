@@ -469,10 +469,15 @@ bool isModalShown(const DomNode *n) {
         const std::string &s = it->second;
         return !s.empty() && s != "false" && s != "0";
     };
-    return checkAttr("show") || checkAttr("visible");
+    if (n->attrs.find("show") != n->attrs.end() || n->attrs.find("visible") != n->attrs.end()) {
+        return checkAttr("show") || checkAttr("visible");
+    }
+    return checkAttr("floating");
 }
 
 void enforceModalStyle(const DomNode *n, ComputedStyle &st, float vw, float vh) {
+    (void)vw;
+    (void)vh;
     if (!n || n->tag != "modal") return;
     if (!isModalShown(n)) {
         st.displayNone = true;
@@ -481,11 +486,29 @@ void enforceModalStyle(const DomNode *n, ComputedStyle &st, float vw, float vh) 
         st.position = PositionType::Fixed;
         if (st.left.isAuto()) st.left = CssLength{UnitType::Px, 0.0f};
         if (st.top.isAuto()) st.top = CssLength{UnitType::Px, 0.0f};
-        if (st.width.isAuto()) st.width = CssLength{UnitType::Px, vw};
-        if (st.height.isAuto()) st.height = CssLength{UnitType::Px, vh};
+        if (st.width.isAuto()) st.width = CssLength{UnitType::Percent, 100.0f};
+        if (st.height.isAuto()) st.height = CssLength{UnitType::Percent, 100.0f};
     }
     if (st.zIndex < 999) st.zIndex = 999;
+    auto itFloat = n->attrs.find("floating");
+    if (itFloat != n->attrs.end() && !itFloat->second.empty() &&
+        itFloat->second != "false" && itFloat->second != "0") {
+        auto hasRaw = [&](const char *k) { return n->rawStyle.find(k) != n->rawStyle.end(); };
+        if (!hasRaw("justifyContent") && !hasRaw("justify-content")) {
+            st.justifyContent = Justify::Center;
+        }
+        if (!hasRaw("alignItems") && !hasRaw("align-items")) {
+            st.alignItems = Align::Center;
+        }
+        if (!st.backgroundColor.isVisible() &&
+            !hasRaw("backgroundColor") && !hasRaw("background-color") && !hasRaw("background")) {
+            st.backgroundColor = ColorRGBA{0.0f, 0.0f, 0.0f, 0.45f};
+        }
+    }
 }
+
+bool computeNodeScreenRect(DomNode *node, float vw, float vh,
+                           float &outX, float &outY, float &outW, float &outH);
 
 bool isKnownRenderedDomTag(const std::string &t) {
     static const std::unordered_set<std::string> kKnownTags = {
@@ -733,7 +756,7 @@ JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
             } else if (ks == "lines") {
                 n->style.maxLines = vs.empty() ? 0 : std::max(0, std::atoi(vs.c_str()));
                 n->markLayoutDirty();
-            } else if (ks == "show" || ks == "visible") {
+            } else if (ks == "show" || ks == "visible" || ks == "floating") {
                 if (n->tag == "modal") {
                     n->style.displayNone = !isModalShown(n);
                     const auto &prof = activeDeviceProfile();
@@ -902,17 +925,10 @@ JSValue js_of_get_rect(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
     JSValue obj = JS_NewObject(ctx);
     float x = 0, y = 0, w = 0, h = 0;
     if (n) {
-        w = n->layout.w;
-        h = n->layout.h;
-        for (DomNode *cur = n; cur; cur = cur->parent) {
-            x += cur->layout.x;
-            y += cur->layout.y;
-            if (cur->parent && cur->parent->isScrollable()) {
-                x -= cur->parent->scrollX;
-                y -= cur->parent->scrollY;
-            }
-            if (cur->style.position == PositionType::Fixed) break;
-        }
+        const auto &prof = activeDeviceProfile();
+        float vw = (bridge && bridge->window()) ? static_cast<float>(bridge->window()->logicalWidth()) : static_cast<float>(prof.screenWidth);
+        float vh = (bridge && bridge->window()) ? static_cast<float>(bridge->window()->logicalHeight()) : static_cast<float>(prof.screenHeight);
+        computeNodeScreenRect(n, vw, vh, x, y, w, h);
     }
     float sc = bridge ? bridge->pxScale() : 1.0f;
     if (sc <= 0.0f) sc = 1.0f;
@@ -2568,6 +2584,8 @@ namespace {
 
 struct HitStackingLayer {
     DomNode *node;
+    float px;
+    float py;
     float parentOffX;
     float parentOffY;
     int order;
@@ -2578,6 +2596,8 @@ void collectHitStackingLayers(DomNode *container,
                               float py,
                               float childOffX,
                               float childOffY,
+                              float vw,
+                              float vh,
                               bool onlyFixed,
                               int &orderCounter,
                               std::vector<HitStackingLayer> &posLayers,
@@ -2590,11 +2610,12 @@ void collectHitStackingLayers(DomNode *container,
         if (ch->style.opacity <= 0.002f && !ch->hasEventClick && !ch->hasEventTouch) {
             continue;
         }
+        const bool chViewportFixed = isViewportFixedNode(ch);
         if (ch->style.zIndex != 0) {
-            if (onlyFixed && ch->style.position != PositionType::Fixed && !ch->hasFixedDescendant) {
+            if (onlyFixed && !chViewportFixed && !ch->hasFixedDescendant) {
                 continue;
             }
-            HitStackingLayer item{ch, childOffX, childOffY, orderCounter++};
+            HitStackingLayer item{ch, px, py, childOffX, childOffY, orderCounter++};
             if (ch->style.zIndex > 0) posLayers.push_back(item);
             else negLayers.push_back(item);
             continue; // Nested stacking context handles its own descendants
@@ -2602,15 +2623,27 @@ void collectHitStackingLayers(DomNode *container,
         if (ch->minSubtreeZ == 0 && ch->maxSubtreeZ == 0) {
             continue;
         }
-        float cnx = (ch->style.position == PositionType::Fixed) ? ch->layout.x : (childOffX + ch->layout.x);
-        float cny = (ch->style.position == PositionType::Fixed) ? ch->layout.y : (childOffY + ch->layout.y);
-        bool nextOnlyFixed = (ch->style.position == PositionType::Fixed) ? false : onlyFixed;
+        float cnx = chViewportFixed ? ch->layout.x : (childOffX + ch->layout.x);
+        float cny = chViewportFixed ? ch->layout.y : (childOffY + ch->layout.y);
+        bool nextOnlyFixed = chViewportFixed ? false : onlyFixed;
+        float chPx = px;
+        float chPy = py;
+        if (!nextOnlyFixed && styleHas2DTransform(ch->style)) {
+            float pivX = 0.0f, pivY = 0.0f;
+            resolveTransformOrigin(ch->style, ch->layout.w, ch->layout.h, vw, vh, pivX, pivY);
+            float lx = 0.0f, ly = 0.0f;
+            inverseParentToLocal2D(px, py, cnx, cny, pivX, pivY,
+                                   ch->style.rotateDeg, ch->style.scaleX, ch->style.scaleY,
+                                   lx, ly);
+            chPx = cnx + lx;
+            chPy = cny + ly;
+        }
         const bool chZero = (ch->layout.w <= 0.1f || ch->layout.h <= 0.1f);
         const bool chClips = ch->isScrollable() ||
                              (ch->style.overflowHidden && (!chZero || ch->style.overflowExplicit));
         if (chClips) {
-            bool insideCh = (px >= cnx && px <= cnx + ch->layout.w &&
-                             py >= cny && py <= cny + ch->layout.h);
+            bool insideCh = (chPx >= cnx && chPx <= cnx + ch->layout.w &&
+                             chPy >= cny && chPy <= cny + ch->layout.h);
             if (!insideCh) {
                 if (!ch->hasFixedDescendant) continue;
                 nextOnlyFixed = true;
@@ -2618,7 +2651,7 @@ void collectHitStackingLayers(DomNode *container,
         }
         float subOffX = cnx - (ch->isScrollable() ? ch->scrollX : 0.0f);
         float subOffY = cny - (ch->isScrollable() ? ch->scrollY : 0.0f);
-        collectHitStackingLayers(ch, px, py, subOffX, subOffY, nextOnlyFixed,
+        collectHitStackingLayers(ch, chPx, chPy, subOffX, subOffY, vw, vh, nextOnlyFixed,
                                  orderCounter, posLayers, negLayers);
     }
 }
@@ -2707,7 +2740,7 @@ bool isNodeTouchInteractive(const DomNode *node) {
 }
 
 DomNode *hitTestImpl(DomNode *node, float px, float py, float offsetX, float offsetY,
-                     bool isStackingRoot, bool onlyFixed, bool requireInteractive) {
+                     float vw, float vh, bool isStackingRoot, bool onlyFixed, bool requireInteractive) {
     if (!node || node->style.displayNone || node->style.pointerEventsNone ||
         node->tag == "#comment" || node->tag == "#text") {
         return nullptr;
@@ -2716,7 +2749,7 @@ DomNode *hitTestImpl(DomNode *node, float px, float py, float offsetX, float off
         !node->hasEventTouch && node->tag != "seekbar") {
         return nullptr;
     }
-    const bool selfIsFixed = (node->style.position == PositionType::Fixed);
+    const bool selfIsFixed = isViewportFixedNode(node);
     if (onlyFixed && !selfIsFixed && !node->hasFixedDescendant) {
         return nullptr;
     }
@@ -2727,16 +2760,29 @@ DomNode *hitTestImpl(DomNode *node, float px, float py, float offsetX, float off
     float nx = selfIsFixed ? node->layout.x : (offsetX + node->layout.x);
     float ny = selfIsFixed ? node->layout.y : (offsetY + node->layout.y);
 
-    if (!node->hasFixedDescendant && node->layoutValid) {
+    if (!onlyFixed && !node->hasFixedDescendant && node->layoutValid) {
         if (px < nx + node->visualMinX || px > nx + node->visualMaxX ||
             py < ny + node->visualMinY || py > ny + node->visualMaxY) {
             return nullptr;
         }
     }
 
+    float testPx = px;
+    float testPy = py;
+    if (!onlyFixed && styleHas2DTransform(node->style)) {
+        float pivX = 0.0f, pivY = 0.0f;
+        resolveTransformOrigin(node->style, node->layout.w, node->layout.h, vw, vh, pivX, pivY);
+        float lx = 0.0f, ly = 0.0f;
+        inverseParentToLocal2D(px, py, nx, ny, pivX, pivY,
+                               node->style.rotateDeg, node->style.scaleX, node->style.scaleY,
+                               lx, ly);
+        testPx = nx + lx;
+        testPy = ny + ly;
+    }
+
     float nw = node->layout.w;
     float nh = node->layout.h;
-    bool insideSelf = !onlyFixed && (px >= nx && px <= nx + nw && py >= ny && py <= ny + nh);
+    bool insideSelf = !onlyFixed && (testPx >= nx && testPx <= nx + nw && testPy >= ny && testPy <= ny + nh);
     const bool selfZero = (nw <= 0.1f || nh <= 0.1f);
     const bool selfClips = node->isScrollable() ||
                            (node->style.overflowHidden && (!selfZero || node->style.overflowExplicit));
@@ -2761,7 +2807,7 @@ DomNode *hitTestImpl(DomNode *node, float px, float py, float offsetX, float off
         std::vector<HitStackingLayer> posLayers;
         std::vector<HitStackingLayer> negLayers;
         int orderCounter = 0;
-        collectHitStackingLayers(node, px, py, childOffX, childOffY, onlyFixed,
+        collectHitStackingLayers(node, testPx, testPy, childOffX, childOffY, vw, vh, onlyFixed,
                                  orderCounter, posLayers, negLayers);
 
         auto cmpLayer = [](const HitStackingLayer &a, const HitStackingLayer &b) {
@@ -2774,8 +2820,8 @@ DomNode *hitTestImpl(DomNode *node, float px, float py, float offsetX, float off
         if (!posLayers.empty()) {
             std::sort(posLayers.begin(), posLayers.end(), cmpLayer);
             for (auto it = posLayers.rbegin(); it != posLayers.rend(); ++it) {
-                DomNode *hit = hitTestImpl(it->node, px, py, it->parentOffX, it->parentOffY,
-                                           /*isStackingRoot=*/true, onlyFixed, requireInteractive);
+                DomNode *hit = hitTestImpl(it->node, it->px, it->py, it->parentOffX, it->parentOffY,
+                                           vw, vh, /*isStackingRoot=*/true, onlyFixed, requireInteractive);
                 if (hit) return hit;
             }
         }
@@ -2783,16 +2829,16 @@ DomNode *hitTestImpl(DomNode *node, float px, float py, float offsetX, float off
         for (auto it = node->children.rbegin(); it != node->children.rend(); ++it) {
             DomNode *ch = *it;
             if (!ch || ch->style.zIndex != 0) continue;
-            DomNode *hit = hitTestImpl(ch, px, py, childOffX, childOffY,
-                                       /*isStackingRoot=*/false, onlyFixed, requireInteractive);
+            DomNode *hit = hitTestImpl(ch, testPx, testPy, childOffX, childOffY,
+                                       vw, vh, /*isStackingRoot=*/false, onlyFixed, requireInteractive);
             if (hit) return hit;
         }
 
         if (!negLayers.empty()) {
             std::sort(negLayers.begin(), negLayers.end(), cmpLayer);
             for (auto it = negLayers.rbegin(); it != negLayers.rend(); ++it) {
-                DomNode *hit = hitTestImpl(it->node, px, py, it->parentOffX, it->parentOffY,
-                                           /*isStackingRoot=*/true, onlyFixed, requireInteractive);
+                DomNode *hit = hitTestImpl(it->node, it->px, it->py, it->parentOffX, it->parentOffY,
+                                           vw, vh, /*isStackingRoot=*/true, onlyFixed, requireInteractive);
                 if (hit) return hit;
             }
         }
@@ -2805,8 +2851,8 @@ DomNode *hitTestImpl(DomNode *node, float px, float py, float offsetX, float off
     for (auto it = node->children.rbegin(); it != node->children.rend(); ++it) {
         DomNode *ch = *it;
         if (!ch || (!isStackingRoot && ch->style.zIndex != 0)) continue;
-        DomNode *hit = hitTestImpl(ch, px, py, childOffX, childOffY,
-                                   /*isStackingRoot=*/false, onlyFixed, requireInteractive);
+        DomNode *hit = hitTestImpl(ch, testPx, testPy, childOffX, childOffY,
+                                   vw, vh, /*isStackingRoot=*/false, onlyFixed, requireInteractive);
         if (hit) return hit;
     }
     if (!insideSelf || node->style.visibilityHidden) return nullptr;
@@ -2839,6 +2885,7 @@ struct FatFingerCandidate {
 void collectFatFingerCandidates(DomNode *node, float px, float py, float radius,
                                 float offsetX, float offsetY,
                                 float clipX0, float clipY0, float clipX1, float clipY1,
+                                float vw, float vh,
                                 float maxAreaFilter, int &ioOrder,
                                 FatFingerCandidate &best) {
     if (!node || node->style.displayNone || node->style.pointerEventsNone ||
@@ -2850,16 +2897,31 @@ void collectFatFingerCandidates(DomNode *node, float px, float py, float radius,
         return;
     }
 
-    const bool selfIsFixed = (node->style.position == PositionType::Fixed);
+    const bool selfIsFixed = isViewportFixedNode(node);
     float nx = selfIsFixed ? node->layout.x : (offsetX + node->layout.x);
     float ny = selfIsFixed ? node->layout.y : (offsetY + node->layout.y);
     float nw = node->layout.w;
     float nh = node->layout.h;
 
-    float curClipX0 = selfIsFixed ? -1e5f : clipX0;
-    float curClipY0 = selfIsFixed ? -1e5f : clipY0;
-    float curClipX1 = selfIsFixed ? 1e5f : clipX1;
-    float curClipY1 = selfIsFixed ? 1e5f : clipY1;
+    float testPx = px;
+    float testPy = py;
+    bool didTransform = false;
+    if (styleHas2DTransform(node->style)) {
+        float pivX = 0.0f, pivY = 0.0f;
+        resolveTransformOrigin(node->style, nw, nh, vw, vh, pivX, pivY);
+        float lx = 0.0f, ly = 0.0f;
+        inverseParentToLocal2D(px, py, nx, ny, pivX, pivY,
+                               node->style.rotateDeg, node->style.scaleX, node->style.scaleY,
+                               lx, ly);
+        testPx = nx + lx;
+        testPy = ny + ly;
+        didTransform = true;
+    }
+
+    float curClipX0 = (selfIsFixed || didTransform) ? -1e5f : clipX0;
+    float curClipY0 = (selfIsFixed || didTransform) ? -1e5f : clipY0;
+    float curClipX1 = (selfIsFixed || didTransform) ? 1e5f : clipX1;
+    float curClipY1 = (selfIsFixed || didTransform) ? 1e5f : clipY1;
 
     float vx0 = std::max(nx, curClipX0);
     float vy0 = std::max(ny, curClipY0);
@@ -2870,10 +2932,10 @@ void collectFatFingerCandidates(DomNode *node, float px, float py, float radius,
     if (vx1 > vx0 + 0.5f && vy1 > vy0 + 0.5f && isNodeActionableTarget(node) && node->tag != "modal") {
         float area = (vx1 - vx0) * (vy1 - vy0);
         if (maxAreaFilter <= 0.0f || area <= maxAreaFilter) {
-            float clx = std::clamp(px, vx0, vx1);
-            float cly = std::clamp(py, vy0, vy1);
-            float dx = px - clx;
-            float dy = py - cly;
+            float clx = std::clamp(testPx, vx0, vx1);
+            float cly = std::clamp(testPy, vy0, vy1);
+            float dx = testPx - clx;
+            float dy = testPy - cly;
             float distSq = dx * dx + dy * dy;
             if (distSq <= radius * radius) {
                 // Chromium TouchAdjustment-inspired metric: prioritize proximity, break ties toward compact controls
@@ -2897,8 +2959,8 @@ void collectFatFingerCandidates(DomNode *node, float px, float py, float radius,
         childClipX1 = std::min(childClipX1, nx + nw);
         childClipY1 = std::min(childClipY1, ny + nh);
         if (!node->hasFixedDescendant &&
-            (px < childClipX0 - radius || px > childClipX1 + radius ||
-             py < childClipY0 - radius || py > childClipY1 + radius)) {
+            (testPx < childClipX0 - radius || testPx > childClipX1 + radius ||
+             testPy < childClipY0 - radius || testPy > childClipY1 + radius)) {
             return;
         }
     }
@@ -2910,22 +2972,134 @@ void collectFatFingerCandidates(DomNode *node, float px, float py, float radius,
     float childOffX = nx - (node->isScrollable() ? node->scrollX : 0.0f);
     float childOffY = ny - (node->isScrollable() ? node->scrollY : 0.0f);
     for (DomNode *ch : node->children) {
-        collectFatFingerCandidates(ch, px, py, radius, childOffX, childOffY,
+        collectFatFingerCandidates(ch, testPx, testPy, radius, childOffX, childOffY,
                                    childClipX0, childClipY0, childClipX1, childClipY1,
-                                   maxAreaFilter, ioOrder, best);
+                                   vw, vh, maxAreaFilter, ioOrder, best);
     }
+}
+
+void mapScreenPointToNodeLocal(DomNode *node, float screenX, float screenY, float vw, float vh,
+                               float &outLx, float &outLy) {
+    if (!node) {
+        outLx = screenX;
+        outLy = screenY;
+        return;
+    }
+    std::vector<DomNode *> chain;
+    chain.reserve(16);
+    for (DomNode *cur = node; cur; cur = cur->parent) {
+        chain.push_back(cur);
+        if (isViewportFixedNode(cur)) break;
+    }
+    float px = screenX, py = screenY;
+    float offX = 0.0f, offY = 0.0f;
+    for (size_t i = chain.size(); i-- > 0;) {
+        DomNode *n = chain[i];
+        float nx = isViewportFixedNode(n) ? n->layout.x : (offX + n->layout.x);
+        float ny = isViewportFixedNode(n) ? n->layout.y : (offY + n->layout.y);
+        float lx = px - nx;
+        float ly = py - ny;
+        if (styleHas2DTransform(n->style)) {
+            float pivX = 0.0f, pivY = 0.0f;
+            resolveTransformOrigin(n->style, n->layout.w, n->layout.h, vw, vh, pivX, pivY);
+            inverseParentToLocal2D(px, py, nx, ny, pivX, pivY,
+                                   n->style.rotateDeg, n->style.scaleX, n->style.scaleY,
+                                   lx, ly);
+        }
+        if (i == 0) {
+            outLx = lx;
+            outLy = ly;
+            return;
+        }
+        px = lx + (n->isScrollable() ? n->scrollX : 0.0f);
+        py = ly + (n->isScrollable() ? n->scrollY : 0.0f);
+        offX = 0.0f;
+        offY = 0.0f;
+    }
+}
+
+float computeNodeNetRotationDeg(const DomNode *node) {
+    float deg = 0.0f;
+    for (const DomNode *cur = node; cur; cur = cur->parent) {
+        deg += cur->style.rotateDeg;
+        if (isViewportFixedNode(cur)) break;
+    }
+    return deg;
+}
+
+void rotateVectorToNodeLocal(const DomNode *node, float vx, float vy, float &outLx, float &outLy) {
+    float deg = computeNodeNetRotationDeg(node);
+    if (std::fabs(deg) <= 0.1f) {
+        outLx = vx;
+        outLy = vy;
+        return;
+    }
+    float rad = deg * kOfDegToRad;
+    float c = std::cos(rad);
+    float s = std::sin(rad);
+    outLx = vx * c + vy * s;
+    outLy = -vx * s + vy * c;
+}
+
+bool computeNodeScreenRect(DomNode *node, float vw, float vh,
+                           float &outX, float &outY, float &outW, float &outH) {
+    if (!node) return false;
+    float xs[4] = {0.0f, node->layout.w, node->layout.w, 0.0f};
+    float ys[4] = {0.0f, 0.0f, node->layout.h, node->layout.h};
+    for (DomNode *cur = node; cur; cur = cur->parent) {
+        float nx = cur->layout.x;
+        float ny = cur->layout.y;
+        const bool selfViewportFixed = isViewportFixedNode(cur);
+        if (!selfViewportFixed && cur->parent && cur->parent->isScrollable()) {
+            nx -= cur->parent->scrollX;
+            ny -= cur->parent->scrollY;
+        }
+        if (styleHas2DTransform(cur->style)) {
+            float pivX = 0.0f, pivY = 0.0f;
+            resolveTransformOrigin(cur->style, cur->layout.w, cur->layout.h, vw, vh, pivX, pivY);
+            for (int k = 0; k < 4; ++k) {
+                transformLocalToParent2D(xs[k], ys[k], nx, ny, pivX, pivY,
+                                         cur->style.rotateDeg, cur->style.scaleX, cur->style.scaleY,
+                                         xs[k], ys[k]);
+            }
+        } else {
+            for (int k = 0; k < 4; ++k) {
+                xs[k] += nx;
+                ys[k] += ny;
+            }
+        }
+        if (selfViewportFixed) break;
+    }
+    float minX = xs[0], maxX = xs[0], minY = ys[0], maxY = ys[0];
+    for (int k = 1; k < 4; ++k) {
+        minX = std::min(minX, xs[k]);
+        maxX = std::max(maxX, xs[k]);
+        minY = std::min(minY, ys[k]);
+        maxY = std::max(maxY, ys[k]);
+    }
+    outX = minX;
+    outY = minY;
+    outW = maxX - minX;
+    outH = maxY - minY;
+    return true;
 }
 
 } // namespace
 
 DomNode *DomBridge::hitTest(DomNode *node, float px, float py, float offsetX, float offsetY) {
-    return hitTestImpl(node, px, py, offsetX, offsetY, /*isStackingRoot=*/true, /*onlyFixed=*/false,
-                       /*requireInteractive=*/false);
+    const auto &prof = activeDeviceProfile();
+    float vw = mWindow ? static_cast<float>(mWindow->logicalWidth()) : static_cast<float>(prof.screenWidth);
+    float vh = mWindow ? static_cast<float>(mWindow->logicalHeight()) : static_cast<float>(prof.screenHeight);
+    return hitTestImpl(node, px, py, offsetX, offsetY, vw, vh,
+                       /*isStackingRoot=*/true, /*onlyFixed=*/false, /*requireInteractive=*/false);
 }
 
 DomNode *DomBridge::hitTestInteractive(DomNode *node, float px, float py, float offsetX, float offsetY) {
-    return hitTestImpl(node, px, py, offsetX, offsetY, /*isStackingRoot=*/true, /*onlyFixed=*/false,
-                       /*requireInteractive=*/true);
+    const auto &prof = activeDeviceProfile();
+    float vw = mWindow ? static_cast<float>(mWindow->logicalWidth()) : static_cast<float>(prof.screenWidth);
+    float vh = mWindow ? static_cast<float>(mWindow->logicalHeight()) : static_cast<float>(prof.screenHeight);
+    return hitTestImpl(node, px, py, offsetX, offsetY, vw, vh,
+                       /*isStackingRoot=*/true, /*onlyFixed=*/false, /*requireInteractive=*/true);
 }
 
 DomNode *DomBridge::hitTestTouchAdjusted(float px, float py, DomNode *&outRawHit) {
@@ -2954,24 +3128,18 @@ DomNode *DomBridge::hitTestTouchAdjusted(float px, float py, DomNode *&outRawHit
             if (isNodeActionableTarget(cur)) {
                 float parentArea = cur->layout.w * cur->layout.h;
                 if (parentArea >= 9000.0f && !cur->children.empty()) {
-                    float cx = 0.0f, cy = 0.0f;
-                    for (DomNode *anc = cur; anc; anc = anc->parent) {
-                        cx += anc->layout.x;
-                        cy += anc->layout.y;
-                        if (anc->parent && anc->parent->isScrollable()) {
-                            cx -= anc->parent->scrollX;
-                            cy -= anc->parent->scrollY;
-                        }
-                        if (anc->style.position == PositionType::Fixed) break;
-                    }
+                    float childPtX = 0.0f, childPtY = 0.0f;
+                    mapScreenPointToNodeLocal(cur, px, py, vpW, vpH, childPtX, childPtY);
                     FatFingerCandidate childBest{};
                     int order = 0;
-                    float childOffX = cx - (cur->isScrollable() ? cur->scrollX : 0.0f);
-                    float childOffY = cy - (cur->isScrollable() ? cur->scrollY : 0.0f);
+                    float childOffX = -(cur->isScrollable() ? cur->scrollX : 0.0f);
+                    float childOffY = -(cur->isScrollable() ? cur->scrollY : 0.0f);
                     float maxChildArea = std::min(4200.0f, parentArea * 0.30f);
                     for (DomNode *ch : cur->children) {
-                        collectFatFingerCandidates(ch, px, py, /*radius=*/7.0f, childOffX, childOffY,
-                                                   0.0f, 0.0f, vpW, vpH, maxChildArea, order, childBest);
+                        collectFatFingerCandidates(ch, childPtX, childPtY, /*radius=*/7.0f,
+                                                   childOffX, childOffY,
+                                                   0.0f, 0.0f, cur->layout.w, cur->layout.h,
+                                                   vpW, vpH, maxChildArea, order, childBest);
                     }
                     if (childBest.node) {
                         return childBest.node;
@@ -2985,42 +3153,30 @@ DomNode *DomBridge::hitTestTouchAdjusted(float px, float py, DomNode *&outRawHit
 
     // Exact point missed actionable controls: search finger-pad contact halo (~1.0mm = 13px)
     DomNode *scopeRoot = blockingOverlay ? blockingOverlay : mActiveRoot;
+    float scopePtX = px, scopePtY = py;
     float scopeOffX = 0.0f, scopeOffY = 0.0f;
     if (scopeRoot != mActiveRoot) {
-        for (DomNode *anc = scopeRoot->parent; anc; anc = anc->parent) {
-            scopeOffX += anc->layout.x;
-            scopeOffY += anc->layout.y;
-            if (anc->parent && anc->parent->isScrollable()) {
-                scopeOffX -= anc->parent->scrollX;
-                scopeOffY -= anc->parent->scrollY;
+        if (scopeRoot->parent) {
+            mapScreenPointToNodeLocal(scopeRoot->parent, px, py, vpW, vpH, scopePtX, scopePtY);
+            if (!isViewportFixedNode(scopeRoot)) {
+                scopeOffX = -(scopeRoot->parent->isScrollable() ? scopeRoot->parent->scrollX : 0.0f);
+                scopeOffY = -(scopeRoot->parent->isScrollable() ? scopeRoot->parent->scrollY : 0.0f);
             }
-            if (anc->style.position == PositionType::Fixed) break;
         }
     }
 
     FatFingerCandidate best{};
     int order = 0;
     const float kHaloRadius = 13.0f;
-    collectFatFingerCandidates(scopeRoot, px, py, kHaloRadius, scopeOffX, scopeOffY,
-                               0.0f, 0.0f, vpW, vpH, /*maxAreaFilter=*/0.0f, order, best);
+    collectFatFingerCandidates(scopeRoot, scopePtX, scopePtY, kHaloRadius, scopeOffX, scopeOffY,
+                               0.0f, 0.0f, vpW, vpH, vpW, vpH, /*maxAreaFilter=*/0.0f, order, best);
     if (best.node) {
         if (!blockingOverlay) {
             // Verify candidate's closest point is not covered by a higher opaque fixed overlay
             float rx = 0.0f, ry = 0.0f, rw = 0.0f, rh = 0.0f;
-            float checkX = px, checkY = py;
-            for (DomNode *anc = best.node; anc; anc = anc->parent) {
-                rx += anc->layout.x;
-                ry += anc->layout.y;
-                if (anc->parent && anc->parent->isScrollable()) {
-                    rx -= anc->parent->scrollX;
-                    ry -= anc->parent->scrollY;
-                }
-                if (anc->style.position == PositionType::Fixed) break;
-            }
-            rw = best.node->layout.w;
-            rh = best.node->layout.h;
-            checkX = std::clamp(px, rx, rx + std::max(0.0f, rw));
-            checkY = std::clamp(py, ry, ry + std::max(0.0f, rh));
+            computeNodeScreenRect(best.node, vpW, vpH, rx, ry, rw, rh);
+            float checkX = std::clamp(px, rx, rx + std::max(0.0f, rw));
+            float checkY = std::clamp(py, ry, ry + std::max(0.0f, rh));
             DomNode *topAtCand = hitTestInteractive(mActiveRoot, checkX, checkY, 0.0f, 0.0f);
             for (DomNode *cur = topAtCand; cur; cur = cur->parent) {
                 if (isBlockingOverlayContainer(cur) && !isDescendantOfNode(best.node, cur)) {
@@ -3074,16 +3230,26 @@ bool evaluateNodeAppearVisibility(DomNode *target, DomNode *activeRoot, float vp
         return false;
     }
 
+    if (hasTransformedAncestor(target) || styleHas2DTransform(target->style)) {
+        float rx = 0.0f, ry = 0.0f, rw = 0.0f, rh = 0.0f;
+        computeNodeScreenRect(target, vpW, vpH, rx, ry, rw, rh);
+        const float kMargin = 48.0f;
+        return (rw > 0.1f && rh > 0.1f &&
+                rx + rw >= -kMargin && rx <= vpW + kMargin &&
+                ry + rh >= -kMargin && ry <= vpH + kMargin);
+    }
+
     float offsetX = 0.0f, offsetY = 0.0f;
     float clipX0 = 0.0f, clipY0 = 0.0f, clipX1 = vpW, clipY1 = vpH;
     float nx = 0.0f, ny = 0.0f;
 
     for (size_t i = chain.size(); i-- > 0;) {
         DomNode *n = chain[i];
-        nx = (n->style.position == PositionType::Fixed) ? n->layout.x : (offsetX + n->layout.x);
-        ny = (n->style.position == PositionType::Fixed) ? n->layout.y : (offsetY + n->layout.y);
+        const bool nFixed = isViewportFixedNode(n);
+        nx = nFixed ? n->layout.x : (offsetX + n->layout.x);
+        ny = nFixed ? n->layout.y : (offsetY + n->layout.y);
         if (i > 0) {
-            if (n->style.position == PositionType::Fixed) {
+            if (nFixed) {
                 clipX0 = 0.0f;
                 clipY0 = 0.0f;
                 clipX1 = vpW;
@@ -3291,26 +3457,6 @@ static DomNode *findSeekbarTarget(DomNode *hit) {
     return nullptr;
 }
 
-static bool computeNodeScreenRect(DomNode *node, float &outX, float &outY, float &outW, float &outH) {
-    if (!node) return false;
-    float x = 0.0f;
-    float y = 0.0f;
-    for (DomNode *cur = node; cur; cur = cur->parent) {
-        x += cur->layout.x;
-        y += cur->layout.y;
-        if (cur->parent && cur->parent->isScrollable()) {
-            x -= cur->parent->scrollX;
-            y -= cur->parent->scrollY;
-        }
-        if (cur->style.position == PositionType::Fixed) break;
-    }
-    outX = x;
-    outY = y;
-    outW = node->layout.w;
-    outH = node->layout.h;
-    return true;
-}
-
 static bool isNodeAttachedToActiveRoot(const DomNode *node, const DomNode *activeRoot) {
     if (!node || !activeRoot) return false;
     for (const DomNode *cur = node; cur; cur = cur->parent) {
@@ -3338,16 +3484,11 @@ static int findLongPressTargetIdInChain(DomNode *hit) {
     return 0;
 }
 
-static double updateSeekbarFromTouch(DomNode *sb, float lx, float vw, float vh) {
+static double updateSeekbarFromTouch(DomNode *sb, float sx, float sy, float vw, float vh) {
     if (!sb) return 0.0;
-    float nodeX = 0.0f;
-    for (DomNode *cur = sb; cur; cur = cur->parent) {
-        nodeX += cur->layout.x;
-        if (cur->parent && cur->parent->isScrollable()) {
-            nodeX -= cur->parent->scrollX;
-        }
-        if (cur->style.position == PositionType::Fixed) break;
-    }
+    float lx = 0.0f, ly = 0.0f;
+    mapScreenPointToNodeLocal(sb, sx, sy, vw, vh, lx, ly);
+    (void)ly;
     float padL = sb->style.paddingLeft.resolve(sb->layout.w, vw, vh);
     float padR = sb->style.paddingRight.resolve(sb->layout.w, vw, vh);
     if (std::isnan(padL)) padL = 0.0f;
@@ -3361,7 +3502,7 @@ static double updateSeekbarFromTouch(DomNode *sb, float lx, float vw, float vh) 
         thumbR = (hs <= 0.0f) ? 0.0f : std::clamp(hs * 0.5f, 2.0f, sb->layout.h * 0.5f);
     }
 
-    float trackX = nodeX + padL + thumbR;
+    float trackX = padL + thumbR;
     float trackW = std::max(1.0f, sb->layout.w - padL - padR - thumbR * 2.0f);
     double ratio = std::clamp(static_cast<double>((lx - trackX) / trackW), 0.0, 1.0);
 
@@ -3813,7 +3954,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
             if (!isAncestor) {
                 if (DomNode *animNode = getNode(animNodeId)) {
                     float rx = 0, ry = 0, rw = 0, rh = 0;
-                    if (computeNodeScreenRect(animNode, rx, ry, rw, rh) &&
+                    if (computeNodeScreenRect(animNode, vw, vh, rx, ry, rw, rh) &&
                         lx >= rx && lx <= rx + rw && ly >= ry && ly <= ry + rh) {
                         isAncestor = true;
                     }
@@ -3968,7 +4109,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
             if (mSeekbarNodeId > 0) {
                 mLastX = fx;
                 mLastY = fy;
-                double val = updateSeekbarFromTouch(sb, fx, vw, vh);
+                double val = updateSeekbarFromTouch(sb, fx, fy, vw, vh);
                 markWindowDirty();
                 if (sb->hasEventChanging) {
                     int64_t intervalMs = 100;
@@ -4027,12 +4168,19 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                 DomNode *startHit = getNode(mDownNodeId);
                 DomNode *rawStartHit = getNode(mRawDownNodeId);
 
-                auto findScroller = [&](bool checkHoriz, bool requireCanScroll) -> DomNode * {
-                    float delta = checkHoriz ? totalDx : totalDy;
+                auto findScroller = [&](bool checkHoriz, bool requireCanScroll, bool &outLocalHoriz) -> DomNode * {
                     for (DomNode *rootCand : {startHit, rawStartHit}) {
                         for (DomNode *cur = rootCand; cur; cur = cur->parent) {
-                            if (requireCanScroll ? canScrollInDelta(cur, checkHoriz, delta)
-                                                 : isScrollableDirectionEnabled(cur, checkHoriz)) {
+                            float locDx = 0.0f, locDy = 0.0f;
+                            rotateVectorToNodeLocal(cur, totalDx, totalDy, locDx, locDy);
+                            float locUX = 0.0f, locUY = 0.0f;
+                            rotateVectorToNodeLocal(cur, checkHoriz ? 1.0f : 0.0f, checkHoriz ? 0.0f : 1.0f,
+                                                    locUX, locUY);
+                            bool locHoriz = (std::fabs(locUX) >= std::fabs(locUY));
+                            float locDelta = locHoriz ? locDx : locDy;
+                            if (requireCanScroll ? canScrollInDelta(cur, locHoriz, locDelta)
+                                                 : isScrollableDirectionEnabled(cur, locHoriz)) {
+                                outLocalHoriz = locHoriz;
                                 return cur;
                             }
                         }
@@ -4042,11 +4190,12 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
 
                 DomNode *dirSc = nullptr;
                 bool horizGesture = horizPrimary;
+                bool localHorizChosen = horizPrimary;
                 float chosenSlop = priSlop;
 
                 if (priAbs > priSlop &&
                     mTouchCond.isSwipeConfirmed(horizPrimary, horizPrimary ? totalDx : totalDy, priVel)) {
-                    dirSc = findScroller(horizPrimary, /*requireCanScroll=*/true);
+                    dirSc = findScroller(horizPrimary, /*requireCanScroll=*/true, localHorizChosen);
                     if (dirSc) {
                         horizGesture = horizPrimary;
                         chosenSlop = priSlop;
@@ -4054,7 +4203,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                 }
                 if (!dirSc && secAbs > secSlop && priAbs <= secAbs * 2.1f &&
                     mTouchCond.isSwipeConfirmed(horizSec, horizSec ? totalDx : totalDy, secVel)) {
-                    dirSc = findScroller(horizSec, /*requireCanScroll=*/true);
+                    dirSc = findScroller(horizSec, /*requireCanScroll=*/true, localHorizChosen);
                     if (dirSc) {
                         horizGesture = horizSec;
                         chosenSlop = secSlop;
@@ -4079,8 +4228,8 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                     mClickValid = false;
                     mLongPressNodeId = 0;
                     mScrollNodeId = dirSc->id;
-                    mScrollAxisHorizontal = horizGesture;
-                    mScrollStartOffset = horizGesture ? dirSc->scrollX : dirSc->scrollY;
+                    mScrollAxisHorizontal = localHorizChosen;
+                    mScrollStartOffset = localHorizChosen ? dirSc->scrollX : dirSc->scrollY;
 
                     // Smooth slop subtraction (greenui / LVGL): avoid both 20px initial jump and 0px dead frame
                     float gestureTotal = horizGesture ? totalDx : totalDy;
@@ -4099,17 +4248,18 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                 } else {
                     // Check if user is pulling against a hard boundary of an overflowable scroller
                     DomNode *boundarySc = nullptr;
+                    bool dummyHoriz = false;
                     bool boundaryConfirmed = false;
                     if (priAbs > 17.5f ||
                         (priAbs > 12.0f && mTouchCond.consistentSteps(horizPrimary) >= 2 && std::fabs(priVel) >= 220.0f)) {
-                        boundarySc = findScroller(horizPrimary, /*requireCanScroll=*/false);
+                        boundarySc = findScroller(horizPrimary, /*requireCanScroll=*/false, dummyHoriz);
                         boundaryConfirmed = (boundarySc != nullptr);
                     }
                     if (!boundaryConfirmed &&
                         (secAbs > 17.5f ||
                          (secAbs > 12.0f && mTouchCond.consistentSteps(horizSec) >= 2 && std::fabs(secVel) >= 220.0f)) &&
                         priAbs <= secAbs * 1.8f) {
-                        boundarySc = findScroller(horizSec, /*requireCanScroll=*/false);
+                        boundarySc = findScroller(horizSec, /*requireCanScroll=*/false, dummyHoriz);
                         boundaryConfirmed = (boundarySc != nullptr);
                     }
 
@@ -4130,7 +4280,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
             ensureLayout();
             float rx = 0, ry = 0, rw = 0, rh = 0;
             if (DomNode *ct = getNode(mClickTargetId);
-                ct && computeNodeScreenRect(ct, rx, ry, rw, rh) && rw > 0.5f && rh > 0.5f) {
+                ct && computeNodeScreenRect(ct, vw, vh, rx, ry, rw, rh) && rw > 0.5f && rh > 0.5f) {
                 const float kOutSlop = 20.0f;
                 if (fx < rx - kOutSlop || fx > rx + rw + kOutSlop ||
                     fy < ry - kOutSlop || fy > ry + rh + kOutSlop) {
@@ -4144,10 +4294,12 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
         if (mDragging && mScrollNodeId > 0) {
             ensureLayout();
             if (DomNode *sc = getNode(mScrollNodeId)) {
+                float locDx = dx, locDy = dy;
+                rotateVectorToNodeLocal(sc, dx, dy, locDx, locDy);
                 float maxY = std::max(0.0f, sc->layout.contentH - sc->layout.h);
                 float maxX = std::max(0.0f, sc->layout.contentW - sc->layout.w);
-                float nextX = mScrollAxisHorizontal ? std::clamp(sc->scrollX - dx, 0.0f, maxX) : sc->scrollX;
-                float nextY = mScrollAxisHorizontal ? sc->scrollY : std::clamp(sc->scrollY - dy, 0.0f, maxY);
+                float nextX = mScrollAxisHorizontal ? std::clamp(sc->scrollX - locDx, 0.0f, maxX) : sc->scrollX;
+                float nextY = mScrollAxisHorizontal ? sc->scrollY : std::clamp(sc->scrollY - locDy, 0.0f, maxY);
                 if (sc->isSliderCarousel()) {
                     if (sc->isHorizontalScroller()) nextY = 0.0f;
                     else nextX = 0.0f;
@@ -4195,7 +4347,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                 mTouchCond.stabilizeDragRelease(lx, ly, nowMs, mLastX, mLastY, sbX, sbY);
             }
             if (DomNode *sb = getNode(sbId)) {
-                double val = updateSeekbarFromTouch(sb, sbX, vw, vh);
+                double val = updateSeekbarFromTouch(sb, sbX, sbY, vw, vh);
                 markWindowDirty();
                 if (sb->hasEventInput) {
                     mLastSeekbarVal = val;
@@ -4216,6 +4368,8 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
         bool startedAnim = false;
         if (mDragging && mScrollNodeId > 0) {
             if (DomNode *sc = getNode(mScrollNodeId)) {
+                float locVx = vx, locVy = vy;
+                rotateVectorToNodeLocal(sc, vx, vy, locVx, locVy);
                 if (sc->isSliderCarousel()) {
                     bool horiz = sc->isHorizontalScroller();
                     float pageSize = horiz ? sc->layout.w : sc->layout.h;
@@ -4226,7 +4380,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                                                  0, pageCount - 1);
                         float curPos = horiz ? sc->scrollX : sc->scrollY;
                         float delta = curPos - mScrollStartOffset;
-                        float vAxis = horiz ? -vx : -vy;
+                        float vAxis = horiz ? -locVx : -locVy;
                         int targetIdx = prevIdx;
                         if (std::fabs(vAxis) >= 165.0f) {
                             targetIdx = std::clamp(prevIdx + (vAxis > 0.0f ? 1 : -1), 0, pageCount - 1);
@@ -4272,7 +4426,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                         }
                     }
                 } else {
-                    float vAxis = mScrollAxisHorizontal ? -vx : -vy;
+                    float vAxis = mScrollAxisHorizontal ? -locVx : -locVy;
                     float curPos = mScrollAxisHorizontal ? sc->scrollX : sc->scrollY;
                     float maxPos = mScrollAxisHorizontal
                         ? std::max(0.0f, sc->layout.contentW - sc->layout.w)
@@ -4325,7 +4479,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                     (ct->hasEventClick || ct->hasEventItemClick || ct->tag == "input" || ct->tag == "textarea" || ct->tag == "modal")) {
                     liveClickNode = ct;
                     float rx = 0, ry = 0, rw = 0, rh = 0;
-                    if (computeNodeScreenRect(ct, rx, ry, rw, rh) && rw > 0.5f && rh > 0.5f) {
+                    if (computeNodeScreenRect(ct, vw, vh, rx, ry, rw, rh) && rw > 0.5f && rh > 0.5f) {
                         const float kOutSlop = 20.0f;
                         if (ux < rx - kOutSlop || ux > rx + rw + kOutSlop ||
                             uy < ry - kOutSlop || uy > ry + rh + kOutSlop) {
@@ -4356,11 +4510,14 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                 if (clickTarget > 0) {
                     DomNode *clickNode = getNode(clickTarget);
                     if (clickNode && clickNode->tag == "richtext") {
-                        float rx = 0, ry = 0, rw = 0, rh = 0;
+                        float locUx = 0, locUy = 0;
                         bool hitFrag = false;
                         std::string pseudoRef;
                         int srcNodeId = 0;
-                        if (computeNodeScreenRect(clickNode, rx, ry, rw, rh)) {
+                        float rw = clickNode->layout.w;
+                        float rh = clickNode->layout.h;
+                        if (rw > 0.1f && rh > 0.1f) {
+                            mapScreenPointToNodeLocal(clickNode, ux, uy, vw, vh, locUx, locUy);
                             const ComputedStyle &st = clickNode->style;
                             float padL = st.paddingLeft.resolve(rw, vw, vh);
                             float padR = st.paddingRight.resolve(rw, vw, vh);
@@ -4384,7 +4541,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                             if (rtl.height > 0.5f && rh > rtl.height + padT + padB && rtl.height <= baseLineH * 1.25f) {
                                 baseTop = std::max(padT, (rh - rtl.height) * 0.5f);
                             }
-                            hitFrag = hitTestRichText(rtl, ux - rx - padL, uy - ry - baseTop, pseudoRef, srcNodeId);
+                            hitFrag = hitTestRichText(rtl, locUx - padL, locUy - baseTop, pseudoRef, srcNodeId);
                         }
                         if (hitFrag && clickNode->hasEventItemClick && (!pseudoRef.empty() || srcNodeId > 0)) {
                             JSValue extra = JS_NewObject(mCtx);
@@ -4429,7 +4586,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
         if (mSeekbarNodeId > 0) {
             if (mSeekbarDragging) {
                 if (DomNode *sb = getNode(mSeekbarNodeId)) {
-                    double val = updateSeekbarFromTouch(sb, mLastX, vw, vh);
+                    double val = updateSeekbarFromTouch(sb, mLastX, mLastY, vw, vh);
                     markWindowDirty();
                     if (sb->hasEventInput) {
                         mLastSeekbarVal = val;

@@ -149,6 +149,8 @@ struct ComputedStyle {
     float scaleX = 1.0f;
     float scaleY = 1.0f;
     float rotateDeg = 0.0f;
+    CssLength transformOriginX{UnitType::Percent, 50.0f};
+    CssLength transformOriginY{UnitType::Percent, 50.0f};
 };
 
 struct LayoutBox {
@@ -410,6 +412,80 @@ struct DomNode {
         return style.color;
     }
 };
+
+inline constexpr float kOfDegToRad = 3.14159265358979323846f / 180.0f;
+
+inline bool styleHas2DTransform(const ComputedStyle &st, float effSx, float effSy) {
+    return std::fabs(st.rotateDeg) > 0.1f ||
+           std::fabs(effSx - 1.0f) > 0.001f ||
+           std::fabs(effSy - 1.0f) > 0.001f;
+}
+
+inline bool styleHas2DTransform(const ComputedStyle &st) {
+    return styleHas2DTransform(st, st.scaleX, st.scaleY);
+}
+
+inline void resolveTransformOrigin(const ComputedStyle &st, float boxW, float boxH, float vw, float vh,
+                                   float &outPivX, float &outPivY) {
+    float px = st.transformOriginX.resolve(boxW, vw, vh);
+    float py = st.transformOriginY.resolve(boxH, vw, vh);
+    outPivX = std::isnan(px) ? (boxW * 0.5f) : px;
+    outPivY = std::isnan(py) ? (boxH * 0.5f) : py;
+}
+
+inline void transformLocalToParent2D(float lx, float ly,
+                                     float nx, float ny,
+                                     float pivX, float pivY,
+                                     float rotateDeg, float scaleX, float scaleY,
+                                     float &outPx, float &outPy) {
+    float dx = (lx - pivX) * scaleX;
+    float dy = (ly - pivY) * scaleY;
+    if (std::fabs(rotateDeg) > 0.1f) {
+        float rad = rotateDeg * kOfDegToRad;
+        float c = std::cos(rad);
+        float s = std::sin(rad);
+        float rx = dx * c - dy * s;
+        float ry = dx * s + dy * c;
+        dx = rx;
+        dy = ry;
+    }
+    outPx = nx + pivX + dx;
+    outPy = ny + pivY + dy;
+}
+
+inline void inverseParentToLocal2D(float px, float py,
+                                   float nx, float ny,
+                                   float pivX, float pivY,
+                                   float rotateDeg, float scaleX, float scaleY,
+                                   float &outLx, float &outLy) {
+    float dx = px - (nx + pivX);
+    float dy = py - (ny + pivY);
+    if (std::fabs(rotateDeg) > 0.1f) {
+        float rad = rotateDeg * kOfDegToRad;
+        float c = std::cos(rad);
+        float s = std::sin(rad);
+        float rx = dx * c + dy * s;
+        float ry = -dx * s + dy * c;
+        dx = rx;
+        dy = ry;
+    }
+    float sx = (std::fabs(scaleX) > 1e-4f) ? scaleX : 1.0f;
+    float sy = (std::fabs(scaleY) > 1e-4f) ? scaleY : 1.0f;
+    outLx = pivX + dx / sx;
+    outLy = pivY + dy / sy;
+}
+
+inline bool hasTransformedAncestor(const DomNode *n) {
+    if (!n) return false;
+    for (const DomNode *p = n->parent; p; p = p->parent) {
+        if (styleHas2DTransform(p->style)) return true;
+    }
+    return false;
+}
+
+inline bool isViewportFixedNode(const DomNode *n) {
+    return n && n->style.position == PositionType::Fixed && !hasTransformedAncestor(n);
+}
 
 const char *defaultUiFontFamily();
 uint64_t layoutFontEpoch();

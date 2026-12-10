@@ -378,10 +378,17 @@ bool Gles2Renderer::init(struct wl_display *display, struct wl_surface *surface,
 }
 
 void Gles2Renderer::clearCaches() {
+    if (mRotSubtreeSurf) {
+        cairo_surface_destroy(mRotSubtreeSurf);
+        mRotSubtreeSurf = nullptr;
+        mRotSubtreeW = 0;
+        mRotSubtreeH = 0;
+    }
     if (!mEglDisplay || !mEglContext) {
         mImageTexCache.clear();
         mTextTexCache.clear();
         mCanvasTexCache.clear();
+        mRotSubtreeTex = 0;
         return;
     }
     eglMakeCurrent(static_cast<EGLDisplay>(mEglDisplay),
@@ -424,6 +431,11 @@ void Gles2Renderer::clearCaches() {
         glDeleteTextures(1, &t);
         mToastOverlayTex = 0;
         mToastOverlaySig.clear();
+    }
+    if (mRotSubtreeTex) {
+        GLuint t = mRotSubtreeTex;
+        glDeleteTextures(1, &t);
+        mRotSubtreeTex = 0;
     }
 }
 
@@ -1265,7 +1277,8 @@ void Gles2Renderer::emitRoundedBorder(float x, float y, float w, float h, float 
 
 void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, float h,
                                      float clipBoxX, float clipBoxY, float clipBoxW, float clipBoxH,
-                                     const Radii4 &clipRadii, float opacity, float rotateDeg) {
+                                     const Radii4 &clipRadii, float opacity, float rotateDeg,
+                                     float rotPivotX, float rotPivotY) {
     Radii4 rr = clipRadii;
     if (mScaleXf.active) {
         x = mScaleXf.ox + (x - mScaleXf.ox) * mScaleXf.sx;
@@ -1276,6 +1289,8 @@ void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, fl
         clipBoxY = mScaleXf.oy + (clipBoxY - mScaleXf.oy) * mScaleXf.sy;
         clipBoxW *= mScaleXf.sx;
         clipBoxH *= mScaleXf.sy;
+        if (!std::isnan(rotPivotX)) rotPivotX = mScaleXf.ox + (rotPivotX - mScaleXf.ox) * mScaleXf.sx;
+        if (!std::isnan(rotPivotY)) rotPivotY = mScaleXf.oy + (rotPivotY - mScaleXf.oy) * mScaleXf.sy;
         float sc = std::min(mScaleXf.sx, mScaleXf.sy);
         rr.tl *= sc;
         rr.tr *= sc;
@@ -1313,8 +1328,8 @@ void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, fl
     float p3x = x0, p3y = y1;
 
     if (hasRot) {
-        const float pivX = x + w * 0.5f;
-        const float pivY = y + h * 0.5f;
+        const float pivX = std::isnan(rotPivotX) ? (x + w * 0.5f) : rotPivotX;
+        const float pivY = std::isnan(rotPivotY) ? (y + h * 0.5f) : rotPivotY;
         const float rad = rotateDeg * static_cast<float>(M_PI / 180.0);
         const float c = std::cos(rad);
         const float s = std::sin(rad);
@@ -1328,10 +1343,21 @@ void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, fl
         rotPt(p1x, p1y);
         rotPt(p2x, p2y);
         rotPt(p3x, p3y);
+        const float minPx = std::min({p0x, p1x, p2x, p3x});
+        const float maxPx = std::max({p0x, p1x, p2x, p3x});
+        const float minPy = std::min({p0y, p1y, p2y, p3y});
+        const float maxPy = std::max({p0y, p1y, p2y, p3y});
+        if (!mClipStack.empty()) {
+            const ClipState &cs = mClipStack.back();
+            if (maxPx < cs.x0 || minPx > cs.x1 || maxPy < cs.y0 || minPy > cs.y1) {
+                return;
+            }
+        }
         if (maxR <= 0.25f) {
-            const float span = hw + hh + 4.0f;
-            hw = span;
-            hh = span;
+            cx = 0.5f * (minPx + maxPx);
+            cy = 0.5f * (minPy + maxPy);
+            hw = 0.5f * (maxPx - minPx) + 4.0f;
+            hh = 0.5f * (maxPy - minPy) + 4.0f;
         }
     }
 
@@ -1346,9 +1372,11 @@ void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, fl
 
 void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, float h,
                                      float clipBoxX, float clipBoxY, float clipBoxW, float clipBoxH,
-                                     float clipRadius, float opacity, float rotateDeg) {
+                                     float clipRadius, float opacity, float rotateDeg,
+                                     float rotPivotX, float rotPivotY) {
     emitTexturedQuad(tex, x, y, w, h, clipBoxX, clipBoxY, clipBoxW, clipBoxH,
-                     Radii4{clipRadius, clipRadius, clipRadius, clipRadius}, opacity, rotateDeg);
+                     Radii4{clipRadius, clipRadius, clipRadius, clipRadius}, opacity, rotateDeg,
+                     rotPivotX, rotPivotY);
 }
 
 void Gles2Renderer::prefetchSubtreeImages(DomNode *node,
@@ -1493,7 +1521,7 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
         return;
     }
 
-    const bool selfIsFixed = (st.position == PositionType::Fixed);
+    const bool selfIsFixed = isViewportFixedNode(node);
     float nx = selfIsFixed ? box.x : (baseX + box.x);
     float ny = selfIsFixed ? (static_cast<float>(stripOffsetY) + box.y) : (baseY + box.y);
 
@@ -1560,6 +1588,41 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
     const float effScaleY = st.scaleY * ((actT > 0.0f && st.hasActiveScale)
                                              ? (1.0f + (st.activeScaleY - 1.0f) * actT)
                                              : 1.0f);
+    float originPivX = 0.0f, originPivY = 0.0f;
+    resolveTransformOrigin(st, box.w, box.h, static_cast<float>(logicalW), static_cast<float>(logicalH),
+                           originPivX, originPivY);
+    if (!zeroBox && std::fabs(st.rotateDeg) > 0.1f && !node->children.empty() && mSubtreePainter) {
+        const int tw = std::max(1, static_cast<int>(std::ceil(box.w)));
+        const int th = std::max(1, static_cast<int>(std::ceil(box.h)));
+        if (!mRotSubtreeSurf || mRotSubtreeW != tw || mRotSubtreeH != th) {
+            if (mRotSubtreeSurf) cairo_surface_destroy(mRotSubtreeSurf);
+            mRotSubtreeSurf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, tw, th);
+            mRotSubtreeW = tw;
+            mRotSubtreeH = th;
+        }
+        if (mRotSubtreeSurf) {
+            cairo_t *rcr = cairo_create(mRotSubtreeSurf);
+            cairo_set_operator(rcr, CAIRO_OPERATOR_CLEAR);
+            cairo_paint(rcr);
+            cairo_set_operator(rcr, CAIRO_OPERATOR_OVER);
+            mSubtreePainter(rcr, node);
+            cairo_destroy(rcr);
+            flushBatch();
+            mRotSubtreeTex = uploadCairoSurface(mRotSubtreeSurf, mRotSubtreeTex, nullptr, nullptr);
+            mBoundTex = mRotSubtreeTex;
+            if (mRotSubtreeTex) {
+                const float qx = nx + originPivX - originPivX * effScaleX;
+                const float qy = ny + originPivY - originPivY * effScaleY;
+                const float qw = static_cast<float>(tw) * effScaleX;
+                const float qh = static_cast<float>(th) * effScaleY;
+                emitTexturedQuad(mRotSubtreeTex, qx, qy, qw, qh,
+                                 qx, qy, qw, qh,
+                                 Radii4{}, baseOpacity, st.rotateDeg,
+                                 nx + originPivX, ny + originPivY);
+                return;
+            }
+        }
+    }
     const ScaleXfState prevScaleXf = mScaleXf;
     struct ScaleXfRestore {
         ScaleXfState &dst;
@@ -1567,8 +1630,8 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
         ~ScaleXfRestore() { dst = saved; }
     } restoreScaleXf{mScaleXf, prevScaleXf};
     if (!zeroBox && (std::fabs(effScaleX - 1.0f) > 0.001f || std::fabs(effScaleY - 1.0f) > 0.001f)) {
-        float pivX = nx + box.w * 0.5f;
-        float pivY = ny + box.h * 0.5f;
+        float pivX = nx + originPivX;
+        float pivY = ny + originPivY;
         if (prevScaleXf.active) {
             float tx = prevScaleXf.ox + (pivX - prevScaleXf.ox) * prevScaleXf.sx;
             float ty = prevScaleXf.oy + (pivY - prevScaleXf.oy) * prevScaleXf.sy;
@@ -1667,7 +1730,8 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
                              nx + dx, ny + dy,
                              img->w * sx, img->h * sy,
                              nx, ny, box.w, box.h,
-                             radii4, effOpacity, st.rotateDeg);
+                             radii4, effOpacity, st.rotateDeg,
+                             nx + originPivX, ny + originPivY);
         }
     } else if (node->tag == "hole") {
         // Transparent overlay punch-through for external hardware planes (camera/video)

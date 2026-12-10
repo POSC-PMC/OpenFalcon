@@ -20,6 +20,7 @@ class Gles2Renderer {
 public:
     using ImageResolver = std::function<cairo_surface_t *(const std::string &src, DomNode *ownerNode)>;
     using OverlayPainter = std::function<void(cairo_t *cr)>;
+    using SubtreePainter = std::function<void(cairo_t *cr, DomNode *subRoot)>;
 
     struct Radii4 {
         float tl = 0.0f;
@@ -45,6 +46,7 @@ public:
     void clearCaches();
     void invalidateImageCache();
     void setWorkspaceDir(const std::string &ws) { mWorkspaceDir = ws; }
+    void setSubtreePainter(SubtreePainter painter) { mSubtreePainter = std::move(painter); }
 
     void renderAndPresent(DomNode *root,
                           bool stripMode,
@@ -163,10 +165,12 @@ private:
                            float r, float g, float b, float a);
     void emitTexturedQuad(uint32_t tex, float x, float y, float w, float h,
                           float clipBoxX, float clipBoxY, float clipBoxW, float clipBoxH,
-                          const Radii4 &clipRadii, float opacity, float rotateDeg = 0.0f);
+                          const Radii4 &clipRadii, float opacity, float rotateDeg = 0.0f,
+                          float rotPivotX = NAN, float rotPivotY = NAN);
     void emitTexturedQuad(uint32_t tex, float x, float y, float w, float h,
                           float clipBoxX, float clipBoxY, float clipBoxW, float clipBoxH,
-                          float clipRadius, float opacity, float rotateDeg = 0.0f);
+                          float clipRadius, float opacity, float rotateDeg = 0.0f,
+                          float rotPivotX = NAN, float rotPivotY = NAN);
 
     uint32_t uploadCairoSurface(cairo_surface_t *surf, uint32_t existingTex, int *outW, int *outH);
     const GlTexEntry *resolveImageTex(const std::string &src, DomNode *ownerNode, const ImageResolver &imgResolver);
@@ -245,6 +249,11 @@ private:
     int mToastOverlayH = 0;
     std::string mToastOverlaySig;
     std::string mWorkspaceDir;
+    SubtreePainter mSubtreePainter;
+    cairo_surface_t *mRotSubtreeSurf = nullptr;
+    int mRotSubtreeW = 0;
+    int mRotSubtreeH = 0;
+    uint32_t mRotSubtreeTex = 0;
 };
 
 } // namespace openfalcon
