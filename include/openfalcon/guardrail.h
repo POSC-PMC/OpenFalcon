@@ -58,6 +58,14 @@ void setGuardrailToastCallback(GuardrailToastCallback cb);
 // Hardware capability probe: returns true only if kmssink and overlay planeId are valid/safe on this device.
 bool probeDrmOverlayPlane(int planeId);
 
+// Track active compositor window 180-degree flip state (left vs right grip hand) for video virtualization.
+void setActiveWindowRotated180(bool rotated180);
+bool isActiveWindowRotated180();
+
+// Patch third-party plugin ELF GOT/PLT hooks (e.g. gst_parse_launch via dlsym) and register media cleanup callbacks.
+void installPluginMediaHooks(const std::string &pluginSoPath);
+void forceReleasePluginMediaPipelines();
+
 // Classifies a shell command string (and any referenced script file on disk) for hazardous operations.
 GuardrailVerdict classifyShellCommand(const std::string &cmd, const std::string &appId = "");
 

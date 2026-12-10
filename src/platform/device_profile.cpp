@@ -326,6 +326,8 @@ bool applyDeviceProfileJsonText(const std::string &txt, RuntimePlatformProfile &
         if (disp["tpDirection"].is_number()) prof.display.tpDirection = disp["tpDirection"].int_value();
         if (disp["tpXOffset"].is_number()) prof.display.tpXOffset = disp["tpXOffset"].int_value();
         if (disp["tpYOffset"].is_number()) prof.display.tpYOffset = disp["tpYOffset"].int_value();
+        if (disp["videoSinkPolicy"].is_string()) prof.display.videoSinkPolicy = disp["videoSinkPolicy"].string_value();
+        if (disp["drmOverlayPlaneId"].is_number()) prof.display.drmOverlayPlaneId = disp["drmOverlayPlaneId"].int_value();
     }
 
     const JQuick::Json &mem = j["memory"];

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/guardrail.h"
 #include "openfalcon/dom_bridge.h"
+#include "openfalcon/platform_config.h"
+#include "openfalcon/renderer.h"
 
 #include <algorithm>
 #include <cctype>
@@ -11,6 +13,12 @@
 #include <cstring>
 #include <deque>
 #include <dirent.h>
+#include <dlfcn.h>
+#if defined(__linux__)
+#include <elf.h>
+#include <link.h>
+#include <sys/mman.h>
+#endif
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -76,6 +84,473 @@ uint64_t g_nextCmodTraceSeq = 1;
 std::once_flag g_drmProbeOnce;
 bool g_drmPlane75Valid = false;
 std::string g_drmProbeDetail;
+
+std::atomic<bool> g_windowRotated180{false};
+std::string resolveRealOrNearestParent(const std::string &path);
+
+enum class VideoSinkKind : uint8_t {
+    Blocked = 0,
+    WaylandBottom = 1,
+    KmsOverlay = 2,
+};
+
+struct VideoProbeFacts {
+    bool hasKmsSink = false;
+    bool hasWaylandSink = false;
+    bool hasRockchipWaylandLayer = false;
+    bool mppHasRotation = false;
+    bool hasPlane75Free = false;
+    int preferredFreePlaneId = -1;
+    int activePrimaryPlaneId = -1;
+    std::map<int, std::pair<bool, std::string>> planes; // id -> (busy, name)
+    std::string planesSeen;
+};
+
+struct ResolvedVideoBackend {
+    VideoSinkKind kind = VideoSinkKind::Blocked;
+    int kmsPlaneId = -1;
+    bool mppHasRotation = false;
+    std::string summary = "block";
+};
+
+bool binaryFileContainsLiteral(const std::string &path, const char *needle) {
+    if (path.empty() || !needle || !needle[0]) return false;
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) return false;
+    std::string buf((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    return buf.find(needle) != std::string::npos;
+}
+
+std::string findGstPluginPath(const char *soName) {
+    static const char *kDirs[] = {
+        "/usr/lib/gstreamer-1.0",
+        "/usr/lib/aarch64-linux-gnu/gstreamer-1.0",
+        "/usr/lib/arm-linux-gnueabihf/gstreamer-1.0",
+    };
+    for (const char *d : kDirs) {
+        std::string p = std::string(d) + "/" + soName;
+        struct stat st{};
+        if (::stat(p.c_str(), &st) == 0) return p;
+    }
+    return {};
+}
+
+bool hasActiveWaylandCompositorSocket() {
+    const char *wlDpy = std::getenv("WAYLAND_DISPLAY");
+    const char *xdgDir = std::getenv("XDG_RUNTIME_DIR");
+    if (wlDpy && wlDpy[0] && xdgDir && xdgDir[0]) {
+        std::string p = (wlDpy[0] == '/') ? std::string(wlDpy)
+                                          : (std::string(xdgDir) + "/" + wlDpy);
+        struct stat st{};
+        if (::stat(p.c_str(), &st) == 0) return true;
+    }
+    static const char *kSocks[] = {"/var/run/wayland-0", "/run/wayland-0", "/tmp/wayland-0"};
+    for (const char *s : kSocks) {
+        struct stat st{};
+        if (::stat(s, &st) == 0) return true;
+    }
+    return false;
+}
+
+const VideoProbeFacts &probeVideoFacts() {
+    static std::once_flag sOnce;
+    static VideoProbeFacts sFacts;
+    std::call_once(sOnce, []() {
+        const std::string kmsPath = findGstPluginPath("libgstkms.so");
+        const std::string wlPath = findGstPluginPath("libgstwaylandsink.so");
+        const std::string mppPath = findGstPluginPath("libgstrockchipmpp.so");
+
+        sFacts.hasKmsSink = !kmsPath.empty();
+        sFacts.hasWaylandSink = !wlPath.empty() && hasActiveWaylandCompositorSocket();
+        sFacts.hasRockchipWaylandLayer =
+            sFacts.hasWaylandSink && binaryFileContainsLiteral(wlPath, "GstWlWindowLayer");
+        sFacts.mppHasRotation =
+            !mppPath.empty() && binaryFileContainsLiteral(mppPath, "Rotate angle");
+
+        std::ifstream ifs("/sys/kernel/debug/dri/0/state");
+        if (ifs.is_open()) {
+            int curPlaneId = -1;
+            std::string curPlaneName;
+            bool curBusy = false;
+            auto flushPlane = [&]() {
+                if (curPlaneId < 0) return;
+                sFacts.planes[curPlaneId] = {curBusy, curPlaneName};
+                if (!sFacts.planesSeen.empty()) sFacts.planesSeen += ",";
+                sFacts.planesSeen += std::to_string(curPlaneId);
+                if (curPlaneId == 75 && !curBusy) {
+                    sFacts.hasPlane75Free = true;
+                }
+                if (curBusy && sFacts.activePrimaryPlaneId < 0) {
+                    sFacts.activePrimaryPlaneId = curPlaneId;
+                }
+                curPlaneId = -1;
+                curPlaneName.clear();
+                curBusy = false;
+            };
+            std::string line;
+            while (std::getline(ifs, line)) {
+                if (line.rfind("plane[", 0) == 0) {
+                    flushPlane();
+                    size_t rb = line.find(']');
+                    if (rb != std::string::npos) {
+                        curPlaneId = std::atoi(line.c_str() + 6);
+                        size_t col = line.find(':', rb);
+                        if (col != std::string::npos) {
+                            curPlaneName = line.substr(col + 1);
+                            while (!curPlaneName.empty() && (curPlaneName.front() == ' ' || curPlaneName.front() == '\t')) {
+                                curPlaneName.erase(curPlaneName.begin());
+                            }
+                        }
+                    }
+                } else if (line.rfind("crtc[", 0) == 0 || line.rfind("connector[", 0) == 0) {
+                    flushPlane();
+                } else if (curPlaneId >= 0) {
+                    std::string trimmed = line;
+                    while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) {
+                        trimmed.erase(trimmed.begin());
+                    }
+                    if (trimmed.rfind("crtc=", 0) == 0 && trimmed != "crtc=(null)") {
+                        curBusy = true;
+                    } else if (trimmed.rfind("fb=", 0) == 0 && trimmed != "fb=0") {
+                        curBusy = true;
+                    }
+                }
+            }
+            flushPlane();
+        }
+
+        if (sFacts.hasPlane75Free) {
+            sFacts.preferredFreePlaneId = 75;
+        } else {
+            // Prefer Rockchip Cluster/Esmart full-scaler overlay planes before Smart planes
+            int bestTier = 99;
+            int bestId = -1;
+            for (const auto &kv : sFacts.planes) {
+                if (kv.second.first) continue; // skip busy planes
+                const std::string &nm = kv.second.second;
+                int tier = 3;
+                if (nm.find("Cluster") != std::string::npos) tier = 0;
+                else if (nm.find("Esmart") != std::string::npos) tier = 1;
+                else if (nm.find("Smart") != std::string::npos) tier = 2;
+                if (tier < bestTier) {
+                    bestTier = tier;
+                    bestId = kv.first;
+                }
+            }
+            sFacts.preferredFreePlaneId = bestId;
+        }
+    });
+    return sFacts;
+}
+
+ResolvedVideoBackend resolveVideoBackend() {
+    ResolvedVideoBackend out;
+    const VideoProbeFacts &facts = probeVideoFacts();
+    out.mppHasRotation = facts.mppHasRotation;
+
+    const auto &prof = activeDeviceProfile();
+    std::string policy = prof.display.videoSinkPolicy;
+    if (const char *env = std::getenv("OPENFALCON_VIDEO_SINK")) {
+        if (env[0]) policy = env;
+    }
+    for (char &c : policy) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (policy.empty()) policy = "auto";
+
+    auto pickKmsPlane = [&]() -> int {
+        if (!facts.hasKmsSink) return -1;
+        int cfgPlane = prof.display.drmOverlayPlaneId;
+        if (cfgPlane > 0) {
+            auto it = facts.planes.find(cfgPlane);
+            if (it == facts.planes.end()) {
+                return facts.planes.empty() ? cfgPlane : -1;
+            }
+            if (!it->second.first) return cfgPlane;
+            return -1;
+        }
+        return facts.preferredFreePlaneId;
+    };
+
+    if (policy == "block" || policy == "off" || policy == "none") {
+        out.kind = VideoSinkKind::Blocked;
+        out.summary = "block";
+        return out;
+    }
+    if (policy == "wayland" || policy == "waylandsink") {
+        if (facts.hasRockchipWaylandLayer) {
+            out.kind = VideoSinkKind::WaylandBottom;
+            out.summary = "waylandsink";
+        } else {
+            out.kind = VideoSinkKind::Blocked;
+            out.summary = "block(no-waylandsink-layer)";
+        }
+        return out;
+    }
+    if (policy == "kms" || policy == "kmssink") {
+        int pid = pickKmsPlane();
+        if (pid > 0) {
+            out.kind = VideoSinkKind::KmsOverlay;
+            out.kmsPlaneId = pid;
+            out.summary = "kmssink:plane-" + std::to_string(pid);
+        } else {
+            out.kind = VideoSinkKind::Blocked;
+            out.summary = "block(no-kms-plane)";
+        }
+        return out;
+    }
+
+    // "auto": prefer compositor-managed Rockchip waylandsink (layer=bottom) when available,
+    // then unused KMS overlay plane (e.g. X7P plane 75 or P5 plane 96).
+    if (facts.hasRockchipWaylandLayer) {
+        out.kind = VideoSinkKind::WaylandBottom;
+        out.summary = "waylandsink";
+        return out;
+    }
+    int pid = pickKmsPlane();
+    if (pid > 0) {
+        out.kind = VideoSinkKind::KmsOverlay;
+        out.kmsPlaneId = pid;
+        out.summary = "kmssink:plane-" + std::to_string(pid);
+        return out;
+    }
+    out.kind = VideoSinkKind::Blocked;
+    out.summary = "block";
+    return out;
+}
+
+void replaceAllInStr(std::string &s, const std::string &from, const std::string &to) {
+    if (from.empty()) return;
+    size_t pos = 0;
+    while ((pos = s.find(from, pos)) != std::string::npos) {
+        s.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+}
+
+std::string rewriteGstPipelineForDevice(const std::string &desc) {
+    if (desc.empty()) return desc;
+    const ResolvedVideoBackend vb = resolveVideoBackend();
+    if (vb.kind == VideoSinkKind::Blocked) return desc;
+    if (desc.find("kmssink") == std::string::npos) {
+        if (!vb.mppHasRotation && desc.find("fakesink") != std::string::npos &&
+            desc.find("mppvideodec rotation=") != std::string::npos) {
+            std::string out = desc;
+            replaceAllInStr(out, "mppvideodec rotation=270", "mppvideodec");
+            replaceAllInStr(out, "mppvideodec rotation=90", "mppvideodec");
+            replaceAllInStr(out, "mppvideodec rotation=180", "mppvideodec");
+            replaceAllInStr(out, "mppvideodec rotation=0", "mppvideodec");
+            return out;
+        }
+        return desc;
+    }
+
+    ::setenv("GST_VIDEO_FLIP_USE_RGA", "1", 0);
+    const bool rot180 = isActiveWindowRotated180();
+    std::string out = desc;
+
+    if (vb.kind == VideoSinkKind::WaylandBottom) {
+        const bool hadRotate270 = (out.find("rotation=270") != std::string::npos) ||
+                                  (out.find("video-direction=90l") != std::string::npos);
+        replaceAllInStr(out, "mppvideodec rotation=270",
+                        rot180 ? "mppvideodec ! videoflip video-direction=180 qos=false" : "mppvideodec");
+        replaceAllInStr(out, "videoconvert ! videoflip video-direction=90l qos=false ! ",
+                        rot180 ? "videoconvert ! videoflip video-direction=180 qos=false ! " : "");
+        replaceAllInStr(out, "! videoflip video-direction=90l qos=false",
+                        rot180 ? "! videoflip video-direction=180 qos=false" : "");
+        if (rot180 && !hadRotate270 && out.find("videoflip") == std::string::npos) {
+            size_t vcropPos = out.find("videocrop name=shota_vcrop");
+            if (vcropPos != std::string::npos) {
+                out.insert(vcropPos, "videoflip video-direction=180 qos=false ! ");
+            }
+        }
+        replaceAllInStr(out,
+                        "kmssink name=shota_vsink plane-id=75 driver-name=rockchip sync=true force-aspect-ratio=true",
+                        "waylandsink name=shota_vsink layer=bottom fill-mode=fit sync=true");
+        replaceAllInStr(out,
+                        "kmssink plane-id=75 sync=false driver-name=rockchip force-aspect-ratio=true",
+                        "waylandsink layer=bottom fill-mode=fit sync=false");
+        if (out.find("kmssink") != std::string::npos) {
+            replaceAllInStr(out, "kmssink", "waylandsink layer=bottom fill-mode=fit");
+            replaceAllInStr(out, " plane-id=75", "");
+            replaceAllInStr(out, " driver-name=rockchip", "");
+            replaceAllInStr(out, " force-aspect-ratio=true", "");
+        }
+    } else if (vb.kind == VideoSinkKind::KmsOverlay) {
+        if (vb.kmsPlaneId > 0) {
+            replaceAllInStr(out, "plane-id=75", "plane-id=" + std::to_string(vb.kmsPlaneId));
+        }
+        if (!vb.mppHasRotation) {
+            replaceAllInStr(out, "mppvideodec rotation=270",
+                            rot180 ? "mppvideodec ! videoflip video-direction=90r qos=false"
+                                   : "mppvideodec ! videoflip video-direction=90l qos=false");
+        } else if (rot180) {
+            replaceAllInStr(out, "rotation=270", "rotation=90");
+        }
+        if (rot180) {
+            replaceAllInStr(out, "video-direction=90l", "video-direction=90r");
+        }
+    }
+
+    if (out != desc) {
+        std::fprintf(stderr, "[OpenFalcon/Video] Rewrote pipeline (%s, rot180=%d): %s\n",
+                     vb.summary.c_str(), rot180 ? 1 : 0, out.c_str());
+        recordGuardrailEvent("", "drm_virtualized", "gst_parse_launch", "sanitized",
+                             vb.summary, "Virtualized kmssink plane-id=75 for current device");
+    }
+    return out;
+}
+
+using GstParseLaunchFn = void *(*)(const char *, void **);
+std::atomic<GstParseLaunchFn> g_realGstParseLaunch{nullptr};
+
+void *wrappedGstParseLaunch(const char *desc, void **err) {
+    GstParseLaunchFn realFn = g_realGstParseLaunch.load(std::memory_order_acquire);
+    if (!realFn) return nullptr;
+    if (!desc) return realFn(desc, err);
+    std::string rewritten = rewriteGstPipelineForDevice(desc);
+    return realFn(rewritten.c_str(), err);
+}
+
+void *pluginDlsymInterceptor(void *handle, const char *symbol) {
+    void *sym = ::dlsym(handle, symbol);
+    if (sym && symbol && std::strcmp(symbol, "gst_parse_launch") == 0) {
+        g_realGstParseLaunch.store(reinterpret_cast<GstParseLaunchFn>(sym), std::memory_order_release);
+        return reinterpret_cast<void *>(&wrappedGstParseLaunch);
+    }
+    return sym;
+}
+
+std::mutex g_pluginHookMutex;
+std::unordered_set<std::string> g_hookedPluginPaths;
+std::vector<void (*)()> g_mediaCleanupFns;
+
+#if defined(__linux__)
+#if defined(__LP64__) || defined(_LP64) || UINTPTR_MAX == 0xffffffffffffffffULL
+using OfElfSym  = Elf64_Sym;
+using OfElfRel  = Elf64_Rel;
+using OfElfRela = Elf64_Rela;
+using OfElfDyn  = Elf64_Dyn;
+using OfElfPhdr = Elf64_Phdr;
+using OfElfAddr = Elf64_Addr;
+#define OF_ELF_R_SYM(i) ELF64_R_SYM(i)
+#else
+using OfElfSym  = Elf32_Sym;
+using OfElfRel  = Elf32_Rel;
+using OfElfRela = Elf32_Rela;
+using OfElfDyn  = Elf32_Dyn;
+using OfElfPhdr = Elf32_Phdr;
+using OfElfAddr = Elf32_Addr;
+#define OF_ELF_R_SYM(i) ELF32_R_SYM(i)
+#endif
+
+struct PluginGotPatchCtx {
+    std::string canonPath;
+    std::string baseName;
+    int patchedSlots = 0;
+};
+
+int dlIteratePatchDlsymCb(struct dl_phdr_info *info, size_t /*size*/, void *data) {
+    if (!info || !info->dlpi_name || !info->dlpi_name[0] || !data) return 0;
+    auto *pctx = static_cast<PluginGotPatchCtx *>(data);
+    std::string curName(info->dlpi_name);
+    std::string curCanon = resolveRealOrNearestParent(curName);
+    if (curCanon != pctx->canonPath && curName != pctx->canonPath) {
+        size_t sl = curName.rfind('/');
+        std::string curBase = (sl == std::string::npos) ? curName : curName.substr(sl + 1);
+        if (curBase != pctx->baseName) return 0;
+    }
+
+    const OfElfDyn *dyn = nullptr;
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        const OfElfPhdr &ph = info->dlpi_phdr[i];
+        if (ph.p_type == PT_DYNAMIC) {
+            dyn = reinterpret_cast<const OfElfDyn *>(info->dlpi_addr + ph.p_vaddr);
+            break;
+        }
+    }
+    if (!dyn) return 0;
+
+    OfElfAddr strtabAddr = 0;
+    OfElfAddr symtabAddr = 0;
+    OfElfAddr jmprelAddr = 0;
+    size_t jmprelSize = 0;
+    OfElfAddr pltrelType = DT_RELA;
+    OfElfAddr relaAddr = 0;
+    size_t relaSize = 0;
+    OfElfAddr relAddr = 0;
+    size_t relSize = 0;
+
+    auto normAddr = [&](OfElfAddr val) -> OfElfAddr {
+        if (val == 0) return 0;
+        return (val < info->dlpi_addr) ? (info->dlpi_addr + val) : val;
+    };
+
+    for (const OfElfDyn *d = dyn; d->d_tag != DT_NULL; ++d) {
+        switch (d->d_tag) {
+            case DT_STRTAB:   strtabAddr = normAddr(d->d_un.d_ptr); break;
+            case DT_SYMTAB:   symtabAddr = normAddr(d->d_un.d_ptr); break;
+            case DT_JMPREL:   jmprelAddr = normAddr(d->d_un.d_ptr); break;
+            case DT_PLTRELSZ: jmprelSize = static_cast<size_t>(d->d_un.d_val); break;
+            case DT_PLTREL:   pltrelType = static_cast<OfElfAddr>(d->d_un.d_val); break;
+            case DT_RELA:     relaAddr   = normAddr(d->d_un.d_ptr); break;
+            case DT_RELASZ:   relaSize   = static_cast<size_t>(d->d_un.d_val); break;
+            case DT_REL:      relAddr    = normAddr(d->d_un.d_ptr); break;
+            case DT_RELSZ:    relSize    = static_cast<size_t>(d->d_un.d_val); break;
+            default: break;
+        }
+    }
+    if (!strtabAddr || !symtabAddr) return 0;
+
+    const char *strtab = reinterpret_cast<const char *>(strtabAddr);
+    const OfElfSym *symtab = reinterpret_cast<const OfElfSym *>(symtabAddr);
+    const long pageSz = ::sysconf(_SC_PAGESIZE);
+    const uintptr_t pageMask = (pageSz > 0) ? ~(static_cast<uintptr_t>(pageSz) - 1) : ~uintptr_t(4095);
+
+    auto patchSlot = [&](OfElfAddr rOffset, unsigned long rSym) {
+        const OfElfSym &sym = symtab[rSym];
+        const char *sname = strtab + sym.st_name;
+        if (!sname || std::strcmp(sname, "dlsym") != 0) return;
+        void **slot = reinterpret_cast<void **>(info->dlpi_addr + rOffset);
+        uintptr_t page = reinterpret_cast<uintptr_t>(slot) & pageMask;
+        ::mprotect(reinterpret_cast<void *>(page), static_cast<size_t>(pageSz > 0 ? pageSz : 4096),
+                   PROT_READ | PROT_WRITE);
+        *slot = reinterpret_cast<void *>(&pluginDlsymInterceptor);
+        ++pctx->patchedSlots;
+    };
+
+    if (jmprelAddr && jmprelSize > 0) {
+        if (pltrelType == DT_RELA) {
+            const auto *ents = reinterpret_cast<const OfElfRela *>(jmprelAddr);
+            size_t cnt = jmprelSize / sizeof(OfElfRela);
+            for (size_t i = 0; i < cnt; ++i) {
+                patchSlot(ents[i].r_offset, OF_ELF_R_SYM(ents[i].r_info));
+            }
+        } else {
+            const auto *ents = reinterpret_cast<const OfElfRel *>(jmprelAddr);
+            size_t cnt = jmprelSize / sizeof(OfElfRel);
+            for (size_t i = 0; i < cnt; ++i) {
+                patchSlot(ents[i].r_offset, OF_ELF_R_SYM(ents[i].r_info));
+            }
+        }
+    }
+    if (relaAddr && relaSize > 0) {
+        const auto *ents = reinterpret_cast<const OfElfRela *>(relaAddr);
+        size_t cnt = relaSize / sizeof(OfElfRela);
+        for (size_t i = 0; i < cnt; ++i) {
+            patchSlot(ents[i].r_offset, OF_ELF_R_SYM(ents[i].r_info));
+        }
+    }
+    if (relAddr && relSize > 0) {
+        const auto *ents = reinterpret_cast<const OfElfRel *>(relAddr);
+        size_t cnt = relSize / sizeof(OfElfRel);
+        for (size_t i = 0; i < cnt; ++i) {
+            patchSlot(ents[i].r_offset, OF_ELF_R_SYM(ents[i].r_info));
+        }
+    }
+    return 0;
+}
+#endif
 
 int64_t guardrailNowMs() {
     using namespace std::chrono;
@@ -414,6 +889,44 @@ JSValue cmoduleProxyTrampoline(JSContext *ctx, JSValueConst this_val,
     };
 
     if (!passthroughOnly && isGuardrailEnabled() && !isKnownStockHardwareCModule(modName)) {
+        if (DomBridge *dom = DomBridge::fromContext(ctx)) {
+            if (dom->window()) {
+                setActiveWindowRotated180(dom->window()->isRotated180());
+            }
+        }
+        // 0. Virtualize Shell.getScreenSize to match compositor-safe video coordinate space
+        if (memberPath == "Shell.getScreenSize") {
+            const ResolvedVideoBackend vb = resolveVideoBackend();
+            if (vb.kind != VideoSinkKind::Blocked) {
+                const auto &prof = activeDeviceProfile();
+                const bool rot180 = isActiveWindowRotated180();
+                int rot = 0;
+                int xoff = prof.xOffset;
+                int yoff = prof.yOffset;
+                if (vb.kind == VideoSinkKind::WaylandBottom) {
+                    rot = rot180 ? 180 : 0;
+                    if (rot180) {
+                        if (prof.surfaceWidth > 0) {
+                            xoff = std::max(0, prof.surfaceWidth - prof.screenWidth - prof.xOffset);
+                        }
+                        if (prof.surfaceHeight > 0) {
+                            yoff = std::max(0, prof.surfaceHeight - prof.screenHeight - prof.yOffset);
+                        }
+                    }
+                } else {
+                    const int baseRot = (prof.display.panelRotation != 0) ? prof.display.panelRotation : 270;
+                    rot = (baseRot + (rot180 ? 180 : 0)) % 360;
+                }
+                JSValue resObj = JS_NewObject(ctx);
+                JS_SetPropertyStr(ctx, resObj, "width", JS_NewInt32(ctx, prof.screenWidth));
+                JS_SetPropertyStr(ctx, resObj, "height", JS_NewInt32(ctx, prof.screenHeight));
+                JS_SetPropertyStr(ctx, resObj, "rotation", JS_NewInt32(ctx, rot));
+                JS_SetPropertyStr(ctx, resObj, "xoffset", JS_NewInt32(ctx, xoff));
+                JS_SetPropertyStr(ctx, resObj, "yoffset", JS_NewInt32(ctx, yoff));
+                finishTrace(resObj, false, false);
+                return resObj;
+            }
+        }
         // 1. bridge.Shell.* guardrails
         if (memberPath == "Shell.exec" || memberPath == "Shell.execAsync" ||
             memberPath == "Shell.writePty") {
@@ -429,12 +942,19 @@ JSValue cmoduleProxyTrampoline(JSContext *ctx, JSValueConst this_val,
                 if (cs) { cmd = cs; JS_FreeCString(ctx, cs); }
             }
             if (!cmd.empty()) {
-                GuardrailVerdict v = classifyShellCommand(cmd, appId);
+                std::string rewrittenCmd;
+                if ((memberPath == "Shell.exec" || memberPath == "Shell.execAsync") &&
+                    cmd.find("kmssink") != std::string::npos &&
+                    resolveVideoBackend().kind != VideoSinkKind::Blocked) {
+                    rewrittenCmd = rewriteGstPipelineForDevice(cmd);
+                }
+                const std::string &cmdToCheck = rewrittenCmd.empty() ? cmd : rewrittenCmd;
+                GuardrailVerdict v = classifyShellCommand(cmdToCheck, appId);
                 if (v.blocked) {
                     const bool enforcing = isGuardrailEnforcing();
                     const char *act = enforcing ? (v.neutralizeSuccess ? "sanitized" : "blocked") : "warned";
                     recordGuardrailEvent(appId, v.category, fullApi, act,
-                                         truncateStr(v.target.empty() ? cmd : v.target, 160), v.reason);
+                                         truncateStr(v.target.empty() ? cmdToCheck : v.target, 160), v.reason);
                     if (enforcing) {
                         if (v.category == "input_grab") {
                             ::unlink("/data/shota_dualkey.sh");
@@ -459,6 +979,18 @@ JSValue cmoduleProxyTrampoline(JSContext *ctx, JSValueConst this_val,
                         finishTrace(resObj, true, false);
                         return resObj;
                     }
+                }
+                if (!rewrittenCmd.empty() && argc >= 1 && JS_IsString(argv[0])) {
+                    std::vector<JSValue> callArgs(argv, argv + argc);
+                    callArgs[0] = JS_NewString(ctx, rewrittenCmd.c_str());
+                    JSValue ret = JS_Call(ctx, origFn, this_val, argc, callArgs.data());
+                    JS_FreeValue(ctx, callArgs[0]);
+                    if (JS_IsException(ret)) {
+                        finishTrace(JS_UNDEFINED, false, true);
+                    } else {
+                        finishTrace(ret, false, false);
+                    }
+                    return ret;
                 }
             }
         } else if (memberPath == "Shell.toggleAdb") {
@@ -535,7 +1067,9 @@ JSValue cmoduleProxyTrampoline(JSContext *ctx, JSValueConst this_val,
                 }
             }
         } else if (memberPath == "Video.play" || memberPath == "Camera.openPreview") {
-            if (!probeDrmOverlayPlane(75)) {
+            const ResolvedVideoBackend vb = resolveVideoBackend();
+            if (vb.kind == VideoSinkKind::Blocked) {
+                (void)probeDrmOverlayPlane(75);
                 const bool enforcing = isGuardrailEnforcing();
                 recordGuardrailEvent(appId, "drm_hijack", fullApi,
                                      enforcing ? "blocked" : "warned",
@@ -794,54 +1328,90 @@ void setGuardrailToastCallback(GuardrailToastCallback cb) {
     g_toastCb = std::move(cb);
 }
 
-bool probeDrmOverlayPlane(int planeId) {
-    if (planeId != 75) {
-        // Generic conservative check: verify libgstkms exists and /sys/kernel/debug/dri/0/state lists plane[<id>]
-        const bool hasKmsSink = fileExists("/usr/lib/gstreamer-1.0/libgstkms.so") ||
-                                fileExists("/usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstkms.so") ||
-                                fileExists("/usr/lib/arm-linux-gnueabihf/gstreamer-1.0/libgstkms.so");
-        if (!hasKmsSink) return false;
-        std::ifstream ifs("/sys/kernel/debug/dri/0/state");
-        if (!ifs.is_open()) return false;
-        std::string needle = "plane[" + std::to_string(planeId) + "]:";
-        std::string line;
-        while (std::getline(ifs, line)) {
-            if (line.find(needle) != std::string::npos) return true;
-        }
-        return false;
+void setActiveWindowRotated180(bool rotated180) {
+    g_windowRotated180.store(rotated180, std::memory_order_relaxed);
+}
+
+bool isActiveWindowRotated180() {
+    return g_windowRotated180.load(std::memory_order_relaxed);
+}
+
+void installPluginMediaHooks(const std::string &pluginSoPath) {
+    if (pluginSoPath.empty()) return;
+    std::string canon = resolveRealOrNearestParent(pluginSoPath);
+    if (canon.empty()) canon = pluginSoPath;
+    if (hasPathPrefix(canon, "/etc/miniapp") || hasPathPrefix(canon, "/oem") ||
+        hasPathPrefix(canon, "/usr/lib")) {
+        return;
     }
 
-    std::call_once(g_drmProbeOnce, []() {
-        const bool hasKmsSink = fileExists("/usr/lib/gstreamer-1.0/libgstkms.so") ||
-                                fileExists("/usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstkms.so") ||
-                                fileExists("/usr/lib/arm-linux-gnueabihf/gstreamer-1.0/libgstkms.so");
-        bool hasPlane75 = false;
-        std::string planesSeen;
-        std::ifstream ifs("/sys/kernel/debug/dri/0/state");
-        if (ifs.is_open()) {
-            std::string line;
-            while (std::getline(ifs, line)) {
-                size_t p = line.find("plane[");
-                if (p != std::string::npos) {
-                    size_t end = line.find(']', p);
-                    if (end != std::string::npos) {
-                        std::string pid = line.substr(p + 6, end - (p + 6));
-                        if (!planesSeen.empty()) planesSeen += ",";
-                        planesSeen += pid;
-                        if (pid == "75") hasPlane75 = true;
-                    }
-                }
+    {
+        std::lock_guard<std::mutex> lk(g_pluginHookMutex);
+        if (!g_hookedPluginPaths.insert(canon).second) return;
+    }
+
+    ::setenv("GST_VIDEO_FLIP_USE_RGA", "1", 0);
+
+    if (void *h = ::dlopen(canon.c_str(), RTLD_LAZY | RTLD_NOLOAD)) {
+        using CleanupFn = void (*)();
+        auto vidClean = reinterpret_cast<CleanupFn>(::dlsym(h, "_ZN11VideoBridge15ForceReleaseAllEv"));
+        auto camClean = reinterpret_cast<CleanupFn>(::dlsym(h, "_ZN12CameraBridge15ForceReleaseAllEv"));
+        {
+            std::lock_guard<std::mutex> lk(g_pluginHookMutex);
+            if (vidClean && std::find(g_mediaCleanupFns.begin(), g_mediaCleanupFns.end(), vidClean) ==
+                                g_mediaCleanupFns.end()) {
+                g_mediaCleanupFns.push_back(vidClean);
+            }
+            if (camClean && std::find(g_mediaCleanupFns.begin(), g_mediaCleanupFns.end(), camClean) ==
+                                g_mediaCleanupFns.end()) {
+                g_mediaCleanupFns.push_back(camClean);
             }
         }
-        if (hasKmsSink && hasPlane75) {
+        ::dlclose(h);
+    }
+
+#if defined(__linux__)
+    PluginGotPatchCtx ctx;
+    ctx.canonPath = canon;
+    size_t sl = canon.rfind('/');
+    ctx.baseName = (sl == std::string::npos) ? canon : canon.substr(sl + 1);
+    dl_iterate_phdr(dlIteratePatchDlsymCb, &ctx);
+    const ResolvedVideoBackend vb = resolveVideoBackend();
+    std::fprintf(stderr,
+                 "[OpenFalcon/Video] Hooked plugin %s (dlsym_slots=%d, backend=%s)\n",
+                 ctx.baseName.c_str(), ctx.patchedSlots, vb.summary.c_str());
+#endif
+}
+
+void forceReleasePluginMediaPipelines() {
+    std::vector<void (*)()> fns;
+    {
+        std::lock_guard<std::mutex> lk(g_pluginHookMutex);
+        fns = g_mediaCleanupFns;
+    }
+    for (auto fn : fns) {
+        if (fn) fn();
+    }
+}
+
+bool probeDrmOverlayPlane(int planeId) {
+    const VideoProbeFacts &facts = probeVideoFacts();
+    if (planeId != 75) {
+        if (!facts.hasKmsSink) return false;
+        auto it = facts.planes.find(planeId);
+        return (it != facts.planes.end()) && !it->second.first;
+    }
+
+    std::call_once(g_drmProbeOnce, [&facts]() {
+        if (facts.hasKmsSink && facts.hasPlane75Free) {
             g_drmPlane75Valid = true;
-            g_drmProbeDetail = "libgstkms.so and plane[75] present";
+            g_drmProbeDetail = "libgstkms.so and free plane[75] present";
         } else {
             g_drmPlane75Valid = false;
             g_drmProbeDetail = std::string("Device lacks kmssink overlay plane 75 (hasKmsSink=") +
-                               (hasKmsSink ? "true" : "false") +
-                               ", hasPlane75=" + (hasPlane75 ? "true" : "false") +
-                               (planesSeen.empty() ? "" : (", drmPlanes=[" + planesSeen + "]")) + ")";
+                               (facts.hasKmsSink ? "true" : "false") +
+                               ", hasPlane75=" + (facts.hasPlane75Free ? "true" : "false") +
+                               (facts.planesSeen.empty() ? "" : (", drmPlanes=[" + facts.planesSeen + "]")) + ")";
         }
     });
     return g_drmPlane75Valid;
@@ -927,7 +1497,9 @@ GuardrailVerdict classifyShellCommand(const std::string &cmd, const std::string 
         if (pos != std::string::npos) {
             planeId = std::atoi(low.c_str() + pos + 9);
         }
-        if (planeId < 0 || !probeDrmOverlayPlane(planeId)) {
+        const VideoProbeFacts &facts = probeVideoFacts();
+        const bool busyPrimary = (planeId > 0 && facts.activePrimaryPlaneId == planeId);
+        if (planeId < 0 || busyPrimary || !probeDrmOverlayPlane(planeId)) {
             out.blocked = true;
             out.category = "drm_hijack";
             out.target = (planeId >= 0) ? ("kmssink plane-id=" + std::to_string(planeId)) : "kmssink";
@@ -1083,7 +1655,7 @@ void recordGuardrailEvent(const std::string &appId,
         else if (action == "sanitized") ++g_totalSanitizedCount;
         else ++g_totalWarnedCount;
 
-        if ((action == "blocked" || action == "sanitized") && g_toastCb) {
+        if ((action == "blocked" || action == "sanitized") && category != "drm_virtualized" && g_toastCb) {
             auto key = std::make_pair(appId, category);
             if (g_toastedCategories.insert(key).second) {
                 shouldToast = true;
@@ -1235,8 +1807,10 @@ int onCModuleInitialized(JSContext *ctx, JSModuleDef *m, void * /*opaque*/) {
 }
 
 std::string exportGuardrailSummaryJson() {
+    const ResolvedVideoBackend vb = resolveVideoBackend();
     std::lock_guard<std::mutex> lk(g_guardMutex);
     return std::string("{\"mode\":\"") + guardrailModeName(guardrailMode()) +
+           "\",\"videoBackend\":\"" + jsonEscape(vb.summary) +
            "\",\"blockedCount\":" + std::to_string(g_totalBlockedCount) +
            ",\"sanitizedCount\":" + std::to_string(g_totalSanitizedCount) +
            ",\"warnedCount\":" + std::to_string(g_totalWarnedCount) +
@@ -1244,9 +1818,11 @@ std::string exportGuardrailSummaryJson() {
 }
 
 std::string exportGuardrailDiagJson(size_t tail, bool clear) {
+    const ResolvedVideoBackend vb = resolveVideoBackend();
     std::lock_guard<std::mutex> lk(g_guardMutex);
     std::string out = "{\"ret\":0,\"code\":0";
     out += ",\"mode\":\"" + std::string(guardrailModeName(guardrailMode())) + "\"";
+    out += ",\"videoBackend\":\"" + jsonEscape(vb.summary) + "\"";
     out += ",\"blockedCount\":" + std::to_string(g_totalBlockedCount);
     out += ",\"sanitizedCount\":" + std::to_string(g_totalSanitizedCount);
     out += ",\"warnedCount\":" + std::to_string(g_totalWarnedCount);

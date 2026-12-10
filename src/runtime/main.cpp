@@ -646,6 +646,7 @@ public:
                           mProfile.yOffset, !mProfile.quirks.readOnlyStockFs)) {
             return false;
         }
+        openfalcon::setActiveWindowRotated180(mWindow.isRotated180());
 
         mBackend = openfalcon::createPlatformBackend(mProfile);
 
@@ -2809,6 +2810,7 @@ private:
                 if (JQuick::getCustomEnvBool(key, isRight) == 0) {
                     mWindow.setGripHand(isRight ? openfalcon::PenGripHand::Right
                                                 : openfalcon::PenGripHand::Left);
+                    openfalcon::setActiveWindowRotated180(mWindow.isRotated180());
                 }
             }
             std::string jsLit;
@@ -3247,6 +3249,7 @@ private:
             JQuick::notifyAppLifecycle(JQuick::LifecycleOnDestroy, s->appId);
         }
         terminateOrphanAppProcesses(s->workspaceDir);
+        openfalcon::forceReleasePluginMediaPipelines();
         (void)openfalcon::reapStrayInputGrabs("session_destroy");
         const bool usedExternalCMod = s->domBridge && s->domBridge->usedExternalCModule();
         if (s->domBridge) {
@@ -3518,6 +3521,7 @@ private:
         };
         for (const auto &pl : jsapiPlugins) {
             if (JQuick::loadNativeJsapiPlugin(pl.c_str())) {
+                openfalcon::installPluginMediaHooks(pl);
                 loadedAnyPlugin = true;
                 if (outLoaded) outLoaded->push_back(baseOf(pl));
             } else {
@@ -3537,6 +3541,7 @@ private:
             std::vector<std::string> stillFailed;
             for (const auto &pl : failedPlugins) {
                 if (JQuick::loadNativeJsapiPlugin(pl.c_str())) {
+                    openfalcon::installPluginMediaHooks(pl);
                     loadedAnyPlugin = true;
                     if (outLoaded) outLoaded->push_back(baseOf(pl));
                 } else {
@@ -3550,6 +3555,7 @@ private:
                 }
                 for (const auto &pl : stillFailed) {
                     if (JQuick::loadNativeJsapiPlugin(pl.c_str())) {
+                        openfalcon::installPluginMediaHooks(pl);
                         loadedAnyPlugin = true;
                         if (outLoaded) outLoaded->push_back(baseOf(pl));
                     } else {
@@ -3936,6 +3942,7 @@ private:
                                : openfalcon::PenGripHand::Right;
                     openfalcon::saveGripHand(grip);
                     mWindow.setGripHand(grip);
+                    openfalcon::setActiveWindowRotated180(mWindow.isRotated180());
                     mWindow.markDirty();
                 }
                 char buf[320];

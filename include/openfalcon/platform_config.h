@@ -67,6 +67,8 @@ struct DisplayHalConfig {
     int tpDirection = 0;
     int tpXOffset = 0;
     int tpYOffset = 0;
+    std::string videoSinkPolicy = "auto"; // "auto" | "waylandsink" | "kmssink" | "block"
+    int drmOverlayPlaneId = -1;           // -1 = auto-detect unused overlay plane
 };
 
 struct MemoryPolicyConfig {
