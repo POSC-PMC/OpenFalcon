@@ -91,8 +91,10 @@ void printUsage() {
         "  dumpVue [--app <id>]      Inspect live Vue 2 component tree ($data/$props/computed/methods)\n"
         "  eval <jsExpr> [--app <id>] Evaluate JS expression in live app context\n"
         "  disasm <jsExpr> [-r]      Disassemble a single live JS function (e.g. __of_top_vm().onTap)\n"
+        "  decompile <jsExpr> [-r] [--filter <s>] Decompile a live JS function to readable pseudo-JS\n"
+        "  guardrail [status|enforce|warn|off|clear] [tail] Inspect or configure runtime safety guardrails\n"
         "  compat [on|mock|off|clear|report] Query or control runtime boundary compatibility auditor\n"
-        "  trace [status|record <path>|replay <path>|off] Control JSAPI JSONL flight recorder/replayer\n"
+        "  trace [status|record <path>|replay <path>|off|cmod-on|cmod-off|cmod-clear] Control JSAPI / CModule tracer\n"
         "  pkg-diag                  Inspect package registry, flags (0x4000), and JQuick bridge state\n"
         "  pkg-reload                Reload packages.json from disk and notify Stock HOME live\n"
         "  mod-diag                  Inspect loaded native .so plugins, C modules, shims, and JS logs\n");
@@ -326,15 +328,18 @@ int main(int argc, char **argv) {
         if (!targetApp.empty()) {
             body = "{\"appID\":\"" + jsonEsc(targetApp) + "\"}";
         }
-    } else if (cmd == "eval" || cmd == "disasm") {
+    } else if (cmd == "eval" || cmd == "disasm" || cmd == "decompile") {
         uri = "/" + cmd;
         std::string expr;
         std::string targetApp;
+        std::string filter;
         bool recursive = false;
         for (int i = argStart + 1; i < argc; ++i) {
             std::string a = argv[i];
             if ((a == "--app" || a == "--appid" || a == "--id") && i + 1 < argc) {
                 targetApp = argv[++i];
+            } else if ((a == "--filter" || a == "-f") && i + 1 < argc) {
+                filter = argv[++i];
             } else if (a == "-r" || a == "--recursive") {
                 recursive = true;
             } else if (a == "--json") {
@@ -349,8 +354,18 @@ int main(int argc, char **argv) {
         }
         body = "{\"expr\":\"" + jsonEsc(expr) + "\"";
         if (!targetApp.empty()) body += ",\"appID\":\"" + jsonEsc(targetApp) + "\"";
+        if (!filter.empty()) body += ",\"filter\":\"" + jsonEsc(filter) + "\"";
         if (recursive) body += ",\"recursive\":true";
         body += "}";
+    } else if (cmd == "guardrail") {
+        uri = "/guardrail";
+        std::string sub = (argStart + 1 < argc && argv[argStart + 1][0] != '-') ? argv[argStart + 1] : "status";
+        int tail = 50;
+        if (argStart + 2 < argc && argv[argStart + 2][0] != '-') {
+            tail = std::atoi(argv[argStart + 2]);
+            if (tail <= 0) tail = 50;
+        }
+        body = "{\"action\":\"" + jsonEsc(sub) + "\",\"tail\":" + std::to_string(tail) + "}";
     } else if (cmd == "compat") {
         uri = "/compat";
         std::string sub = (argStart + 1 < argc && argv[argStart + 1][0] != '-') ? argv[argStart + 1] : "report";
@@ -398,15 +413,16 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (cmd == "disasm") {
+    if (cmd == "disasm" || cmd == "decompile") {
         bool rawJson = false;
         for (int i = argStart + 1; i < argc; ++i) {
             if (strcmp(argv[i], "--json") == 0) rawJson = true;
         }
+        const char *field = (cmd == "decompile") ? "source" : "bytecode";
         std::string bcText;
         if (!rawJson &&
             respBody.find("\"ret\":0") != std::string::npos &&
-            extractJsonStringValue(respBody, "bytecode", bcText)) {
+            extractJsonStringValue(respBody, field, bcText)) {
             printf("%s", bcText.c_str());
             if (!bcText.empty() && bcText.back() != '\n') putchar('\n');
             return 0;

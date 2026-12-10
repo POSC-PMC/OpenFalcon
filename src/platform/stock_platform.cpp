@@ -212,6 +212,7 @@ public:
             if (fileExists("/usr/bin/hal-screen")) {
                 (void)system("/usr/bin/hal-screen on >/dev/null 2>&1");
             }
+            ensureStockScreenAwake(exportHandle);
             ensureButtonEventSingleton(exportHandle);
         }
 
@@ -338,6 +339,35 @@ private:
         }
         fprintf(stderr, "[OpenFalcon/Stock] Warning: failed loading %s\n", soPath.c_str());
         return nullptr;
+    }
+
+    static void ensureStockScreenAwake(void *exportHandle) {
+        using SingletonFn = void *(*)();
+        using GetScreenStateFn = int (*)(void *);
+        using ScreenOnOffFn = int (*)(void *, int);
+        void *lookupHandle = (exportHandle && exportHandle != reinterpret_cast<void *>(1))
+                                 ? exportHandle
+                                 : RTLD_DEFAULT;
+        auto resolveSym = [&](const char *sym) -> void * {
+            void *p = dlsym(lookupHandle, sym);
+            if (!p && lookupHandle != RTLD_DEFAULT) {
+                p = dlsym(RTLD_DEFAULT, sym);
+            }
+            return p;
+        };
+        auto getInst = reinterpret_cast<SingletonFn>(
+            resolveSym("_ZN11YDALBASEAPI10YSingletonIN7YDALAPI17YBrightnessModuleEE8instanceEv"));
+        auto getState = reinterpret_cast<GetScreenStateFn>(
+            resolveSym("_ZN7YDALAPI17YBrightnessModule14getScreenStateEv"));
+        auto setOnOff = reinterpret_cast<ScreenOnOffFn>(
+            resolveSym("_ZN7YDALAPI17YBrightnessModule11screenOnOffEi"));
+        if (!getInst || !getState || !setOnOff) return;
+        if (void *inst = getInst()) {
+            if (getState(inst) == 0) {
+                setOnOff(inst, 1);
+                fprintf(stderr, "[OpenFalcon/Stock] Woke sleeping screen via YBrightnessModule::screenOnOff(1)\n");
+            }
+        }
     }
 
     static void ensureButtonEventSingleton(void *exportHandle) {

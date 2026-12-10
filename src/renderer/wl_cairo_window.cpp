@@ -385,6 +385,239 @@ cairo_surface_t *loadWebpFromMemory(const uint8_t *buf, size_t len) {
     return surf;
 }
 
+// Lightweight GIF87a/GIF89a first-frame decoder (LZW + transparency + interlace)
+cairo_surface_t *loadGifFromMemory(const uint8_t *buf, size_t len) {
+    if (!buf || len < 14) return nullptr;
+    if (std::memcmp(buf, "GIF87a", 6) != 0 && std::memcmp(buf, "GIF89a", 6) != 0) return nullptr;
+
+    const int lsdW = static_cast<int>(buf[6]) | (static_cast<int>(buf[7]) << 8);
+    const int lsdH = static_cast<int>(buf[8]) | (static_cast<int>(buf[9]) << 8);
+    const uint8_t lsdPacked = buf[10];
+    size_t pos = 13;
+
+    std::vector<uint32_t> gct;
+    if (lsdPacked & 0x80u) {
+        size_t gctCount = static_cast<size_t>(1) << ((lsdPacked & 0x07u) + 1);
+        if (pos + gctCount * 3 > len) return nullptr;
+        gct.resize(gctCount);
+        for (size_t i = 0; i < gctCount; ++i) {
+            uint32_t r = buf[pos + i * 3 + 0];
+            uint32_t g = buf[pos + i * 3 + 1];
+            uint32_t b = buf[pos + i * 3 + 2];
+            gct[i] = (0xFFu << 24) | (r << 16) | (g << 8) | b;
+        }
+        pos += gctCount * 3;
+    }
+
+    bool hasTrans = false;
+    uint8_t transIdx = 0;
+
+    while (pos < len) {
+        uint8_t intro = buf[pos++];
+        if (intro == 0x3Bu) break; // Trailer
+        if (intro == 0x21u) {
+            if (pos >= len) break;
+            uint8_t label = buf[pos++];
+            if (label == 0xF9u && pos < len) {
+                uint8_t bsz = buf[pos++];
+                if (bsz >= 4 && pos + bsz <= len) {
+                    hasTrans = (buf[pos] & 0x01u) != 0;
+                    transIdx = buf[pos + 3];
+                }
+                pos += bsz;
+                while (pos < len) {
+                    uint8_t sub = buf[pos++];
+                    if (sub == 0) break;
+                    if (pos + sub > len) { pos = len; break; }
+                    pos += sub;
+                }
+            } else {
+                while (pos < len) {
+                    uint8_t sub = buf[pos++];
+                    if (sub == 0) break;
+                    if (pos + sub > len) { pos = len; break; }
+                    pos += sub;
+                }
+            }
+            continue;
+        }
+        if (intro != 0x2Cu) break;
+        if (pos + 9 > len) return nullptr;
+
+        const int imgX = static_cast<int>(buf[pos]) | (static_cast<int>(buf[pos + 1]) << 8);
+        const int imgY = static_cast<int>(buf[pos + 2]) | (static_cast<int>(buf[pos + 3]) << 8);
+        const int imgW = static_cast<int>(buf[pos + 4]) | (static_cast<int>(buf[pos + 5]) << 8);
+        const int imgH = static_cast<int>(buf[pos + 6]) | (static_cast<int>(buf[pos + 7]) << 8);
+        const uint8_t imgPacked = buf[pos + 8];
+        pos += 9;
+
+        if (imgW <= 0 || imgH <= 0 || imgW > 4096 || imgH > 4096) return nullptr;
+        const int canvasW = std::clamp(std::max(lsdW, imgX + imgW), 1, 4096);
+        const int canvasH = std::clamp(std::max(lsdH, imgY + imgH), 1, 4096);
+
+        std::vector<uint32_t> lct;
+        const std::vector<uint32_t> *palette = &gct;
+        if (imgPacked & 0x80u) {
+            size_t lctCount = static_cast<size_t>(1) << ((imgPacked & 0x07u) + 1);
+            if (pos + lctCount * 3 > len) return nullptr;
+            lct.resize(lctCount);
+            for (size_t i = 0; i < lctCount; ++i) {
+                uint32_t r = buf[pos + i * 3 + 0];
+                uint32_t g = buf[pos + i * 3 + 1];
+                uint32_t b = buf[pos + i * 3 + 2];
+                lct[i] = (0xFFu << 24) | (r << 16) | (g << 8) | b;
+            }
+            pos += lctCount * 3;
+            palette = &lct;
+        }
+        if (palette->empty()) return nullptr;
+
+        if (pos >= len) return nullptr;
+        const int minCodeSize = buf[pos++];
+        if (minCodeSize < 2 || minCodeSize > 8) return nullptr;
+
+        std::vector<uint8_t> lzw;
+        while (pos < len) {
+            uint8_t sub = buf[pos++];
+            if (sub == 0) break;
+            if (pos + sub > len || lzw.size() + sub > 16u * 1024u * 1024u) return nullptr;
+            lzw.insert(lzw.end(), buf + pos, buf + pos + sub);
+            pos += sub;
+        }
+        if (lzw.empty()) return nullptr;
+
+        const size_t totalPx = static_cast<size_t>(imgW) * static_cast<size_t>(imgH);
+        std::vector<uint8_t> indices(totalPx, 0);
+
+        const int clearCode = 1 << minCodeSize;
+        const int eoiCode = clearCode + 1;
+        int nextCode = eoiCode + 1;
+        int codeSize = minCodeSize + 1;
+        int codeMask = (1 << codeSize) - 1;
+
+        uint16_t prefix[4096]{};
+        uint8_t suffix[4096]{};
+        uint8_t firstChar[4096]{};
+        uint8_t outStack[4096]{};
+        for (int c = 0; c < clearCode; ++c) {
+            suffix[c] = static_cast<uint8_t>(c);
+            firstChar[c] = static_cast<uint8_t>(c);
+        }
+
+        uint32_t bitBuf = 0;
+        int bitCnt = 0;
+        size_t bytePos = 0;
+        size_t outIdx = 0;
+        int prevCode = -1;
+
+        while (outIdx < totalPx) {
+            while (bitCnt < codeSize && bytePos < lzw.size()) {
+                bitBuf |= static_cast<uint32_t>(lzw[bytePos++]) << bitCnt;
+                bitCnt += 8;
+            }
+            if (bitCnt < codeSize) break;
+            const int code = static_cast<int>(bitBuf) & codeMask;
+            bitBuf >>= codeSize;
+            bitCnt -= codeSize;
+
+            if (code == clearCode) {
+                codeSize = minCodeSize + 1;
+                codeMask = (1 << codeSize) - 1;
+                nextCode = eoiCode + 1;
+                prevCode = -1;
+                continue;
+            }
+            if (code == eoiCode) break;
+
+            if (prevCode < 0) {
+                if (code < clearCode) {
+                    indices[outIdx++] = static_cast<uint8_t>(code);
+                    prevCode = code;
+                } else {
+                    break;
+                }
+                continue;
+            }
+
+            int stackTop = 0;
+            int cur = code;
+            if (cur == nextCode) {
+                if (stackTop < 4096) outStack[stackTop++] = firstChar[prevCode];
+                cur = prevCode;
+            } else if (cur > nextCode) {
+                break;
+            }
+
+            int guard = 0;
+            while (cur >= clearCode && guard++ < 4096 && stackTop < 4096) {
+                outStack[stackTop++] = suffix[cur];
+                cur = prefix[cur];
+            }
+            if (cur < 0 || cur >= clearCode || stackTop >= 4096) break;
+            outStack[stackTop++] = static_cast<uint8_t>(cur);
+
+            if (nextCode < 4096) {
+                prefix[nextCode] = static_cast<uint16_t>(prevCode);
+                suffix[nextCode] = static_cast<uint8_t>(cur);
+                firstChar[nextCode] = firstChar[prevCode];
+                nextCode++;
+                if (nextCode == (1 << codeSize) && codeSize < 12) {
+                    codeSize++;
+                    codeMask = (1 << codeSize) - 1;
+                }
+            }
+            prevCode = code;
+
+            for (int k = stackTop - 1; k >= 0 && outIdx < totalPx; --k) {
+                indices[outIdx++] = outStack[k];
+            }
+        }
+
+        cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, canvasW, canvasH);
+        if (!surf || cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+            if (surf) cairo_surface_destroy(surf);
+            return nullptr;
+        }
+
+        unsigned char *dst = cairo_image_surface_get_data(surf);
+        const int stride = cairo_image_surface_get_stride(surf);
+        std::memset(dst, 0, static_cast<size_t>(stride) * static_cast<size_t>(canvasH));
+
+        const bool interlaced = (imgPacked & 0x40u) != 0;
+        static constexpr int kPassStart[4] = {0, 4, 2, 1};
+        static constexpr int kPassStep[4]  = {8, 8, 4, 2};
+        std::vector<int> rowMap(static_cast<size_t>(imgH));
+        if (!interlaced) {
+            for (int y = 0; y < imgH; ++y) rowMap[y] = y;
+        } else {
+            int srcRow = 0;
+            for (int p = 0; p < 4 && srcRow < imgH; ++p) {
+                for (int dy = kPassStart[p]; dy < imgH && srcRow < imgH; dy += kPassStep[p]) {
+                    rowMap[srcRow++] = dy;
+                }
+            }
+        }
+
+        for (int sy = 0; sy < imgH; ++sy) {
+            const int cy = imgY + rowMap[sy];
+            if (cy < 0 || cy >= canvasH) continue;
+            auto *rowPtr = reinterpret_cast<uint32_t *>(dst + static_cast<size_t>(cy) * stride);
+            const size_t rowBase = static_cast<size_t>(sy) * static_cast<size_t>(imgW);
+            for (int sx = 0; sx < imgW; ++sx) {
+                const int cx = imgX + sx;
+                if (cx < 0 || cx >= canvasW) continue;
+                uint8_t cidx = indices[rowBase + sx];
+                if (hasTrans && cidx == transIdx) continue;
+                if (cidx < palette->size()) rowPtr[cx] = (*palette)[cidx];
+            }
+        }
+        cairo_surface_mark_dirty(surf);
+        return surf;
+    }
+
+    return nullptr;
+}
+
 cairo_surface_t *downscaleSurfaceIfOversized(cairo_surface_t *surf, int maxW = 1600, int maxH = 1200) {
     if (!surf) return nullptr;
     int w = cairo_image_surface_get_width(surf);
@@ -438,6 +671,8 @@ cairo_surface_t *decodeImageMemorySized(const uint8_t *buf, size_t len, int *out
     } else if (len >= 12 && memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8, "WEBP", 4) == 0) {
         // WebP magic: "RIFF" .... "WEBP"
         raw = loadWebpFromMemory(buf, len);
+    } else if (len >= 6 && (memcmp(buf, "GIF87a", 6) == 0 || memcmp(buf, "GIF89a", 6) == 0)) {
+        raw = loadGifFromMemory(buf, len);
     }
     if (!raw) return nullptr;
     if (outOrigW) *outOrigW = cairo_image_surface_get_width(raw);
@@ -2393,7 +2628,18 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
         return qrSurf;
     }
 
-    bool isDataUri = (src.rfind("data:image/", 0) == 0);
+    auto decodeInlinePayload = [&](const std::string &uri) -> std::vector<uint8_t> {
+        if (uri.rfind("base64://", 0) == 0) {
+            return decodeBase64Range(uri.data() + 9, uri.size() - 9);
+        }
+        size_t comma = uri.find(',');
+        if (comma != std::string::npos && comma + 1 < uri.size()) {
+            return decodeBase64Range(uri.data() + comma + 1, uri.size() - comma - 1);
+        }
+        return {};
+    };
+
+    const bool isDataUri = (src.rfind("data:image/", 0) == 0 || src.rfind("base64://", 0) == 0);
     if (isDataUri && ownerNode) {
         // Streaming base64 frames (video / emulator / camera) replace a single transient
         // per-node surface in-place instead of filling global mImageCache & mScaledSprites.
@@ -2404,12 +2650,9 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
         ownerNode->clearInlineImage();
         cairo_surface_t *loaded = nullptr;
         int origW = 0, origH = 0;
-        size_t comma = src.find(',');
-        if (comma != std::string::npos && comma + 1 < src.size()) {
-            std::vector<uint8_t> raw = decodeBase64Range(src.data() + comma + 1, src.size() - comma - 1);
-            if (raw.size() >= 8) {
-                loaded = decodeImageMemorySized(raw.data(), raw.size(), &origW, &origH);
-            }
+        std::vector<uint8_t> raw = decodeInlinePayload(src);
+        if (raw.size() >= 8) {
+            loaded = decodeImageMemorySized(raw.data(), raw.size(), &origW, &origH);
         }
         if (!loaded) {
             notifyError();
@@ -2510,12 +2753,9 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
     cairo_surface_t *loaded = nullptr;
     int origW = 0, origH = 0;
     if (isDataUri) {
-        size_t comma = src.find(',');
-        if (comma != std::string::npos && comma + 1 < src.size()) {
-            std::vector<uint8_t> raw = decodeBase64Range(src.data() + comma + 1, src.size() - comma - 1);
-            if (raw.size() >= 8) {
-                loaded = decodeImageMemorySized(raw.data(), raw.size(), &origW, &origH);
-            }
+        std::vector<uint8_t> raw = decodeInlinePayload(src);
+        if (raw.size() >= 8) {
+            loaded = decodeImageMemorySized(raw.data(), raw.size(), &origW, &origH);
         }
         if (!loaded) {
             notifyError();
@@ -2899,8 +3139,18 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
             int iw = cairo_image_surface_get_width(img);
             int ih = cairo_image_surface_get_height(img);
             if (iw > 0 && ih > 0) {
-                std::string resize = node->attrs.count("resize") ? node->attrs.at("resize")
-                                   : (node->attrs.count("mode") ? node->attrs.at("mode") : "contain");
+                std::string resize;
+                if (auto it = node->attrs.find("resize"); it != node->attrs.end() && !it->second.empty()) {
+                    resize = it->second;
+                } else if (auto it = node->attrs.find("mode"); it != node->attrs.end() && !it->second.empty()) {
+                    resize = it->second;
+                } else if (st.objectFit == ObjectFit::Cover) {
+                    resize = "cover";
+                } else if (st.objectFit == ObjectFit::Fill) {
+                    resize = "stretch";
+                } else {
+                    resize = "contain";
+                }
                 const int tw = std::max(1, static_cast<int>(std::lround(box.w)));
                 const int th = std::max(1, static_cast<int>(std::lround(box.h)));
                 const float bakeRadius = (leafImageTag && !doClip) ? st.borderRadius : 0.0f;
@@ -2942,6 +3192,12 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
                 }
             }
         }
+    } else if (node->tag == "hole") {
+        cairo_save(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+        cairo_rectangle(cr, 0.0, 0.0, box.w, box.h);
+        cairo_fill(cr);
+        cairo_restore(cr);
     } else if (node->tag == "canvas" && node->canvasSurface) {
         int cw = cairo_image_surface_get_width(node->canvasSurface);
         int ch = cairo_image_surface_get_height(node->canvasSurface);
@@ -3760,6 +4016,71 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
     mDirty = false;
 #elif defined(OF_DISPLAY_WAYLAND)
     if (!mConfigured || !mSurface) return;
+
+    auto syncOpaqueRegionForHoles = [&]() {
+        if (!mCompositor || !mSurface) return;
+        struct HoleRect { int x, y, w, h; };
+        std::vector<HoleRect> holes;
+        auto collectHoles = [&](auto &self, DomNode *n, float offX, float offY) -> void {
+            if (!n || n->style.displayNone) return;
+            const float x = offX + n->layout.x;
+            const float y = offY + n->layout.y;
+            const float w = n->layout.w;
+            const float h = n->layout.h;
+            if (!n->style.visibilityHidden && n->style.opacity > 0.002f &&
+                w > 0.5f && h > 0.5f && n->tag == "hole") {
+                float px = x;
+                float py = y + (mStripMode ? static_cast<float>(mOffsetY) : 0.0f);
+                float pw = w;
+                float ph = h;
+                if (mRotate180) {
+                    px = static_cast<float>(mBufW) - (px + pw);
+                    py = static_cast<float>(mBufH) - (py + ph);
+                }
+                int ix0 = std::clamp(static_cast<int>(std::floor(px)), 0, mBufW);
+                int iy0 = std::clamp(static_cast<int>(std::floor(py)), 0, mBufH);
+                int ix1 = std::clamp(static_cast<int>(std::ceil(px + pw)), 0, mBufW);
+                int iy1 = std::clamp(static_cast<int>(std::ceil(py + ph)), 0, mBufH);
+                if (ix1 > ix0 && iy1 > iy0) {
+                    holes.push_back({ix0, iy0, ix1 - ix0, iy1 - iy0});
+                }
+            }
+            for (DomNode *ch : n->children) {
+                self(self, ch, x - n->scrollX, y - n->scrollY);
+            }
+        };
+        if (!mPowerMenu.active && !isImeActive()) {
+            const bool overlayCoversAll = (mSlideOverlay.root != nullptr && mSlideOverlay.offsetY >= -0.5f);
+            if (root && !overlayCoversAll) {
+                computeFlexLayout(root, static_cast<float>(mLogicalW), static_cast<float>(mLogicalH), mMeasureCr);
+                collectHoles(collectHoles, root, 0.0f, 0.0f);
+            }
+            if (mSlideOverlay.root && mSlideOverlay.offsetY > -static_cast<float>(mLogicalH) + 0.5f) {
+                computeFlexLayout(mSlideOverlay.root, static_cast<float>(mLogicalW), static_cast<float>(mLogicalH), mMeasureCr);
+                collectHoles(collectHoles, mSlideOverlay.root, 0.0f, std::round(mSlideOverlay.offsetY));
+            }
+        }
+        std::string nextSig;
+        if (holes.empty()) {
+            nextSig = "full";
+        } else {
+            for (const auto &hr : holes) {
+                nextSig += std::to_string(hr.x) + "," + std::to_string(hr.y) + "," +
+                           std::to_string(hr.w) + "," + std::to_string(hr.h) + ";";
+            }
+        }
+        if (nextSig != mOpaqueRegionSig) {
+            mOpaqueRegionSig = std::move(nextSig);
+            struct wl_region *region = wl_compositor_create_region(mCompositor);
+            wl_region_add(region, 0, 0, mBufW, mBufH);
+            for (const auto &hr : holes) {
+                wl_region_subtract(region, hr.x, hr.y, hr.w, hr.h);
+            }
+            wl_surface_set_opaque_region(mSurface, region);
+            wl_region_destroy(region);
+        }
+    };
+    syncOpaqueRegionForHoles();
 
     auto attachFrameCallback = [&]() {
         if (!mFrameCallback && mSurface) {

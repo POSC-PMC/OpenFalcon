@@ -356,7 +356,7 @@ bool isKnownRenderedDomTag(const std::string &t) {
         "div", "text", "image", "img", "image-frame", "scroller", "list", "cell",
         "header", "textarea", "input", "richtext", "canvas", "span", "p", "a",
         "button", "switch", "slider", "seekbar", "modal", "indicator", "loading",
-        "refresh", "qrcode", "#text", "#comment"
+        "refresh", "qrcode", "hole", "#text", "#comment"
     };
     return kKnownTags.count(t) > 0;
 }
@@ -1129,6 +1129,56 @@ JSValue js_of_is_node_mounted(JSContext *ctx, JSValueConst, int argc, JSValueCon
     return JS_NewBool(ctx, bridge->isNodeInActiveTree(id));
 }
 
+JSValue js_of_open_ime(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge || !bridge->isForeground() || argc < 1) return JS_FALSE;
+    const char *uuidS = JS_ToCString(ctx, argv[0]);
+    const char *initS = (argc >= 2 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1]))
+                            ? JS_ToCString(ctx, argv[1])
+                            : nullptr;
+    const char *phS = (argc >= 3 && !JS_IsUndefined(argv[2]) && !JS_IsNull(argv[2]))
+                          ? JS_ToCString(ctx, argv[2])
+                          : nullptr;
+    int32_t maxLen = -1;
+    if (argc >= 4) JS_ToInt32(ctx, &maxLen, argv[3]);
+
+    std::string uuid(uuidS ? uuidS : "of-ime");
+    std::string initVal(initS ? initS : "");
+    std::string placeholder(phS ? phS : "");
+    if (uuidS) JS_FreeCString(ctx, uuidS);
+    if (initS) JS_FreeCString(ctx, initS);
+    if (phS) JS_FreeCString(ctx, phS);
+
+    const uint64_t ctxGen = bridge->contextGeneration();
+    bridge->window()->openIme(
+        uuid, initVal, placeholder, maxLen,
+        [ctx, ctxGen](const std::string &cbUuid, const std::string &finalText, bool confirmed) {
+            DomBridge *b = DomBridge::fromContext(ctx);
+            if (!b || b->contextGeneration() != ctxGen) return;
+            JSValue global = JS_GetGlobalObject(ctx);
+            JSValue fn = JS_GetPropertyStr(ctx, global, "__of_invoke_ime_cb");
+            if (JS_IsFunction(ctx, fn)) {
+                JSValue args[3] = {
+                    JS_NewString(ctx, cbUuid.c_str()),
+                    JS_NewString(ctx, finalText.c_str()),
+                    JS_NewBool(ctx, confirmed)
+                };
+                JSValue r = JS_Call(ctx, fn, global, 3, args);
+                if (JS_IsException(r)) {
+                    JS_FreeValue(ctx, JS_GetException(ctx));
+                } else {
+                    JS_FreeValue(ctx, r);
+                }
+                for (int i = 0; i < 3; ++i) JS_FreeValue(ctx, args[i]);
+                drainPendingMicrotasks(ctx);
+            }
+            JS_FreeValue(ctx, fn);
+            JS_FreeValue(ctx, global);
+        },
+        0, ctx);
+    return JS_TRUE;
+}
+
 JSValue js_of_open_element_ime(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     DomBridge *bridge = DomBridge::fromContext(ctx);
     if (!bridge || !bridge->isForeground() || argc < 4) return JS_UNDEFINED;
@@ -1833,6 +1883,7 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     regFn("__of_show_toast", js_of_show_toast, 2);
     regFn("__of_is_ime_active", js_of_is_ime_active, 0);
     regFn("__of_is_node_mounted", js_of_is_node_mounted, 1);
+    regFn("__of_open_ime", js_of_open_ime, 4);
     regFn("__of_open_element_ime", js_of_open_element_ime, 4);
     regFn("__of_require_jsapi", js_of_require_jsapi, 1);
     regFn("__of_launch_app", js_of_launch_app, 2);

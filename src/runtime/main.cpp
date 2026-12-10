@@ -4,6 +4,7 @@
 #include "openfalcon/compat_audit.h"
 #include "openfalcon/dom_bridge.h"
 #include "openfalcon/font_manager.h"
+#include "openfalcon/guardrail.h"
 #include "openfalcon/pkg_manager.h"
 #include "openfalcon/platform_backend.h"
 #include "openfalcon/platform_config.h"
@@ -571,6 +572,14 @@ public:
               const std::string &initialAppOverride = "",
               const std::string &initialPageOverride = "index") {
         openfalcon::initCompatAuditFromEnv();
+        openfalcon::initGuardrailFromEnv();
+        mMainThread = pthread_self();
+        openfalcon::setGuardrailToastCallback([this](const std::string &msg) {
+            if (pthread_equal(pthread_self(), mMainThread)) {
+                mWindow.showToast(msg, 2600);
+            }
+        });
+        (void)openfalcon::reapStrayInputGrabs("startup");
         JQuick::initJsapiTraceFromEnv();
         mProfile = openfalcon::detectPlatformProfile(stripMode, profilePath, stripOverride);
         mHomeAppId = (initialAppOverride == "openpen-home") ? std::string("openpen-home")
@@ -1421,6 +1430,7 @@ public:
         mSession->rtOpaque.mainHandler = mSession->rtOpaque.mainHandlerSp.get();
         JS_SetRuntimeOpaque(mRt, &mSession->rtOpaque);
         JS_SetModuleLoaderFunc(mRt, moduleNormalize, moduleLoader, this);
+        JS_SetCModulePostInitFunc(mRt, openfalcon::onCModuleInitialized, nullptr);
 
         mCtx = JS_NewContext(mRt);
         mSession->ctx = mCtx;
@@ -1468,6 +1478,33 @@ public:
         openfalcon::registerServiceRuntimeGlobals(mCtx);
         registerRuntimeGlobalHooks(mCtx);
         configureSessionEntryGlobals(mCtx, ofManifest);
+        if (appId == "8001687764241400") {
+            static const char kCalcShuntingShim[] = R"JS(
+(function(g) {
+  var kPrec = { "+": 1, "-": 1, "*": 2, "/": 2, "u-": 3, "^": 4 };
+  if (typeof g.prec !== "function") {
+    Object.defineProperty(g, "prec", {
+      value: function(op) { return Object.prototype.hasOwnProperty.call(kPrec, op) ? kPrec[op] : 0; },
+      writable: true, enumerable: false, configurable: true
+    });
+  }
+  if (typeof g.isRightAssoc !== "function") {
+    Object.defineProperty(g, "isRightAssoc", {
+      value: function(op) { return op === "^" || op === "u-"; },
+      writable: true, enumerable: false, configurable: true
+    });
+  }
+})(globalThis);
+)JS";
+            JSValue sr = JS_Eval(mCtx, kCalcShuntingShim, sizeof(kCalcShuntingShim) - 1,
+                                 "<calc_shunting_shim>", JS_EVAL_TYPE_GLOBAL);
+            if (JS_IsException(sr)) {
+                JS_FreeValue(mCtx, JS_GetException(mCtx));
+            } else {
+                mSession->activeShims.push_back("calculator_shunting_yard_shim");
+            }
+            JS_FreeValue(mCtx, sr);
+        }
 
         // Enforce openfalcon.minApiLevel & openfalcon.requires before executing app bundle
         std::string guardTitle, guardDetail;
@@ -2116,6 +2153,7 @@ private:
         sess->rtOpaque.mainHandler = sess->rtOpaque.mainHandlerSp.get();
         JS_SetRuntimeOpaque(sess->rt, &sess->rtOpaque);
         JS_SetModuleLoaderFunc(sess->rt, moduleNormalize, moduleLoader, this);
+        JS_SetCModulePostInitFunc(sess->rt, openfalcon::onCModuleInitialized, nullptr);
 
         sess->ctx = JS_NewContext(sess->rt);
         sess->ctxOpaque.appid = appId;
@@ -2206,6 +2244,7 @@ private:
         sess->rtOpaque.mainHandler = sess->rtOpaque.mainHandlerSp.get();
         JS_SetRuntimeOpaque(sess->rt, &sess->rtOpaque);
         JS_SetModuleLoaderFunc(sess->rt, moduleNormalize, moduleLoader, this);
+        JS_SetCModulePostInitFunc(sess->rt, openfalcon::onCModuleInitialized, nullptr);
 
         sess->ctx = JS_NewContext(sess->rt);
         sess->ctxOpaque.appid = appId;
@@ -3208,6 +3247,7 @@ private:
             JQuick::notifyAppLifecycle(JQuick::LifecycleOnDestroy, s->appId);
         }
         terminateOrphanAppProcesses(s->workspaceDir);
+        (void)openfalcon::reapStrayInputGrabs("session_destroy");
         const bool usedExternalCMod = s->domBridge && s->domBridge->usedExternalCModule();
         if (s->domBridge) {
             s->domBridge->detachContext();
@@ -4071,10 +4111,12 @@ private:
             return resp;
         }
 
-        if (uri == "/eval" || uri == "/disasm") {
+        if (uri == "/eval" || uri == "/disasm" || uri == "/decompile") {
             const bool isDisasm = (uri == "/disasm");
+            const bool isDecompile = (uri == "/decompile");
             std::string expr = parseField("expr", "code");
             std::string targetApp = parseField("appID", "appid");
+            std::string filterStr = parseField("filter");
             bool recursive = jsonExtractFieldBool(body, "recursive", false);
             if (expr.empty()) {
                 return "{\"ret\":-1,\"code\":-1,\"message\":\"missing expr\"}";
@@ -4110,12 +4152,17 @@ private:
                     JS_FreeValue(ctx, exc);
                     return;
                 }
-                if (isDisasm) {
-                    JSValue bcStr = JS_DumpFunctionBytecodeToString(ctx, val, recursive ? 1 : 0);
+                if (isDisasm || isDecompile) {
+                    JSValue bcStr = isDecompile
+                        ? JS_DecompileFunctionBytecodeToString(
+                              ctx, val, recursive ? 1 : 0,
+                              filterStr.empty() ? nullptr : filterStr.c_str())
+                        : JS_DumpFunctionBytecodeToString(ctx, val, recursive ? 1 : 0);
                     const char *bs = JS_ToCString(ctx, bcStr);
                     resp = "{\"ret\":0,\"code\":0,\"app\":\"" + jsonEscapeStr(dom->appId()) +
                            "\",\"expr\":\"" + jsonEscapeStr(expr) +
-                           "\",\"bytecode\":\"" + jsonEscapeStr(bs ? bs : "") + "\"}";
+                           (isDecompile ? "\",\"source\":\"" : "\",\"bytecode\":\"") +
+                           jsonEscapeStr(bs ? bs : "") + "\"}";
                     if (bs) JS_FreeCString(ctx, bs);
                     JS_FreeValue(ctx, bcStr);
                     JS_FreeValue(ctx, val);
@@ -4155,6 +4202,7 @@ private:
         if (uri == "/trace") {
             std::string act = parseField("action");
             std::string path = parseField("path", "file");
+            bool clearCmod = false;
             if (act == "record") {
                 if (path.empty()) {
                     const std::string &tmpDir = mProfile.storage.tempDir.empty()
@@ -4165,6 +4213,7 @@ private:
                 if (!JQuick::startJsapiRecord(path)) {
                     return "{\"ret\":-1,\"code\":-1,\"message\":\"failed to open trace file\"}";
                 }
+                openfalcon::setCModuleTraceEnabled(true);
             } else if (act == "replay") {
                 std::string err;
                 if (path.empty() || !JQuick::startJsapiReplay(parser.ctx, path, err)) {
@@ -4173,8 +4222,29 @@ private:
                 }
             } else if (act == "off" || act == "stop") {
                 JQuick::stopJsapiTrace();
+                openfalcon::setCModuleTraceEnabled(false);
+            } else if (act == "cmod-on" || act == "cmodOn") {
+                openfalcon::setCModuleTraceEnabled(true);
+            } else if (act == "cmod-off" || act == "cmodOff") {
+                openfalcon::setCModuleTraceEnabled(false);
+            } else if (act == "cmod-clear" || act == "cmodClear") {
+                clearCmod = true;
             }
-            return JQuick::exportJsapiTraceStatusJson();
+            std::string baseJson = JQuick::exportJsapiTraceStatusJson();
+            if (!baseJson.empty() && baseJson.back() == '}') {
+                baseJson.pop_back();
+                baseJson += ",\"cmodTrace\":" + openfalcon::exportCModuleTraceJson(50, clearCmod) + "}";
+            }
+            return baseJson;
+        }
+
+        if (uri == "/guardrail") {
+            std::string act = parseField("action");
+            int tail = std::clamp(static_cast<int>(parseNumField("tail", 50.0)), 1, 256);
+            if (act == "enforce" || act == "warn" || act == "off") {
+                openfalcon::setGuardrailMode(openfalcon::parseGuardrailModeStr(act));
+            }
+            return openfalcon::exportGuardrailDiagJson(static_cast<size_t>(tail), act == "clear");
         }
 
         if (uri == "/displayDiag") {
@@ -4372,6 +4442,7 @@ private:
                        ",\"lastCrashLog\":\"" + jsonEscapeStr(lastCrashPath) + "\"}";
                 out += ",\"fonts\":" + openfalcon::exportFontFallbackDiagJson();
                 out += ",\"display\":" + mWindow.exportDisplayDiagJson();
+                out += ",\"guardrail\":" + openfalcon::exportGuardrailSummaryJson();
                 out += ",\"ariver\":" + JQuick::exportAriverDiagJson();
                 out += "}";
                 resp = std::move(out);
@@ -4477,6 +4548,7 @@ private:
                            ",\"loadedPlugins\":" + emitVec(s->loadedPlugins) +
                            ",\"failedPlugins\":" + emitVec(s->failedPlugins) +
                            ",\"cmodules\":" + emitVec(s->cmoduleNames) +
+                           ",\"cmoduleExports\":" + openfalcon::exportCModuleSchemasJson(s->appId) +
                            ",\"activeShims\":" + emitVec(s->activeShims) +
                            ",\"pmPackageListeners\":" +
                            std::to_string(s->ctx ? openfalcon::countJsPackageListeners(s->ctx) : 0) +
@@ -4486,7 +4558,9 @@ private:
                 for (const auto &bg : mBackgroundSessions) {
                     emitSess(bg.get(), false);
                 }
-                out += "],\"logsTail\":" + openfalcon::exportJsLogRingJson(20, false) + "}";
+                out += "],\"guardrail\":" + openfalcon::exportGuardrailSummaryJson() +
+                       ",\"cmodTrace\":" + openfalcon::exportCModuleTraceJson(30, false) +
+                       ",\"logsTail\":" + openfalcon::exportJsLogRingJson(20, false) + "}";
                 resp = std::move(out);
             });
             if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
@@ -5336,6 +5410,7 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     std::set<std::string> mNormalizedBootServices;
     std::atomic<bool> mPendingPkgSync{false};
     int mStockPkgObsId = 0;
+    pthread_t mMainThread{};
 };
 
 } // namespace
@@ -5371,6 +5446,22 @@ extern "C" __attribute__((visibility("default"))) int falcon_entry(int argc, cha
     setenv("LANG", "zh_CN.utf8", 0);
     if (!getenv("PATH") || !getenv("PATH")[0]) {
         setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
+    }
+    if (const char *curPath = getenv("PATH")) {
+        std::string pStr(curPath);
+        std::string prefix;
+        if (access("/userdisk/openfalcon/current/bin/miniapp_cli", X_OK) == 0 &&
+            pStr.find("/userdisk/openfalcon/current/bin") == std::string::npos) {
+            prefix += "/userdisk/openfalcon/current/bin:";
+        }
+        if (access("/userdisk/openfalcon/bin/of-agent", X_OK) == 0 &&
+            pStr.find("/userdisk/openfalcon/bin") == std::string::npos) {
+            prefix += "/userdisk/openfalcon/bin:";
+        }
+        if (!prefix.empty()) {
+            pStr = prefix + pStr;
+            setenv("PATH", pStr.c_str(), 1);
+        }
     }
 #if defined(OF_PLATFORM_YOUDAO_STOCK)
     openfalcon::ensureStockDbusSessionEnv();

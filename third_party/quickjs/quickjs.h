@@ -1132,6 +1132,10 @@ typedef int JSModuleInitFunc(JSContext *ctx, JSModuleDef *m);
 
 JSModuleDef *JS_NewCModule(JSContext *ctx, const char *name_str,
                            JSModuleInitFunc *func);
+typedef int JSCModulePostInitFunc(JSContext *ctx, JSModuleDef *m, void *opaque);
+void JS_SetCModulePostInitFunc(JSRuntime *rt, JSCModulePostInitFunc *func, void *opaque);
+int JS_GetModuleExportCount(JSModuleDef *m);
+JSValue JS_GetModuleExportValueAt(JSContext *ctx, JSModuleDef *m, int idx, JSAtom *out_name);
 /* can only be called before the module is instantiated */
 int JS_AddModuleExport(JSContext *ctx, JSModuleDef *m, const char *name_str);
 int JS_AddModuleExportList(JSContext *ctx, JSModuleDef *m,
@@ -1201,6 +1205,8 @@ const char *QJSMVVMTypeToStr(int type);
 
 /* OpenFalcon bytecode introspection & targeted disassembly helpers */
 JSValue JS_DumpFunctionBytecodeToString(JSContext *ctx, JSValueConst func_val, JS_BOOL recursive);
+JSValue JS_DecompileFunctionBytecodeToString(JSContext *ctx, JSValueConst func_val,
+                                             JS_BOOL recursive, const char *filter_substr);
 JSValue JS_InspectBytecodeMetadata(JSContext *ctx, JSValueConst bc_obj);
 
 #undef js_unlikely

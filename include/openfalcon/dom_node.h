@@ -47,6 +47,7 @@ enum class Align : uint8_t { Auto = 0, Stretch, FlexStart, Center, FlexEnd };
 enum class PositionType : uint8_t { Relative = 0, Absolute = 1, Fixed = 2 };
 enum class TextAlign : uint8_t { Left = 0, Center = 1, Right = 2 };
 enum class TextDecoration : uint8_t { None = 0, Underline = 1, LineThrough = 2 };
+enum class ObjectFit : uint8_t { Unset = 0, Fill, Contain, Cover };
 
 struct ColorRGBA {
     float r = 0.0f, g = 0.0f, b = 0.0f, a = 0.0f;
@@ -111,6 +112,7 @@ struct ComputedStyle {
     bool visibilityHidden = false;
     bool overflowHidden = true;
     bool overflowExplicit = false;
+    ObjectFit objectFit = ObjectFit::Unset;
 
     // :active pseudo-class overrides (Weex/Falcon compiled '<prop>:active' style entries)
     bool hasActiveStyle = false;

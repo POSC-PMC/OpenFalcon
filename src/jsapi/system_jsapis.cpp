@@ -5,6 +5,7 @@
 #include "openfalcon/compat_audit.h"
 #include "openfalcon/device_identity.h"
 #include "openfalcon/dom_bridge.h"
+#include "openfalcon/guardrail.h"
 #include "openfalcon/platform_config.h"
 #if defined(OF_WITH_BUILTIN_HW_JSAPIS)
 #include "openfalcon/aid_client.h"
@@ -4951,6 +4952,15 @@ std::string resolveFsPath(JSContext *ctx, const std::string &p, bool forWrite) {
     std::string appId = op ? op->appid : "";
     if (p.empty()) return dataBase;
 
+    auto enforceWriteGuard = [&](const std::string &candidate) -> std::string {
+        if (!forWrite || candidate.empty()) return candidate;
+        std::string reason;
+        if (!checkFsMutationAllowed(appId, dataBase, "fs", candidate, reason, true)) {
+            return {};
+        }
+        return candidate;
+    };
+
     bool isVirt = false;
     bool virtReadOnly = false;
     std::string virtResolved = resolveVirtualUriPath(p, base, dataBase, appId, &isVirt, &virtReadOnly);
@@ -4958,19 +4968,19 @@ std::string resolveFsPath(JSContext *ctx, const std::string &p, bool forWrite) {
         if (forWrite && virtReadOnly) {
             return {};
         }
-        return virtResolved;
+        return enforceWriteGuard(virtResolved);
     }
 
     if (p[0] == '/' || p.rfind("file://", 0) == 0 ||
         p.rfind("internal://", 0) == 0 || p.rfind("falcon://", 0) == 0) {
-        return resolveAppLocalPath(ctx, p);
+        return enforceWriteGuard(resolveAppLocalPath(ctx, p));
     }
     std::string dataPath = dataBase + "/" + p;
     if (!forWrite && ::access(dataPath.c_str(), F_OK) != 0) {
         std::string appPath = base + "/" + p;
         if (::access(appPath.c_str(), F_OK) == 0) return appPath;
     }
-    return dataPath;
+    return enforceWriteGuard(dataPath);
 }
 
 std::string extractOptStrProp(JSContext *ctx, JSValueConst v, const char *prop, const std::string &def) {

@@ -989,6 +989,15 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
         std::string lv = toLowerCopy(val);
         st.overflowHidden = (lv != "visible");
         st.overflowExplicit = true;
+    } else if (key == "objectFit" || key == "object-fit") {
+        std::string lv = toLowerCopy(val);
+        if (lv == "cover" || lv == "aspectfill") {
+            st.objectFit = ObjectFit::Cover;
+        } else if (lv == "fill") {
+            st.objectFit = ObjectFit::Fill;
+        } else if (lv == "contain" || lv == "aspectfit" || lv == "scale-down") {
+            st.objectFit = ObjectFit::Contain;
+        }
     } else if (key == "fontSize") {
         float fs = parseLen(val).resolve(0, vw, vh);
         if (!std::isnan(fs) && fs > 1.0f) {

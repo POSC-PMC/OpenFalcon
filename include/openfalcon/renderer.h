@@ -341,6 +341,7 @@ private:
     bool mWlEvdevSyntheticFrame = false;
     bool mWlFilterSyntheticTap = false;
     bool mWlScreenPowerOff = false;
+    std::string mOpaqueRegionSig = "full";
 #endif
 #if defined(OF_DISPLAY_KMS)
     std::unique_ptr<KmsDisplayBackend> mKms;

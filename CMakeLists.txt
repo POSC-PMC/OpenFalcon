@@ -337,6 +337,7 @@ set(OF_RUNTIME_SRCS
     src/ime/ime_controller.cpp
     src/ime/ime_painter.cpp
     src/runtime/compat_audit.cpp
+    src/runtime/guardrail.cpp
     src/runtime/main.cpp
     ${OF_COMPAT_SRCS}
 )

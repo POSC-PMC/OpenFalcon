@@ -566,7 +566,7 @@ const Gles2Renderer::GlTexEntry *Gles2Renderer::resolveImageTex(
     const std::string &src, DomNode *ownerNode, const ImageResolver &imgResolver) {
     if (src.empty()) return nullptr;
     const uint64_t srcHash = fnv1a64Gles(src);
-    const bool isDataUri = (src.rfind("data:", 0) == 0);
+    const bool isDataUri = (src.rfind("data:", 0) == 0 || src.rfind("base64://", 0) == 0);
     std::string cacheKey;
     if (isDataUri) {
         if (ownerNode) {
@@ -1648,12 +1648,16 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
             float sx = box.w / static_cast<float>(img->w);
             float sy = box.h / static_cast<float>(img->h);
             float dx = 0.0f, dy = 0.0f;
-            if (resizePtr && (*resizePtr == "cover" || *resizePtr == "aspectFill")) {
+            const bool isCover = resizePtr ? (*resizePtr == "cover" || *resizePtr == "aspectFill")
+                                           : (st.objectFit == ObjectFit::Cover);
+            const bool isFill = resizePtr ? (*resizePtr == "stretch" || *resizePtr == "scaleToFill")
+                                          : (st.objectFit == ObjectFit::Fill);
+            if (isCover) {
                 float sc = std::max(sx, sy);
                 dx = (box.w - img->w * sc) * 0.5f;
                 dy = (box.h - img->h * sc) * 0.5f;
                 sx = sy = sc;
-            } else if (!resizePtr || (*resizePtr != "stretch" && *resizePtr != "scaleToFill")) {
+            } else if (!isFill) {
                 float sc = std::min(sx, sy);
                 dx = (box.w - img->w * sc) * 0.5f;
                 dy = (box.h - img->h * sc) * 0.5f;
@@ -1665,6 +1669,12 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
                              nx, ny, box.w, box.h,
                              radii4, effOpacity, st.rotateDeg);
         }
+    } else if (node->tag == "hole") {
+        // Transparent overlay punch-through for external hardware planes (camera/video)
+        pushClip(nx, ny, box.w, box.h, 0.0f);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        popClip();
     } else if (node->tag == "canvas" && node->canvasSurface) {
         const CanvasTexEntry *ct = resolveCanvasTex(node);
         if (ct) {

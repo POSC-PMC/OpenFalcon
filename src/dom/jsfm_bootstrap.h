@@ -33,6 +33,112 @@ static const char *const kPreVueBootstrapJs = R"JS(
     g.performance = { now: function() { return Date.now(); } };
   }
 
+  // Base64 & UTF-8 TextEncoder/TextDecoder polyfills (required by mini-apps without DOM globals)
+  var kB64Chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  var kB64Lookup = (function() {
+    var m = {};
+    for (var i = 0; i < kB64Chars.length; i++) m[kB64Chars.charAt(i)] = i;
+    return m;
+  })();
+  if (typeof g.btoa !== "function") {
+    g.btoa = function(input) {
+      var s = String(input == null ? "" : input);
+      var out = "";
+      for (var i = 0; i < s.length; i += 3) {
+        var b0 = s.charCodeAt(i) & 0xff;
+        var has1 = (i + 1) < s.length;
+        var has2 = (i + 2) < s.length;
+        var b1 = has1 ? (s.charCodeAt(i + 1) & 0xff) : 0;
+        var b2 = has2 ? (s.charCodeAt(i + 2) & 0xff) : 0;
+        var triplet = (b0 << 16) | (b1 << 8) | b2;
+        out += kB64Chars.charAt((triplet >> 18) & 0x3f);
+        out += kB64Chars.charAt((triplet >> 12) & 0x3f);
+        out += has1 ? kB64Chars.charAt((triplet >> 6) & 0x3f) : "=";
+        out += has2 ? kB64Chars.charAt(triplet & 0x3f) : "=";
+      }
+      return out;
+    };
+  }
+  if (typeof g.atob !== "function") {
+    g.atob = function(input) {
+      var s = String(input == null ? "" : input).replace(/[\t\n\f\r ]+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+      var out = "";
+      var acc = 0, bits = 0;
+      for (var i = 0; i < s.length; i++) {
+        var ch = s.charAt(i);
+        if (ch === "=") break;
+        var v = kB64Lookup[ch];
+        if (v === undefined) continue;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if (bits >= 8) {
+          bits -= 8;
+          out += String.fromCharCode((acc >> bits) & 0xff);
+        }
+      }
+      return out;
+    };
+  }
+  if (typeof g.TextEncoder !== "function") {
+    g.TextEncoder = function TextEncoder() { this.encoding = "utf-8"; };
+    g.TextEncoder.prototype.encode = function(str) {
+      var s = str == null ? "" : String(str);
+      var bytes = [];
+      for (var i = 0; i < s.length; i++) {
+        var cp = s.charCodeAt(i);
+        if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < s.length) {
+          var lo = s.charCodeAt(i + 1);
+          if (lo >= 0xdc00 && lo <= 0xdfff) {
+            cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+            i++;
+          }
+        }
+        if (cp < 0x80) {
+          bytes.push(cp);
+        } else if (cp < 0x800) {
+          bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+        } else if (cp < 0x10000) {
+          bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+        } else {
+          bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+        }
+      }
+      return new Uint8Array(bytes);
+    };
+  }
+  if (typeof g.TextDecoder !== "function") {
+    g.TextDecoder = function TextDecoder(label) {
+      this.encoding = label ? String(label).toLowerCase() : "utf-8";
+    };
+    g.TextDecoder.prototype.decode = function(input) {
+      if (!input) return "";
+      var u8;
+      if (input instanceof ArrayBuffer) u8 = new Uint8Array(input);
+      else if (ArrayBuffer.isView(input)) u8 = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      else u8 = new Uint8Array(input);
+      var out = "";
+      for (var i = 0; i < u8.length; ) {
+        var b0 = u8[i++];
+        if (b0 < 0x80) {
+          out += String.fromCharCode(b0);
+        } else if ((b0 & 0xe0) === 0xc0 && i < u8.length) {
+          var b1 = u8[i++];
+          out += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
+        } else if ((b0 & 0xf0) === 0xe0 && i + 1 < u8.length) {
+          var b1 = u8[i++], b2 = u8[i++];
+          out += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
+        } else if ((b0 & 0xf8) === 0xf0 && i + 2 < u8.length) {
+          var b1 = u8[i++], b2 = u8[i++], b3 = u8[i++];
+          var cp = (((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)) - 0x10000;
+          out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+        } else {
+          out += "\ufffd";
+        }
+      }
+      return out;
+    };
+  }
+
   // Console wired to native stderr logger (can be wrapped by PStore's hookConsole)
   function fmtArgs(args) {
     var out = [];
@@ -705,6 +811,20 @@ static const char *const kPreVueBootstrapJs = R"JS(
   DomNodeJS.prototype.resume = function() {
     __of_set_attr(this._nid, "__anim_cmd", "resume");
   };
+  DomNodeJS.prototype.slideTo = function(idx) {
+    var n = Math.max(0, Math.floor(Number(idx) || 0));
+    this.setAttribute("index", String(n));
+  };
+  DomNodeJS.prototype.scrollTo = function(arg) {
+    if (this.localName === "slider" && (typeof arg === "number" || typeof arg === "string")) {
+      this.slideTo(arg);
+      return;
+    }
+    var off = 0;
+    if (typeof arg === "number") off = arg;
+    else if (arg && typeof arg === "object") off = Number(arg.offset || arg.y || arg.x || 0) || 0;
+    __of_scroll_to_node(this._nid, off);
+  };
 
   DomNodeJS.prototype.getBoundingClientRect = function() {
     return __of_get_rect(this._nid);
@@ -798,7 +918,33 @@ static const char *const kPreVueBootstrapJs = R"JS(
       };
     },
     activeElement: null,
-    getElementById: function() { return null; },
+    getElementById: function(id) {
+      if (id == null) return null;
+      var target = String(id);
+      var roots = [];
+      if (pageStack.length > 0 && pageStack[pageStack.length - 1]._rootContainer) {
+        roots.push(pageStack[pageStack.length - 1]._rootContainer);
+      }
+      if (docBody) roots.push(docBody);
+      for (var r = 0; r < roots.length; r++) {
+        var stk = [roots[r]];
+        while (stk.length > 0) {
+          var cur = stk.pop();
+          if (!cur) continue;
+          if (cur._attrs && cur._attrs.id != null && String(cur._attrs.id) === target) return cur;
+          var ch = cur.childNodes;
+          if (ch && ch.length) {
+            for (var i = ch.length - 1; i >= 0; i--) stk.push(ch[i]);
+          }
+        }
+      }
+      var regKeys = Object.keys(nodeRegistry);
+      for (var k = 0; k < regKeys.length; k++) {
+        var rn = nodeRegistry[regKeys[k]];
+        if (rn && rn._attrs && rn._attrs.id != null && String(rn._attrs.id) === target) return rn;
+      }
+      return null;
+    },
     querySelector: function() { return docBody; },
     addEventListener: g.addEventListener,
     removeEventListener: g.removeEventListener
@@ -1008,7 +1154,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
     indicator:1, loading:1, refresh:1, waterfall:1
   };
   Vue.config.isReservedTag = function(tag) {
-    return !!kReserved[String(tag || "").toLowerCase()];
+    return !!kReserved[String(tag || "")];
   };
   Vue.config.parsePlatformTagName = function(tag) { return tag; };
   Vue.config.mustUseProp = function(tag, _type, name) {
@@ -1059,16 +1205,22 @@ static const char *const kPostVueBootstrapJs = R"JS(
     return typeof val === "string" ? val : JSON.stringify(val);
   }
   var storageApi = {
-    getItem: function(key) {
+    getItem: function(key, cb) {
       if (key && typeof key === "object") {
         var v = __of_storage_get(String(key.key || ""));
         if (typeof key.success === "function") key.success(v != null ? v : (key.default || ""));
         if (typeof key.complete === "function") key.complete();
         return v;
       }
-      return __of_storage_get(String(key));
+      var resVal = __of_storage_get(String(key == null ? "" : key));
+      if (typeof cb === "function") {
+        Promise.resolve().then(function() {
+          cb({ result: resVal != null ? "success" : "failed", data: resVal != null ? resVal : "undefined" });
+        });
+      }
+      return resVal;
     },
-    setItem: function(key, val) {
+    setItem: function(key, val, cb) {
       if (key && typeof key === "object") {
         var kv = key.value !== undefined ? key.value : key.data;
         __of_storage_set(String(key.key || ""), serializeStorageVal(kv));
@@ -1076,19 +1228,40 @@ static const char *const kPostVueBootstrapJs = R"JS(
         if (typeof key.complete === "function") key.complete();
         return;
       }
-      __of_storage_set(String(key), serializeStorageVal(val));
+      __of_storage_set(String(key == null ? "" : key), serializeStorageVal(val));
+      if (typeof cb === "function") {
+        Promise.resolve().then(function() { cb({ result: "success", data: "undefined" }); });
+      }
     },
-    removeItem: function(key) {
+    removeItem: function(key, cb) {
       if (key && typeof key === "object") {
         __of_storage_remove(String(key.key || ""));
         if (typeof key.success === "function") key.success();
         if (typeof key.complete === "function") key.complete();
         return;
       }
-      __of_storage_remove(String(key));
+      __of_storage_remove(String(key == null ? "" : key));
+      if (typeof cb === "function") {
+        Promise.resolve().then(function() { cb({ result: "success", data: "undefined" }); });
+      }
     },
-    clear: function() {
+    clear: function(cb) {
       __of_storage_clear();
+      if (typeof cb === "function") {
+        Promise.resolve().then(function() { cb({ result: "success", data: "undefined" }); });
+      }
+    },
+    key: function(index) {
+      var keys = __of_storage_keys();
+      var idx = Math.floor(Number(index));
+      return (idx >= 0 && idx < keys.length) ? keys[idx] : null;
+    },
+    getAllKeys: function(cb) {
+      var keys = __of_storage_keys();
+      if (typeof cb === "function") {
+        Promise.resolve().then(function() { cb({ result: "success", data: keys }); });
+      }
+      return keys;
     },
     getItemSync: function(k) { return storageApi.getItem(k); },
     setItemSync: function(k, v) { return storageApi.setItem(k, v); },
@@ -1200,7 +1373,103 @@ static const char *const kPostVueBootstrapJs = R"JS(
       return Promise.resolve(res);
     }
   };
+  Object.defineProperty(storageApi, "length", {
+    get: function() { return __of_storage_keys().length; },
+    enumerable: false,
+    configurable: true
+  });
   g.localStorage = storageApi;
+
+  // IME callback dispatch for modal.prompt / global.openKeyboard
+  var imePromptCbs = Object.create(null);
+  var nextImePromptSeq = 1;
+  g.__of_invoke_ime_cb = function(uuid, text, confirmed) {
+    var fn = imePromptCbs[uuid];
+    if (!fn) return;
+    delete imePromptCbs[uuid];
+    try { fn(text == null ? "" : String(text), !!confirmed); }
+    catch (e) { g.console.error("IME callback error:", e); }
+  };
+  function openPromptImePromise(initText, placeholder, maxLen) {
+    return new Promise(function(resolve) {
+      if (typeof __of_open_ime !== "function") {
+        resolve(null);
+        return;
+      }
+      var uuid = "of_ime_" + (nextImePromptSeq++) + "_" + Date.now();
+      imePromptCbs[uuid] = function(txt, confirmed) {
+        resolve(confirmed ? String(txt) : null);
+      };
+      var ok = __of_open_ime(uuid, String(initText == null ? "" : initText),
+                             String(placeholder == null ? "" : placeholder),
+                             Number(maxLen) > 0 ? Number(maxLen) : 1024);
+      if (!ok) {
+        delete imePromptCbs[uuid];
+        resolve(null);
+      }
+    });
+  }
+
+  var modalApi = {
+    toast: function(opts) {
+      var msg = "";
+      var durMs = 2200;
+      if (typeof opts === "string") msg = opts;
+      else if (opts && typeof opts === "object") {
+        msg = String(opts.message || opts.title || opts.content || opts.text || "");
+        var d = Number(opts.duration);
+        if (d > 0) durMs = (d < 60) ? Math.round(d * 1000) : Math.round(d);
+      }
+      if (msg && typeof __of_show_toast === "function") __of_show_toast(msg, durMs);
+    },
+    alert: function(opts, cb) {
+      var msg = (typeof opts === "string") ? opts : String((opts && (opts.message || opts.title)) || "");
+      if (msg && typeof __of_show_toast === "function") __of_show_toast(msg, 2600);
+      var okTitle = (opts && opts.okTitle) ? String(opts.okTitle) : "OK";
+      Promise.resolve().then(function() { if (typeof cb === "function") cb(okTitle); });
+      return Promise.resolve(okTitle);
+    },
+    confirm: function(opts, cb) {
+      var okTitle = (opts && opts.okTitle) ? String(opts.okTitle) : "OK";
+      Promise.resolve().then(function() { if (typeof cb === "function") cb(okTitle); });
+      return Promise.resolve(okTitle);
+    },
+    prompt: function(opts, cb) {
+      var msg = (opts && opts.message) ? String(opts.message) : "请输入";
+      var defVal = (opts && opts.default !== undefined) ? String(opts.default) : "";
+      return openPromptImePromise(defVal, msg, (opts && opts.maxLength) || 1024).then(function(txt) {
+        var res = (txt !== null)
+          ? { result: (opts && opts.okTitle) ? String(opts.okTitle) : "OK", data: txt }
+          : { result: (opts && opts.cancelTitle) ? String(opts.cancelTitle) : "Cancel", data: "" };
+        if (typeof cb === "function") cb(res);
+        return res;
+      });
+    }
+  };
+  if (!g.modal) g.modal = modalApi;
+  if (typeof g.openKeyboard !== "function") {
+    g.openKeyboard = function(initOrOpts, maybeOpts) {
+      var initStr = "";
+      var phStr = "请输入内容...";
+      var maxLen = 1024;
+      if (typeof initOrOpts === "string") {
+        initStr = initOrOpts;
+        if (maybeOpts && typeof maybeOpts === "object") {
+          if (maybeOpts.placeholder || maybeOpts.title) phStr = String(maybeOpts.placeholder || maybeOpts.title);
+          if (maybeOpts.maxLength) maxLen = Number(maybeOpts.maxLength) || 1024;
+        } else if (typeof maybeOpts === "string") {
+          phStr = maybeOpts;
+        }
+      } else if (initOrOpts && typeof initOrOpts === "object") {
+        initStr = String(initOrOpts.value || initOrOpts.text || initOrOpts.default || "");
+        if (initOrOpts.placeholder || initOrOpts.title || initOrOpts.hint) {
+          phStr = String(initOrOpts.placeholder || initOrOpts.title || initOrOpts.hint);
+        }
+        if (initOrOpts.maxLength) maxLen = Number(initOrOpts.maxLength) || 1024;
+      }
+      return openPromptImePromise(initStr, phStr, maxLen);
+    };
+  }
 
   // FalconBaseApp & FalconBasePage
   var nextPageId = 1;
@@ -1550,22 +1819,37 @@ static const char *const kPostVueBootstrapJs = R"JS(
 
   async function loadPageModuleDef(key) {
     var def = null;
+    var lastErr = null;
+    var captureErr = function(e) {
+      if (!e) return;
+      var msg = String((e && (e.message || e)) || "");
+      if (!lastErr || msg.indexOf("could not load module") < 0) {
+        lastErr = e;
+      }
+    };
     var loader = $falcon.__loadModuleDefault;
     if (typeof loader === "function") {
-      try { def = await loader(key); } catch (_) { def = null; }
+      try { def = await loader(key); } catch (e) { def = null; captureErr(e); }
     }
     var baseDir = g.__of_entry_base_dir || "./";
     if (!def && baseDir !== "./") {
       try {
         var modSub = await import(baseDir + key + ".js");
         def = modSub && (modSub.default || modSub);
-      } catch (_) { def = null; }
+      } catch (e) { def = null; captureErr(e); }
     }
     if (!def) {
       try {
         var mod = await import("./" + key + ".js");
         def = mod && (mod.default || mod);
-      } catch (_) { def = null; }
+      } catch (e) { def = null; captureErr(e); }
+    }
+    if (!def && lastErr) {
+      var errStr = String((lastErr && (lastErr.message || lastErr)) || "");
+      if (errStr.indexOf("could not load module") < 0) {
+        g.console.error("[OpenFalcon] Page module load error (" + key + "):",
+                        (lastErr && lastErr.stack) ? (String(lastErr) + "\n" + lastErr.stack) : String(lastErr));
+      }
     }
     return def;
   }
@@ -1773,6 +2057,11 @@ static const char *const kPostVueBootstrapJs = R"JS(
   g.require = function(name) {
     var n = String(name);
     if (n === "storage") return storageApi;
+    if (n === "modal") return modalApi;
+    if (n.indexOf("./") === 0 || n.indexOf("../") === 0 ||
+        /\.(png|jpe?g|gif|webp|svg|bmp|ttf|otf|woff2?|mp3|wav|aac|mp4)$/i.test(n)) {
+      return n.replace(/^\.\//, "");
+    }
     return __of_require_jsapi(n);
   };
 
@@ -2203,6 +2492,21 @@ static const char *const kPostVueBootstrapJs = R"JS(
       return false;
     }
   };
+  $falcon.emit = $falcon.trigger;
+  $falcon.navBack = $falcon.navigateBack;
+  var amApi = Object.assign({
+    startApp: function(id, page) {
+      return __of_launch_app(String(id || ""), String(page || "index"));
+    },
+    launchApp: function(id, page) {
+      return __of_launch_app(String(id || ""), String(page || "index"));
+    },
+    closeApp: function(id) { $falcon.closeApp(id); },
+    exitApp: function() { $falcon.exitApp(); },
+    navigateBack: function() { $falcon.navigateBack(); }
+  }, __of_require_jsapi("am") || {});
+  $falcon.$am = amApi;
+  $falcon.am = amApi;
   g.$falcon = $falcon;
   g.WXEnvironment = $falcon.env;
   g.$fs = {
@@ -2219,6 +2523,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
       var n = String(name || "");
       if (n === "dom") return domModuleApi;
       if (n === "storage") return storageApi;
+      if (n === "modal") return modalApi;
       return g.require(n) || {};
     }
   };
@@ -2275,6 +2580,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
         }
         appInstance = new AppCtor();
         g.$app = appInstance;
+        $falcon.$app = appInstance;
         try {
           var lr = appInstance.onLaunch({ page: entryPage || "" });
           if (lr && typeof lr.then === "function") lr.catch(function(e) { g.console.error("app.onLaunch async err:", e); });

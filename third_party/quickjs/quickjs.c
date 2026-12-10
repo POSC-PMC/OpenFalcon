@@ -306,6 +306,8 @@ struct JSRuntime {
     int shape_hash_count; /* number of hashed shapes */
     JSShape **shape_hash;
     void *user_opaque;
+    JSCModulePostInitFunc *cmodule_post_init_func;
+    void *cmodule_post_init_opaque;
 };
 
 struct JSClass {
@@ -28727,6 +28729,39 @@ JSValue JS_GetModulePrivateValue(JSContext *ctx, JSModuleDef *m)
     return JS_DupValue(ctx, m->private_value);
 }
 
+void JS_SetCModulePostInitFunc(JSRuntime *rt, JSCModulePostInitFunc *func, void *opaque)
+{
+    if (!rt)
+        return;
+    rt->cmodule_post_init_func = func;
+    rt->cmodule_post_init_opaque = opaque;
+}
+
+int JS_GetModuleExportCount(JSModuleDef *m)
+{
+    if (!m)
+        return 0;
+    return m->export_entries_count;
+}
+
+JSValue JS_GetModuleExportValueAt(JSContext *ctx, JSModuleDef *m, int idx, JSAtom *out_name)
+{
+    JSExportEntry *me;
+    if (out_name)
+        *out_name = JS_ATOM_NULL;
+    if (!ctx || !m || idx < 0 || idx >= m->export_entries_count)
+        return JS_UNDEFINED;
+    me = &m->export_entries[idx];
+    if (out_name)
+        *out_name = JS_DupAtom(ctx, me->export_name);
+    if (me->export_type == JS_EXPORT_TYPE_LOCAL &&
+        me->u.local.var_ref &&
+        me->u.local.var_ref->pvalue) {
+        return JS_DupValue(ctx, *me->u.local.var_ref->pvalue);
+    }
+    return JS_UNDEFINED;
+}
+
 void JS_SetModuleLoaderFunc(JSRuntime *rt,
                             JSModuleNormalizeFunc *module_normalize,
                             JSModuleLoaderFunc *module_loader, void *opaque)
@@ -30266,6 +30301,10 @@ static int js_execute_sync_module(JSContext *ctx, JSModuleDef *m,
         /* C module init : no asynchronous execution */
         if (m->init_func(ctx, m) < 0)
             goto fail;
+        if (ctx->rt && ctx->rt->cmodule_post_init_func) {
+            if (ctx->rt->cmodule_post_init_func(ctx, m, ctx->rt->cmodule_post_init_opaque) < 0)
+                goto fail;
+        }
     } else {
         JSObject *p = JS_VALUE_GET_OBJ(m->func_obj);
         if (p && js_class_has_bytecode(p->class_id) &&
@@ -56908,7 +56947,22 @@ typedef struct {
     JSValue read_props;
     JSValue written_props;
     JSValue global_vars;
+    JSValue read_global_vars;
+    JSValue written_global_vars;
     JSValue string_literals;
+    JSValue falcon_members;
+    JSValue dynamic_requires;
+    JSValue vnode_tags;
+    JSValue full_strings_arr;
+    JSValue full_strings_seen;
+    JSValue joined_chunks_arr;
+    uint32_t full_string_count;
+    uint32_t joined_chunk_count;
+    JSAtom atom_falcon;
+    JSAtom atom_c;
+    JSAtom atom_require;
+    JSAtom atom_require_module;
+    JSAtom atom_join;
     int func_count;
     int64_t total_bc_bytes;
     BOOL any_v1_bc;
@@ -56927,13 +56981,35 @@ static void qjs_scan_record_atom(JSContext *ctx, JSValue map_obj, JSAtom atom)
     JS_SetProperty(ctx, map_obj, atom, JS_NewInt32(ctx, n + 1));
 }
 
+static void qjs_scan_record_full_string(JSContext *ctx, QJSBytecodeScanAcc *acc, const char *cstr, size_t slen)
+{
+    JSValue seen;
+    if (!ctx || !acc || !cstr || slen == 0 || slen > 4096)
+        return;
+    if (acc->full_string_count >= 512)
+        return;
+    seen = JS_GetPropertyStr(ctx, acc->full_strings_seen, cstr);
+    if (!JS_IsUndefined(seen)) {
+        JS_FreeValue(ctx, seen);
+        return;
+    }
+    JS_FreeValue(ctx, seen);
+    JS_SetPropertyStr(ctx, acc->full_strings_seen, cstr, JS_TRUE);
+    JS_SetPropertyUint32(ctx, acc->full_strings_arr, acc->full_string_count++,
+                         JS_NewStringLen(ctx, cstr, slen));
+}
+
 static void qjs_scan_bytecode_rec(JSContext *ctx, JSFunctionBytecode *b,
                                   QJSBytecodeScanAcc *acc, int depth)
 {
     int pos, op, size, i;
+    int prev_op = -1, prev2_op = -1;
+    JSAtom prev_atom = JS_ATOM_NULL, prev2_atom = JS_ATOM_NULL;
     const uint8_t *tab;
     int len;
     const JSOpCode *oi;
+    DynBuf chunk_buf;
+    int chunk_items = 0;
 
     if (!b || depth > 32)
         return;
@@ -56942,11 +57018,12 @@ static void qjs_scan_bytecode_rec(JSContext *ctx, JSFunctionBytecode *b,
     if (b->is_v1_bc)
         acc->any_v1_bc = TRUE;
 
+    js_dbuf_init(ctx, &chunk_buf);
     tab = b->byte_code_buf;
     len = b->byte_code_len;
     pos = 0;
     while (tab && pos < len) {
-        JSAtom atom;
+        JSAtom atom = JS_ATOM_NULL;
         op = tab[pos];
         if (op >= OP_COUNT) {
             break;
@@ -56961,17 +57038,80 @@ static void qjs_scan_bytecode_rec(JSContext *ctx, JSFunctionBytecode *b,
             atom = get_u32(tab + pos + 1);
             if (op == OP_get_field2) {
                 qjs_scan_record_atom(ctx, acc->called_methods, atom);
+                if (prev_op == OP_get_var && prev_atom == acc->atom_falcon) {
+                    qjs_scan_record_atom(ctx, acc->falcon_members, atom);
+                }
             } else if (op == OP_get_field) {
                 qjs_scan_record_atom(ctx, acc->read_props, atom);
+                if (prev_op == OP_get_var && prev_atom == acc->atom_falcon) {
+                    qjs_scan_record_atom(ctx, acc->falcon_members, atom);
+                }
             } else if (op == OP_put_field || op == OP_define_field || op == OP_define_method) {
                 qjs_scan_record_atom(ctx, acc->written_props, atom);
             } else if (op == OP_get_var || op == OP_get_var_undef || op == OP_check_var ||
-                       op == OP_put_var || op == OP_put_var_init || op == OP_put_var_strict) {
+                       op == OP_put_var || op == OP_put_var_init || op == OP_put_var_strict ||
+                       op == OP_define_var || op == OP_define_func) {
                 qjs_scan_record_atom(ctx, acc->global_vars, atom);
+                if (op == OP_get_var || op == OP_get_var_undef) {
+                    qjs_scan_record_atom(ctx, acc->read_global_vars, atom);
+                } else if (op != OP_check_var) {
+                    qjs_scan_record_atom(ctx, acc->written_global_vars, atom);
+                }
+            } else if (op == OP_push_atom_value) {
+                if (qjs_is_valid_atom(ctx->rt, atom)) {
+                    const char *astr = JS_AtomToCString(ctx, atom);
+                    if (astr && astr[0]) {
+                        size_t alen = strlen(astr);
+                        if (alen <= 256) {
+                            qjs_scan_record_atom(ctx, acc->string_literals, atom);
+                        }
+                        if (alen <= 4096) {
+                            qjs_scan_record_full_string(ctx, acc, astr, alen);
+                        }
+                        if (chunk_buf.size + alen <= 131072) {
+                            dbuf_put(&chunk_buf, (const uint8_t *)astr, alen);
+                            chunk_items++;
+                        }
+                    }
+                    if (astr)
+                        JS_FreeCString(ctx, astr);
+                }
+                if (prev_op == OP_get_field2 && prev_atom == acc->atom_c) {
+                    qjs_scan_record_atom(ctx, acc->vnode_tags, atom);
+                }
             }
         }
+
+        if ((op == OP_call_method || op == OP_tail_call_method ||
+             op == OP_call1 || op == OP_call) &&
+            prev_op == OP_push_atom_value && qjs_is_valid_atom(ctx->rt, prev_atom)) {
+            if ((prev2_op == OP_get_field2 && prev2_atom == acc->atom_require_module) ||
+                (prev2_op == OP_get_var && prev2_atom == acc->atom_require)) {
+                qjs_scan_record_atom(ctx, acc->dynamic_requires, prev_atom);
+            }
+        }
+
+        if (op == OP_get_field2 && atom == acc->atom_join) {
+            if (chunk_items >= 2 && chunk_buf.size >= 32 && acc->joined_chunk_count < 64) {
+                JS_SetPropertyUint32(ctx, acc->joined_chunks_arr, acc->joined_chunk_count++,
+                                     JS_NewStringLen(ctx, (const char *)chunk_buf.buf, chunk_buf.size));
+            }
+            chunk_buf.size = 0;
+            chunk_items = 0;
+        } else if (op != OP_push_atom_value && op != OP_push_empty_string &&
+                   op != OP_array_from && op != OP_define_field &&
+                   op != OP_append && op != OP_define_array_el) {
+            chunk_buf.size = 0;
+            chunk_items = 0;
+        }
+
+        prev2_op = prev_op;
+        prev2_atom = prev_atom;
+        prev_op = op;
+        prev_atom = atom;
         pos += size;
     }
+    dbuf_free(&chunk_buf);
 
     for (i = 0; i < b->cpool_count; i++) {
         JSValue cv = b->cpool[i];
@@ -56982,12 +57122,15 @@ static void qjs_scan_bytecode_rec(JSContext *ctx, JSFunctionBytecode *b,
             const char *cstr = JS_ToCString(ctx, cv);
             if (cstr) {
                 size_t slen = strlen(cstr);
-                if (slen > 0 && slen <= 128) {
+                if (slen > 0 && slen <= 256) {
                     JSAtom sa = JS_NewAtomLen(ctx, cstr, slen);
                     if (sa != JS_ATOM_NULL) {
                         qjs_scan_record_atom(ctx, acc->string_literals, sa);
                         JS_FreeAtom(ctx, sa);
                     }
+                }
+                if (slen > 0 && slen <= 4096) {
+                    qjs_scan_record_full_string(ctx, acc, cstr, slen);
                 }
                 JS_FreeCString(ctx, cstr);
             }
@@ -57009,7 +57152,22 @@ JSValue JS_InspectBytecodeMetadata(JSContext *ctx, JSValueConst bc_obj)
     acc.read_props = JS_NewObjectProto(ctx, JS_NULL);
     acc.written_props = JS_NewObjectProto(ctx, JS_NULL);
     acc.global_vars = JS_NewObjectProto(ctx, JS_NULL);
+    acc.read_global_vars = JS_NewObjectProto(ctx, JS_NULL);
+    acc.written_global_vars = JS_NewObjectProto(ctx, JS_NULL);
     acc.string_literals = JS_NewObjectProto(ctx, JS_NULL);
+    acc.falcon_members = JS_NewObjectProto(ctx, JS_NULL);
+    acc.dynamic_requires = JS_NewObjectProto(ctx, JS_NULL);
+    acc.vnode_tags = JS_NewObjectProto(ctx, JS_NULL);
+    acc.full_strings_arr = JS_NewArray(ctx);
+    acc.full_strings_seen = JS_NewObjectProto(ctx, JS_NULL);
+    acc.joined_chunks_arr = JS_NewArray(ctx);
+    acc.full_string_count = 0;
+    acc.joined_chunk_count = 0;
+    acc.atom_falcon = JS_NewAtom(ctx, "$falcon");
+    acc.atom_c = JS_NewAtom(ctx, "_c");
+    acc.atom_require = JS_NewAtom(ctx, "require");
+    acc.atom_require_module = JS_NewAtom(ctx, "requireModule");
+    acc.atom_join = JS_NewAtom(ctx, "join");
     acc.func_count = 0;
     acc.total_bc_bytes = 0;
     acc.any_v1_bc = FALSE;
@@ -57057,6 +57215,13 @@ JSValue JS_InspectBytecodeMetadata(JSContext *ctx, JSValueConst bc_obj)
         qjs_scan_bytecode_rec(ctx, root_bc, &acc, 0);
     }
 
+    JS_FreeValue(ctx, acc.full_strings_seen);
+    JS_FreeAtom(ctx, acc.atom_falcon);
+    JS_FreeAtom(ctx, acc.atom_c);
+    JS_FreeAtom(ctx, acc.atom_require);
+    JS_FreeAtom(ctx, acc.atom_require_module);
+    JS_FreeAtom(ctx, acc.atom_join);
+
     JS_SetPropertyStr(ctx, out, "isBcVersion1", JS_NewBool(ctx, acc.any_v1_bc));
     JS_SetPropertyStr(ctx, out, "functionCount", JS_NewInt32(ctx, acc.func_count));
     JS_SetPropertyStr(ctx, out, "totalBytecodeBytes", JS_NewInt64(ctx, acc.total_bc_bytes));
@@ -57064,6 +57229,1314 @@ JSValue JS_InspectBytecodeMetadata(JSContext *ctx, JSValueConst bc_obj)
     JS_SetPropertyStr(ctx, out, "readProps", acc.read_props);
     JS_SetPropertyStr(ctx, out, "writtenProps", acc.written_props);
     JS_SetPropertyStr(ctx, out, "globalVars", acc.global_vars);
+    JS_SetPropertyStr(ctx, out, "readGlobalVars", acc.read_global_vars);
+    JS_SetPropertyStr(ctx, out, "writtenGlobalVars", acc.written_global_vars);
     JS_SetPropertyStr(ctx, out, "stringLiterals", acc.string_literals);
+    JS_SetPropertyStr(ctx, out, "falconMembers", acc.falcon_members);
+    JS_SetPropertyStr(ctx, out, "dynamicRequires", acc.dynamic_requires);
+    JS_SetPropertyStr(ctx, out, "vnodeTags", acc.vnode_tags);
+    JS_SetPropertyStr(ctx, out, "fullStrings", acc.full_strings_arr);
+    JS_SetPropertyStr(ctx, out, "joinedStrings", acc.joined_chunks_arr);
     return out;
+}
+
+/* Stack-machine QuickJS bytecode-to-pseudo-JS decompiler */
+typedef enum {
+    DECOMP_EXPR = 0,
+    DECOMP_OBJ_LIT = 1,
+    DECOMP_ARR_LIT = 2,
+} DecompKind;
+
+typedef struct {
+    char *s;
+    int prec;
+    DecompKind kind;
+    int count;
+} DecompVal;
+
+static char *qjs_decomp_strdup(JSContext *ctx, const char *str)
+{
+    size_t len;
+    char *p;
+    if (!str) str = "";
+    len = strlen(str);
+    p = js_malloc(ctx, len + 1);
+    if (p)
+        memcpy(p, str, len + 1);
+    return p;
+}
+
+static char *qjs_decomp_fmt(JSContext *ctx, const char *fmt, ...)
+{
+    va_list ap, ap2;
+    char stack_buf[256];
+    int n;
+    char *res;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    n = vsnprintf(stack_buf, sizeof(stack_buf), fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        va_end(ap2);
+        return qjs_decomp_strdup(ctx, "");
+    }
+    res = js_malloc(ctx, (size_t)n + 1);
+    if (!res) {
+        va_end(ap2);
+        return NULL;
+    }
+    if ((size_t)n < sizeof(stack_buf)) {
+        memcpy(res, stack_buf, (size_t)n + 1);
+    } else {
+        vsnprintf(res, (size_t)n + 1, fmt, ap2);
+    }
+    va_end(ap2);
+    return res;
+}
+
+static BOOL qjs_is_valid_ident(const char *s)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    if (!p || !*p)
+        return FALSE;
+    if (!( (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || *p == '_' || *p == '$' ))
+        return FALSE;
+    for (p++; *p; p++) {
+        if (!( (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+               (*p >= '0' && *p <= '9') || *p == '_' || *p == '$' ))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+static char *qjs_decomp_quote(JSContext *ctx, const char *str)
+{
+    DynBuf b;
+    const unsigned char *p = (const unsigned char *)(str ? str : "");
+    char *res;
+    js_dbuf_init(ctx, &b);
+    dbuf_putc(&b, '"');
+    while (*p) {
+        unsigned char c = *p++;
+        switch (c) {
+        case '"':  dbuf_putstr(&b, "\\\""); break;
+        case '\\': dbuf_putstr(&b, "\\\\"); break;
+        case '\n': dbuf_putstr(&b, "\\n"); break;
+        case '\r': dbuf_putstr(&b, "\\r"); break;
+        case '\t': dbuf_putstr(&b, "\\t"); break;
+        default:
+            if (c < 0x20)
+                dbuf_printf(&b, "\\x%02x", c);
+            else
+                dbuf_putc(&b, c);
+            break;
+        }
+    }
+    dbuf_putc(&b, '"');
+    dbuf_putc(&b, '\0');
+    res = js_malloc(ctx, b.size);
+    if (res)
+        memcpy(res, b.buf, b.size);
+    dbuf_free(&b);
+    return res;
+}
+
+static char *qjs_decomp_atom_str(JSContext *ctx, JSAtom atom, char *buf, size_t buf_sz)
+{
+    const char *s;
+    if (!ctx || !qjs_is_valid_atom(ctx->rt, atom)) {
+        snprintf(buf, buf_sz, "invalid_atom");
+        return buf;
+    }
+    s = JS_AtomGetStr(ctx, buf, (int)buf_sz, atom);
+    if (!s) {
+        snprintf(buf, buf_sz, "atom_%u", (unsigned)atom);
+        return buf;
+    }
+    return (char *)s;
+}
+
+static char *qjs_decomp_wrap(JSContext *ctx, DecompVal *v, int min_prec)
+{
+    if (!v || !v->s)
+        return qjs_decomp_strdup(ctx, "undefined");
+    if (v->prec < min_prec)
+        return qjs_decomp_fmt(ctx, "(%s)", v->s);
+    return qjs_decomp_strdup(ctx, v->s);
+}
+
+static char *qjs_decomp_member(JSContext *ctx, DecompVal *obj, const char *prop)
+{
+    char *base = qjs_decomp_wrap(ctx, obj, 95);
+    char *res;
+    if (qjs_is_valid_ident(prop)) {
+        res = qjs_decomp_fmt(ctx, "%s.%s", base, prop);
+    } else {
+        char *q = qjs_decomp_quote(ctx, prop);
+        res = qjs_decomp_fmt(ctx, "%s[%s]", base, q);
+        js_free(ctx, q);
+    }
+    js_free(ctx, base);
+    return res;
+}
+
+static void qjs_decomp_free_val(JSContext *ctx, DecompVal *v)
+{
+    if (v && v->s) {
+        js_free(ctx, v->s);
+        v->s = NULL;
+    }
+}
+
+static void qjs_decomp_push(JSContext *ctx, DecompVal *stk, int *psp, int cap,
+                            char *owned_str, int prec, DecompKind kind, int count)
+{
+    if (*psp >= cap) {
+        js_free(ctx, owned_str);
+        return;
+    }
+    stk[*psp].s = owned_str ? owned_str : qjs_decomp_strdup(ctx, "");
+    stk[*psp].prec = prec;
+    stk[*psp].kind = kind;
+    stk[*psp].count = count;
+    (*psp)++;
+}
+
+static DecompVal qjs_decomp_pop(JSContext *ctx, DecompVal *stk, int *psp, int *ptmp)
+{
+    DecompVal out;
+    if (*psp > 0) {
+        (*psp)--;
+        return stk[*psp];
+    }
+    out.s = qjs_decomp_fmt(ctx, "_u%d", (*ptmp)++);
+    out.prec = 100;
+    out.kind = DECOMP_EXPR;
+    out.count = 0;
+    return out;
+}
+
+static BOOL qjs_func_self_matches_filter(JSContext *ctx, JSFunctionBytecode *b,
+                                         const char *inferred_name, const char *filter)
+{
+    char abuf[ATOM_GET_STR_BUF_SIZE];
+    const uint8_t *tab;
+    int pos, len, i;
+    if (!filter || !filter[0])
+        return TRUE;
+    if (inferred_name && strstr(inferred_name, filter))
+        return TRUE;
+    if (qjs_is_valid_atom(ctx->rt, b->func_name)) {
+        const char *fn = qjs_decomp_atom_str(ctx, b->func_name, abuf, sizeof(abuf));
+        if (strstr(fn, filter))
+            return TRUE;
+    }
+    if (b->vardefs) {
+        int tot = b->arg_count + b->var_count;
+        for (i = 0; i < tot; i++) {
+            const char *vn = qjs_decomp_atom_str(ctx, b->vardefs[i].var_name, abuf, sizeof(abuf));
+            if (strstr(vn, filter))
+                return TRUE;
+        }
+    }
+    if (b->closure_var) {
+        for (i = 0; i < b->closure_var_count; i++) {
+            const char *cn = qjs_decomp_atom_str(ctx, b->closure_var[i].var_name, abuf, sizeof(abuf));
+            if (strstr(cn, filter))
+                return TRUE;
+        }
+    }
+    for (i = 0; i < b->cpool_count; i++) {
+        if (JS_VALUE_GET_TAG(b->cpool[i]) == JS_TAG_STRING) {
+            const char *cs = JS_ToCString(ctx, b->cpool[i]);
+            BOOL hit = (cs && strstr(cs, filter) != NULL);
+            if (cs) JS_FreeCString(ctx, cs);
+            if (hit)
+                return TRUE;
+        }
+    }
+    tab = b->byte_code_buf;
+    len = b->byte_code_len;
+    pos = 0;
+    while (tab && pos < len) {
+        int op = tab[pos];
+        const JSOpCode *oi;
+        if (op >= OP_COUNT) break;
+        oi = &short_opcode_info(op);
+        if (pos + oi->size > len) break;
+        if (oi->fmt == OP_FMT_atom || oi->fmt == OP_FMT_atom_u8 ||
+            oi->fmt == OP_FMT_atom_u16 || oi->fmt == OP_FMT_atom_label_u8 ||
+            oi->fmt == OP_FMT_atom_label_u16) {
+            JSAtom a = get_u32(tab + pos + 1);
+            const char *as = qjs_decomp_atom_str(ctx, a, abuf, sizeof(abuf));
+            if (strstr(as, filter))
+                return TRUE;
+        }
+        pos += oi->size;
+    }
+    return FALSE;
+}
+
+static BOOL qjs_func_subtree_matches_filter(JSContext *ctx, JSFunctionBytecode *b,
+                                            const char *inferred_name, const char *filter, int depth)
+{
+    int i;
+    if (!b || depth > 24)
+        return FALSE;
+    if (qjs_func_self_matches_filter(ctx, b, inferred_name, filter))
+        return TRUE;
+    for (i = 0; i < b->cpool_count; i++) {
+        if (JS_VALUE_GET_TAG(b->cpool[i]) == JS_TAG_FUNCTION_BYTECODE) {
+            JSFunctionBytecode *cb = (JSFunctionBytecode *)JS_VALUE_GET_PTR(b->cpool[i]);
+            if (qjs_func_subtree_matches_filter(ctx, cb, NULL, filter, depth + 1))
+                return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static void qjs_decompile_single_dbuf(JSContext *ctx, DynBuf *s, JSFunctionBytecode *b,
+                                      const char *inferred_name, int cpool_idx,
+                                      BOOL recursive, const char *filter, int depth)
+{
+    const uint8_t *tab;
+    int len, pos, pos_next, op, size, idx, addr, i;
+    const JSOpCode *oi;
+    uint8_t *bits;
+    int *label_sp;
+    DecompVal stk[256];
+    int sp = 0;
+    int tmp_seq = 0;
+    BOOL unreachable = FALSE;
+    char abuf[ATOM_GET_STR_BUF_SIZE];
+    char **child_names = NULL;
+    BOOL emit_self;
+
+    if (!b || depth > 16)
+        return;
+
+    tab = b->byte_code_buf;
+    len = b->byte_code_len;
+
+    if (b->cpool_count > 0) {
+        child_names = js_mallocz(ctx, sizeof(char *) * (size_t)b->cpool_count);
+    }
+
+    /* Pass 0: infer closure/function names from parent bytecode (e.g. define_method, set_name) */
+    if (tab && len > 0 && child_names) {
+        int last_cp = -1;
+        for (pos = 0; pos < len; pos = pos_next) {
+            op = tab[pos];
+            if (op >= OP_COUNT) break;
+            oi = &short_opcode_info(op);
+            pos_next = pos + oi->size;
+            if (pos_next > len) break;
+            if (op == OP_fclosure || op == OP_fclosure8 || op == OP_push_const || op == OP_push_const8) {
+                int cidx = (oi->fmt == OP_FMT_const8) ? get_u8(tab + pos + 1) : (int)get_u32(tab + pos + 1);
+                if (cidx >= 0 && cidx < b->cpool_count &&
+                    JS_VALUE_GET_TAG(b->cpool[cidx]) == JS_TAG_FUNCTION_BYTECODE) {
+                    last_cp = cidx;
+                } else {
+                    last_cp = -1;
+                }
+            } else if (last_cp >= 0) {
+                const char *nm = NULL;
+                if (op == OP_set_name || op == OP_define_method || op == OP_define_field ||
+                    op == OP_put_field || op == OP_put_var || op == OP_put_var_init ||
+                    op == OP_define_func || op == OP_define_class) {
+                    JSAtom a = get_u32(tab + pos + 1);
+                    nm = qjs_decomp_atom_str(ctx, a, abuf, sizeof(abuf));
+                } else if (oi->fmt == OP_FMT_none_loc || oi->fmt == OP_FMT_loc8 || oi->fmt == OP_FMT_loc) {
+                    int li = (oi->fmt == OP_FMT_none_loc) ? (op - OP_put_loc0) % 4
+                           : (oi->fmt == OP_FMT_loc8 ? get_u8(tab + pos + 1) : get_u16(tab + pos + 1));
+                    if ((op >= OP_put_loc0 && op <= OP_set_loc3) ||
+                        op == OP_put_loc || op == OP_put_loc8 || op == OP_set_loc || op == OP_set_loc8 ||
+                        op == OP_put_loc_check || op == OP_put_loc_check_init) {
+                        if (b->vardefs && li >= 0 && li < b->var_count)
+                            nm = qjs_decomp_atom_str(ctx, b->vardefs[b->arg_count + li].var_name, abuf, sizeof(abuf));
+                    }
+                }
+                if (nm && nm[0] && strcmp(nm, "invalid_atom") != 0 && !child_names[last_cp]) {
+                    child_names[last_cp] = qjs_decomp_strdup(ctx, nm);
+                }
+                if (op != OP_set_name && op != OP_dup)
+                    last_cp = -1;
+            }
+        }
+    }
+
+    emit_self = !filter || !filter[0] || qjs_func_self_matches_filter(ctx, b, inferred_name, filter);
+
+    if (emit_self) {
+        const char *fname = NULL;
+        if (qjs_is_valid_atom(ctx->rt, b->func_name)) {
+            fname = qjs_decomp_atom_str(ctx, b->func_name, abuf, sizeof(abuf));
+            if (strcmp(fname, "invalid_atom") == 0)
+                fname = NULL;
+        }
+        if (!fname && inferred_name && inferred_name[0])
+            fname = inferred_name;
+        if (cpool_idx >= 0)
+            dbuf_printf(s, "// cpool[%d]\n", cpool_idx);
+        dbuf_printf(s, "%sfunction%s %s(",
+                    (b->func_kind & JS_FUNC_ASYNC) ? "async " : "",
+                    (b->func_kind & JS_FUNC_GENERATOR) ? "*" : "",
+                    fname ? fname : "anonymous");
+        for (i = 0; i < b->arg_count; i++) {
+            if (i > 0) dbuf_putstr(s, ", ");
+            if (b->vardefs) {
+                dbuf_putstr(s, qjs_decomp_atom_str(ctx, b->vardefs[i].var_name, abuf, sizeof(abuf)));
+            } else {
+                dbuf_printf(s, "arg%d", i);
+            }
+        }
+        dbuf_putstr(s, ") {");
+        if (b->var_count > 0 && b->vardefs) {
+            dbuf_putstr(s, " // locals: ");
+            for (i = 0; i < b->var_count; i++) {
+                if (i > 0) dbuf_putstr(s, ", ");
+                dbuf_putstr(s, qjs_decomp_atom_str(ctx, b->vardefs[b->arg_count + i].var_name, abuf, sizeof(abuf)));
+            }
+        }
+        dbuf_putc(s, '\n');
+    }
+
+    if (emit_self && tab && len > 0) {
+        bits = js_mallocz(ctx, (size_t)len);
+        label_sp = js_malloc(ctx, sizeof(int) * (size_t)len);
+        for (i = 0; i < len; i++) label_sp[i] = -1;
+
+        for (pos = 0; pos < len; pos = pos_next) {
+            op = tab[pos];
+            if (op >= OP_COUNT) break;
+            oi = &short_opcode_info(op);
+            pos_next = pos + oi->size;
+            if (pos_next > len) break;
+            addr = -1;
+            switch (oi->fmt) {
+#if SHORT_OPCODES
+            case OP_FMT_label8:  addr = (pos + 1) + (int8_t)tab[pos + 1]; break;
+            case OP_FMT_label16: addr = (pos + 1) + (int16_t)get_u16(tab + pos + 1); break;
+#endif
+            case OP_FMT_atom_label_u8:
+            case OP_FMT_atom_label_u16:
+                addr = (pos + 5) + (int32_t)get_u32(tab + pos + 5);
+                break;
+            case OP_FMT_label:
+            case OP_FMT_label_u16:
+                addr = (pos + 1) + (int32_t)get_u32(tab + pos + 1);
+                break;
+            default:
+                break;
+            }
+            if (addr >= 0 && addr < len) bits[addr] |= 1;
+        }
+
+        pos = 0;
+        while (pos < len) {
+            if (bits[pos]) {
+                if (unreachable && label_sp[pos] >= 0) {
+                    while (sp > label_sp[pos]) {
+                        DecompVal extra = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                        qjs_decomp_free_val(ctx, &extra);
+                    }
+                    while (sp < label_sp[pos]) {
+                        char *tn = qjs_decomp_fmt(ctx, "_phi%d", tmp_seq++);
+                        qjs_decomp_push(ctx, stk, &sp, 256, tn, 100, DECOMP_EXPR, 0);
+                    }
+                    unreachable = FALSE;
+                } else if (unreachable) {
+                    while (sp > 0) {
+                        DecompVal extra = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                        qjs_decomp_free_val(ctx, &extra);
+                    }
+                    unreachable = FALSE;
+                } else if (label_sp[pos] >= 0 && sp != label_sp[pos]) {
+                    while (sp > label_sp[pos]) {
+                        DecompVal extra = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                        dbuf_printf(s, "  %s;\n", extra.s);
+                        qjs_decomp_free_val(ctx, &extra);
+                    }
+                }
+                dbuf_printf(s, "L%04d:\n", pos);
+            }
+            op = tab[pos];
+            if (op >= OP_COUNT) break;
+            oi = &short_opcode_info(op);
+            size = oi->size;
+            if (pos + size > len) break;
+
+            if (unreachable) {
+                pos += size;
+                continue;
+            }
+
+            switch (op) {
+            case OP_push_i32:
+                qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_fmt(ctx, "%d", get_i32(tab + pos + 1)), 100, DECOMP_EXPR, 0);
+                break;
+#if SHORT_OPCODES
+            case OP_push_minus1:
+            case OP_push_0: case OP_push_1: case OP_push_2: case OP_push_3:
+            case OP_push_4: case OP_push_5: case OP_push_6: case OP_push_7:
+                qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_fmt(ctx, "%d", op - OP_push_0), 100, DECOMP_EXPR, 0);
+                break;
+            case OP_push_i8:
+                qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_fmt(ctx, "%d", get_i8(tab + pos + 1)), 100, DECOMP_EXPR, 0);
+                break;
+            case OP_push_i16:
+                qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_fmt(ctx, "%d", get_i16(tab + pos + 1)), 100, DECOMP_EXPR, 0);
+                break;
+            case OP_push_empty_string:
+                qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_strdup(ctx, "\"\""), 100, DECOMP_EXPR, 0);
+                break;
+            case OP_push_const8:
+            case OP_fclosure8:
+#endif
+            case OP_push_const:
+            case OP_fclosure: {
+                int cidx = (oi->fmt == OP_FMT_const8) ? get_u8(tab + pos + 1) : (int)get_u32(tab + pos + 1);
+                if (cidx >= 0 && cidx < b->cpool_count) {
+                    JSValue cv = b->cpool[cidx];
+                    if (JS_VALUE_GET_TAG(cv) == JS_TAG_FUNCTION_BYTECODE) {
+                        JSFunctionBytecode *cb = (JSFunctionBytecode *)JS_VALUE_GET_PTR(cv);
+                        const char *nm = (child_names && child_names[cidx]) ? child_names[cidx] : NULL;
+                        char fbuf[128];
+                        if (!nm && qjs_is_valid_atom(ctx->rt, cb->func_name)) {
+                            nm = qjs_decomp_atom_str(ctx, cb->func_name, abuf, sizeof(abuf));
+                            if (strcmp(nm, "invalid_atom") == 0) nm = NULL;
+                        }
+                        if (nm)
+                            snprintf(fbuf, sizeof(fbuf), "/* fn %s (cpool[%d]) */ %s", nm, cidx, nm);
+                        else
+                            snprintf(fbuf, sizeof(fbuf), "/* fn cpool[%d] */ fn_%d", cidx, cidx);
+                        qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_strdup(ctx, fbuf), 100, DECOMP_EXPR, 0);
+                    } else if (JS_VALUE_GET_TAG(cv) == JS_TAG_STRING) {
+                        const char *cs = JS_ToCString(ctx, cv);
+                        if (cs && strlen(cs) > 120) {
+                            char trunc_buf[128];
+                            memcpy(trunc_buf, cs, 100);
+                            trunc_buf[100] = '\0';
+                            char *q = qjs_decomp_quote(ctx, trunc_buf);
+                            char *full = qjs_decomp_fmt(ctx, "%s /* len=%zu */", q, strlen(cs));
+                            js_free(ctx, q);
+                            qjs_decomp_push(ctx, stk, &sp, 256, full, 100, DECOMP_EXPR, 0);
+                        } else {
+                            qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_quote(ctx, cs ? cs : ""), 100, DECOMP_EXPR, 0);
+                        }
+                        if (cs) JS_FreeCString(ctx, cs);
+                    } else {
+                        DynBuf vb;
+                        JSPrintValueOptions pv;
+                        char *out;
+                        js_dbuf_init(ctx, &vb);
+                        JS_PrintValueSetDefaultOptions(&pv);
+                        pv.max_depth = 2;
+                        pv.max_string_length = 96;
+                        pv.max_item_count = 8;
+                        JS_PrintValue(ctx, qjs_dbuf_print_value_cb, &vb, cv, &pv);
+                        dbuf_putc(&vb, '\0');
+                        out = qjs_decomp_strdup(ctx, vb.buf ? (const char *)vb.buf : "const");
+                        dbuf_free(&vb);
+                        qjs_decomp_push(ctx, stk, &sp, 256, out, 100, DECOMP_EXPR, 0);
+                    }
+                } else {
+                    qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_fmt(ctx, "cpool[%d]", cidx), 100, DECOMP_EXPR, 0);
+                }
+                break;
+            }
+            case OP_push_atom_value: {
+                JSAtom a = get_u32(tab + pos + 1);
+                const char *as = qjs_decomp_atom_str(ctx, a, abuf, sizeof(abuf));
+                qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_quote(ctx, as), 100, DECOMP_EXPR, 0);
+                break;
+            }
+            case OP_undefined:
+                qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_strdup(ctx, "undefined"), 100, DECOMP_EXPR, 0);
+                break;
+            case OP_null:
+                qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_strdup(ctx, "null"), 100, DECOMP_EXPR, 0);
+                break;
+            case OP_push_this:
+                qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_strdup(ctx, "this"), 100, DECOMP_EXPR, 0);
+                break;
+            case OP_push_false:
+                qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_strdup(ctx, "false"), 100, DECOMP_EXPR, 0);
+                break;
+            case OP_push_true:
+                qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_strdup(ctx, "true"), 100, DECOMP_EXPR, 0);
+                break;
+            case OP_object:
+                qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_strdup(ctx, "{}"), 100, DECOMP_OBJ_LIT, 0);
+                break;
+            case OP_special_object:
+                qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_fmt(ctx, "/* special_object(%u) */ arguments", get_u8(tab + pos + 1)), 100, DECOMP_EXPR, 0);
+                break;
+            case OP_rest:
+                qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_strdup(ctx, "...rest"), 100, DECOMP_EXPR, 0);
+                break;
+            case OP_drop: {
+                DecompVal v = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                if (strcmp(v.s, "undefined") != 0)
+                    dbuf_printf(s, "  %s;\n", v.s);
+                qjs_decomp_free_val(ctx, &v);
+                break;
+            }
+            case OP_nip: {
+                DecompVal b_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal a_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                qjs_decomp_free_val(ctx, &a_val);
+                qjs_decomp_push(ctx, stk, &sp, 256, b_val.s, b_val.prec, b_val.kind, b_val.count);
+                break;
+            }
+            case OP_nip1: {
+                DecompVal c_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal b_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal a_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                qjs_decomp_free_val(ctx, &a_val);
+                qjs_decomp_push(ctx, stk, &sp, 256, b_val.s, b_val.prec, b_val.kind, b_val.count);
+                qjs_decomp_push(ctx, stk, &sp, 256, c_val.s, c_val.prec, c_val.kind, c_val.count);
+                break;
+            }
+            case OP_dup: {
+                DecompVal a_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                char *copy = qjs_decomp_strdup(ctx, a_val.s);
+                qjs_decomp_push(ctx, stk, &sp, 256, a_val.s, a_val.prec, a_val.kind, a_val.count);
+                qjs_decomp_push(ctx, stk, &sp, 256, copy, a_val.prec, a_val.kind, a_val.count);
+                break;
+            }
+            case OP_dup1: {
+                DecompVal b_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal a_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                char *copy = qjs_decomp_strdup(ctx, a_val.s);
+                qjs_decomp_push(ctx, stk, &sp, 256, a_val.s, a_val.prec, a_val.kind, a_val.count);
+                qjs_decomp_push(ctx, stk, &sp, 256, copy, a_val.prec, a_val.kind, a_val.count);
+                qjs_decomp_push(ctx, stk, &sp, 256, b_val.s, b_val.prec, b_val.kind, b_val.count);
+                break;
+            }
+            case OP_dup2: {
+                DecompVal b_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal a_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                char *ca = qjs_decomp_strdup(ctx, a_val.s);
+                char *cb = qjs_decomp_strdup(ctx, b_val.s);
+                qjs_decomp_push(ctx, stk, &sp, 256, a_val.s, a_val.prec, a_val.kind, a_val.count);
+                qjs_decomp_push(ctx, stk, &sp, 256, b_val.s, b_val.prec, b_val.kind, b_val.count);
+                qjs_decomp_push(ctx, stk, &sp, 256, ca, a_val.prec, a_val.kind, a_val.count);
+                qjs_decomp_push(ctx, stk, &sp, 256, cb, b_val.prec, b_val.kind, b_val.count);
+                break;
+            }
+            case OP_insert2: {
+                DecompVal a_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal obj_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                char *ca = qjs_decomp_strdup(ctx, a_val.s);
+                qjs_decomp_push(ctx, stk, &sp, 256, a_val.s, a_val.prec, a_val.kind, a_val.count);
+                qjs_decomp_push(ctx, stk, &sp, 256, obj_val.s, obj_val.prec, obj_val.kind, obj_val.count);
+                qjs_decomp_push(ctx, stk, &sp, 256, ca, a_val.prec, a_val.kind, a_val.count);
+                break;
+            }
+            case OP_insert3: {
+                DecompVal a_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal p_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal o_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                char *ca = qjs_decomp_strdup(ctx, a_val.s);
+                qjs_decomp_push(ctx, stk, &sp, 256, a_val.s, a_val.prec, a_val.kind, a_val.count);
+                qjs_decomp_push(ctx, stk, &sp, 256, o_val.s, o_val.prec, o_val.kind, o_val.count);
+                qjs_decomp_push(ctx, stk, &sp, 256, p_val.s, p_val.prec, p_val.kind, p_val.count);
+                qjs_decomp_push(ctx, stk, &sp, 256, ca, a_val.prec, a_val.kind, a_val.count);
+                break;
+            }
+            case OP_perm3: {
+                DecompVal b_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal a_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal o_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                qjs_decomp_push(ctx, stk, &sp, 256, a_val.s, a_val.prec, a_val.kind, a_val.count);
+                qjs_decomp_push(ctx, stk, &sp, 256, o_val.s, o_val.prec, o_val.kind, o_val.count);
+                qjs_decomp_push(ctx, stk, &sp, 256, b_val.s, b_val.prec, b_val.kind, b_val.count);
+                break;
+            }
+            case OP_perm4: {
+                DecompVal b_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal a_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal p_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal o_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                qjs_decomp_push(ctx, stk, &sp, 256, a_val.s, a_val.prec, a_val.kind, a_val.count);
+                qjs_decomp_push(ctx, stk, &sp, 256, o_val.s, o_val.prec, o_val.kind, o_val.count);
+                qjs_decomp_push(ctx, stk, &sp, 256, p_val.s, p_val.prec, p_val.kind, p_val.count);
+                qjs_decomp_push(ctx, stk, &sp, 256, b_val.s, b_val.prec, b_val.kind, b_val.count);
+                break;
+            }
+            case OP_swap: {
+                DecompVal b_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal a_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                qjs_decomp_push(ctx, stk, &sp, 256, b_val.s, b_val.prec, b_val.kind, b_val.count);
+                qjs_decomp_push(ctx, stk, &sp, 256, a_val.s, a_val.prec, a_val.kind, a_val.count);
+                break;
+            }
+            case OP_rot3l: {
+                DecompVal b_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal a_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal x_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                qjs_decomp_push(ctx, stk, &sp, 256, a_val.s, a_val.prec, a_val.kind, a_val.count);
+                qjs_decomp_push(ctx, stk, &sp, 256, b_val.s, b_val.prec, b_val.kind, b_val.count);
+                qjs_decomp_push(ctx, stk, &sp, 256, x_val.s, x_val.prec, x_val.kind, x_val.count);
+                break;
+            }
+            case OP_array_from: {
+                int argc = get_u16(tab + pos + 1);
+                DecompVal *items = (argc > 0) ? js_malloc(ctx, sizeof(DecompVal) * (size_t)argc) : NULL;
+                DynBuf ab;
+                js_dbuf_init(ctx, &ab);
+                dbuf_putc(&ab, '[');
+                for (i = argc - 1; i >= 0; i--) {
+                    items[i] = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                }
+                for (i = 0; i < argc; i++) {
+                    if (i > 0) dbuf_putstr(&ab, ", ");
+                    dbuf_putstr(&ab, items[i].s);
+                    qjs_decomp_free_val(ctx, &items[i]);
+                }
+                if (items) js_free(ctx, items);
+                dbuf_putc(&ab, ']');
+                dbuf_putc(&ab, '\0');
+                qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_strdup(ctx, (const char *)ab.buf),
+                                100, DECOMP_ARR_LIT, argc);
+                dbuf_free(&ab);
+                break;
+            }
+#if SHORT_OPCODES
+            case OP_call0: case OP_call1: case OP_call2: case OP_call3:
+#endif
+            case OP_call:
+            case OP_tail_call:
+            case OP_call_method:
+            case OP_tail_call_method:
+            case OP_call_constructor: {
+                BOOL is_method = (op == OP_call_method || op == OP_tail_call_method);
+                BOOL is_tail = (op == OP_tail_call || op == OP_tail_call_method);
+                BOOL is_ctor = (op == OP_call_constructor);
+                int argc = (oi->fmt == OP_FMT_npopx) ? (op - OP_call0) : get_u16(tab + pos + 1);
+                DecompVal *args = (argc > 0) ? js_malloc(ctx, sizeof(DecompVal) * (size_t)argc) : NULL;
+                DynBuf cb;
+                DecompVal fn_val, extra_val;
+                char *fstr;
+                for (i = argc - 1; i >= 0; i--) {
+                    args[i] = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                }
+                if (is_ctor) {
+                    extra_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq); /* new.target */
+                    qjs_decomp_free_val(ctx, &extra_val);
+                }
+                fn_val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                if (is_method) {
+                    DecompVal recv = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                    qjs_decomp_free_val(ctx, &recv);
+                }
+                js_dbuf_init(ctx, &cb);
+                fstr = qjs_decomp_wrap(ctx, &fn_val, 95);
+                if (is_ctor)
+                    dbuf_printf(&cb, "new %s(", fstr);
+                else
+                    dbuf_printf(&cb, "%s(", fstr);
+                js_free(ctx, fstr);
+                qjs_decomp_free_val(ctx, &fn_val);
+                for (i = 0; i < argc; i++) {
+                    if (i > 0) dbuf_putstr(&cb, ", ");
+                    dbuf_putstr(&cb, args[i].s);
+                    qjs_decomp_free_val(ctx, &args[i]);
+                }
+                if (args) js_free(ctx, args);
+                dbuf_putc(&cb, ')');
+                dbuf_putc(&cb, '\0');
+                if (is_tail) {
+                    dbuf_printf(s, "  return %s;\n", (const char *)cb.buf);
+                    dbuf_free(&cb);
+                    unreachable = TRUE;
+                } else {
+                    qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_strdup(ctx, (const char *)cb.buf),
+                                    95, DECOMP_EXPR, 0);
+                    dbuf_free(&cb);
+                }
+                break;
+            }
+            case OP_return:
+            case OP_return_async: {
+                DecompVal v = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                dbuf_printf(s, "  return %s;\n", v.s);
+                qjs_decomp_free_val(ctx, &v);
+                unreachable = TRUE;
+                break;
+            }
+            case OP_return_undef:
+                dbuf_putstr(s, "  return;\n");
+                unreachable = TRUE;
+                break;
+            case OP_throw: {
+                DecompVal v = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                dbuf_printf(s, "  throw %s;\n", v.s);
+                qjs_decomp_free_val(ctx, &v);
+                unreachable = TRUE;
+                break;
+            }
+            case OP_regexp: {
+                DecompVal flags_v = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal pat_v = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                qjs_decomp_free_val(ctx, &flags_v);
+                qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_fmt(ctx, "RegExp(%s)", pat_v.s),
+                                100, DECOMP_EXPR, 0);
+                qjs_decomp_free_val(ctx, &pat_v);
+                break;
+            }
+            case OP_check_var:
+            case OP_get_var_undef:
+            case OP_get_var: {
+                JSAtom a = get_u32(tab + pos + 1);
+                qjs_decomp_push(ctx, stk, &sp, 256,
+                                qjs_decomp_strdup(ctx, qjs_decomp_atom_str(ctx, a, abuf, sizeof(abuf))),
+                                100, DECOMP_EXPR, 0);
+                break;
+            }
+            case OP_put_var:
+            case OP_put_var_init:
+            case OP_put_var_strict: {
+                JSAtom a = get_u32(tab + pos + 1);
+                DecompVal val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                if (op == OP_put_var_strict && sp > 0) {
+                    DecompVal dummy = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                    qjs_decomp_free_val(ctx, &dummy);
+                }
+                dbuf_printf(s, "  %s = %s;\n", qjs_decomp_atom_str(ctx, a, abuf, sizeof(abuf)), val.s);
+                qjs_decomp_free_val(ctx, &val);
+                break;
+            }
+            case OP_define_func: {
+                JSAtom a = get_u32(tab + pos + 1);
+                DecompVal val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                dbuf_printf(s, "  /* hoist fn %s = %s */\n",
+                            qjs_decomp_atom_str(ctx, a, abuf, sizeof(abuf)), val.s);
+                qjs_decomp_free_val(ctx, &val);
+                break;
+            }
+            case OP_define_var:
+            case OP_check_define_var: {
+                JSAtom a = get_u32(tab + pos + 1);
+                dbuf_printf(s, "  var %s;\n", qjs_decomp_atom_str(ctx, a, abuf, sizeof(abuf)));
+                break;
+            }
+            case OP_get_field:
+            case OP_get_field2: {
+                JSAtom a = get_u32(tab + pos + 1);
+                DecompVal obj = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                char *mem = qjs_decomp_member(ctx, &obj, qjs_decomp_atom_str(ctx, a, abuf, sizeof(abuf)));
+                if (op == OP_get_field2) {
+                    qjs_decomp_push(ctx, stk, &sp, 256, obj.s, obj.prec, obj.kind, obj.count);
+                } else {
+                    qjs_decomp_free_val(ctx, &obj);
+                }
+                qjs_decomp_push(ctx, stk, &sp, 256, mem, 95, DECOMP_EXPR, 0);
+                break;
+            }
+            case OP_put_field: {
+                JSAtom a = get_u32(tab + pos + 1);
+                DecompVal val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal obj = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                char *lhs = qjs_decomp_member(ctx, &obj, qjs_decomp_atom_str(ctx, a, abuf, sizeof(abuf)));
+                dbuf_printf(s, "  %s = %s;\n", lhs, val.s);
+                js_free(ctx, lhs);
+                qjs_decomp_free_val(ctx, &obj);
+                qjs_decomp_free_val(ctx, &val);
+                break;
+            }
+            case OP_define_field:
+            case OP_define_method: {
+                JSAtom a = get_u32(tab + pos + 1);
+                const char *prop = qjs_decomp_atom_str(ctx, a, abuf, sizeof(abuf));
+                DecompVal val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal obj = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                if (obj.kind == DECOMP_OBJ_LIT && obj.s && obj.s[0] == '{') {
+                    size_t slen = strlen(obj.s);
+                    char *prefix_end = qjs_decomp_strdup(ctx, obj.s);
+                    char *key_str = qjs_is_valid_ident(prop) ? qjs_decomp_strdup(ctx, prop) : qjs_decomp_quote(ctx, prop);
+                    char *merged;
+                    if (slen > 0 && prefix_end[slen - 1] == '}')
+                        prefix_end[slen - 1] = '\0';
+                    merged = qjs_decomp_fmt(ctx, "%s%s%s: %s}",
+                                            prefix_end, (obj.count > 0) ? ", " : "", key_str, val.s);
+                    js_free(ctx, prefix_end);
+                    js_free(ctx, key_str);
+                    qjs_decomp_free_val(ctx, &obj);
+                    qjs_decomp_push(ctx, stk, &sp, 256, merged, 100, DECOMP_OBJ_LIT, obj.count + 1);
+                } else if (obj.kind == DECOMP_ARR_LIT && obj.s && obj.s[0] == '[') {
+                    size_t slen = strlen(obj.s);
+                    char *prefix_end = qjs_decomp_strdup(ctx, obj.s);
+                    char *merged;
+                    if (slen > 0 && prefix_end[slen - 1] == ']')
+                        prefix_end[slen - 1] = '\0';
+                    merged = qjs_decomp_fmt(ctx, "%s%s%s]",
+                                            prefix_end, (obj.count > 0) ? ", " : "", val.s);
+                    js_free(ctx, prefix_end);
+                    qjs_decomp_free_val(ctx, &obj);
+                    qjs_decomp_push(ctx, stk, &sp, 256, merged, 100, DECOMP_ARR_LIT, obj.count + 1);
+                } else {
+                    char *lhs = qjs_decomp_member(ctx, &obj, prop);
+                    dbuf_printf(s, "  %s = %s;\n", lhs, val.s);
+                    js_free(ctx, lhs);
+                    qjs_decomp_push(ctx, stk, &sp, 256, obj.s, obj.prec, obj.kind, obj.count);
+                }
+                qjs_decomp_free_val(ctx, &val);
+                break;
+            }
+            case OP_set_name: {
+                /* leaves fn on top of stack */
+                break;
+            }
+            case OP_get_array_el:
+            case OP_get_array_el2: {
+                DecompVal idx_v = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal arr_v = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                char *base = qjs_decomp_wrap(ctx, &arr_v, 95);
+                char *expr = qjs_decomp_fmt(ctx, "%s[%s]", base, idx_v.s);
+                js_free(ctx, base);
+                if (op == OP_get_array_el2) {
+                    qjs_decomp_push(ctx, stk, &sp, 256, arr_v.s, arr_v.prec, arr_v.kind, arr_v.count);
+                } else {
+                    qjs_decomp_free_val(ctx, &arr_v);
+                }
+                qjs_decomp_free_val(ctx, &idx_v);
+                qjs_decomp_push(ctx, stk, &sp, 256, expr, 95, DECOMP_EXPR, 0);
+                break;
+            }
+            case OP_put_array_el: {
+                DecompVal val_v = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal idx_v = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal arr_v = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                char *base = qjs_decomp_wrap(ctx, &arr_v, 95);
+                dbuf_printf(s, "  %s[%s] = %s;\n", base, idx_v.s, val_v.s);
+                js_free(ctx, base);
+                qjs_decomp_free_val(ctx, &arr_v);
+                qjs_decomp_free_val(ctx, &idx_v);
+                qjs_decomp_free_val(ctx, &val_v);
+                break;
+            }
+            case OP_get_length: {
+                DecompVal v = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                char *res = qjs_decomp_member(ctx, &v, "length");
+                qjs_decomp_free_val(ctx, &v);
+                qjs_decomp_push(ctx, stk, &sp, 256, res, 95, DECOMP_EXPR, 0);
+                break;
+            }
+#if SHORT_OPCODES
+            case OP_get_loc0: case OP_get_loc1: case OP_get_loc2: case OP_get_loc3:
+            case OP_get_loc8:
+#endif
+            case OP_get_loc:
+            case OP_get_loc_check:
+            case OP_get_loc_checkthis: {
+                int li = (oi->fmt == OP_FMT_none_loc) ? (op - OP_get_loc0) % 4
+                       : (oi->fmt == OP_FMT_loc8 ? get_u8(tab + pos + 1) : get_u16(tab + pos + 1));
+                char *nm;
+                if (b->vardefs && li >= 0 && li < b->var_count)
+                    nm = qjs_decomp_strdup(ctx, qjs_decomp_atom_str(ctx, b->vardefs[b->arg_count + li].var_name, abuf, sizeof(abuf)));
+                else
+                    nm = qjs_decomp_fmt(ctx, "_loc%d", li);
+                qjs_decomp_push(ctx, stk, &sp, 256, nm, 100, DECOMP_EXPR, 0);
+                break;
+            }
+#if SHORT_OPCODES
+            case OP_put_loc0: case OP_put_loc1: case OP_put_loc2: case OP_put_loc3:
+            case OP_set_loc0: case OP_set_loc1: case OP_set_loc2: case OP_set_loc3:
+            case OP_put_loc8: case OP_set_loc8:
+#endif
+            case OP_put_loc:
+            case OP_set_loc:
+            case OP_put_loc_check:
+            case OP_put_loc_check_init: {
+                BOOL is_set = (op == OP_set_loc ||
+#if SHORT_OPCODES
+                               (op >= OP_set_loc0 && op <= OP_set_loc3) || op == OP_set_loc8 ||
+#endif
+                               FALSE);
+                int li = (oi->fmt == OP_FMT_none_loc) ? (op - OP_get_loc0) % 4
+                       : (oi->fmt == OP_FMT_loc8 ? get_u8(tab + pos + 1) : get_u16(tab + pos + 1));
+                DecompVal val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                const char *nm = (b->vardefs && li >= 0 && li < b->var_count)
+                                 ? qjs_decomp_atom_str(ctx, b->vardefs[b->arg_count + li].var_name, abuf, sizeof(abuf))
+                                 : NULL;
+                char lbuf[64];
+                if (!nm) { snprintf(lbuf, sizeof(lbuf), "_loc%d", li); nm = lbuf; }
+                if (strcmp(nm, val.s) != 0)
+                    dbuf_printf(s, "  %s = %s;\n", nm, val.s);
+                qjs_decomp_free_val(ctx, &val);
+                if (is_set)
+                    qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_strdup(ctx, nm), 100, DECOMP_EXPR, 0);
+                break;
+            }
+#if SHORT_OPCODES
+            case OP_get_arg0: case OP_get_arg1: case OP_get_arg2: case OP_get_arg3:
+#endif
+            case OP_get_arg: {
+                int ai = (oi->fmt == OP_FMT_none_arg) ? (op - OP_get_arg0) % 4 : get_u16(tab + pos + 1);
+                char *nm = (b->vardefs && ai >= 0 && ai < b->arg_count)
+                           ? qjs_decomp_strdup(ctx, qjs_decomp_atom_str(ctx, b->vardefs[ai].var_name, abuf, sizeof(abuf)))
+                           : qjs_decomp_fmt(ctx, "arg%d", ai);
+                qjs_decomp_push(ctx, stk, &sp, 256, nm, 100, DECOMP_EXPR, 0);
+                break;
+            }
+#if SHORT_OPCODES
+            case OP_put_arg0: case OP_put_arg1: case OP_put_arg2: case OP_put_arg3:
+            case OP_set_arg0: case OP_set_arg1: case OP_set_arg2: case OP_set_arg3:
+#endif
+            case OP_put_arg:
+            case OP_set_arg: {
+                BOOL is_set = (op == OP_set_arg
+#if SHORT_OPCODES
+                               || (op >= OP_set_arg0 && op <= OP_set_arg3)
+#endif
+                              );
+                int ai = (oi->fmt == OP_FMT_none_arg) ? (op - OP_get_arg0) % 4 : get_u16(tab + pos + 1);
+                DecompVal val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                const char *nm = (b->vardefs && ai >= 0 && ai < b->arg_count)
+                                 ? qjs_decomp_atom_str(ctx, b->vardefs[ai].var_name, abuf, sizeof(abuf))
+                                 : NULL;
+                char lbuf[64];
+                if (!nm) { snprintf(lbuf, sizeof(lbuf), "arg%d", ai); nm = lbuf; }
+                dbuf_printf(s, "  %s = %s;\n", nm, val.s);
+                qjs_decomp_free_val(ctx, &val);
+                if (is_set)
+                    qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_strdup(ctx, nm), 100, DECOMP_EXPR, 0);
+                break;
+            }
+#if SHORT_OPCODES
+            case OP_get_var_ref0: case OP_get_var_ref1: case OP_get_var_ref2: case OP_get_var_ref3:
+#endif
+            case OP_get_var_ref:
+            case OP_get_var_ref_check: {
+                int ci = (oi->fmt == OP_FMT_none_var_ref) ? (op - OP_get_var_ref0) % 4 : get_u16(tab + pos + 1);
+                char *nm = (b->closure_var && ci >= 0 && ci < b->closure_var_count)
+                           ? qjs_decomp_strdup(ctx, qjs_decomp_atom_str(ctx, b->closure_var[ci].var_name, abuf, sizeof(abuf)))
+                           : qjs_decomp_fmt(ctx, "_up%d", ci);
+                qjs_decomp_push(ctx, stk, &sp, 256, nm, 100, DECOMP_EXPR, 0);
+                break;
+            }
+#if SHORT_OPCODES
+            case OP_put_var_ref0: case OP_put_var_ref1: case OP_put_var_ref2: case OP_put_var_ref3:
+            case OP_set_var_ref0: case OP_set_var_ref1: case OP_set_var_ref2: case OP_set_var_ref3:
+#endif
+            case OP_put_var_ref:
+            case OP_set_var_ref:
+            case OP_put_var_ref_check:
+            case OP_put_var_ref_check_init: {
+                BOOL is_set = (op == OP_set_var_ref
+#if SHORT_OPCODES
+                               || (op >= OP_set_var_ref0 && op <= OP_set_var_ref3)
+#endif
+                              );
+                int ci = (oi->fmt == OP_FMT_none_var_ref) ? (op - OP_get_var_ref0) % 4 : get_u16(tab + pos + 1);
+                DecompVal val = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                const char *nm = (b->closure_var && ci >= 0 && ci < b->closure_var_count)
+                                 ? qjs_decomp_atom_str(ctx, b->closure_var[ci].var_name, abuf, sizeof(abuf))
+                                 : NULL;
+                char lbuf[64];
+                if (!nm) { snprintf(lbuf, sizeof(lbuf), "_up%d", ci); nm = lbuf; }
+                dbuf_printf(s, "  %s = %s;\n", nm, val.s);
+                qjs_decomp_free_val(ctx, &val);
+                if (is_set)
+                    qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_strdup(ctx, nm), 100, DECOMP_EXPR, 0);
+                break;
+            }
+            case OP_set_loc_uninitialized:
+            case OP_close_loc:
+            case OP_nop:
+            case OP_initial_yield:
+            case OP_check_ctor:
+                break;
+            case OP_if_false:
+            case OP_if_true:
+#if SHORT_OPCODES
+            case OP_if_false8:
+            case OP_if_true8:
+#endif
+            {
+                BOOL on_true = (op == OP_if_true
+#if SHORT_OPCODES
+                                || op == OP_if_true8
+#endif
+                               );
+                int target = (oi->fmt == OP_FMT_label8) ? ((pos + 1) + get_i8(tab + pos + 1))
+                                                        : ((pos + 1) + (int32_t)get_u32(tab + pos + 1));
+                DecompVal cond = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                if (target >= 0 && target < len) {
+                    if (label_sp[target] < 0) label_sp[target] = sp;
+                    if (sp > 0) {
+                        /* Materialize remaining stack items if crossing a conditional merge (e.g. && / ||) */
+                        int k;
+                        for (k = 0; k < sp; k++) {
+                            if (stk[k].s[0] != '_' || stk[k].s[1] != 's') {
+                                char *sn = qjs_decomp_fmt(ctx, "_s%d", k);
+                                dbuf_printf(s, "  let %s = %s;\n", sn, stk[k].s);
+                                qjs_decomp_free_val(ctx, &stk[k]);
+                                stk[k].s = sn;
+                                stk[k].prec = 100;
+                                stk[k].kind = DECOMP_EXPR;
+                            }
+                        }
+                    }
+                }
+                if (on_true) {
+                    dbuf_printf(s, "  if (%s) goto L%04d;\n", cond.s, target);
+                } else {
+                    char *cwrap = qjs_decomp_wrap(ctx, &cond, 90);
+                    dbuf_printf(s, "  if (!%s) goto L%04d;\n", cwrap, target);
+                    js_free(ctx, cwrap);
+                }
+                qjs_decomp_free_val(ctx, &cond);
+                break;
+            }
+            case OP_goto:
+#if SHORT_OPCODES
+            case OP_goto8:
+            case OP_goto16:
+#endif
+            {
+                int target = (oi->fmt == OP_FMT_label8) ? ((pos + 1) + get_i8(tab + pos + 1))
+                           : (oi->fmt == OP_FMT_label16 ? ((pos + 1) + get_i16(tab + pos + 1))
+                                                        : ((pos + 1) + (int32_t)get_u32(tab + pos + 1)));
+                if (target >= 0 && target < len) {
+                    if (label_sp[target] < 0) label_sp[target] = sp;
+                    if (sp > 0) {
+                        int k;
+                        for (k = 0; k < sp; k++) {
+                            char *sn = qjs_decomp_fmt(ctx, "_s%d", k);
+                            dbuf_printf(s, "  let %s = %s;\n", sn, stk[k].s);
+                            qjs_decomp_free_val(ctx, &stk[k]);
+                            stk[k].s = sn;
+                            stk[k].prec = 100;
+                            stk[k].kind = DECOMP_EXPR;
+                        }
+                    }
+                }
+                dbuf_printf(s, "  goto L%04d;\n", target);
+                unreachable = TRUE;
+                break;
+            }
+            case OP_catch: {
+                int target = (pos + 1) + (int32_t)get_u32(tab + pos + 1);
+                if (target >= 0 && target < len && label_sp[target] < 0)
+                    label_sp[target] = sp + 1;
+                dbuf_printf(s, "  // try (catch -> L%04d)\n", target);
+                qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_strdup(ctx, "/* catch_tok */"), 100, DECOMP_EXPR, 0);
+                break;
+            }
+            case OP_nip_catch: {
+                DecompVal top = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                if (sp > 0) {
+                    DecompVal ct = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                    qjs_decomp_free_val(ctx, &ct);
+                }
+                qjs_decomp_push(ctx, stk, &sp, 256, top.s, top.prec, top.kind, top.count);
+                break;
+            }
+            case OP_await: {
+                DecompVal v = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                char *w = qjs_decomp_wrap(ctx, &v, 90);
+                qjs_decomp_free_val(ctx, &v);
+                qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_fmt(ctx, "await %s", w), 90, DECOMP_EXPR, 0);
+                js_free(ctx, w);
+                break;
+            }
+            case OP_neg: case OP_plus: case OP_not: case OP_lnot: case OP_typeof:
+            case OP_inc: case OP_dec: case OP_post_inc: case OP_post_dec:
+            case OP_is_undefined: case OP_is_null: case OP_is_undefined_or_null:
+            case OP_typeof_is_undefined: case OP_typeof_is_function: {
+                DecompVal v = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                char *w = qjs_decomp_wrap(ctx, &v, 90);
+                char *out = NULL;
+                int pr = 90;
+                switch (op) {
+                case OP_neg: out = qjs_decomp_fmt(ctx, "-%s", w); break;
+                case OP_plus: out = qjs_decomp_fmt(ctx, "+%s", w); break;
+                case OP_not: out = qjs_decomp_fmt(ctx, "~%s", w); break;
+                case OP_lnot: out = qjs_decomp_fmt(ctx, "!%s", w); break;
+                case OP_typeof: out = qjs_decomp_fmt(ctx, "typeof %s", w); break;
+                case OP_inc: out = qjs_decomp_fmt(ctx, "(%s + 1)", w); pr = 60; break;
+                case OP_dec: out = qjs_decomp_fmt(ctx, "(%s - 1)", w); pr = 60; break;
+                case OP_post_inc:
+                    qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_strdup(ctx, v.s), v.prec, DECOMP_EXPR, 0);
+                    out = qjs_decomp_fmt(ctx, "(%s + 1)", w); pr = 60;
+                    break;
+                case OP_post_dec:
+                    qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_strdup(ctx, v.s), v.prec, DECOMP_EXPR, 0);
+                    out = qjs_decomp_fmt(ctx, "(%s - 1)", w); pr = 60;
+                    break;
+                case OP_is_undefined: out = qjs_decomp_fmt(ctx, "%s === undefined", w); pr = 40; break;
+                case OP_is_null: out = qjs_decomp_fmt(ctx, "%s === null", w); pr = 40; break;
+                case OP_is_undefined_or_null: out = qjs_decomp_fmt(ctx, "%s == null", w); pr = 40; break;
+                case OP_typeof_is_undefined: out = qjs_decomp_fmt(ctx, "typeof %s === \"undefined\"", w); pr = 40; break;
+                case OP_typeof_is_function: out = qjs_decomp_fmt(ctx, "typeof %s === \"function\"", w); pr = 40; break;
+                default: out = qjs_decomp_strdup(ctx, w); break;
+                }
+                js_free(ctx, w);
+                qjs_decomp_free_val(ctx, &v);
+                qjs_decomp_push(ctx, stk, &sp, 256, out, pr, DECOMP_EXPR, 0);
+                break;
+            }
+            case OP_inc_loc:
+            case OP_dec_loc: {
+                int li = get_u8(tab + pos + 1);
+                const char *nm = (b->vardefs && li >= 0 && li < b->var_count)
+                                 ? qjs_decomp_atom_str(ctx, b->vardefs[b->arg_count + li].var_name, abuf, sizeof(abuf))
+                                 : NULL;
+                if (nm) dbuf_printf(s, "  %s%s;\n", nm, (op == OP_inc_loc) ? "++" : "--");
+                else dbuf_printf(s, "  _loc%d%s;\n", li, (op == OP_inc_loc) ? "++" : "--");
+                break;
+            }
+            case OP_mul: case OP_div: case OP_mod: case OP_add: case OP_sub: case OP_pow:
+            case OP_shl: case OP_sar: case OP_shr:
+            case OP_lt: case OP_lte: case OP_gt: case OP_gte:
+            case OP_instanceof: case OP_in:
+            case OP_eq: case OP_neq: case OP_strict_eq: case OP_strict_neq:
+            case OP_and: case OP_xor: case OP_or: {
+                const char *sym = "?";
+                int pr = 50;
+                DecompVal rhs = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                DecompVal lhs = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                char *ls, *rs;
+                switch (op) {
+                case OP_pow: sym = "**"; pr = 80; break;
+                case OP_mul: sym = "*"; pr = 70; break;
+                case OP_div: sym = "/"; pr = 70; break;
+                case OP_mod: sym = "%"; pr = 70; break;
+                case OP_add: sym = "+"; pr = 60; break;
+                case OP_sub: sym = "-"; pr = 60; break;
+                case OP_shl: sym = "<<"; pr = 50; break;
+                case OP_sar: sym = ">>"; pr = 50; break;
+                case OP_shr: sym = ">>>"; pr = 50; break;
+                case OP_lt:  sym = "<"; pr = 45; break;
+                case OP_lte: sym = "<="; pr = 45; break;
+                case OP_gt:  sym = ">"; pr = 45; break;
+                case OP_gte: sym = ">="; pr = 45; break;
+                case OP_instanceof: sym = "instanceof"; pr = 45; break;
+                case OP_in:  sym = "in"; pr = 45; break;
+                case OP_eq:  sym = "=="; pr = 40; break;
+                case OP_neq: sym = "!="; pr = 40; break;
+                case OP_strict_eq: sym = "==="; pr = 40; break;
+                case OP_strict_neq: sym = "!=="; pr = 40; break;
+                case OP_and: sym = "&"; pr = 35; break;
+                case OP_xor: sym = "^"; pr = 34; break;
+                case OP_or:  sym = "|"; pr = 33; break;
+                default: break;
+                }
+                ls = qjs_decomp_wrap(ctx, &lhs, pr);
+                rs = qjs_decomp_wrap(ctx, &rhs, pr + 1);
+                qjs_decomp_free_val(ctx, &lhs);
+                qjs_decomp_free_val(ctx, &rhs);
+                qjs_decomp_push(ctx, stk, &sp, 256, qjs_decomp_fmt(ctx, "%s %s %s", ls, sym, rs),
+                                pr, DECOMP_EXPR, 0);
+                js_free(ctx, ls);
+                js_free(ctx, rs);
+                break;
+            }
+            default: {
+                /* Generic fallback preserving stack discipline using oi->n_pop / n_push */
+                int npop = oi->n_pop;
+                int npush = oi->n_push;
+                if (oi->fmt == OP_FMT_npop || oi->fmt == OP_FMT_npop_u16)
+                    npop += get_u16(tab + pos + 1);
+                for (i = 0; i < npop; i++) {
+                    DecompVal pv = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+                    qjs_decomp_free_val(ctx, &pv);
+                }
+                if (npush > 0) {
+                    for (i = 0; i < npush; i++) {
+                        qjs_decomp_push(ctx, stk, &sp, 256,
+                                        qjs_decomp_fmt(ctx, "/* %s */ _t%d", qjs_short_opcode_name(op), tmp_seq++),
+                                        100, DECOMP_EXPR, 0);
+                    }
+                } else {
+                    dbuf_printf(s, "  /* %s */\n", qjs_short_opcode_name(op));
+                }
+                break;
+            }
+            }
+            pos += size;
+        }
+        while (sp > 0) {
+            DecompVal rest_v = qjs_decomp_pop(ctx, stk, &sp, &tmp_seq);
+            qjs_decomp_free_val(ctx, &rest_v);
+        }
+        js_free(ctx, bits);
+        js_free(ctx, label_sp);
+    }
+
+    if (emit_self) {
+        dbuf_putstr(s, "}\n\n");
+    }
+
+    if (recursive) {
+        for (i = 0; i < b->cpool_count; i++) {
+            if (JS_VALUE_GET_TAG(b->cpool[i]) == JS_TAG_FUNCTION_BYTECODE) {
+                JSFunctionBytecode *cb = (JSFunctionBytecode *)JS_VALUE_GET_PTR(b->cpool[i]);
+                const char *cname = child_names ? child_names[i] : NULL;
+                if (!filter || !filter[0] ||
+                    qjs_func_subtree_matches_filter(ctx, cb, cname, filter, depth + 1)) {
+                    qjs_decompile_single_dbuf(ctx, s, cb, cname, i, TRUE, filter, depth + 1);
+                }
+            }
+        }
+    }
+
+    if (child_names) {
+        for (i = 0; i < b->cpool_count; i++) {
+            if (child_names[i])
+                js_free(ctx, child_names[i]);
+        }
+        js_free(ctx, child_names);
+    }
+}
+
+JSValue JS_DecompileFunctionBytecodeToString(JSContext *ctx, JSValueConst func_val,
+                                             JS_BOOL recursive, const char *filter_substr)
+{
+    DynBuf dbuf;
+    JSFunctionBytecode *b = NULL;
+    JSValue res;
+
+    if (!ctx)
+        return JS_UNDEFINED;
+    js_dbuf_init(ctx, &dbuf);
+
+    if (JS_VALUE_GET_TAG(func_val) == JS_TAG_MODULE) {
+        JSModuleDef *m = (JSModuleDef *)JS_VALUE_GET_PTR(func_val);
+        char abuf[ATOM_GET_STR_BUF_SIZE];
+        int i;
+        dbuf_printf(&dbuf, "// Module: %s\n", qjs_decomp_atom_str(ctx, m->module_name, abuf, sizeof(abuf)));
+        for (i = 0; i < m->import_entries_count; i++) {
+            JSImportEntry *ie = &m->import_entries[i];
+            const char *mname = (ie->req_module_idx >= 0 && ie->req_module_idx < m->req_module_entries_count)
+                                ? qjs_decomp_atom_str(ctx, m->req_module_entries[ie->req_module_idx].module_name, abuf, sizeof(abuf))
+                                : "?";
+            char iname[ATOM_GET_STR_BUF_SIZE];
+            const char *inPtr = qjs_decomp_atom_str(ctx, ie->import_name, iname, sizeof(iname));
+            dbuf_printf(&dbuf, "import %s from \"%s\";\n", ie->is_star ? "*" : inPtr, mname);
+        }
+        if (m->export_entries_count > 0) {
+            dbuf_putstr(&dbuf, "// Exports:");
+            for (i = 0; i < m->export_entries_count; i++) {
+                dbuf_printf(&dbuf, " %s", qjs_decomp_atom_str(ctx, m->export_entries[i].export_name, abuf, sizeof(abuf)));
+            }
+            dbuf_putc(&dbuf, '\n');
+        }
+        dbuf_putc(&dbuf, '\n');
+        b = qjs_unwrap_function_bytecode(ctx, m->func_obj, &dbuf);
+    } else {
+        b = qjs_unwrap_function_bytecode(ctx, func_val, &dbuf);
+    }
+
+    if (b) {
+        qjs_decompile_single_dbuf(ctx, &dbuf, b, NULL, -1, recursive ? TRUE : FALSE, filter_substr, 0);
+    } else if (dbuf.size == 0) {
+        dbuf_putstr(&dbuf, "// [Not a QuickJS bytecode function]\n");
+    }
+    res = JS_NewStringLen(ctx, (const char *)dbuf.buf, dbuf.size);
+    dbuf_free(&dbuf);
+    return res;
 }
