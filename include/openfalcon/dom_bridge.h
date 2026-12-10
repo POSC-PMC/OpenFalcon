@@ -17,6 +17,8 @@
 
 namespace openfalcon {
 
+struct VideoPlayerState;
+
 class DomBridge {
 public:
     using LaunchAppCallback = std::function<bool(const std::string &appId, const std::string &page)>;
@@ -145,6 +147,10 @@ public:
     };
     CanvasDrawState &canvasState(int nodeId) { return mCanvasStates[nodeId]; }
 
+    bool handleVideoCommand(int nodeId, const std::string &cmd, double numArg);
+    void stopVideoPlayer(int nodeId);
+    void emitDomEvent(int nodeId, const char *type, float x, float y, bool bubble, JSValue extraObj = JS_UNDEFINED);
+
 private:
     void loadKvStore(JSContext *ctx, const std::string &path);
     void saveKvStore();
@@ -154,7 +160,6 @@ private:
     DomNode *hitTestInteractive(DomNode *node, float px, float py, float offsetX, float offsetY);
     DomNode *hitTestTouchAdjusted(float px, float py, DomNode *&outRawHit);
     DomNode *findScrollableAncestor(DomNode *node);
-    void emitDomEvent(int nodeId, const char *type, float x, float y, bool bubble, JSValue extraObj = JS_UNDEFINED);
 
     WlCairoWindow *mWindow = nullptr;
     JSContext *mCtx = nullptr;
@@ -172,6 +177,7 @@ private:
     std::unordered_set<int> mImageFrameNodes;
     std::unordered_map<std::string, ComputedStyle> mStyleCache;
     std::unordered_map<int, CanvasDrawState> mCanvasStates;
+    std::unordered_map<int, std::shared_ptr<VideoPlayerState>> mVideoPlayers;
     std::map<std::string, JQuickCModuleLoaderFn> mCoreCModLoaders;
     std::map<std::string, JQuickCModuleLoaderFn> mCModLoaders;
     bool mUsedExternalCMod = false;

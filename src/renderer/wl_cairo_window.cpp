@@ -3248,7 +3248,7 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
         cairo_rectangle(cr, 0.0, 0.0, box.w, box.h);
         cairo_fill(cr);
         cairo_restore(cr);
-    } else if (node->tag == "canvas" && node->canvasSurface) {
+    } else if ((node->tag == "canvas" || node->tag == "video") && node->canvasSurface) {
         int cw = cairo_image_surface_get_width(node->canvasSurface);
         int ch = cairo_image_surface_get_height(node->canvasSurface);
         if (cw > 0 && ch > 0) {
@@ -3258,6 +3258,12 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
             cairo_paint(cr);
             cairo_restore(cr);
         }
+    } else if (node->tag == "video") {
+        cairo_save(cr);
+        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, st.opacity);
+        cairo_rectangle(cr, 0.0, 0.0, box.w, box.h);
+        cairo_fill(cr);
+        cairo_restore(cr);
     } else if (node->tag == "seekbar") {
         double minV = 0.0, maxV = 100.0, curV = 0.0;
         if (auto it = node->attrs.find("min"); it != node->attrs.end() && !it->second.empty()) minV = std::strtod(it->second.c_str(), nullptr);

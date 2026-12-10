@@ -365,7 +365,36 @@ static const char *const kPreVueBootstrapJs = R"JS(
       fill: function() { sync(); __of_canvas_cmd(el._nid, "fill"); },
       stroke: function() { sync(); __of_canvas_cmd(el._nid, "stroke"); },
       fillText: function(t, x, y) { sync(); __of_canvas_cmd(el._nid, "fillText", String(t), +x||0, +y||0); },
-      measureText: function(t) { sync(); return { width: Number(__of_canvas_cmd(el._nid, "measureText", String(t || ""))) || 0 }; }
+      measureText: function(t) { sync(); return { width: Number(__of_canvas_cmd(el._nid, "measureText", String(t || ""))) || 0 }; },
+      createImageData: function(wOrObj, h) {
+        var cw = 1, ch = 1;
+        if (wOrObj && typeof wOrObj === "object") {
+          cw = Math.max(1, Math.floor(Number(wOrObj.width) || 1));
+          ch = Math.max(1, Math.floor(Number(wOrObj.height) || 1));
+        } else {
+          cw = Math.max(1, Math.floor(Number(wOrObj) || 1));
+          ch = Math.max(1, Math.floor(Number(h) || 1));
+        }
+        return { width: cw, height: ch, data: new Uint8ClampedArray(cw * ch * 4) };
+      },
+      getImageData: function(sx, sy, sw, sh) {
+        var cw = Math.max(1, Math.floor(Number(sw) || 1));
+        var ch = Math.max(1, Math.floor(Number(sh) || 1));
+        var raw = (typeof __of_canvas_get_image_data === "function")
+          ? __of_canvas_get_image_data(el._nid, +sx || 0, +sy || 0, cw, ch)
+          : null;
+        var data = raw ? new Uint8ClampedArray(raw) : new Uint8ClampedArray(cw * ch * 4);
+        return { width: cw, height: ch, data: data };
+      },
+      putImageData: function(imgData, dx, dy) {
+        if (!imgData || !imgData.data || typeof __of_canvas_put_image_data !== "function") return;
+        var d = imgData.data;
+        var buf = (d.buffer instanceof ArrayBuffer) ? d.buffer : d;
+        var off = Number(d.byteOffset) || 0;
+        var iw = Math.max(1, Math.floor(Number(imgData.width) || 1));
+        var ih = Math.max(1, Math.floor(Number(imgData.height) || 1));
+        __of_canvas_put_image_data(el._nid, buf, off, iw, ih, +dx || 0, +dy || 0);
+      }
     };
   }
   g.createCanvasContext = function(el) {
@@ -799,18 +828,78 @@ static const char *const kPreVueBootstrapJs = R"JS(
   DomNodeJS.prototype.start = function() {
     __of_set_attr(this._nid, "__anim_cmd", "start");
   };
-  DomNodeJS.prototype.play = function() {
+  DomNodeJS.prototype.play = function(pos) {
+    if (this.localName === "video" && typeof __of_video_cmd === "function") {
+      __of_video_cmd(this._nid, "play", Number(pos) || 0);
+      return;
+    }
     __of_set_attr(this._nid, "__anim_cmd", "play");
   };
-  DomNodeJS.prototype.stop = function() {
+  DomNodeJS.prototype.stop = function(arg) {
+    if (this.localName === "video" && typeof __of_video_cmd === "function") {
+      __of_video_cmd(this._nid, "stop", Number(arg) || 0);
+      return;
+    }
     __of_set_attr(this._nid, "__anim_cmd", "stop");
   };
   DomNodeJS.prototype.pause = function() {
+    if (this.localName === "video" && typeof __of_video_cmd === "function") {
+      __of_video_cmd(this._nid, "pause", 0);
+      return;
+    }
     __of_set_attr(this._nid, "__anim_cmd", "pause");
   };
   DomNodeJS.prototype.resume = function() {
+    if (this.localName === "video" && typeof __of_video_cmd === "function") {
+      __of_video_cmd(this._nid, "resume", 0);
+      return;
+    }
     __of_set_attr(this._nid, "__anim_cmd", "resume");
   };
+  DomNodeJS.prototype.seekto = function(pos) {
+    if (this.localName === "video" && typeof __of_video_cmd === "function") {
+      __of_video_cmd(this._nid, "seekto", Number(pos) || 0);
+    }
+  };
+  DomNodeJS.prototype.seek = function(pos) {
+    this.seekto(pos);
+  };
+  DomNodeJS.prototype.setRate = function(rate) {
+    var nr = Number(rate);
+    if (!isFinite(nr) || nr <= 0) nr = 1;
+    nr = Math.max(0.5, Math.min(2.0, nr));
+    this._videoRate = nr;
+    if (this.localName === "video" && typeof __of_video_cmd === "function") {
+      __of_video_cmd(this._nid, "setRate", nr);
+    }
+  };
+  DomNodeJS.prototype.getRate = function() {
+    return (typeof this._videoRate === "number" && this._videoRate > 0) ? this._videoRate : 1;
+  };
+  Object.defineProperty(DomNodeJS.prototype, "width", {
+    configurable: true,
+    get: function() {
+      var v = this._attrs && this._attrs.width;
+      if (v != null && v !== "") return Number(v) || 0;
+      return this.localName === "canvas" ? 300 : 0;
+    },
+    set: function(v) {
+      var n = Math.max(1, Math.floor(Number(v) || 0));
+      this.setAttribute("width", String(n));
+    }
+  });
+  Object.defineProperty(DomNodeJS.prototype, "height", {
+    configurable: true,
+    get: function() {
+      var v = this._attrs && this._attrs.height;
+      if (v != null && v !== "") return Number(v) || 0;
+      return this.localName === "canvas" ? 150 : 0;
+    },
+    set: function(v) {
+      var n = Math.max(1, Math.floor(Number(v) || 0));
+      this.setAttribute("height", String(n));
+    }
+  });
   DomNodeJS.prototype.slideTo = function(idx) {
     var n = Math.max(0, Math.floor(Number(idx) || 0));
     this.setAttribute("index", String(n));
@@ -1673,6 +1762,13 @@ static const char *const kPostVueBootstrapJs = R"JS(
 
   var appInstance = null;
 
+  function safeDecodeURIComponent(s) {
+    var str = String(s == null ? "" : s);
+    try { return decodeURIComponent(str); } catch (_) {}
+    var cleaned = str.replace(/%(?![0-9A-Fa-f]{2})[0-9A-Fa-f]?/g, "%25");
+    try { return decodeURIComponent(cleaned); } catch (_) { return str; }
+  }
+
   function normalizePageKey(rawUrl) {
     var u = String(rawUrl || "index").trim();
     var qIdx = u.indexOf("?");
@@ -1683,8 +1779,8 @@ static const char *const kPostVueBootstrapJs = R"JS(
       qs.split("&").forEach(function(kv) {
         if (!kv) return;
         var eq = kv.indexOf("=");
-        if (eq >= 0) query[decodeURIComponent(kv.slice(0, eq))] = decodeURIComponent(kv.slice(eq + 1));
-        else query[decodeURIComponent(kv)] = "";
+        if (eq >= 0) query[safeDecodeURIComponent(kv.slice(0, eq))] = safeDecodeURIComponent(kv.slice(eq + 1));
+        else query[safeDecodeURIComponent(kv)] = "";
       });
     }
     u = u.replace(/^\.\//, "").replace(/^\//, "");

@@ -1675,12 +1675,14 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
         glClear(GL_COLOR_BUFFER_BIT);
         popClip();
-    } else if (node->tag == "canvas" && node->canvasSurface) {
+    } else if ((node->tag == "canvas" || node->tag == "video") && node->canvasSurface) {
         const CanvasTexEntry *ct = resolveCanvasTex(node);
         if (ct) {
             emitTexturedQuad(ct->tex, nx, ny, box.w, box.h,
                              nx, ny, box.w, box.h, radii4, effOpacity);
         }
+    } else if (node->tag == "video") {
+        emitSolidRoundedRect(nx, ny, box.w, box.h, radii4, 0.0f, 0.0f, 0.0f, effOpacity);
     } else if (node->tag == "seekbar") {
         double minV = 0.0, maxV = 100.0, curV = 0.0;
         if (auto it = node->attrs.find("min"); it != node->attrs.end() && !it->second.empty()) minV = std::strtod(it->second.c_str(), nullptr);

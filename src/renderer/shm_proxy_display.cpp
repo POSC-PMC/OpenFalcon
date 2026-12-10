@@ -273,7 +273,7 @@ bool ShmProxyDisplayBackend::hasNonZeroVfbPixels(uint32_t yOffset) const {
 }
 
 void ShmProxyDisplayBackend::renderAndPresent(const std::function<void(cairo_t *)> &paintFn, bool hasHole) {
-    if (!mReady || !mHdr) return;
+    if (!mReady || !mHdr || !mVisible) return;
     int64_t t0 = shmMonotonicUs();
 
     int nextSlot = 1 - (mCurSlot & 1);
@@ -332,6 +332,37 @@ void ShmProxyDisplayBackend::notifyBootResult(bool bootFailed) {
     __atomic_store_n(&mHdr->bootDone, 1u, __ATOMIC_RELEASE);
 }
 
+void ShmProxyDisplayBackend::setVisible(bool visible) {
+    mVisible = visible;
+}
+
+namespace {
+
+void copySafeSubEngineText(char *dst, size_t dstCap, const std::string &src) {
+    if (!dst || dstCap == 0) return;
+    size_t n = std::min(src.size(), dstCap - 1);
+    // Avoid splitting a trailing UTF-8 multi-byte sequence
+    if (n == src.size() || n == 0) {
+        std::memcpy(dst, src.data(), n);
+        dst[n] = '\0';
+        return;
+    }
+    while (n > 0 && (static_cast<unsigned char>(src[n]) & 0xC0u) == 0x80u) {
+        --n;
+    }
+    // Avoid splitting a trailing `%` or `%X` URL percent-escape
+    if (n > 0 && src[n - 1] == '%') {
+        --n;
+    } else if (n > 1 && src[n - 2] == '%' &&
+               std::isxdigit(static_cast<unsigned char>(src[n - 1]))) {
+        n -= 2;
+    }
+    std::memcpy(dst, src.data(), n);
+    dst[n] = '\0';
+}
+
+} // namespace
+
 bool ShmProxyDisplayBackend::sendNavRequest(const std::string &appId,
                                             const std::string &page,
                                             bool forceClose) {
@@ -342,7 +373,7 @@ bool ShmProxyDisplayBackend::sendNavRequest(const std::string &appId,
         std::snprintf(msg.appId, sizeof(msg.appId), "%s", appId.c_str());
     }
     if (!page.empty()) {
-        std::snprintf(msg.text, sizeof(msg.text), "%s", page.c_str());
+        copySafeSubEngineText(msg.text, sizeof(msg.text), page);
     }
     return sendMsg(msg);
 }
@@ -351,7 +382,7 @@ bool ShmProxyDisplayBackend::sendToastRequest(const std::string &text, int64_t d
     OfSubEngineMsg msg{};
     msg.type = static_cast<uint32_t>(OfSubMsgType::ToastRequest);
     msg.param1 = static_cast<uint32_t>(std::max<int64_t>(500, durationMs));
-    std::snprintf(msg.text, sizeof(msg.text), "%s", text.c_str());
+    copySafeSubEngineText(msg.text, sizeof(msg.text), text);
     return sendMsg(msg);
 }
 

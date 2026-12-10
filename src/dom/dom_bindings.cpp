@@ -13,9 +13,16 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <fcntl.h>
 #include <fstream>
 #include <mutex>
+#include <poll.h>
+#include <signal.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
 
 namespace openfalcon {
 
@@ -483,7 +490,7 @@ void enforceModalStyle(const DomNode *n, ComputedStyle &st, float vw, float vh) 
 bool isKnownRenderedDomTag(const std::string &t) {
     static const std::unordered_set<std::string> kKnownTags = {
         "div", "text", "image", "img", "image-frame", "scroller", "list", "cell",
-        "header", "textarea", "input", "richtext", "canvas", "span", "p", "a",
+        "header", "textarea", "input", "richtext", "canvas", "video", "span", "p", "a",
         "button", "switch", "slider", "seekbar", "modal", "indicator", "loading",
         "refresh", "qrcode", "hole", "#text", "#comment"
     };
@@ -1159,6 +1166,144 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
         return JS_NewFloat64(ctx, w);
     }
     return JS_UNDEFINED;
+}
+
+JSValue js_of_canvas_get_image_data(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge || argc < 5) return JS_NULL;
+    int32_t id = 0, sx = 0, sy = 0, sw = 0, sh = 0;
+    JS_ToInt32(ctx, &id, argv[0]);
+    JS_ToInt32(ctx, &sx, argv[1]);
+    JS_ToInt32(ctx, &sy, argv[2]);
+    JS_ToInt32(ctx, &sw, argv[3]);
+    JS_ToInt32(ctx, &sh, argv[4]);
+    if (sw <= 0 || sh <= 0 || sw > 4096 || sh > 4096) return JS_NULL;
+
+    const size_t outBytes = static_cast<size_t>(sw) * static_cast<size_t>(sh) * 4ULL;
+    std::vector<uint8_t> rgba(outBytes, 0);
+
+    DomNode *n = bridge->getNode(id);
+    if (n && n->canvasSurface) {
+        cairo_surface_flush(n->canvasSurface);
+        const int cw = cairo_image_surface_get_width(n->canvasSurface);
+        const int ch = cairo_image_surface_get_height(n->canvasSurface);
+        const int stride = cairo_image_surface_get_stride(n->canvasSurface);
+        const uint8_t *srcData = cairo_image_surface_get_data(n->canvasSurface);
+        if (srcData && cw > 0 && ch > 0) {
+            for (int row = 0; row < sh; ++row) {
+                int srcY = sy + row;
+                if (srcY < 0 || srcY >= ch) continue;
+                const uint8_t *srcRow = srcData + static_cast<size_t>(srcY) * static_cast<size_t>(stride);
+                uint8_t *dstRow = rgba.data() + static_cast<size_t>(row) * static_cast<size_t>(sw) * 4ULL;
+                for (int col = 0; col < sw; ++col) {
+                    int srcX = sx + col;
+                    if (srcX < 0 || srcX >= cw) continue;
+                    const uint8_t *sp = srcRow + static_cast<size_t>(srcX) * 4ULL;
+                    uint8_t b = sp[0], g = sp[1], r = sp[2], a = sp[3];
+                    if (a > 0 && a < 255) {
+                        r = static_cast<uint8_t>(std::min(255, (static_cast<int>(r) * 255) / a));
+                        g = static_cast<uint8_t>(std::min(255, (static_cast<int>(g) * 255) / a));
+                        b = static_cast<uint8_t>(std::min(255, (static_cast<int>(b) * 255) / a));
+                    }
+                    uint8_t *dp = dstRow + static_cast<size_t>(col) * 4ULL;
+                    dp[0] = r;
+                    dp[1] = g;
+                    dp[2] = b;
+                    dp[3] = a;
+                }
+            }
+        }
+    }
+    return JS_NewArrayBufferCopy(ctx, rgba.data(), rgba.size());
+}
+
+JSValue js_of_canvas_put_image_data(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge || argc < 7) return JS_UNDEFINED;
+    int32_t id = 0, byteOff = 0, iw = 0, ih = 0, dx = 0, dy = 0;
+    JS_ToInt32(ctx, &id, argv[0]);
+    JS_ToInt32(ctx, &byteOff, argv[2]);
+    JS_ToInt32(ctx, &iw, argv[3]);
+    JS_ToInt32(ctx, &ih, argv[4]);
+    JS_ToInt32(ctx, &dx, argv[5]);
+    JS_ToInt32(ctx, &dy, argv[6]);
+    if (iw <= 0 || ih <= 0 || iw > 4096 || ih > 4096 || byteOff < 0) return JS_UNDEFINED;
+
+    size_t bufLen = 0;
+    uint8_t *bufPtr = JS_GetArrayBuffer(ctx, &bufLen, argv[1]);
+    if (!bufPtr || static_cast<size_t>(byteOff) > bufLen) return JS_UNDEFINED;
+    const size_t needBytes = static_cast<size_t>(iw) * static_cast<size_t>(ih) * 4ULL;
+    if (bufLen - static_cast<size_t>(byteOff) < needBytes) return JS_UNDEFINED;
+    const uint8_t *rgba = bufPtr + static_cast<size_t>(byteOff);
+
+    DomNode *n = bridge->getNode(id);
+    if (!n) return JS_UNDEFINED;
+
+    int cw = n->attrs.count("width") ? std::max(1, std::atoi(n->attrs["width"].c_str()))
+                                     : std::max(1, static_cast<int>(n->layout.w > 0 ? n->layout.w : iw));
+    int ch = n->attrs.count("height") ? std::max(1, std::atoi(n->attrs["height"].c_str()))
+                                      : std::max(1, static_cast<int>(n->layout.h > 0 ? n->layout.h : ih));
+    DomBridge::CanvasDrawState &st = bridge->canvasState(id);
+    if (!n->canvasSurface ||
+        cairo_image_surface_get_width(n->canvasSurface) != cw ||
+        cairo_image_surface_get_height(n->canvasSurface) != ch) {
+        if (st.cr) {
+            cairo_destroy(st.cr);
+            st.cr = nullptr;
+        }
+        if (n->canvasSurface) cairo_surface_destroy(n->canvasSurface);
+        n->canvasSurface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, cw, ch);
+        st.cr = cairo_create(n->canvasSurface);
+    }
+    if (!n->canvasSurface) return JS_UNDEFINED;
+
+    cairo_surface_flush(n->canvasSurface);
+    uint8_t *dstData = cairo_image_surface_get_data(n->canvasSurface);
+    const int dstStride = cairo_image_surface_get_stride(n->canvasSurface);
+    if (dstData) {
+        for (int row = 0; row < ih; ++row) {
+            int dstY = dy + row;
+            if (dstY < 0 || dstY >= ch) continue;
+            uint8_t *dstRow = dstData + static_cast<size_t>(dstY) * static_cast<size_t>(dstStride);
+            const uint8_t *srcRow = rgba + static_cast<size_t>(row) * static_cast<size_t>(iw) * 4ULL;
+            for (int col = 0; col < iw; ++col) {
+                int dstX = dx + col;
+                if (dstX < 0 || dstX >= cw) continue;
+                const uint8_t *sp = srcRow + static_cast<size_t>(col) * 4ULL;
+                uint8_t r = sp[0], g = sp[1], b = sp[2], a = sp[3];
+                if (a < 255) {
+                    r = static_cast<uint8_t>((static_cast<unsigned>(r) * a + 127u) / 255u);
+                    g = static_cast<uint8_t>((static_cast<unsigned>(g) * a + 127u) / 255u);
+                    b = static_cast<uint8_t>((static_cast<unsigned>(b) * a + 127u) / 255u);
+                }
+                uint8_t *dp = dstRow + static_cast<size_t>(dstX) * 4ULL;
+                dp[0] = b;
+                dp[1] = g;
+                dp[2] = r;
+                dp[3] = a;
+            }
+        }
+        cairo_surface_mark_dirty(n->canvasSurface);
+        ++n->canvasGen;
+        bridge->markWindowDirty();
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_of_video_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge || argc < 2) return JS_FALSE;
+    int32_t id = 0;
+    JS_ToInt32(ctx, &id, argv[0]);
+    const char *cmd = JS_ToCString(ctx, argv[1]);
+    if (!cmd) return JS_FALSE;
+    double arg = 0.0;
+    if (argc >= 3 && (JS_IsNumber(argv[2]) || JS_IsBool(argv[2]) || JS_IsString(argv[2]))) {
+        JS_ToFloat64(ctx, &arg, argv[2]);
+    }
+    std::string cmdStr(cmd);
+    JS_FreeCString(ctx, cmd);
+    return JS_NewBool(ctx, bridge->handleVideoCommand(id, cmdStr, arg));
 }
 
 JSValue js_of_storage_get(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
@@ -2017,6 +2162,9 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     regFn("__of_set_active_root", js_of_set_active_root, 1);
     regFn("__of_scroll_to_node", js_of_scroll_to_node, 2);
     regFn("__of_canvas_cmd", js_of_canvas_cmd, 8);
+    regFn("__of_canvas_get_image_data", js_of_canvas_get_image_data, 5);
+    regFn("__of_canvas_put_image_data", js_of_canvas_put_image_data, 7);
+    regFn("__of_video_cmd", js_of_video_cmd, 3);
     regFn("__of_storage_get", js_of_storage_get, 1);
     regFn("__of_storage_set", js_of_storage_set, 2);
     regFn("__of_storage_remove", js_of_storage_remove, 1);
@@ -2247,6 +2395,7 @@ void DomBridge::destroySingleNode(int id) {
         if (cit->second.cr) cairo_destroy(cit->second.cr);
         mCanvasStates.erase(cit);
     }
+    stopVideoPlayer(id);
     if (mScrollAnim.active && mScrollAnim.nodeId == id) cancelScrollAnimation();
     if (mPendingScrollNodeId == id) mPendingScrollNodeId = 0;
     if (mDownNodeId == id) mDownNodeId = 0;
@@ -2312,6 +2461,13 @@ void DomBridge::destroyAllNodes() {
         if (kv.second.cr) cairo_destroy(kv.second.cr);
     }
     mCanvasStates.clear();
+    {
+        std::vector<int> vIds;
+        vIds.reserve(mVideoPlayers.size());
+        for (const auto &kv : mVideoPlayers) vIds.push_back(kv.first);
+        for (int vid : vIds) stopVideoPlayer(vid);
+        mVideoPlayers.clear();
+    }
     mActiveRoot = nullptr;
     mAppearNodes.clear();
     mImageFrameNodes.clear();
@@ -4508,6 +4664,809 @@ std::string exportJsErrorDiagJson(size_t tail, bool clear) {
         st.pending.clear();
     }
     return out;
+}
+
+// ---------------------------------------------------------------------------
+// FFmpeg-backed <video> element implementation
+// ---------------------------------------------------------------------------
+struct PendingVideoEvent {
+    std::string type;
+    int state = 0;
+    int duration = 0;
+    int position = 0;
+    int bufferPercent = 100;
+    int width = 0;
+    int height = 0;
+    int code = 0;
+    std::string msg;
+};
+
+struct VideoPlayerState : public std::enable_shared_from_this<VideoPlayerState> {
+    std::mutex mtx;
+    std::atomic<bool> stopRequested{false};
+    std::atomic<uint64_t> runGen{0};
+    std::thread worker;
+
+    pid_t videoPid = -1;
+    pid_t audioPid = -1;
+
+    bool playing = false;
+    bool paused = false;
+    double rate = 1.0;
+    double curPosSec = 0.0;
+    double durationSec = 0.0;
+    int outW = 480;
+    int outH = 266;
+    int srcW = 0;
+    int srcH = 0;
+    std::string activeSrc;
+    std::string lastStartedSrc;
+
+    std::vector<uint8_t> frontBgra;
+    int frontW = 0;
+    int frontH = 0;
+    uint64_t pendingFrameSeq = 0;
+    uint64_t appliedFrameSeq = 0;
+
+    std::vector<PendingVideoEvent> events;
+    bool uiSyncScheduled = false;
+
+    JQuick::sp<JQuick::Looper> looper;
+    JSContext *ctx = nullptr;
+    uint64_t ctxGen = 0;
+    int nodeId = 0;
+};
+
+namespace {
+
+bool spawnMediaChild(const std::vector<std::string> &args,
+                     bool captureStdout,
+                     pid_t &outPid,
+                     int &outReadFd) {
+    outPid = -1;
+    outReadFd = -1;
+    if (args.empty()) return false;
+
+    int fds[2] = {-1, -1};
+    if (captureStdout) {
+#ifdef __linux__
+        if (::pipe2(fds, O_CLOEXEC) != 0) return false;
+#else
+        if (::pipe(fds) != 0) return false;
+#endif
+    }
+
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        if (captureStdout) {
+            ::close(fds[0]);
+            ::close(fds[1]);
+        }
+        return false;
+    }
+
+    if (pid == 0) {
+        (void)::setpgid(0, 0);
+        (void)::prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (const char *ldp = ::getenv("LD_LIBRARY_PATH")) {
+            if (std::strstr(ldp, "compat32") != nullptr) {
+                ::unsetenv("LD_LIBRARY_PATH");
+            }
+        }
+        int devNull = ::open("/dev/null", O_RDWR);
+        if (devNull >= 0) {
+            ::dup2(devNull, STDIN_FILENO);
+            if (!captureStdout) ::dup2(devNull, STDOUT_FILENO);
+            ::dup2(devNull, STDERR_FILENO);
+        }
+        if (captureStdout) {
+            ::dup2(fds[1], STDOUT_FILENO);
+        }
+        for (int fd = 3; fd < 256; ++fd) {
+            ::close(fd);
+        }
+        std::vector<char *> cArgs;
+        cArgs.reserve(args.size() + 1);
+        for (const auto &a : args) {
+            cArgs.push_back(const_cast<char *>(a.c_str()));
+        }
+        cArgs.push_back(nullptr);
+        ::execvp(cArgs[0], cArgs.data());
+        _exit(127);
+    }
+
+    if (captureStdout) {
+        ::close(fds[1]);
+        outReadFd = fds[0];
+    }
+    outPid = pid;
+    return true;
+}
+
+void killAndReapPid(pid_t pid) {
+    if (pid <= 0) return;
+    ::kill(-pid, SIGTERM);
+    ::kill(pid, SIGTERM);
+    for (int i = 0; i < 4; ++i) {
+        int st = 0;
+        pid_t r = ::waitpid(pid, &st, WNOHANG);
+        if (r == pid || (r < 0 && errno == ECHILD)) return;
+        ::usleep(15000);
+    }
+    ::kill(-pid, SIGKILL);
+    ::kill(pid, SIGKILL);
+    int st = 0;
+    while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+}
+
+class VideoUiSyncTask : public JQuick::Task {
+public:
+    explicit VideoUiSyncTask(std::shared_ptr<VideoPlayerState> st) : mState(std::move(st)) {}
+
+    void run() override {
+        if (!mState) return;
+        JSContext *ctx = nullptr;
+        uint64_t ctxGen = 0;
+        int nodeId = 0;
+        std::vector<PendingVideoEvent> evs;
+        std::vector<uint8_t> frameCopy;
+        int fw = 0, fh = 0;
+        bool hasFrame = false;
+
+        {
+            std::lock_guard<std::mutex> lk(mState->mtx);
+            mState->uiSyncScheduled = false;
+            ctx = mState->ctx;
+            ctxGen = mState->ctxGen;
+            nodeId = mState->nodeId;
+            evs.swap(mState->events);
+            if (mState->pendingFrameSeq != mState->appliedFrameSeq &&
+                !mState->frontBgra.empty() && mState->frontW > 0 && mState->frontH > 0) {
+                frameCopy = mState->frontBgra;
+                fw = mState->frontW;
+                fh = mState->frontH;
+                mState->appliedFrameSeq = mState->pendingFrameSeq;
+                hasFrame = true;
+            }
+        }
+
+        DomBridge *bridge = DomBridge::fromContext(ctx);
+        if (!bridge || bridge->contextGeneration() != ctxGen) return;
+        DomNode *n = bridge->getNode(nodeId);
+        if (!n) return;
+
+        if (hasFrame && fw > 0 && fh > 0) {
+            if (!n->canvasSurface ||
+                cairo_image_surface_get_width(n->canvasSurface) != fw ||
+                cairo_image_surface_get_height(n->canvasSurface) != fh) {
+                if (n->canvasSurface) cairo_surface_destroy(n->canvasSurface);
+                n->canvasSurface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, fw, fh);
+            }
+            if (n->canvasSurface) {
+                cairo_surface_flush(n->canvasSurface);
+                uint8_t *dst = cairo_image_surface_get_data(n->canvasSurface);
+                const int dstStride = cairo_image_surface_get_stride(n->canvasSurface);
+                const size_t rowBytes = static_cast<size_t>(fw) * 4ULL;
+                if (dst && frameCopy.size() >= rowBytes * static_cast<size_t>(fh)) {
+                    for (int row = 0; row < fh; ++row) {
+                        std::memcpy(dst + static_cast<size_t>(row) * static_cast<size_t>(dstStride),
+                                    frameCopy.data() + static_cast<size_t>(row) * rowBytes,
+                                    rowBytes);
+                    }
+                    cairo_surface_mark_dirty(n->canvasSurface);
+                    ++n->canvasGen;
+                    bridge->markWindowDirty();
+                }
+            }
+        }
+
+        for (const auto &ev : evs) {
+            if (DomBridge::fromContext(ctx) != bridge || bridge->contextGeneration() != ctxGen) {
+                break;
+            }
+            if (!bridge->getNode(nodeId)) break;
+            JSValue extra = JS_NewObject(ctx);
+            if (ev.type == "state") {
+                JS_SetPropertyStr(ctx, extra, "state", JS_NewInt32(ctx, ev.state));
+            } else if (ev.type == "info") {
+                JS_SetPropertyStr(ctx, extra, "duration", JS_NewInt32(ctx, ev.duration));
+                JS_SetPropertyStr(ctx, extra, "width", JS_NewInt32(ctx, ev.width));
+                JS_SetPropertyStr(ctx, extra, "height", JS_NewInt32(ctx, ev.height));
+            } else if (ev.type == "position") {
+                JS_SetPropertyStr(ctx, extra, "position", JS_NewInt32(ctx, ev.position));
+            } else if (ev.type == "bufferPercent") {
+                JS_SetPropertyStr(ctx, extra, "bufferPercent", JS_NewInt32(ctx, ev.bufferPercent));
+            } else if (ev.type == "error") {
+                JS_SetPropertyStr(ctx, extra, "code", JS_NewInt32(ctx, ev.code));
+                JS_SetPropertyStr(ctx, extra, "msg", JS_NewString(ctx, ev.msg.c_str()));
+            }
+            bridge->emitDomEvent(nodeId, ev.type.c_str(), 0.0f, 0.0f, false, extra);
+        }
+        if (!evs.empty()) {
+            drainPendingMicrotasks(ctx);
+        }
+    }
+
+private:
+    std::shared_ptr<VideoPlayerState> mState;
+};
+
+void enqueueVideoUiSyncLocked(const std::shared_ptr<VideoPlayerState> &st) {
+    if (st->uiSyncScheduled || !st->looper.get()) return;
+    st->uiSyncScheduled = true;
+    st->looper->enqueueAt(new VideoUiSyncTask(st), jquick_get_current_time(), 0);
+}
+
+void pushVideoEvent(const std::shared_ptr<VideoPlayerState> &st, PendingVideoEvent ev) {
+    std::lock_guard<std::mutex> lk(st->mtx);
+    st->events.push_back(std::move(ev));
+    enqueueVideoUiSyncLocked(st);
+}
+
+std::string buildAudioTempoFilter(double rate) {
+    std::string af = "aresample=48000";
+    double r = std::clamp(rate, 0.25, 4.0);
+    if (std::fabs(r - 1.0) > 0.01) {
+        while (r < 0.5) {
+            af += ",atempo=0.5";
+            r *= 2.0;
+        }
+        while (r > 2.0) {
+            af += ",atempo=2.0";
+            r *= 0.5;
+        }
+        if (std::fabs(r - 1.0) > 0.005) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), ",atempo=%.4f", r);
+            af += buf;
+        }
+    }
+    return af;
+}
+
+bool probeMediaStream(const std::shared_ptr<VideoPlayerState> &st,
+                      uint64_t myGen,
+                      const std::string &src,
+                      double &outDurationSec,
+                      int &outW,
+                      int &outH,
+                      bool &outHasAudio) {
+    outDurationSec = 0.0;
+    outW = 0;
+    outH = 0;
+    outHasAudio = false;
+
+    std::vector<std::string> args = {
+        "ffprobe", "-v", "error",
+        "-rw_timeout", "8000000",
+        "-show_entries", "format=duration",
+        "-show_entries", "stream=codec_type,width,height",
+        "-of", "default=noprint_wrappers=1",
+        src
+    };
+    pid_t pid = -1;
+    int rfd = -1;
+    if (!spawnMediaChild(args, true, pid, rfd)) return false;
+
+    std::string output;
+    char buf[1024];
+    for (;;) {
+        if (st->stopRequested.load(std::memory_order_acquire) ||
+            st->runGen.load(std::memory_order_acquire) != myGen) {
+            break;
+        }
+        struct pollfd pfd{rfd, POLLIN, 0};
+        int pr = ::poll(&pfd, 1, 100);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
+        ssize_t n = ::read(rfd, buf, sizeof(buf));
+        if (n <= 0) break;
+        output.append(buf, static_cast<size_t>(n));
+        if (output.size() > 32768) break;
+    }
+    ::close(rfd);
+    killAndReapPid(pid);
+
+    if (output.empty()) return false;
+    std::istringstream iss(output);
+    std::string line;
+    bool sawVideo = false;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == "codec_type=audio") {
+            outHasAudio = true;
+        } else if (line == "codec_type=video") {
+            sawVideo = true;
+        } else if (line.rfind("width=", 0) == 0 && outW <= 0) {
+            outW = std::atoi(line.c_str() + 6);
+        } else if (line.rfind("height=", 0) == 0 && outH <= 0) {
+            outH = std::atoi(line.c_str() + 7);
+        } else if (line.rfind("duration=", 0) == 0) {
+            double d = std::strtod(line.c_str() + 9, nullptr);
+            if (std::isfinite(d) && d > 0.0) outDurationSec = d;
+        }
+    }
+    return sawVideo || outHasAudio || outDurationSec > 0.0;
+}
+
+void runVideoWorker(std::shared_ptr<VideoPlayerState> st,
+                    uint64_t myGen,
+                    std::string src,
+                    double startPosSec,
+                    double rate,
+                    int targetW,
+                    int targetH) {
+    auto aborted = [&]() -> bool {
+        return st->stopRequested.load(std::memory_order_acquire) ||
+               st->runGen.load(std::memory_order_acquire) != myGen;
+    };
+
+    double probedDur = 0.0;
+    int probedW = 0, probedH = 0;
+    bool hasAudio = true;
+    (void)probeMediaStream(st, myGen, src, probedDur, probedW, probedH, hasAudio);
+    if (aborted()) return;
+
+    int durInt = (probedDur > 0.0) ? static_cast<int>(std::llround(probedDur)) : 0;
+    {
+        std::lock_guard<std::mutex> lk(st->mtx);
+        if (durInt > 0) st->durationSec = probedDur;
+        if (probedW > 0) st->srcW = probedW;
+        if (probedH > 0) st->srcH = probedH;
+    }
+    if (durInt > 0 || probedW > 0) {
+        PendingVideoEvent infoEv;
+        infoEv.type = "info";
+        infoEv.duration = durInt;
+        infoEv.width = (probedW > 0) ? probedW : targetW;
+        infoEv.height = (probedH > 0) ? probedH : targetH;
+        pushVideoEvent(st, std::move(infoEv));
+    }
+
+    constexpr double kFps = 24.0;
+    const double effRate = std::clamp(rate, 0.5, 2.0);
+    const std::string vfFilter =
+        "fps=24,scale=" + std::to_string(targetW) + ":" + std::to_string(targetH) +
+        ":force_original_aspect_ratio=decrease,pad=" +
+        std::to_string(targetW) + ":" + std::to_string(targetH) +
+        ":(ow-iw)/2:(oh-ih)/2:black";
+
+    std::vector<std::string> vArgs = {
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error"
+    };
+    if (startPosSec > 0.1) {
+        char ssBuf[32];
+        std::snprintf(ssBuf, sizeof(ssBuf), "%.3f", startPosSec);
+        vArgs.emplace_back("-ss");
+        vArgs.emplace_back(ssBuf);
+    }
+    vArgs.emplace_back("-i");
+    vArgs.push_back(src);
+    vArgs.emplace_back("-an");
+    vArgs.emplace_back("-vf");
+    vArgs.push_back(vfFilter);
+    vArgs.emplace_back("-f");
+    vArgs.emplace_back("rawvideo");
+    vArgs.emplace_back("-pix_fmt");
+    vArgs.emplace_back("bgra");
+    vArgs.emplace_back("pipe:1");
+
+    pid_t vPid = -1;
+    int vFd = -1;
+    if (!spawnMediaChild(vArgs, true, vPid, vFd)) {
+        PendingVideoEvent errEv;
+        errEv.type = "error";
+        errEv.code = -1;
+        errEv.msg = "ffmpeg spawn failed";
+        pushVideoEvent(st, std::move(errEv));
+        return;
+    }
+
+    pid_t aPid = -1;
+    if (hasAudio && !aborted()) {
+        int dummyFd = -1;
+        std::vector<std::string> aArgs = {
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error"
+        };
+        if (startPosSec > 0.1) {
+            char ssBuf[32];
+            std::snprintf(ssBuf, sizeof(ssBuf), "%.3f", startPosSec);
+            aArgs.emplace_back("-ss");
+            aArgs.emplace_back(ssBuf);
+        }
+        aArgs.emplace_back("-i");
+        aArgs.push_back(src);
+        aArgs.emplace_back("-vn");
+        aArgs.emplace_back("-af");
+        aArgs.push_back(buildAudioTempoFilter(effRate));
+        aArgs.emplace_back("-ac");
+        aArgs.emplace_back("2");
+        aArgs.emplace_back("-ar");
+        aArgs.emplace_back("48000");
+        aArgs.emplace_back("-f");
+        aArgs.emplace_back("alsa");
+        aArgs.emplace_back("default");
+        (void)spawnMediaChild(aArgs, false, aPid, dummyFd);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(st->mtx);
+        if (aborted()) {
+            killAndReapPid(vPid);
+            killAndReapPid(aPid);
+            ::close(vFd);
+            return;
+        }
+        st->videoPid = vPid;
+        st->audioPid = aPid;
+    }
+
+    const size_t frameBytes = static_cast<size_t>(targetW) * static_cast<size_t>(targetH) * 4ULL;
+    std::vector<uint8_t> frameBuf(frameBytes);
+    uint64_t frameCount = 0;
+    int64_t firstFrameMs = 0;
+    int lastReportedPos = static_cast<int>(startPosSec);
+    bool eofClean = false;
+
+    while (!aborted()) {
+        size_t got = 0;
+        while (got < frameBytes && !aborted()) {
+            struct pollfd pfd{vFd, POLLIN, 0};
+            int pr = ::poll(&pfd, 1, 100);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (pr == 0) continue;
+            ssize_t n = ::read(vFd, frameBuf.data() + got, frameBytes - got);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) {
+                eofClean = (got == 0);
+                break;
+            }
+            got += static_cast<size_t>(n);
+        }
+        if (aborted() || got < frameBytes) {
+            if (got == 0 && !aborted()) eofClean = true;
+            break;
+        }
+
+        // Ensure opaque alpha channel for ARGB32 Cairo compositing
+        for (size_t px = 3; px < frameBytes; px += 4) {
+            frameBuf[px] = 0xFF;
+        }
+
+        const int64_t nowMs = bridgeMonotonicMs();
+        if (frameCount == 0) {
+            firstFrameMs = nowMs;
+        } else {
+            const int64_t targetMs = firstFrameMs +
+                static_cast<int64_t>((static_cast<double>(frameCount) * 1000.0) / (kFps * effRate));
+            const int64_t waitMs = targetMs - nowMs;
+            if (waitMs > 2 && waitMs < 500) {
+                ::usleep(static_cast<useconds_t>(waitMs * 1000));
+                if (aborted()) break;
+            }
+        }
+
+        const double curSec = startPosSec + (static_cast<double>(frameCount) / kFps);
+        const int curSecInt = static_cast<int>(curSec);
+
+        {
+            std::lock_guard<std::mutex> lk(st->mtx);
+            st->frontBgra.swap(frameBuf);
+            frameBuf.resize(frameBytes);
+            st->frontW = targetW;
+            st->frontH = targetH;
+            ++st->pendingFrameSeq;
+            st->curPosSec = curSec;
+
+            if (frameCount == 0) {
+                PendingVideoEvent bufEv;
+                bufEv.type = "bufferPercent";
+                bufEv.bufferPercent = 100;
+                st->events.push_back(std::move(bufEv));
+
+                PendingVideoEvent stEv;
+                stEv.type = "state";
+                stEv.state = 4; // PLAYING
+                st->events.push_back(std::move(stEv));
+
+                PendingVideoEvent resEv;
+                resEv.type = "resumed";
+                st->events.push_back(std::move(resEv));
+
+                PendingVideoEvent posEv;
+                posEv.type = "position";
+                posEv.position = curSecInt;
+                st->events.push_back(std::move(posEv));
+                lastReportedPos = curSecInt;
+            } else if (curSecInt != lastReportedPos) {
+                PendingVideoEvent posEv;
+                posEv.type = "position";
+                posEv.position = curSecInt;
+                st->events.push_back(std::move(posEv));
+                lastReportedPos = curSecInt;
+            }
+            enqueueVideoUiSyncLocked(st);
+        }
+        ++frameCount;
+    }
+
+    ::close(vFd);
+    pid_t remV = -1, remA = -1;
+    {
+        std::lock_guard<std::mutex> lk(st->mtx);
+        remV = st->videoPid;
+        remA = st->audioPid;
+        st->videoPid = -1;
+        st->audioPid = -1;
+        if (!aborted()) {
+            st->playing = false;
+            st->paused = false;
+        }
+    }
+    killAndReapPid(remV);
+    killAndReapPid(remA);
+
+    if (aborted()) return;
+
+    if (frameCount > 0 && eofClean) {
+        PendingVideoEvent stEv;
+        stEv.type = "state";
+        stEv.state = 1; // NULL / finished
+        pushVideoEvent(st, std::move(stEv));
+
+        PendingVideoEvent cmpEv;
+        cmpEv.type = "complete";
+        pushVideoEvent(st, std::move(cmpEv));
+    } else if (frameCount == 0) {
+        PendingVideoEvent errEv;
+        errEv.type = "error";
+        errEv.code = -1;
+        errEv.msg = "ffmpeg produced no video frames";
+        pushVideoEvent(st, std::move(errEv));
+    }
+}
+
+void haltVideoWorker(const std::shared_ptr<VideoPlayerState> &st) {
+    if (!st) return;
+    st->stopRequested.store(true, std::memory_order_release);
+    st->runGen.fetch_add(1, std::memory_order_acq_rel);
+
+    pid_t vPid = -1, aPid = -1;
+    std::thread toJoin;
+    {
+        std::lock_guard<std::mutex> lk(st->mtx);
+        vPid = st->videoPid;
+        aPid = st->audioPid;
+        st->videoPid = -1;
+        st->audioPid = -1;
+        if (st->worker.joinable()) {
+            toJoin = std::move(st->worker);
+        }
+    }
+    killAndReapPid(vPid);
+    killAndReapPid(aPid);
+    if (toJoin.joinable()) {
+        toJoin.join();
+    }
+}
+
+std::string resolveVideoSourceUrl(const DomBridge *bridge, const std::string &rawSrc) {
+    if (rawSrc.empty()) return {};
+    if (rawSrc.rfind("http://", 0) == 0 || rawSrc.rfind("https://", 0) == 0) {
+        return rawSrc;
+    }
+    if (rawSrc.rfind("file://", 0) == 0) {
+        return rawSrc.substr(7);
+    }
+    if (rawSrc[0] == '/') return rawSrc;
+    if (bridge && !bridge->workspaceDir().empty()) {
+        return bridge->workspaceDir() + "/" + rawSrc;
+    }
+    return rawSrc;
+}
+
+} // namespace
+
+void DomBridge::stopVideoPlayer(int nodeId) {
+    auto it = mVideoPlayers.find(nodeId);
+    if (it == mVideoPlayers.end()) return;
+    std::shared_ptr<VideoPlayerState> st = std::move(it->second);
+    mVideoPlayers.erase(it);
+    haltVideoWorker(st);
+}
+
+bool DomBridge::handleVideoCommand(int nodeId, const std::string &cmd, double numArg) {
+    DomNode *n = getNode(nodeId);
+    if (!n || !mCtx) return false;
+
+    auto &sp = mVideoPlayers[nodeId];
+    if (!sp) {
+        sp = std::make_shared<VideoPlayerState>();
+    }
+
+    auto startWorkerFrom = [&](const std::string &resolvedSrc, double startSec, double rateVal) {
+        haltVideoWorker(sp);
+
+        ensureLayout();
+        const auto &prof = activeDeviceProfile();
+        int vw = (n->layout.w > 16.0f) ? static_cast<int>(std::lround(n->layout.w))
+                                        : ((mWindow && mWindow->logicalWidth() > 0) ? mWindow->logicalWidth()
+                                                                                    : prof.screenWidth);
+        int vh = (n->layout.h > 16.0f) ? static_cast<int>(std::lround(n->layout.h))
+                                        : ((mWindow && mWindow->logicalHeight() > 0) ? mWindow->logicalHeight()
+                                                                                     : prof.screenHeight);
+        vw = std::clamp((vw + 1) & ~1, 16, 960);
+        vh = std::clamp((vh + 1) & ~1, 16, 540);
+
+        JQuick::sp<JQuick::Looper> lp = JQuick::getJSLooper(JS_GetRuntime(mCtx));
+        uint64_t nextGen = sp->runGen.load(std::memory_order_acquire) + 1;
+        {
+            std::lock_guard<std::mutex> lk(sp->mtx);
+            sp->stopRequested.store(false, std::memory_order_release);
+            sp->runGen.store(nextGen, std::memory_order_release);
+            sp->playing = true;
+            sp->paused = false;
+            sp->rate = rateVal;
+            sp->curPosSec = std::max(0.0, startSec);
+            sp->outW = vw;
+            sp->outH = vh;
+            sp->activeSrc = resolvedSrc;
+            sp->lastStartedSrc = resolvedSrc;
+            sp->looper = lp;
+            sp->ctx = mCtx;
+            sp->ctxGen = mContextGen;
+            sp->nodeId = nodeId;
+            PendingVideoEvent pendEv;
+            pendEv.type = "state";
+            pendEv.state = 0; // PENDING
+            sp->events.push_back(std::move(pendEv));
+            enqueueVideoUiSyncLocked(sp);
+            sp->worker = std::thread(runVideoWorker, sp, nextGen, resolvedSrc,
+                                     sp->curPosSec, rateVal, vw, vh);
+        }
+    };
+
+    if (cmd == "play") {
+        std::string rawSrc;
+        if (auto it = n->attrs.find("src"); it != n->attrs.end()) rawSrc = it->second;
+        std::string resolved = resolveVideoSourceUrl(this, rawSrc);
+        if (resolved.empty()) {
+            std::lock_guard<std::mutex> lk(sp->mtx);
+            sp->looper = JQuick::getJSLooper(JS_GetRuntime(mCtx));
+            sp->ctx = mCtx;
+            sp->ctxGen = mContextGen;
+            sp->nodeId = nodeId;
+            PendingVideoEvent errEv;
+            errEv.type = "error";
+            errEv.code = -1;
+            errEv.msg = "empty video src";
+            sp->events.push_back(std::move(errEv));
+            enqueueVideoUiSyncLocked(sp);
+            return false;
+        }
+        bool sameSrc = false;
+        double rateVal = 1.0;
+        {
+            std::lock_guard<std::mutex> lk(sp->mtx);
+            sameSrc = (!sp->lastStartedSrc.empty() && sp->lastStartedSrc == resolved);
+            rateVal = sp->rate;
+            if (!sameSrc) {
+                sp->durationSec = 0.0;
+                PendingVideoEvent rstPos;
+                rstPos.type = "position";
+                rstPos.position = 0;
+                sp->events.push_back(std::move(rstPos));
+            }
+        }
+        double startPos = sameSrc ? std::max(0.0, numArg) : 0.0;
+        startWorkerFrom(resolved, startPos, rateVal);
+        return true;
+    }
+
+    if (cmd == "pause") {
+        haltVideoWorker(sp);
+        std::lock_guard<std::mutex> lk(sp->mtx);
+        sp->playing = false;
+        sp->paused = true;
+        sp->looper = JQuick::getJSLooper(JS_GetRuntime(mCtx));
+        sp->ctx = mCtx;
+        sp->ctxGen = mContextGen;
+        sp->nodeId = nodeId;
+        PendingVideoEvent stEv;
+        stEv.type = "state";
+        stEv.state = 3; // PAUSE
+        sp->events.push_back(std::move(stEv));
+        enqueueVideoUiSyncLocked(sp);
+        return true;
+    }
+
+    if (cmd == "resume") {
+        std::string rawSrc;
+        if (auto it = n->attrs.find("src"); it != n->attrs.end()) rawSrc = it->second;
+        std::string resolved = resolveVideoSourceUrl(this, rawSrc);
+        double pos = 0.0, rateVal = 1.0;
+        bool alreadyPlaying = false;
+        {
+            std::lock_guard<std::mutex> lk(sp->mtx);
+            if (resolved.empty()) resolved = sp->activeSrc;
+            pos = sp->curPosSec;
+            rateVal = sp->rate;
+            alreadyPlaying = sp->playing;
+        }
+        if (alreadyPlaying) return true;
+        if (resolved.empty()) return false;
+        startWorkerFrom(resolved, pos, rateVal);
+        return true;
+    }
+
+    if (cmd == "stop") {
+        haltVideoWorker(sp);
+        std::lock_guard<std::mutex> lk(sp->mtx);
+        sp->playing = false;
+        sp->paused = false;
+        sp->curPosSec = 0.0;
+        sp->looper = JQuick::getJSLooper(JS_GetRuntime(mCtx));
+        sp->ctx = mCtx;
+        sp->ctxGen = mContextGen;
+        sp->nodeId = nodeId;
+        PendingVideoEvent stEv;
+        stEv.type = "state";
+        stEv.state = 1; // NULL / STOPPED
+        sp->events.push_back(std::move(stEv));
+        enqueueVideoUiSyncLocked(sp);
+        return true;
+    }
+
+    if (cmd == "seekto") {
+        std::string resolved;
+        double rateVal = 1.0;
+        bool wasPlaying = false;
+        {
+            std::lock_guard<std::mutex> lk(sp->mtx);
+            sp->curPosSec = std::max(0.0, numArg);
+            resolved = sp->activeSrc;
+            rateVal = sp->rate;
+            wasPlaying = sp->playing;
+        }
+        if (resolved.empty()) {
+            if (auto it = n->attrs.find("src"); it != n->attrs.end()) {
+                resolved = resolveVideoSourceUrl(this, it->second);
+            }
+        }
+        if (wasPlaying && !resolved.empty()) {
+            startWorkerFrom(resolved, std::max(0.0, numArg), rateVal);
+        }
+        return true;
+    }
+
+    if (cmd == "setRate") {
+        double nr = std::clamp(numArg, 0.5, 2.0);
+        std::string resolved;
+        double pos = 0.0;
+        bool wasPlaying = false;
+        {
+            std::lock_guard<std::mutex> lk(sp->mtx);
+            sp->rate = nr;
+            resolved = sp->activeSrc;
+            pos = sp->curPosSec;
+            wasPlaying = sp->playing;
+        }
+        if (wasPlaying && !resolved.empty()) {
+            startWorkerFrom(resolved, pos, nr);
+        }
+        return true;
+    }
+
+    return false;
 }
 
 } // namespace openfalcon

@@ -50,6 +50,7 @@ public:
     void renderAndPresent(const std::function<void(cairo_t *)> &paintFn, bool hasHole);
 
     void notifyBootResult(bool bootFailed);
+    void setVisible(bool visible);
     bool sendNavRequest(const std::string &appId, const std::string &page, bool forceClose);
     bool sendToastRequest(const std::string &msg, int64_t durationMs);
 
@@ -60,6 +61,7 @@ private:
     bool hasNonZeroVfbPixels(uint32_t yOffset) const;
 
     bool mReady = false;
+    bool mVisible = true;
     int mShmFd = -1;
     int mVfbFd = -1;
     int mIpcFd = -1;

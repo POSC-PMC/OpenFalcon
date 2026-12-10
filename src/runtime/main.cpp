@@ -1221,6 +1221,18 @@ public:
     pid_t pid() const { return mPid; }
     const std::string &sockPath() const { return mSockPath; }
     bool hasExited() const { return mExited; }
+    bool checkAlive() {
+        if (mExited) return false;
+        if (mPid > 0) {
+            int st = 0;
+            pid_t r = ::waitpid(mPid, &st, WNOHANG);
+            if (r == mPid) {
+                mExited = true;
+                mLastExitStatus = st;
+            }
+        }
+        return !mExited;
+    }
     bool requestedNavExit() const { return mRequestedNavExit; }
     int lastExitStatus() const { return mLastExitStatus; }
     uint32_t lastFrameSeq() const { return mLastFrameSeq; }
@@ -1294,11 +1306,11 @@ public:
                     outToast = std::string(msg.text, strnlen(msg.text, sizeof(msg.text)));
                     break;
                 case openfalcon::OfSubMsgType::NavRequest:
-                    mRequestedNavExit = true;
                     outNavRequested = true;
                     outNavForceClose = (msg.param0 != 0);
                     outNavAppId = std::string(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
                     outNavPage = std::string(msg.text, strnlen(msg.text, sizeof(msg.text)));
+                    mRequestedNavExit = (outNavForceClose || outNavAppId.empty());
                     break;
                 default:
                     break;
@@ -1468,7 +1480,11 @@ public:
                 openfalcon::setActiveWindowRotated180(rot180);
             });
             shm->setLifecycleShowCallback([this](bool vis) {
+                if (auto *s = mWindow.shmProxyBackend()) {
+                    s->setVisible(vis);
+                }
                 if (mSession && mSession->domBridge) {
+                    mSession->domBridge->setForeground(vis);
                     mSession->domBridge->dispatchLifecycleAppShow(vis);
                 }
                 if (!mCurrentAppId.empty()) {
@@ -2079,10 +2095,13 @@ public:
                     " var top = topP ? topP.pageName : '';"
                     " if (top === '" + bp + "') {"
                     "   if ('" + ep + "'.indexOf('?') >= 0 && topP) {"
+                    "     var _dec = function(s){ try { return decodeURIComponent(s); } catch(_){ try { return decodeURIComponent(String(s).replace(/%(?![0-9A-Fa-f]{2})[0-9A-Fa-f]?/g, '%25')); } catch(__){ return s; } } };"
                     "     var q = {}; '" + ep + "'.split('?')[1].split('&').forEach(function(kv){"
                     "       if (!kv) return; var eq = kv.indexOf('=');"
-                    "       if (eq >= 0) q[decodeURIComponent(kv.slice(0,eq))] = decodeURIComponent(kv.slice(eq+1));"
+                    "       if (eq >= 0) q[_dec(kv.slice(0,eq))] = _dec(kv.slice(eq+1));"
+                    "       else q[_dec(kv)] = '';"
                     "     });"
+                    "     topP.options = q; topP.loadOptions = q; topP.$options = q;"
                     "     try { if (typeof topP.onNewOptions === 'function') topP.onNewOptions(q); } catch(_){}"
                     "     try { if (topP.$vm && typeof topP.$vm.onNewOptions === 'function') topP.$vm.onNewOptions(q); } catch(_){}"
                     "   }"
@@ -2107,6 +2126,14 @@ public:
         // Check if target app is already resident in mBackgroundSessions
         for (size_t i = 0; i < mBackgroundSessions.size(); ++i) {
             if (mBackgroundSessions[i] && mBackgroundSessions[i]->appId == appId) {
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+                if (mBackgroundSessions[i]->subEngine && !mBackgroundSessions[i]->subEngine->checkAlive()) {
+                    auto deadSess = std::move(mBackgroundSessions[i]);
+                    mBackgroundSessions.erase(mBackgroundSessions.begin() + static_cast<std::ptrdiff_t>(i));
+                    destroySession(std::move(deadSess));
+                    break;
+                }
+#endif
                 std::unique_ptr<JsSession> target = std::move(mBackgroundSessions[i]);
                 mBackgroundSessions.erase(mBackgroundSessions.begin() + static_cast<std::ptrdiff_t>(i));
 
@@ -2155,6 +2182,11 @@ public:
                     if (mBackend) mBackend->onActiveDomChanged(mSession->domBridge.get());
                     mSession->domBridge->setForeground(true);
                     mSession->subEngine->sendRotate180(mWindow.isRotated180());
+                    {
+                        bool dDirty = false, dNavReq = false, dNavForce = false;
+                        std::string dToast, dNavApp, dNavPage;
+                        mSession->subEngine->pollEvents(dDirty, dToast, dNavReq, dNavApp, dNavPage, dNavForce);
+                    }
                     mSession->subEngine->sendLifecycleShow(true);
                     if (!entryPage.empty() && basePage != "index") {
                         std::string reqBody = "{\"appID\":\"" + jsonEscapeStr(appId) +
@@ -2211,10 +2243,13 @@ public:
                             " var top = topP ? topP.pageName : '';"
                             " if (top !== '" + bp + "') { $falcon.navTo('" + ep + "'); }"
                             " else if ('" + ep + "'.indexOf('?') >= 0 && topP) {"
+                            "   var _dec = function(s){ try { return decodeURIComponent(s); } catch(_){ try { return decodeURIComponent(String(s).replace(/%(?![0-9A-Fa-f]{2})[0-9A-Fa-f]?/g, '%25')); } catch(__){ return s; } } };"
                             "   var q = {}; '" + ep + "'.split('?')[1].split('&').forEach(function(kv){"
                             "     if (!kv) return; var eq = kv.indexOf('=');"
-                            "     if (eq >= 0) q[decodeURIComponent(kv.slice(0,eq))] = decodeURIComponent(kv.slice(eq+1));"
+                            "     if (eq >= 0) q[_dec(kv.slice(0,eq))] = _dec(kv.slice(eq+1));"
+                            "     else q[_dec(kv)] = '';"
                             "   });"
+                            "   topP.options = q; topP.loadOptions = q; topP.$options = q;"
                             "   try { if (typeof topP.onNewOptions === 'function') topP.onNewOptions(q); } catch(_){}"
                             "   try { if (topP.$vm && typeof topP.$vm.onNewOptions === 'function') topP.$vm.onNewOptions(q); } catch(_){}"
                             " }"
@@ -2225,10 +2260,13 @@ public:
                             " if (!ps.length) { $falcon.redirectTo('" + ep + "'); return; }"
                             " var topP = ps[ps.length-1];"
                             " if (topP && topP.pageName === '" + bp + "' && '" + ep + "'.indexOf('?') >= 0) {"
+                            "   var _dec = function(s){ try { return decodeURIComponent(s); } catch(_){ try { return decodeURIComponent(String(s).replace(/%(?![0-9A-Fa-f]{2})[0-9A-Fa-f]?/g, '%25')); } catch(__){ return s; } } };"
                             "   var q = {}; '" + ep + "'.split('?')[1].split('&').forEach(function(kv){"
                             "     if (!kv) return; var eq = kv.indexOf('=');"
-                            "     if (eq >= 0) q[decodeURIComponent(kv.slice(0,eq))] = decodeURIComponent(kv.slice(eq+1));"
+                            "     if (eq >= 0) q[_dec(kv.slice(0,eq))] = _dec(kv.slice(eq+1));"
+                            "     else q[_dec(kv)] = '';"
                             "   });"
+                            "   topP.options = q; topP.loadOptions = q; topP.$options = q;"
                             "   try { if (typeof topP.onNewOptions === 'function') topP.onNewOptions(q); } catch(_){}"
                             "   try { if (topP.$vm && typeof topP.$vm.onNewOptions === 'function') topP.$vm.onNewOptions(q); } catch(_){}"
                             " }"
@@ -2884,7 +2922,8 @@ public:
                     if (navReq) {
                         std::string nextApp = navApp.empty() ? popPreviousAppOrHome() : navApp;
                         std::string nextPage = navPage.empty() ? "index" : navPage;
-                        launchApp(nextApp, nextPage, /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
+                        const bool closeSub = navForce || navApp.empty();
+                        launchApp(nextApp, nextPage, /*forceCloseCurrent=*/closeSub, /*recordBackStack=*/!closeSub);
                     } else if (mSession->subEngine->hasExited()) {
                         fprintf(stderr, "[OpenFalcon] 32-bit sub-engine for '%s' exited unexpectedly (status=%d)\n",
                                 mSession->appId.c_str(), mSession->subEngine->lastExitStatus());
@@ -4236,13 +4275,15 @@ private:
                 if (mSession && mSession->domBridge) {
                     mSession->domBridge->flushKvStoreNow();
                 }
+                std::string targetApp = (pendingApp == "__host_home__") ? std::string("") : pendingApp;
 #if defined(OF_DISPLAY_SHM_PROXY)
                 if (auto *shm = mWindow.shmProxyBackend()) {
-                    std::string targetApp = (pendingApp == "__host_home__") ? std::string("") : pendingApp;
                     shm->sendNavRequest(targetApp, pendingPage, forceClose);
                 }
 #endif
-                g_quitSignal = 1;
+                if (forceClose || targetApp.empty()) {
+                    g_quitSignal = 1;
+                }
                 return;
             }
             if (wakeScreen && mBackend) {
@@ -4315,6 +4356,9 @@ private:
                 const auto &s = mBackgroundSessions[i];
                 if (!s) continue;
                 if (isProtectedResidentApp(s->appId)) continue;
+                if (std::find(mAppBackStack.begin(), mAppBackStack.end(), s->appId) != mAppBackStack.end()) {
+                    continue;
+                }
                 const bool hasMountedUi = s->domBridge && (s->domBridge->activeRoot() != nullptr);
                 if (s->hasActiveServices && !hasMountedUi) continue;
                 if (isAppPlayingAudio(s->appId)) continue;

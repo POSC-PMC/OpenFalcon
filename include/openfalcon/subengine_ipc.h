@@ -51,8 +51,8 @@ struct alignas(8) OfSubEngineMsg {
     float y;              // logical y
     int64_t timestampMs;  // monotonic event time
     char appId[80];       // NavRequest target appId (empty => return to Host home)
-    char text[144];       // NavRequest page or ToastRequest UTF-8 text
+    char text[1936];      // NavRequest page or ToastRequest UTF-8 text
 };
-static_assert(sizeof(OfSubEngineMsg) == 256, "OfSubEngineMsg must be 256 bytes");
+static_assert(sizeof(OfSubEngineMsg) == 2048, "OfSubEngineMsg must be 2048 bytes");
 
 } // namespace openfalcon
