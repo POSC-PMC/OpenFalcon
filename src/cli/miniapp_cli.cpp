@@ -75,6 +75,7 @@ void printUsage() {
         "  stop [appID] [--kill]     Return to launcher or stop/kill a specific MiniApp\n"
         "  kill <appID>              Force-close foreground or background MiniApp\n"
         "  ps                        List foreground and background running MiniApps\n"
+        "  ping                      Lock-free main-thread health, breadcrumb & last-launch probe\n"
         "  list                      List installed MiniApps\n"
         "  capture [out.png] [--raw-fb] Capture logical viewport (or raw physical framebuffer)\n"
         "  display                      Query display/FBDEV mode, rotation, and frame timing stats\n"
@@ -238,6 +239,10 @@ int main(int argc, char **argv) {
     } else if (cmd == "ps" || cmd == "running") {
         method = "GET";
         uri = "/running";
+        body.clear();
+    } else if (cmd == "ping") {
+        method = "GET";
+        uri = "/ping";
         body.clear();
     } else if (cmd == "list") {
         method = "GET";

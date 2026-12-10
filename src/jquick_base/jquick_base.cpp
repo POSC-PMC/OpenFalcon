@@ -436,13 +436,32 @@ sp<Looper> Looper::getMainLooper() {
     return sp<Looper>(tls_looper);
 }
 
+static void replaceThreadLooperLocked(uintptr_t tid, const sp<Looper> &looper, sp<Looper> &outOld) {
+    auto it = g_thread_loopers.find(tid);
+    if (it != g_thread_loopers.end()) {
+        if (it->second.get() != looper.get()) {
+            outOld = std::move(it->second);
+            it->second = looper;
+        }
+    } else {
+        g_thread_loopers.emplace(tid, looper);
+    }
+}
+
 void Looper::setMainLooper(sp<Looper> looper) {
     uintptr_t tid = jquick_thread_get_current();
-    std::lock_guard<std::mutex> lk(g_main_looper_mutex);
-    g_main_looper = looper;
-    tls_looper = looper.get();
-    if (looper.get()) {
-        g_thread_loopers[tid] = looper;
+    sp<Looper> oldMain;
+    sp<Looper> oldThread;
+    {
+        std::lock_guard<std::mutex> lk(g_main_looper_mutex);
+        if (g_main_looper.get() != looper.get()) {
+            oldMain = std::move(g_main_looper);
+            g_main_looper = looper;
+        }
+        tls_looper = looper.get();
+        if (looper.get()) {
+            replaceThreadLooperLocked(tid, looper, oldThread);
+        }
     }
 }
 
@@ -454,28 +473,47 @@ void Looper::prepare(bool allowNonCallbacks) {
     uintptr_t tid = jquick_thread_get_current();
     if (!tls_looper) {
         sp<Looper> l(new Looper(allowNonCallbacks));
-        std::lock_guard<std::mutex> lk(g_main_looper_mutex);
-        g_thread_loopers[tid] = l;
+        sp<Looper> oldThread;
+        {
+            std::lock_guard<std::mutex> lk(g_main_looper_mutex);
+            replaceThreadLooperLocked(tid, l, oldThread);
+        }
     }
 }
 
 void Looper::prepare(void *threadId, sp<Looper> looper) {
-    std::lock_guard<std::mutex> lk(g_main_looper_mutex);
-    g_thread_loopers[reinterpret_cast<uintptr_t>(threadId)] = looper;
+    sp<Looper> oldThread;
+    {
+        std::lock_guard<std::mutex> lk(g_main_looper_mutex);
+        replaceThreadLooperLocked(reinterpret_cast<uintptr_t>(threadId), looper, oldThread);
+    }
 }
 
 void Looper::prepareMainLooper() {
     prepare(false);
     sp<Looper> cur = myLooper();
-    std::lock_guard<std::mutex> lk(g_main_looper_mutex);
-    g_main_looper = cur;
+    sp<Looper> oldMain;
+    {
+        std::lock_guard<std::mutex> lk(g_main_looper_mutex);
+        if (g_main_looper.get() != cur.get()) {
+            oldMain = std::move(g_main_looper);
+            g_main_looper = cur;
+        }
+    }
 }
 
 void Looper::prepareMainLooper(sp<Looper> looper) {
     uintptr_t tid = looper.get() ? looper->getThreadId() : jquick_thread_get_current();
-    std::lock_guard<std::mutex> lk(g_main_looper_mutex);
-    g_thread_loopers[tid] = looper;
-    g_main_looper = looper;
+    sp<Looper> oldMain;
+    sp<Looper> oldThread;
+    {
+        std::lock_guard<std::mutex> lk(g_main_looper_mutex);
+        replaceThreadLooperLocked(tid, looper, oldThread);
+        if (g_main_looper.get() != looper.get()) {
+            oldMain = std::move(g_main_looper);
+            g_main_looper = looper;
+        }
+    }
 }
 
 uintptr_t Looper::getThreadId() const {

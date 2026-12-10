@@ -102,12 +102,22 @@ void onSignal(int) {
     }
 }
 
+int64_t monotonicNowMs() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
 struct CrashBreadcrumbs {
     char appId[64];
     char phase[24];
     char detail[96];
 };
 CrashBreadcrumbs g_crashBreadcrumbs{};
+CrashBreadcrumbs g_ipcBreadcrumbs{};
+std::atomic<uintptr_t> g_breadcrumbMainTid{0};
+std::atomic<int64_t> g_mainBreadcrumbTsMs{0};
+std::atomic<uint64_t> g_breadcrumbSeq{0};
 
 void copyBoundedStr(char *dst, size_t dstCap, const char *src) {
     if (!dst || dstCap == 0) return;
@@ -124,10 +134,39 @@ void copyBoundedStr(char *dst, size_t dstCap, const char *src) {
 }
 
 void setCrashBreadcrumb(const char *appId, const char *phase, const char *detail = "") {
+    uintptr_t mainTid = g_breadcrumbMainTid.load(std::memory_order_relaxed);
+    if (mainTid != 0 && jquick_thread_get_current() != mainTid) {
+        copyBoundedStr(g_ipcBreadcrumbs.appId, sizeof(g_ipcBreadcrumbs.appId), appId ? appId : "");
+        copyBoundedStr(g_ipcBreadcrumbs.phase, sizeof(g_ipcBreadcrumbs.phase), phase ? phase : "");
+        copyBoundedStr(g_ipcBreadcrumbs.detail, sizeof(g_ipcBreadcrumbs.detail), detail ? detail : "");
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        return;
+    }
+    g_breadcrumbSeq.fetch_add(1, std::memory_order_release);
     copyBoundedStr(g_crashBreadcrumbs.appId, sizeof(g_crashBreadcrumbs.appId), appId ? appId : "");
     copyBoundedStr(g_crashBreadcrumbs.phase, sizeof(g_crashBreadcrumbs.phase), phase ? phase : "");
     copyBoundedStr(g_crashBreadcrumbs.detail, sizeof(g_crashBreadcrumbs.detail), detail ? detail : "");
+    g_mainBreadcrumbTsMs.store(monotonicNowMs(), std::memory_order_release);
+    g_breadcrumbSeq.fetch_add(1, std::memory_order_release);
     std::atomic_signal_fence(std::memory_order_seq_cst);
+}
+
+void readMainBreadcrumbSnapshot(CrashBreadcrumbs &out, int64_t &outAgeMs) {
+    memset(&out, 0, sizeof(out));
+    int64_t ts = 0;
+    for (int spin = 0; spin < 4; ++spin) {
+        uint64_t seq1 = g_breadcrumbSeq.load(std::memory_order_acquire);
+        if (seq1 & 1ULL) continue;
+        memcpy(&out, &g_crashBreadcrumbs, sizeof(out));
+        ts = g_mainBreadcrumbTsMs.load(std::memory_order_acquire);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        uint64_t seq2 = g_breadcrumbSeq.load(std::memory_order_acquire);
+        if (seq1 == seq2) break;
+    }
+    out.appId[sizeof(out.appId) - 1] = '\0';
+    out.phase[sizeof(out.phase) - 1] = '\0';
+    out.detail[sizeof(out.detail) - 1] = '\0';
+    outAgeMs = (ts > 0) ? (monotonicNowMs() - ts) : -1;
 }
 
 void writeAllFd(int fd, const char *data, size_t len) {
@@ -435,12 +474,6 @@ void onCrashSignal(int sig, siginfo_t *si, void *ucontext) {
     _exit(128 + sig);
 }
 
-int64_t monotonicNowMs() {
-    struct timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<int64_t>(ts.tv_sec) * 1000LL + ts.tv_nsec / 1000000LL;
-}
-
 std::string readTextFile(const std::string &path) {
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) return {};
@@ -563,6 +596,195 @@ std::string urlEncodeComponent(const std::string &s) {
     return out;
 }
 
+struct FailedPluginDiag {
+    std::string fileName;
+    std::string elfArch;
+    int elfBits = 0;
+    std::string libcKind;
+    std::vector<std::string> dtNeeded;
+    std::string dlError;
+    std::string summary;
+    std::string uiTitle;
+    std::string uiDetail;
+};
+
+FailedPluginDiag inspectFailedPluginElf(const std::string &fullPath,
+                                        const std::string &dlErr,
+                                        const std::string &hostModel) {
+    FailedPluginDiag diag;
+    size_t sl = fullPath.rfind('/');
+    diag.fileName = (sl == std::string::npos) ? fullPath : fullPath.substr(sl + 1);
+    diag.dlError = dlErr;
+
+    auto rd16 = [](const uint8_t *p) -> uint16_t {
+        return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+    };
+    auto rd32 = [](const uint8_t *p) -> uint32_t {
+        return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+    };
+    auto rd64 = [](const uint8_t *p) -> uint64_t {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(p[i]) << (i * 8);
+        return v;
+    };
+
+    std::ifstream ifs(fullPath, std::ios::binary | std::ios::ate);
+    if (ifs.is_open()) {
+        std::streamoff fileSize = ifs.tellg();
+        auto readSlice = [&](uint64_t off, size_t len, std::vector<uint8_t> &out) -> bool {
+            if (fileSize <= 0 || off > static_cast<uint64_t>(fileSize) ||
+                len > static_cast<uint64_t>(fileSize) - off) {
+                return false;
+            }
+            out.resize(len);
+            if (len == 0) return true;
+            ifs.seekg(static_cast<std::streamoff>(off), std::ios::beg);
+            return static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), static_cast<std::streamsize>(len)));
+        };
+
+        std::vector<uint8_t> eh;
+        if (readSlice(0, 64, eh) && eh[0] == 0x7f && eh[1] == 'E' && eh[2] == 'L' && eh[3] == 'F' &&
+            eh[5] == 1) {
+            if (eh[4] == 1) diag.elfBits = 32;
+            else if (eh[4] == 2) diag.elfBits = 64;
+            uint16_t eMachine = rd16(&eh[18]);
+            switch (eMachine) {
+                case 40: diag.elfArch = "ARM"; break;
+                case 183: diag.elfArch = "AArch64"; break;
+                case 62: diag.elfArch = "x86_64"; break;
+                case 3: diag.elfArch = "x86"; break;
+                case 243: diag.elfArch = "RISC-V"; break;
+                default: diag.elfArch = "machine-" + std::to_string(eMachine); break;
+            }
+
+            if (diag.elfBits == 32 || diag.elfBits == 64) {
+                const bool is64 = (diag.elfBits == 64);
+                uint64_t phOff = is64 ? rd64(&eh[32]) : rd32(&eh[28]);
+                uint16_t phEntSz = is64 ? rd16(&eh[54]) : rd16(&eh[42]);
+                uint16_t phNum = is64 ? rd16(&eh[56]) : rd16(&eh[44]);
+                size_t minPhSz = is64 ? 56 : 32;
+                if (phNum > 0 && phNum <= 64 && phEntSz >= minPhSz && phEntSz <= 256) {
+                    std::vector<uint8_t> phBuf;
+                    if (readSlice(phOff, static_cast<size_t>(phNum) * phEntSz, phBuf)) {
+                        struct LoadSeg { uint64_t vaddr, filesz, offset; };
+                        std::vector<LoadSeg> loads;
+                        uint64_t dynOff = 0, dynSz = 0;
+                        for (uint16_t i = 0; i < phNum; ++i) {
+                            const uint8_t *ph = &phBuf[static_cast<size_t>(i) * phEntSz];
+                            uint32_t pType = rd32(ph);
+                            if (pType == 1) { // PT_LOAD
+                                LoadSeg ls{};
+                                ls.offset = is64 ? rd64(ph + 8) : rd32(ph + 4);
+                                ls.vaddr = is64 ? rd64(ph + 16) : rd32(ph + 8);
+                                ls.filesz = is64 ? rd64(ph + 32) : rd32(ph + 16);
+                                loads.push_back(ls);
+                            } else if (pType == 2 && dynSz == 0) { // PT_DYNAMIC
+                                dynOff = is64 ? rd64(ph + 8) : rd32(ph + 4);
+                                dynSz = is64 ? rd64(ph + 32) : rd32(ph + 16);
+                            }
+                        }
+                        auto vaToOff = [&](uint64_t va, uint64_t &outOff) -> bool {
+                            for (const auto &ls : loads) {
+                                if (va >= ls.vaddr && va - ls.vaddr < ls.filesz) {
+                                    outOff = ls.offset + (va - ls.vaddr);
+                                    return true;
+                                }
+                            }
+                            return false;
+                        };
+                        if (dynSz > 0 && dynSz <= 256 * 1024) {
+                            std::vector<uint8_t> dynBuf;
+                            if (readSlice(dynOff, static_cast<size_t>(dynSz), dynBuf)) {
+                                uint64_t strtabVa = 0, strSz = 0;
+                                std::vector<uint64_t> neededOffs;
+                                size_t entSz = is64 ? 16 : 8;
+                                for (size_t p = 0; p + entSz <= dynBuf.size(); p += entSz) {
+                                    int64_t tag = is64 ? static_cast<int64_t>(rd64(&dynBuf[p]))
+                                                       : static_cast<int32_t>(rd32(&dynBuf[p]));
+                                    uint64_t val = is64 ? rd64(&dynBuf[p + 8]) : rd32(&dynBuf[p + 4]);
+                                    if (tag == 0) break;
+                                    if (tag == 1) neededOffs.push_back(val);
+                                    else if (tag == 5) strtabVa = val;
+                                    else if (tag == 10) strSz = val;
+                                }
+                                uint64_t strOff = 0;
+                                if (strtabVa != 0 && strSz > 0 && strSz <= 2 * 1024 * 1024 &&
+                                    vaToOff(strtabVa, strOff)) {
+                                    std::vector<uint8_t> strBuf;
+                                    if (readSlice(strOff, static_cast<size_t>(strSz), strBuf)) {
+                                        for (uint64_t no : neededOffs) {
+                                            if (no < strBuf.size()) {
+                                                const char *s = reinterpret_cast<const char *>(&strBuf[no]);
+                                                size_t maxL = strBuf.size() - static_cast<size_t>(no);
+                                                diag.dtNeeded.emplace_back(s, strnlen(s, maxL));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (const auto &lib : diag.dtNeeded) {
+        if (lib == "libc.so.0" || lib.rfind("ld-uClibc.so", 0) == 0) {
+            diag.libcKind = "uClibc";
+            break;
+        }
+        if (lib.rfind("ld-musl", 0) == 0) {
+            diag.libcKind = "musl";
+            break;
+        }
+        if (lib == "libc.so.6" || lib.rfind("ld-linux", 0) == 0) {
+            diag.libcKind = "glibc";
+        }
+    }
+    if (diag.libcKind.empty() &&
+        (dlErr.find("libc.so.0") != std::string::npos || dlErr.find("ld-uClibc") != std::string::npos)) {
+        diag.libcKind = "uClibc";
+    }
+
+    diag.summary = diag.fileName;
+    if (diag.elfBits > 0) {
+        diag.summary += " [ELF" + std::to_string(diag.elfBits) + " " + diag.elfArch;
+        if (!diag.libcKind.empty()) {
+            diag.summary += ", " + diag.libcKind;
+            if (diag.libcKind == "uClibc") diag.summary += " (libc.so.0)";
+        }
+        diag.summary += "]";
+    } else if (!diag.libcKind.empty()) {
+        diag.summary += " [" + diag.libcKind + "]";
+    }
+    if (!dlErr.empty()) {
+        diag.summary += ": " + dlErr;
+    }
+
+    const int hostBits = static_cast<int>(sizeof(void *) * 8);
+    if (diag.elfBits != 0 && diag.elfBits != hostBits) {
+        diag.uiTitle = "插件架构不兼容（" + std::to_string(diag.elfBits) + "位 / " +
+                       std::to_string(hostBits) + "位）";
+        diag.uiDetail = "此应用依赖 " + std::to_string(diag.elfBits) + " 位 " + diag.elfArch +
+                        (diag.libcKind == "uClibc" ? " (uClibc)" : "") + " 插件 " + diag.fileName +
+                        "，无法在 " + std::to_string(hostBits) + " 位 " + hostModel + " 上加载";
+    } else if (diag.libcKind == "uClibc") {
+#if !defined(__UCLIBC__)
+        diag.uiTitle = "插件运行库不兼容（uClibc）";
+        diag.uiDetail = "插件 " + diag.fileName + " 依赖 uClibc (libc.so.0)，无法在当前 glibc 系统上加载";
+#else
+        diag.uiTitle = "原生插件加载失败";
+        diag.uiDetail = diag.fileName + " 加载失败：" + (dlErr.empty() ? "dlopen failed" : dlErr);
+#endif
+    } else {
+        diag.uiTitle = "原生插件加载失败";
+        diag.uiDetail = diag.fileName + " 加载失败：" + (dlErr.empty() ? "dlopen failed" : dlErr);
+    }
+    return diag;
+}
+
 class RuntimeHost {
 public:
     bool init(bool stripMode,
@@ -671,12 +893,17 @@ public:
 
         // Ensure main thread has a valid Looper before any native JSAPI plugin or IPC thread initializes
         mMainThreadId = jquick_thread_get_current();
+        g_breadcrumbMainTid.store(mMainThreadId, std::memory_order_release);
         JQuick::Looper::prepareMainLooper();
         mBootstrapLooper = JQuick::Looper::myLooper();
         {
-            std::lock_guard<std::mutex> lk(mControlMutex);
-            mActiveLooper = mBootstrapLooper;
-            mAcceptingControlTasks = true;
+            JQuick::sp<JQuick::Looper> oldActiveLooper;
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                oldActiveLooper = std::move(mActiveLooper);
+                mActiveLooper = mBootstrapLooper;
+                mAcceptingControlTasks = true;
+            }
         }
 
         if (!mControlServer.start(resolvedSockPath, [this](const std::string &m, const std::string &p, const std::string &b) {
@@ -1122,11 +1349,12 @@ public:
         mControlServer.stop();
         {
             std::deque<std::shared_ptr<ControlSyncTask>> leftover;
+            JQuick::sp<JQuick::Looper> oldActiveLooper;
             {
                 std::lock_guard<std::mutex> lk(mControlMutex);
                 mAcceptingControlTasks = false;
                 leftover.swap(mPendingControlTasks);
-                mActiveLooper = JQuick::sp<JQuick::Looper>();
+                oldActiveLooper = std::move(mActiveLooper);
             }
             for (auto &task : leftover) {
                 if (!task) continue;
@@ -1271,9 +1499,13 @@ public:
                 mCurrentWorkspace = mSession->workspaceDir;
 
                 {
-                    std::lock_guard<std::mutex> lk(mControlMutex);
-                    mCurrentAppIdCopy = mCurrentAppId;
-                    mActiveLooper = mSession->rtOpaque.mainLooper;
+                    JQuick::sp<JQuick::Looper> oldActiveLooper;
+                    {
+                        std::lock_guard<std::mutex> lk(mControlMutex);
+                        mCurrentAppIdCopy = mCurrentAppId;
+                        oldActiveLooper = std::move(mActiveLooper);
+                        mActiveLooper = mSession->rtOpaque.mainLooper;
+                    }
                 }
                 JQuick::setTopApp(mCurrentAppId);
                 JQuick::Looper::setMainLooper(mSession->rtOpaque.mainLooper);
@@ -1441,11 +1673,15 @@ public:
         JS_SetContextOpaque(mCtx, &mSession->ctxOpaque);
 
         {
-            std::lock_guard<std::mutex> lk(mControlMutex);
-            mCurrentAppIdCopy = appId;
-            mActiveLooper = mSession->rtOpaque.mainLooper;
-            mAppDataDirCache[appId] = dataDir;
-            mAppAliasCache[appId] = appId;
+            JQuick::sp<JQuick::Looper> oldActiveLooper;
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                mCurrentAppIdCopy = appId;
+                oldActiveLooper = std::move(mActiveLooper);
+                mActiveLooper = mSession->rtOpaque.mainLooper;
+                mAppDataDirCache[appId] = dataDir;
+                mAppAliasCache[appId] = appId;
+            }
         }
         JQuick::setTopApp(appId);
         JQuick::Looper::setMainLooper(mSession->rtOpaque.mainLooper);
@@ -1460,7 +1696,8 @@ public:
             mBackend->registerSessionJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
         }
         mSession->hasNativeJsapi = loadAppNativeLibraries(
-            workspaceDir + "/libs", &mSession->loadedPlugins, &mSession->failedPlugins);
+            workspaceDir + "/libs", &mSession->loadedPlugins, &mSession->failedPlugins,
+            &mSession->failedPluginDiags);
         falcon::setJSModuleContext("");
         if (mSession->hasNativeJsapi) {
             mLastNativePluginAppId = appId;
@@ -1529,6 +1766,11 @@ public:
         if (!guardTitle.empty()) {
             fprintf(stderr, "[OpenFalcon] Blocked '%s': %s — %s\n",
                     appId.c_str(), guardTitle.c_str(), guardDetail.c_str());
+            if (mSession) {
+                mSession->bootFailed = true;
+                mSession->guardReason = guardTitle + ": " + guardDetail;
+            }
+            updateLastLaunchSnapshot();
             std::string guardCall =
                 "__of_mount_guard_page('" + jsonEscapeStr(guardTitle) + "', '" +
                 jsonEscapeStr(guardDetail) + "', '返回桌面');";
@@ -1554,6 +1796,7 @@ public:
         }
         JS_FreeValue(mCtx, r);
         drainAllLoopersAndJobs();
+        std::string lastPageErr;
         if (mSession && mCtx) {
             JSValue g = JS_GetGlobalObject(mCtx);
             JSValue bf = JS_GetPropertyStr(mCtx, g, "__of_boot_failed");
@@ -1561,8 +1804,38 @@ public:
                 mSession->bootFailed = true;
             }
             JS_FreeValue(mCtx, bf);
+            JSValue pe = JS_GetPropertyStr(mCtx, g, "__of_last_page_error");
+            if (JS_IsString(pe)) {
+                const char *ps = JS_ToCString(mCtx, pe);
+                if (ps) { lastPageErr = ps; JS_FreeCString(mCtx, ps); }
+            }
+            JS_FreeValue(mCtx, pe);
             JS_FreeValue(mCtx, g);
         }
+        if (mSession && mCtx && appId != mHomeAppId &&
+            (mSession->bootFailed || !mSession->domBridge || !mSession->domBridge->activeRoot())) {
+            std::string fbTitle;
+            std::string fbDetail;
+            if (!mSession->failedPluginDiags.empty()) {
+                fbTitle = mSession->failedPluginDiags.front().uiTitle;
+                fbDetail = mSession->failedPluginDiags.front().uiDetail;
+            } else {
+                fbTitle = "应用启动失败";
+                fbDetail = "入口页面 (" + basePage + ") 加载失败" +
+                           (lastPageErr.empty() ? std::string("") : (": " + lastPageErr));
+            }
+            mSession->bootFailed = true;
+            mSession->guardReason = fbTitle + ": " + fbDetail;
+            fprintf(stderr, "[OpenFalcon] Mounting boot-failure guard for '%s': %s — %s\n",
+                    appId.c_str(), fbTitle.c_str(), fbDetail.c_str());
+            std::string guardCall =
+                "__of_mount_guard_page('" + jsonEscapeStr(fbTitle) + "', '" +
+                jsonEscapeStr(fbDetail) + "', '返回桌面');";
+            JSValue gr = JS_Eval(mCtx, guardCall.c_str(), guardCall.size(), "<guard_boot>", JS_EVAL_TYPE_GLOBAL);
+            JS_FreeValue(mCtx, gr);
+            drainAllLoopersAndJobs();
+        }
+        updateLastLaunchSnapshot();
         scheduleDeferredLaunchCleanup();
         const bool screenOffAtLaunch = mBackend && mBackend->isScreenOff();
         if (!screenOffAtLaunch && mSession && mSession->domBridge &&
@@ -1853,6 +2126,8 @@ private:
         std::set<std::string> activeServices;
         std::vector<std::string> loadedPlugins;
         std::vector<std::string> failedPlugins;
+        std::vector<FailedPluginDiag> failedPluginDiags;
+        std::string guardReason;
         std::vector<std::string> activeShims;
         std::vector<std::string> cmoduleNames;
     };
@@ -3435,7 +3710,8 @@ private:
 
     bool loadAppNativeLibraries(const std::string &libsDir,
                                 std::vector<std::string> *outLoaded = nullptr,
-                                std::vector<std::string> *outFailed = nullptr) {
+                                std::vector<std::string> *outFailed = nullptr,
+                                std::vector<FailedPluginDiag> *outFailedDiags = nullptr) {
         std::vector<std::string> searchDirs;
 #if defined(__aarch64__)
         {
@@ -3515,16 +3791,19 @@ private:
         // satisfy DT_NEEDED cleanly without RTLD_GLOBAL symbol interposition across apps.
         bool loadedAnyPlugin = false;
         std::vector<std::string> failedPlugins;
+        std::unordered_map<std::string, std::string> lastErrors;
         auto baseOf = [](const std::string &p) -> std::string {
             size_t sl = p.rfind('/');
             return (sl == std::string::npos) ? p : p.substr(sl + 1);
         };
         for (const auto &pl : jsapiPlugins) {
-            if (JQuick::loadNativeJsapiPlugin(pl.c_str())) {
+            std::string err;
+            if (JQuick::loadNativeJsapiPlugin(pl.c_str(), &err)) {
                 openfalcon::installPluginMediaHooks(pl);
                 loadedAnyPlugin = true;
                 if (outLoaded) outLoaded->push_back(baseOf(pl));
             } else {
+                lastErrors[pl] = err;
                 failedPlugins.push_back(pl);
             }
         }
@@ -3540,11 +3819,13 @@ private:
             }
             std::vector<std::string> stillFailed;
             for (const auto &pl : failedPlugins) {
-                if (JQuick::loadNativeJsapiPlugin(pl.c_str())) {
+                std::string err;
+                if (JQuick::loadNativeJsapiPlugin(pl.c_str(), &err)) {
                     openfalcon::installPluginMediaHooks(pl);
                     loadedAnyPlugin = true;
                     if (outLoaded) outLoaded->push_back(baseOf(pl));
                 } else {
+                    lastErrors[pl] = err;
                     stillFailed.push_back(pl);
                 }
             }
@@ -3554,11 +3835,13 @@ private:
                     (void)dlopen(hl.c_str(), RTLD_LAZY | RTLD_GLOBAL);
                 }
                 for (const auto &pl : stillFailed) {
-                    if (JQuick::loadNativeJsapiPlugin(pl.c_str())) {
+                    std::string err;
+                    if (JQuick::loadNativeJsapiPlugin(pl.c_str(), &err)) {
                         openfalcon::installPluginMediaHooks(pl);
                         loadedAnyPlugin = true;
                         if (outLoaded) outLoaded->push_back(baseOf(pl));
                     } else {
+                        lastErrors[pl] = err;
                         finalFailed.push_back(pl);
                     }
                 }
@@ -3569,10 +3852,100 @@ private:
                 outFailed->push_back(baseOf(pl));
             }
         }
+        if (outFailedDiags) {
+            for (const auto &pl : finalFailed) {
+                outFailedDiags->push_back(
+                    inspectFailedPluginElf(pl, lastErrors[pl], mProfile.shortModel));
+            }
+        }
         return loadedAnyPlugin;
     }
 
+    void updateLastLaunchSnapshot() {
+        LastLaunchSnapshot snap;
+        if (mSession) {
+            snap.appId = mSession->appId;
+            snap.bootFailed = mSession->bootFailed;
+            snap.guardReason = mSession->guardReason;
+            snap.loadedPlugins = mSession->loadedPlugins;
+            for (const auto &fd : mSession->failedPluginDiags) {
+                snap.failedPluginReasons.push_back(fd.summary);
+            }
+        }
+        std::lock_guard<std::mutex> lk(mControlMutex);
+        mLastLaunchSnapshot = std::move(snap);
+    }
+
+    std::string buildBusyMainThreadJson(const std::string &uri) {
+        CrashBreadcrumbs bc{};
+        int64_t ageMs = -1;
+        readMainBreadcrumbSnapshot(bc, ageMs);
+        std::string activeApp;
+        LastLaunchSnapshot snap;
+        size_t pendingTasks = 0;
+        uintptr_t mainTid = mMainThreadId;
+        {
+            std::unique_lock<std::mutex> lk(mControlMutex, std::try_to_lock);
+            if (lk.owns_lock()) {
+                activeApp = mCurrentAppIdCopy;
+                snap = mLastLaunchSnapshot;
+                pendingTasks = mPendingControlTasks.size();
+            }
+        }
+        auto emitArr = [&](const std::vector<std::string> &v) {
+            std::string s = "[";
+            for (size_t i = 0; i < v.size(); ++i) {
+                if (i > 0) s += ",";
+                s += "\"" + jsonEscapeStr(v[i]) + "\"";
+            }
+            s += "]";
+            return s;
+        };
+        std::string out = "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"";
+        out += ",\"endpoint\":\"" + jsonEscapeStr(uri) +
+               "\",\"activeApp\":\"" + jsonEscapeStr(activeApp) +
+               "\",\"mainThreadTid\":" + std::to_string(static_cast<unsigned long long>(mainTid)) +
+               ",\"pendingControlTasks\":" + std::to_string(pendingTasks) +
+               ",\"breadcrumb\":{\"appId\":\"" + jsonEscapeStr(bc.appId) +
+               "\",\"phase\":\"" + jsonEscapeStr(bc.phase) +
+               "\",\"detail\":\"" + jsonEscapeStr(bc.detail) +
+               "\",\"ageMs\":" + std::to_string(ageMs) + "}" +
+               ",\"lastLaunch\":{\"appId\":\"" + jsonEscapeStr(snap.appId) +
+               "\",\"bootFailed\":" + (snap.bootFailed ? "true" : "false") +
+               ",\"guardReason\":\"" + jsonEscapeStr(snap.guardReason) +
+               "\",\"loadedPlugins\":" + emitArr(snap.loadedPlugins) +
+               ",\"failedPluginReasons\":" + emitArr(snap.failedPluginReasons) + "}}";
+        return out;
+    }
+
     std::string handleControlCommand(const std::string & /*method*/, const std::string &uri, const std::string &body) {
+        if (uri == "/ping") {
+            CrashBreadcrumbs bc{};
+            int64_t ageMs = -1;
+            readMainBreadcrumbSnapshot(bc, ageMs);
+            std::string activeApp;
+            LastLaunchSnapshot snap;
+            size_t pendingTasks = 0;
+            {
+                std::unique_lock<std::mutex> lk(mControlMutex, std::try_to_lock);
+                if (lk.owns_lock()) {
+                    activeApp = mCurrentAppIdCopy;
+                    snap = mLastLaunchSnapshot;
+                    pendingTasks = mPendingControlTasks.size();
+                }
+            }
+            return std::string("{\"ret\":0,\"code\":0,\"pong\":true,\"pid\":") +
+                   std::to_string(static_cast<int>(getpid())) +
+                   ",\"activeApp\":\"" + jsonEscapeStr(activeApp) +
+                   "\",\"pendingControlTasks\":" + std::to_string(pendingTasks) +
+                   ",\"breadcrumb\":{\"appId\":\"" + jsonEscapeStr(bc.appId) +
+                   "\",\"phase\":\"" + jsonEscapeStr(bc.phase) +
+                   "\",\"detail\":\"" + jsonEscapeStr(bc.detail) +
+                   "\",\"ageMs\":" + std::to_string(ageMs) + "}" +
+                   ",\"lastLaunchApp\":\"" + jsonEscapeStr(snap.appId) +
+                   "\",\"lastLaunchGuard\":\"" + jsonEscapeStr(snap.guardReason) + "\"}";
+        }
+
         std::string curApp;
         {
             std::lock_guard<std::mutex> lk(mControlMutex);
@@ -3808,7 +4181,7 @@ private:
                 out += "]}";
                 resp = std::move(out);
             });
-            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            if (!ran) return buildBusyMainThreadJson(uri);
             return resp;
         }
 
@@ -3831,7 +4204,7 @@ private:
                     ok = renderOrCaptureScene(&outPath);
                 }
             });
-            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            if (!ran) return buildBusyMainThreadJson(uri);
             if (!ok) return "{\"ret\":-1,\"code\":-1,\"message\":\"capture failed\"}";
             return "{\"ret\":0,\"code\":0,\"success\":true,\"rawFb\":" +
                    std::string(rawFb ? "true" : "false") +
@@ -3925,7 +4298,7 @@ private:
                          openfalcon::ocrStitchDirectionToString(grip));
                 resp = buf;
             });
-            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            if (!ran) return buildBusyMainThreadJson(uri);
             return resp;
         }
 
@@ -3955,7 +4328,7 @@ private:
                          openfalcon::ocrStitchDirectionToString(grip));
                 resp = buf;
             });
-            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            if (!ran) return buildBusyMainThreadJson(uri);
             return resp;
         }
 
@@ -3967,7 +4340,7 @@ private:
                 trimProcessHeap();
                 mWindow.markDirty();
             });
-            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            if (!ran) return buildBusyMainThreadJson(uri);
             return "{\"ret\":0,\"code\":0,\"success\":true}";
         }
 
@@ -4041,7 +4414,7 @@ private:
                 out += ",\"nodeCount\":" + std::to_string(emitted) + "}";
                 resp = std::move(out);
             });
-            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            if (!ran) return buildBusyMainThreadJson(uri);
             return resp;
         }
 
@@ -4114,7 +4487,7 @@ private:
                 JS_FreeValue(ctx, fn);
                 JS_FreeValue(ctx, global);
             });
-            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            if (!ran) return buildBusyMainThreadJson(uri);
             return resp;
         }
 
@@ -4202,7 +4575,7 @@ private:
                        "\",\"result\":" + resultField + "}";
                 JS_FreeValue(ctx, val);
             });
-            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            if (!ran) return buildBusyMainThreadJson(uri);
             return resp;
         }
 
@@ -4259,7 +4632,7 @@ private:
             bool ran = runOnMainThreadTimed([&]() {
                 resp = "{\"ret\":0,\"code\":0,\"display\":" + mWindow.exportDisplayDiagJson() + "}";
             });
-            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            if (!ran) return buildBusyMainThreadJson(uri);
             return resp;
         }
 
@@ -4281,7 +4654,7 @@ private:
                        std::string(mWindow.touchDiagOverlay() ? "true" : "false") +
                        ",\"touch\":" + mWindow.exportTouchDiagJson() + "}";
             });
-            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            if (!ran) return buildBusyMainThreadJson(uri);
             return resp;
         }
 
@@ -4336,7 +4709,7 @@ private:
                 out += "],\"ariver\":" + JQuick::exportAriverDiagJson() + "}";
                 resp = std::move(out);
             });
-            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            if (!ran) return buildBusyMainThreadJson(uri);
             return resp;
         }
 
@@ -4358,7 +4731,7 @@ private:
                         if (bg) syncCtx(bg->ctx);
                     }
                 });
-                if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+                if (!ran) return buildBusyMainThreadJson(uri);
             }
             return "{\"ret\":0,\"code\":0,\"logs\":" +
                    openfalcon::exportJsLogRingJson(static_cast<size_t>(tail), act == "clear") + "}";
@@ -4454,7 +4827,7 @@ private:
                 out += "}";
                 resp = std::move(out);
             });
-            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            if (!ran) return buildBusyMainThreadJson(uri);
             return resp;
         }
 
@@ -4484,7 +4857,7 @@ private:
                 out += "],\"stockBridge\":" + openfalcon::exportStockPackageBridgeDiagJson() + "}";
                 resp = std::move(out);
             });
-            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            if (!ran) return buildBusyMainThreadJson(uri);
             return resp;
         }
 
@@ -4510,7 +4883,7 @@ private:
                        ",\"desktopShown\":" + emitArr(summary.desktopShown) +
                        ",\"desktopHidden\":" + emitArr(summary.desktopHidden) + "}";
             });
-            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            if (!ran) return buildBusyMainThreadJson(uri);
             return resp;
         }
 
@@ -4545,15 +4918,21 @@ private:
                             JS_FreeValue(s->ctx, r);
                         }
                     }
+                    std::vector<std::string> failedReasons;
+                    for (const auto &fd : s->failedPluginDiags) {
+                        failedReasons.push_back(fd.summary);
+                    }
                     out += "{\"appId\":\"" + jsonEscapeStr(s->appId) +
                            "\",\"foreground\":" + (fg ? "true" : "false") +
                            ",\"workspace\":\"" + jsonEscapeStr(s->workspaceDir) +
                            "\",\"hasNativeJsapi\":" + (s->hasNativeJsapi ? "true" : "false") +
                            ",\"usedExternalCModule\":" + ((s->domBridge && s->domBridge->usedExternalCModule()) ? "true" : "false") +
                            ",\"bootFailed\":" + (s->bootFailed ? "true" : "false") +
-                           ",\"consoleOverriddenByPlugin\":" + (consoleOverridden ? "true" : "false") +
+                           ",\"guardReason\":\"" + jsonEscapeStr(s->guardReason) +
+                           "\",\"consoleOverriddenByPlugin\":" + (consoleOverridden ? "true" : "false") +
                            ",\"loadedPlugins\":" + emitVec(s->loadedPlugins) +
                            ",\"failedPlugins\":" + emitVec(s->failedPlugins) +
+                           ",\"failedPluginReasons\":" + emitVec(failedReasons) +
                            ",\"cmodules\":" + emitVec(s->cmoduleNames) +
                            ",\"cmoduleExports\":" + openfalcon::exportCModuleSchemasJson(s->appId) +
                            ",\"activeShims\":" + emitVec(s->activeShims) +
@@ -4570,7 +4949,7 @@ private:
                        ",\"logsTail\":" + openfalcon::exportJsLogRingJson(20, false) + "}";
                 resp = std::move(out);
             });
-            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            if (!ran) return buildBusyMainThreadJson(uri);
             return resp;
         }
 
@@ -5389,6 +5768,14 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     std::unordered_map<std::string, std::string> mAppDataDirCache;
     std::unordered_map<std::string, std::string> mAppAliasCache;
     std::string mCurrentAppIdCopy;
+    struct LastLaunchSnapshot {
+        std::string appId;
+        bool bootFailed = false;
+        std::string guardReason;
+        std::vector<std::string> loadedPlugins;
+        std::vector<std::string> failedPluginReasons;
+    };
+    LastLaunchSnapshot mLastLaunchSnapshot;
     std::string mPendingLaunchApp;
     std::string mPendingLaunchPage;
     bool mWakeScreenOnLaunch = false;

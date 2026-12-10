@@ -687,8 +687,12 @@ void clearCModuleLoaders() {
     g_cmod_loaders.clear();
 }
 
-static bool loadNativeJsapiPluginImpl(const char *so_path, int dl_flags, void **out_handle = nullptr) {
-    if (!so_path) return false;
+static bool loadNativeJsapiPluginImpl(const char *so_path, int dl_flags, void **out_handle = nullptr, std::string *out_error = nullptr) {
+    if (out_error) out_error->clear();
+    if (!so_path) {
+        if (out_error) *out_error = "null plugin path";
+        return false;
+    }
     std::string key(so_path);
     {
         std::lock_guard<std::mutex> clk(g_plugin_cache_mutex);
@@ -703,7 +707,10 @@ static bool loadNativeJsapiPluginImpl(const char *so_path, int dl_flags, void **
     auto before = snapshotCModuleLoaders();
     void *handle = dlopen(so_path, dl_flags);
     if (!handle) {
-        fprintf(stderr, "[OpenFalcon] dlopen(%s) failed: %s\n", so_path, dlerror());
+        const char *raw = dlerror();
+        std::string err = raw ? raw : "dlopen failed";
+        fprintf(stderr, "[OpenFalcon] dlopen(%s) failed: %s\n", so_path, err.c_str());
+        if (out_error) *out_error = std::move(err);
         return false;
     }
     if (out_handle) *out_handle = handle;
@@ -713,6 +720,7 @@ static bool loadNativeJsapiPluginImpl(const char *so_path, int dl_flags, void **
     auto init_mods = reinterpret_cast<InitFn>(dlsym(handle, "custom_init_jsmodules"));
     if (!init_core && !init_apis && !init_mods) {
         fprintf(stderr, "[OpenFalcon] %s exports neither custom_init_jsapis nor custom_init_jsmodules\n", so_path);
+        if (out_error) *out_error = "missing custom_init_jsapis / custom_init_jsmodules";
         return false;
     }
     if (init_core) init_core();
@@ -738,6 +746,10 @@ bool loadNativeJsapiPlugin(const char *so_path) {
     // Match stock JQuick::dynamic_load_jsapi (RTLD_LAZY | RTLD_LOCAL) so per-app C++ template
     // symbols (e.g. RapidJSON / nlohmann) stay isolated within each plugin's own link map.
     return loadNativeJsapiPluginImpl(so_path, RTLD_LAZY | RTLD_LOCAL);
+}
+
+bool loadNativeJsapiPlugin(const char *so_path, std::string *out_error) {
+    return loadNativeJsapiPluginImpl(so_path, RTLD_LAZY | RTLD_LOCAL, nullptr, out_error);
 }
 
 bool loadSystemJsapiPlugin(const char *so_path, void **out_handle) {

@@ -248,11 +248,25 @@ void collectDirFilesRec(const std::string &rootDir, const std::string &relDir, V
 struct ElfAnalysis {
     std::string relPath;
     std::string arch;
+    std::string libcKind = "unknown";
     bool is64Bit = false;
     std::vector<std::string> dtNeeded;
     std::set<std::string> exportedSymbols;
     std::set<std::string> undefinedHostSymbols;
 };
+
+std::string detectElfLibcKind(const std::vector<std::string> &dtNeeded,
+                                const std::set<std::string> &allUndefSyms) {
+    for (const auto &lib : dtNeeded) {
+        if (lib == "libc.so.0" || startsWith(lib, "ld-uClibc.so")) return "uClibc";
+        if (startsWith(lib, "ld-musl")) return "musl";
+        if (lib == "libc.so.6" || startsWith(lib, "ld-linux")) return "glibc";
+    }
+    for (const auto &sym : allUndefSyms) {
+        if (startsWith(sym, "__uClibc_") || startsWith(sym, "__C_ctype_")) return "uClibc";
+    }
+    return "unknown";
+}
 
 bool isOpenFalconHostAbiSymbol(const std::string &sym) {
     return startsWith(sym, "JS_") ||
@@ -311,6 +325,7 @@ bool parseElfDynamic(const std::string &relPath, const std::vector<uint8_t> &buf
         auto shPtr = [&](uint16_t idx) -> const uint8_t * {
             return (idx < shnum) ? &buf[static_cast<size_t>(shoff) + static_cast<size_t>(idx) * shentsize] : nullptr;
         };
+        std::set<std::string> allUndefSyms;
         for (uint16_t i = 0; i < shnum; ++i) {
             const uint8_t *sh = shPtr(i);
             uint32_t shType = rdLe32(sh + 4);
@@ -357,6 +372,7 @@ bool parseElfDynamic(const std::string &relPath, const std::vector<uint8_t> &buf
                     std::string name = safeStr(stName);
                     if (name.empty()) continue;
                     if (stShndx == SHN_UNDEF) {
+                        allUndefSyms.insert(name);
                         if (bind == STB_GLOBAL && isOpenFalconHostAbiSymbol(name)) {
                             out.undefinedHostSymbols.insert(std::move(name));
                         }
@@ -366,6 +382,7 @@ bool parseElfDynamic(const std::string &relPath, const std::vector<uint8_t> &buf
                 }
             }
         }
+        out.libcKind = detectElfLibcKind(out.dtNeeded, allUndefSyms);
         return true;
     }
 
@@ -384,6 +401,7 @@ bool parseElfDynamic(const std::string &relPath, const std::vector<uint8_t> &buf
         auto shPtr = [&](uint16_t idx) -> const uint8_t * {
             return (idx < shnum) ? &buf[static_cast<size_t>(shoff) + static_cast<size_t>(idx) * shentsize] : nullptr;
         };
+        std::set<std::string> allUndefSyms;
         for (uint16_t i = 0; i < shnum; ++i) {
             const uint8_t *sh = shPtr(i);
             uint32_t shType = rdLe32(sh + 4);
@@ -430,6 +448,7 @@ bool parseElfDynamic(const std::string &relPath, const std::vector<uint8_t> &buf
                     std::string name = safeStr(stName);
                     if (name.empty()) continue;
                     if (stShndx == SHN_UNDEF) {
+                        allUndefSyms.insert(name);
                         if (bind == STB_GLOBAL && isOpenFalconHostAbiSymbol(name)) {
                             out.undefinedHostSymbols.insert(std::move(name));
                         }
@@ -439,6 +458,7 @@ bool parseElfDynamic(const std::string &relPath, const std::vector<uint8_t> &buf
                 }
             }
         }
+        out.libcKind = detectElfLibcKind(out.dtNeeded, allUndefSyms);
         return true;
     }
     return false;
@@ -1025,6 +1045,8 @@ struct PackageReport {
     std::map<std::string, int> topCalledMethods;
 
     std::vector<ElfAnalysis> nativePlugins;
+    std::set<std::string> nativePluginSummaries;
+    std::set<std::string> archWarnings;
     std::set<std::string> riskySystemLibs;
     std::set<std::string> unresolvedAbiSymbols;
 };
@@ -1126,10 +1148,19 @@ PackageReport analyzeVirtualPackage(JSContext *ctx, const VirtualFileMap &vmap,
 
     // 2. Analyze bundled native libjsapi_*.so ELF binaries first to discover bundled C modules
     std::set<std::string> bundledPluginNames;
+    bool has32BitPlugin = false;
+    bool has64BitPlugin = false;
+    bool hasUclibcPlugin = false;
     for (const auto &kv : vmap.files) {
         if (!endsWith(kv.first, ".so")) continue;
         ElfAnalysis ea;
         if (!parseElfDynamic(kv.first, kv.second, /*collectAllExports=*/false, ea)) continue;
+        if (ea.is64Bit) has64BitPlugin = true;
+        else has32BitPlugin = true;
+        if (ea.libcKind == "uClibc") hasUclibcPlugin = true;
+        rep.nativePluginSummaries.insert(
+            kv.first + " [" + (ea.is64Bit ? std::string("ELF64 ") : std::string("ELF32 ")) +
+            ea.arch + ", " + ea.libcKind + "]");
 
         std::string fn = baseNameOf(kv.first);
         if (startsWith(fn, "libjsapi_") && endsWith(fn, ".so") && fn.size() > 12) {
@@ -1188,6 +1219,14 @@ PackageReport analyzeVirtualPackage(JSContext *ctx, const VirtualFileMap &vmap,
         if (curStr.size() >= 6) {
             scanTextBlobForHazards(kv.first, curStr, rep.securityHazards);
         }
+    }
+    if (has32BitPlugin && !has64BitPlugin) {
+        rep.archWarnings.insert(
+            "32-bit ELFCLASS32 only — cannot dlopen on 64-bit (LP64) hosts such as P5/X3S/X7Pro");
+    }
+    if (hasUclibcPlugin) {
+        rep.archWarnings.insert(
+            "uClibc ABI (libc.so.0) — requires uClibc runtime or shim on glibc hosts");
     }
 
     // 3. Zero-execution scan of all .js.bin / .js modules
@@ -2249,6 +2288,8 @@ int main(int argc, char **argv) {
                    ",\"functions\":" + std::to_string(r.totalFunctions) +
                    ",\"bytecodeBytes\":" + std::to_string(r.totalBytecodeBytes) +
                    ",\"nativePlugins\":" + std::to_string(r.nativePlugins.size()) +
+                   ",\"nativePluginSummaries\":" + emitSet(r.nativePluginSummaries) +
+                   ",\"archWarnings\":" + emitSet(r.archWarnings) +
                    ",\"implementedModules\":" + emitSet(r.usedImplementedMods) +
                    ",\"bundledModules\":" + emitSet(r.usedBundledMods) +
                    ",\"stubbedModules\":" + emitSet(r.usedStubbedMods) +
@@ -2284,6 +2325,8 @@ int main(int argc, char **argv) {
             };
             printSetLine("Supported C modules", r.usedImplementedMods);
             printSetLine("Bundled .so modules", r.usedBundledMods);
+            printSetLine("Native ELF plugins", r.nativePluginSummaries);
+            printSetLine("[ARCH] Platform ABI constraints", r.archWarnings);
             printSetLine("[WARN] Stub-only C modules", r.usedStubbedMods);
             printSetLine("[GAP]  Missing external modules", r.missingExternalMods);
             printSetLine("[GAP]  Unimplemented DOM tags", r.unimplementedDomTags);

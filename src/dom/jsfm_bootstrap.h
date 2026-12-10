@@ -1818,6 +1818,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
   }
 
   async function loadPageModuleDef(key) {
+    g.__of_last_page_error = "";
     var def = null;
     var lastErr = null;
     var captureErr = function(e) {
@@ -1846,6 +1847,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
     }
     if (!def && lastErr) {
       var errStr = String((lastErr && (lastErr.message || lastErr)) || "");
+      g.__of_last_page_error = errStr;
       if (errStr.indexOf("could not load module") < 0) {
         g.console.error("[OpenFalcon] Page module load error (" + key + "):",
                         (lastErr && lastErr.stack) ? (String(lastErr) + "\n" + lastErr.stack) : String(lastErr));
@@ -1868,7 +1870,10 @@ static const char *const kPostVueBootstrapJs = R"JS(
       }
     }
     if (!PageDef) {
-      g.console.error("[OpenFalcon] Page module not found:", pageKey);
+      g.console.error("[OpenFalcon] Page module not found:", pageKey, g.__of_last_page_error || "");
+      if (pageStack.length === 0) {
+        g.__of_boot_failed = true;
+      }
       return;
     }
 
@@ -2596,6 +2601,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
 
   g.__of_boot_app = async function(entryPage) {
     g.__of_boot_failed = false;
+    g.__of_last_page_error = "";
     try {
       await g.__of_boot_app_only(entryPage || "index");
       if (!appInstance) return;
@@ -2646,7 +2652,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
       subEl.style.fontSize = "14px";
       subEl.style.color = "#d1d1d6";
       subEl.style.textAlign = "center";
-      subEl.style.maxLines = "2";
+      subEl.style.maxLines = "3";
       subEl.style.marginTop = "6px";
       subEl.textContent = String(detailText || "");
 

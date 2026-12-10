@@ -537,6 +537,7 @@ JQuickCModuleLoaderFn findCModuleLoader(const char *module_name);
 std::map<std::string, JQuickCModuleLoaderFn> snapshotCModuleLoaders();
 void restoreCModuleLoaders(const std::map<std::string, JQuickCModuleLoaderFn> &loaders);
 bool loadNativeJsapiPlugin(const char *so_path);
+bool loadNativeJsapiPlugin(const char *so_path, std::string *out_error);
 bool loadSystemJsapiPlugin(const char *so_path, void **out_handle = nullptr);
 void clearCModuleLoaders();
 void pruneAriverContext(JSContext *ctx);
