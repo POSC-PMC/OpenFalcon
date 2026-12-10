@@ -345,6 +345,14 @@ std::string resolveFontPathLocked(const char *family, cairo_font_slant_t slant, 
     return {};
 }
 
+cairo_user_data_key_t g_ftFaceUserDataKey;
+
+void destroyFtFaceCallback(void *data) {
+    if (data) {
+        FT_Done_Face(static_cast<FT_Face>(data));
+    }
+}
+
 cairo_font_face_t *getOrCreateCairoFaceLocked(const std::string &path) {
     if (path.empty() || !g_ftLib) return nullptr;
     auto it = g_faceCache.find(path);
@@ -358,6 +366,12 @@ cairo_font_face_t *getOrCreateCairoFaceLocked(const std::string &path) {
     }
     cairo_font_face_t *cface = cairo_ft_font_face_create_for_ft_face(ftFace, FT_LOAD_DEFAULT);
     if (!cface) {
+        FT_Done_Face(ftFace);
+        return nullptr;
+    }
+    if (cairo_font_face_set_user_data(cface, &g_ftFaceUserDataKey, ftFace, destroyFtFaceCallback) !=
+        CAIRO_STATUS_SUCCESS) {
+        cairo_font_face_destroy(cface);
         FT_Done_Face(ftFace);
         return nullptr;
     }
@@ -428,7 +442,6 @@ void shutdownFontManager() {
     std::lock_guard<std::mutex> lk(g_fontMtx);
     for (auto &kv : g_faceCache) {
         if (kv.second.cairoFace) cairo_font_face_destroy(kv.second.cairoFace);
-        if (kv.second.ftFace) FT_Done_Face(kv.second.ftFace);
     }
     g_faceCache.clear();
     g_xmlFamilies.clear();
@@ -436,10 +449,6 @@ void shutdownFontManager() {
     g_scannedFontFiles.clear();
     g_xmlLoaded = false;
     g_loadedXmlSig.clear();
-    if (g_ftLib) {
-        FT_Done_FreeType(g_ftLib);
-        g_ftLib = nullptr;
-    }
 #endif
 }
 

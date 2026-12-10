@@ -54,6 +54,8 @@ bool LpiCache::is_cached(uint16 splid) {
 
 size_t LpiCache::put_cache(uint16 splid, LmaPsbItem lpi_items[],
                            size_t lpi_num) {
+  if (splid >= kFullSplIdStart)
+    return 0;
   uint16 num = kMaxLpiCachePerId;
   if (num > lpi_num)
     num = static_cast<uint16>(lpi_num);
@@ -68,6 +70,8 @@ size_t LpiCache::put_cache(uint16 splid, LmaPsbItem lpi_items[],
 
 size_t LpiCache::get_cache(uint16 splid, LmaPsbItem lpi_items[],
                            size_t lpi_max) {
+  if (splid >= kFullSplIdStart)
+    return 0;
   if (lpi_max > lpi_cache_len_[splid])
     lpi_max = lpi_cache_len_[splid];
 

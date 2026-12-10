@@ -698,6 +698,16 @@ const RuntimePlatformProfile &activeDeviceProfile() {
     return g_activeProfile;
 }
 
+MemoryPolicyConfig activeMemoryProfile() {
+    std::lock_guard<std::mutex> lk(g_profileMutex);
+    return g_activeProfile.memory;
+}
+
+std::string activeDefaultFontFamily() {
+    std::lock_guard<std::mutex> lk(g_profileMutex);
+    return g_activeProfile.defaultFontFamily;
+}
+
 void setActiveDeviceProfile(const RuntimePlatformProfile &profile) {
     {
         std::lock_guard<std::mutex> lk(g_profileMutex);

@@ -366,7 +366,9 @@ JSValue js_global_off(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv
 
 #if defined(OF_WITH_BUILTIN_HW_JSAPIS)
 JSValue js_global_startTextEdit(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    if (!g_win) return JS_NewString(ctx, "");
+    DomBridge *domCheck = DomBridge::fromContext(ctx);
+    if (!g_win || !domCheck || !domCheck->isForeground()) return JS_NewString(ctx, "");
+    const uint64_t ctxGen = domCheck->contextGeneration();
 
     std::string initText;
     std::string placeholder = "输入文字...";
@@ -444,9 +446,9 @@ JSValue js_global_startTextEdit(JSContext *ctx, JSValueConst, int argc, JSValueC
              static_cast<unsigned long long>(g_imeSeq++));
     std::string uuid(uuidBuf);
     g_win->openIme(uuid, initText, placeholder, maxLen,
-        [ctx](const std::string &id, const std::string &finalText, bool confirmed) {
+        [ctx, ctxGen](const std::string &id, const std::string &finalText, bool confirmed) {
             DomBridge *dom = DomBridge::fromContext(ctx);
-            if (!dom) return;
+            if (!dom || dom->contextGeneration() != ctxGen) return;
             std::string jsonPayload =
                 std::string("{\"text\":\"") + escapeJson(finalText) +
                 "\",\"editConfirmed\":" + (confirmed ? "true" : "false") +
@@ -501,7 +503,8 @@ JSValue js_global_startTextEdit(JSContext *ctx, JSValueConst, int argc, JSValueC
             while (JS_ExecutePendingJob(JS_GetRuntime(ctx), &c1) > 0) {}
             dom->markWindowDirty();
         },
-        initialPage);
+        initialPage,
+        ctx);
 
     return JS_NewString(ctx, uuid.c_str());
 }
@@ -5757,7 +5760,6 @@ void registerAllSystemJsapis(WlCairoWindow *window,
                              PowerManager *powerMgr,
                              const SystemSessionHooks &hooks) {
     g_pwr = powerMgr;
-    setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
 
     registerCoreSystemJsapis(window, pkgMgr, hooks);
 
@@ -6022,28 +6024,45 @@ void notifyProxyConnectedById(uint64_t proxyId) {
     }
 }
 
+struct SvcTargetSnap {
+    JSContext *ctx = nullptr;
+    JSRuntime *rt = nullptr;
+    JSValue obj = JS_UNDEFINED;
+};
+
 void notifyServiceReady(const std::string &serviceKey) {
     if (serviceKey.empty()) return;
-    std::vector<std::pair<JSContext *, JSValue>> toConnect;
+    std::vector<SvcTargetSnap> toConnect;
     {
         std::lock_guard<std::mutex> lk(serviceHub().mtx);
         serviceHub().readyServices.insert(serviceKey);
         for (auto &kv : serviceHub().proxies) {
             if (kv.second.serviceKey == serviceKey && !kv.second.connected && kv.second.ctx) {
                 kv.second.connected = true;
-                toConnect.emplace_back(kv.second.ctx, JS_DupValue(kv.second.ctx, kv.second.jsObj));
+                toConnect.push_back(SvcTargetSnap{
+                    kv.second.ctx,
+                    JS_GetRuntime(kv.second.ctx),
+                    JS_DupValue(kv.second.ctx, kv.second.jsObj)
+                });
             }
         }
     }
+    bool connectedAny = false;
     for (auto &item : toConnect) {
-        {
-            ScopedServiceCallbackContext scope(item.first);
-            invokeJsCallbackVoid(item.first, item.second, "onConnected");
-            drainContextPendingJobs(item.first);
+        DomBridge *b = DomBridge::fromContext(item.ctx);
+        if (!b) {
+            if (QJS_IsLiveRuntime(item.rt)) JS_FreeValueRT(item.rt, item.obj);
+            continue;
         }
-        JS_FreeValue(item.first, item.second);
+        connectedAny = true;
+        {
+            ScopedServiceCallbackContext scope(item.ctx);
+            invokeJsCallbackVoid(item.ctx, item.obj, "onConnected");
+            drainContextPendingJobs(item.ctx);
+        }
+        JS_FreeValue(item.ctx, item.obj);
     }
-    if (!toConnect.empty() && g_hooks.notifyServiceLinkState) {
+    if (connectedAny && g_hooks.notifyServiceLinkState) {
         g_hooks.notifyServiceLinkState(serviceKey, true);
     }
 }
@@ -6090,21 +6109,30 @@ static void deliverServiceMessageToProxyObj(JSContext *ctx,
 void deliverServiceMessage(const std::string &serviceKey, const std::string &topic,
                            const std::string &payloadJson) {
     if (serviceKey.empty() || topic.empty()) return;
-    std::vector<std::pair<JSContext *, JSValue>> targets;
+    std::vector<SvcTargetSnap> targets;
     {
         std::lock_guard<std::mutex> lk(serviceHub().mtx);
         for (const auto &kv : serviceHub().proxies) {
             if (kv.second.connected && kv.second.serviceKey == serviceKey && kv.second.ctx) {
-                targets.emplace_back(kv.second.ctx, JS_DupValue(kv.second.ctx, kv.second.jsObj));
+                targets.push_back(SvcTargetSnap{
+                    kv.second.ctx,
+                    JS_GetRuntime(kv.second.ctx),
+                    JS_DupValue(kv.second.ctx, kv.second.jsObj)
+                });
             }
         }
     }
     std::unordered_set<JSContext *> deferredCtxs;
     for (auto &t : targets) {
-        JSContext *ctx = t.first;
-        JSValue obj = t.second;
+        JSContext *ctx = t.ctx;
+        JSRuntime *rt = t.rt;
+        JSValue obj = t.obj;
         DomBridge *b = DomBridge::fromContext(ctx);
-        if (b && !b->isForeground() && !b->hasActiveServices()) {
+        if (!b) {
+            if (QJS_IsLiveRuntime(rt)) JS_FreeValueRT(rt, obj);
+            continue;
+        }
+        if (!b->isForeground() && !b->hasActiveServices()) {
             JS_FreeValue(ctx, obj);
             if (deferredCtxs.insert(ctx).second) {
                 std::lock_guard<std::mutex> lk(serviceHub().mtx);
@@ -6216,7 +6244,7 @@ size_t countPendingServiceCommands() {
 
 void unregisterServiceKey(const std::string &serviceKey) {
     if (serviceKey.empty()) return;
-    std::vector<std::pair<JSContext *, JSValue>> dropped;
+    std::vector<SvcTargetSnap> dropped;
     {
         std::lock_guard<std::mutex> lk(serviceHub().mtx);
         serviceHub().readyServices.erase(serviceKey);
@@ -6224,13 +6252,26 @@ void unregisterServiceKey(const std::string &serviceKey) {
         for (auto &kv : serviceHub().proxies) {
             if (kv.second.serviceKey == serviceKey && kv.second.connected && kv.second.ctx) {
                 kv.second.connected = false;
-                dropped.emplace_back(kv.second.ctx, JS_DupValue(kv.second.ctx, kv.second.jsObj));
+                dropped.push_back(SvcTargetSnap{
+                    kv.second.ctx,
+                    JS_GetRuntime(kv.second.ctx),
+                    JS_DupValue(kv.second.ctx, kv.second.jsObj)
+                });
             }
         }
     }
     for (auto &d : dropped) {
-        invokeJsCallbackVoid(d.first, d.second, "onDisconnected");
-        JS_FreeValue(d.first, d.second);
+        DomBridge *b = DomBridge::fromContext(d.ctx);
+        if (!b) {
+            if (QJS_IsLiveRuntime(d.rt)) JS_FreeValueRT(d.rt, d.obj);
+            continue;
+        }
+        {
+            ScopedServiceCallbackContext scope(d.ctx);
+            invokeJsCallbackVoid(d.ctx, d.obj, "onDisconnected");
+            drainContextPendingJobs(d.ctx);
+        }
+        JS_FreeValue(d.ctx, d.obj);
     }
 }
 

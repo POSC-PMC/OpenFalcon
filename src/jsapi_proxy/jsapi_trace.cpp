@@ -108,6 +108,8 @@ std::string serializeJsValToJson(JSContext *ctx, JSValueConst v) {
         if (fb) {
             out = "\"" + jsonEscapeTrace(fb) + "\"";
             JS_FreeCString(ctx, fb);
+        } else if (JS_HasException(ctx)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
         }
     }
     JS_FreeValue(ctx, jstr);

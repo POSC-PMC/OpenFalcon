@@ -143,8 +143,8 @@ public:
     std::map<uint32_t, std::vector<std::pair<int, JSValue>>> mSignalListeners;                          // +56..103 (LP64) / +32..55 (ILP32)
     uint32_t mNextCallbackId = 0;                                                                       // +104 (LP64) / +56 (ILP32)
     std::map<uint32_t, JSValue> mCallbacks;                                                             // +112..159 (LP64) / +60..83 (ILP32)
-    std::vector<std::function<void(JQBaseObject *, JSContext *)>> mGCCollectHooks;                      // +160..183 (LP64) / +84..95 (ILP32)
-    std::vector<std::function<void(JQBaseObject *, JSRuntime *, JSValue, JS_MarkFunc *)>> mGCMarkHooks; // +184..207 (LP64) / +96..107 (ILP32)
+    std::vector<std::function<void(JQBaseObject *, JSRuntime *, JSValue, JS_MarkFunc *)>> mGCMarkHooks; // +160..183 (LP64) / +84..95 (ILP32)
+    std::vector<std::function<void(JQBaseObject *, JSContext *)>> mGCCollectHooks;                      // +184..207 (LP64) / +96..107 (ILP32)
 
     JQBaseObject(JSContext *ctx = nullptr, JSValue jsObj = JS_UNDEFINED);
     ~JQBaseObject() override;
@@ -182,16 +182,16 @@ static_assert(offsetof(JQBaseObject, mCtx) == 32, "mCtx offset must be 32");
 static_assert(offsetof(JQBaseObject, mSignalListeners) == 56, "mSignalListeners offset must be 56");
 static_assert(offsetof(JQBaseObject, mNextCallbackId) == 104, "mNextCallbackId offset must be 104");
 static_assert(offsetof(JQBaseObject, mCallbacks) == 112, "mCallbacks offset must be 112");
-static_assert(offsetof(JQBaseObject, mGCCollectHooks) == 160, "mGCCollectHooks offset must be 160");
-static_assert(offsetof(JQBaseObject, mGCMarkHooks) == 184, "mGCMarkHooks offset must be 184");
+static_assert(offsetof(JQBaseObject, mGCMarkHooks) == 160, "mGCMarkHooks offset must be 160");
+static_assert(offsetof(JQBaseObject, mGCCollectHooks) == 184, "mGCCollectHooks offset must be 184");
 static_assert(sizeof(JQBaseObject) == 208, "JQBaseObject ABI size must be 208 (0xD0)");
 #else
 static_assert(offsetof(JQBaseObject, mCtx) == 16, "mCtx 32-bit offset must be 16");
 static_assert(offsetof(JQBaseObject, mSignalListeners) == 32, "mSignalListeners 32-bit offset must be 32");
 static_assert(offsetof(JQBaseObject, mNextCallbackId) == 56, "mNextCallbackId 32-bit offset must be 56");
 static_assert(offsetof(JQBaseObject, mCallbacks) == 60, "mCallbacks 32-bit offset must be 60");
-static_assert(offsetof(JQBaseObject, mGCCollectHooks) == 84, "mGCCollectHooks 32-bit offset must be 84");
-static_assert(offsetof(JQBaseObject, mGCMarkHooks) == 96, "mGCMarkHooks 32-bit offset must be 96");
+static_assert(offsetof(JQBaseObject, mGCMarkHooks) == 84, "mGCMarkHooks 32-bit offset must be 84");
+static_assert(offsetof(JQBaseObject, mGCCollectHooks) == 96, "mGCCollectHooks 32-bit offset must be 96");
 static_assert(sizeof(JQBaseObject) == 112, "JQBaseObject 32-bit ABI size must be 112 (0x70)");
 #endif
 
@@ -383,6 +383,8 @@ public:
     JQValue() = default;
     JQValue(JSContext *ctx, JSValue val, bool autoFree = false)
         : mCtx(ctx), mVal(val), mAutoFree(autoFree) {}
+    JQValue(const JQValue &other);
+    JQValue &operator=(const JQValue &other);
     ~JQValue();
 };
 #if INTPTR_MAX == INT64_MAX
@@ -398,6 +400,8 @@ public:
     JQObject() = default;
     JQObject(JSContext *ctx, JSValue val, bool autoFree = false)
         : JQValue(ctx, val, autoFree) {}
+    JQObject(const JQObject &other);
+    JQObject &operator=(const JQObject &other);
     virtual ~JQObject();
 
     void _clearKeyValueMap();

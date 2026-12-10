@@ -287,6 +287,8 @@ size_t DictList::predict(const char16 last_hzs[], uint16 hzs_len,
 
 uint16 DictList::get_lemma_str(LemmaIdType id_lemma, char16 *str_buf,
                                uint16 str_max) {
+  if (NULL != str_buf && str_max > 0)
+    str_buf[0] = static_cast<char16>('\0');
   if (!initialized_ || id_lemma >= start_id_[kMaxLemmaSize] || NULL == str_buf
       || str_max <= 1)
     return 0;
@@ -348,7 +350,7 @@ uint16 DictList::get_splids_for_hanzi(char16 hanzi, uint16 half_splid,
 }
 
 LemmaIdType DictList::get_lemma_id(const char16 *str, uint16 str_len) {
-  if (NULL == str || str_len > kMaxLemmaSize)
+  if (NULL == str || 0 == str_len || str_len > kMaxLemmaSize)
     return 0;
 
   char16 *found = find_pos_startedbyhzs(str, str_len, cmp_func_[str_len - 1]);
@@ -444,12 +446,22 @@ bool DictList::load_list(FILE *fp) {
       start_pos_[kMaxLemmaSize])
     return false;
 
+  for (size_t i = 0; i < kMaxLemmaSize; ++i) {
+    if (start_pos_[i + 1] >= start_pos_[i]) {
+      size_t count = (start_pos_[i + 1] - start_pos_[i]) / (i + 1);
+      size_t min_end_id = start_id_[i] + count;
+      if (start_id_[i + 1] < min_end_id) {
+        start_id_[i + 1] = min_end_id;
+      }
+    }
+  }
+
   initialized_ = true;
   return true;
 }
 
 bool DictList::load_list_aligned(const uint8 *&p, const uint8 *end) {
-  if (NULL == p || p + 8 + (kMaxLemmaSize + 1) * 8 > end)
+  if (NULL == p || end < p || static_cast<size_t>(end - p) < 8 + (kMaxLemmaSize + 1) * 8)
     return false;
 
   initialized_ = false;
@@ -464,6 +476,16 @@ bool DictList::load_list_aligned(const uint8 *&p, const uint8 *end) {
   memcpy(start_id_, p, (kMaxLemmaSize + 1) * sizeof(uint32));
   p += (kMaxLemmaSize + 1) * sizeof(uint32);
 
+  for (size_t i = 0; i < kMaxLemmaSize; ++i) {
+    if (start_pos_[i + 1] >= start_pos_[i]) {
+      size_t count = (start_pos_[i + 1] - start_pos_[i]) / (i + 1);
+      size_t min_end_id = start_id_[i] + count;
+      if (start_id_[i + 1] < min_end_id) {
+        start_id_[i + 1] = min_end_id;
+      }
+    }
+  }
+
   size_t scis_hz_bytes = static_cast<size_t>(scis_num_u32) * sizeof(char16);
   size_t scis_hz_pad = (scis_hz_bytes + 7u) & ~size_t(7u);
   size_t scis_spl_bytes = static_cast<size_t>(scis_num_u32) * sizeof(SpellingId);
@@ -471,7 +493,9 @@ bool DictList::load_list_aligned(const uint8 *&p, const uint8 *end) {
   size_t buf_bytes = static_cast<size_t>(start_pos_[kMaxLemmaSize]) * sizeof(char16);
   size_t buf_pad = (buf_bytes + 7u) & ~size_t(7u);
 
-  if (p + scis_hz_pad + scis_spl_pad + buf_pad > end)
+  size_t rem = static_cast<size_t>(end - p);
+  if (rem < scis_hz_pad || rem - scis_hz_pad < scis_spl_pad ||
+      rem - scis_hz_pad - scis_spl_pad < buf_pad)
     return false;
 
   owns_buf_ = false;

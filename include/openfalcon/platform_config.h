@@ -176,6 +176,8 @@ struct AppOpenFalconManifest {
 
 const RuntimePlatformProfile &activeDeviceProfile();
 void setActiveDeviceProfile(const RuntimePlatformProfile &profile);
+MemoryPolicyConfig activeMemoryProfile();
+std::string activeDefaultFontFamily();
 
 std::string deriveThemeFromPlatformId(const std::string &platformId);
 std::string resolveAppDataDirectory(const std::string &appId, const std::string &workspaceDir = "");

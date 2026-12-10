@@ -92,16 +92,11 @@ SpellingTrie::~SpellingTrie() {
   }
 
   if (NULL != dumb_node_) {
-    delete [] dumb_node_;
+    delete dumb_node_;
   }
 
   if (NULL != splitter_node_) {
-    delete [] splitter_node_;
-  }
-
-  if (NULL != instance_) {
-    delete instance_;
-    instance_ = NULL;
+    delete splitter_node_;
   }
 
   if (NULL != ym_buf_)
@@ -251,7 +246,7 @@ uint16 SpellingTrie::half_to_full(uint16 half_id, uint16 *spl_id_start) const {
 
 uint16 SpellingTrie::full_to_half(uint16 full_id) const {
   if (NULL == root_ || full_id < kFullSplIdStart ||
-      full_id > spelling_num_ + kFullSplIdStart)
+      full_id >= spelling_num_ + kFullSplIdStart)
     return 0;
 
   return f2h_[full_id - kFullSplIdStart];
@@ -314,6 +309,20 @@ bool SpellingTrie::construct(const char* spelling_arr, size_t item_size,
 #ifdef ___BUILD_MODEL___
   node_num_ = 1;
 #endif
+
+  if (NULL != root_) {
+    free_son_trie(root_);
+    delete root_;
+    root_ = NULL;
+  }
+  if (NULL != dumb_node_) {
+    delete dumb_node_;
+    dumb_node_ = NULL;
+  }
+  if (NULL != splitter_node_) {
+    delete splitter_node_;
+    splitter_node_ = NULL;
+  }
 
   root_ = new SpellingNode();
   memset(root_, 0, sizeof(SpellingNode));
@@ -671,6 +680,9 @@ bool SpellingTrie::load_spl_trie(FILE *fp) {
   if (fread(&spl_num_u32, sizeof(uint32), 1, fp) != 1)
     return false;
 
+  if (spl_size_u32 == 0 || spl_size_u32 > 16 || spl_num_u32 == 0 || spl_num_u32 > 2048)
+    return false;
+
   spelling_size_ = spl_size_u32;
   spelling_num_ = spl_num_u32;
 
@@ -696,7 +708,7 @@ bool SpellingTrie::load_spl_trie(FILE *fp) {
 }
 
 bool SpellingTrie::load_spl_trie_aligned(const uint8 *&p, const uint8 *end) {
-  if (NULL == p || p + 16 > end)
+  if (NULL == p || end < p || static_cast<size_t>(end - p) < 16)
     return false;
 
   uint32 spl_size_u32 = 0;
@@ -711,7 +723,8 @@ bool SpellingTrie::load_spl_trie_aligned(const uint8 *&p, const uint8 *end) {
 
   size_t raw_bytes = static_cast<size_t>(spl_size_u32) * static_cast<size_t>(spl_num_u32);
   size_t padded_bytes = (raw_bytes + 7u) & ~size_t(7u);
-  if (spl_size_u32 == 0 || spl_num_u32 == 0 || p + padded_bytes > end)
+  if (spl_size_u32 == 0 || spl_size_u32 > 16 || spl_num_u32 == 0 || spl_num_u32 > 2048 ||
+      static_cast<size_t>(end - p) < padded_bytes)
     return false;
 
   const char *src_arr = reinterpret_cast<const char *>(p);
@@ -752,10 +765,16 @@ uint8 SpellingTrie::get_ym_id(const char *ym_str) {
 }
 
 const char* SpellingTrie::get_spelling_str(uint16 splid) {
+  if (NULL == splstr_queried_ || spelling_size_ == 0)
+    return NULL;
   splstr_queried_[0] = '\0';
+  if (0 == splid)
+    return splstr_queried_;
 
   if (splid >= kFullSplIdStart) {
     splid -= kFullSplIdStart;
+    if (static_cast<size_t>(splid) >= spelling_num_ || NULL == spelling_buf_)
+      return splstr_queried_;
     snprintf(splstr_queried_, spelling_size_, "%s",
              spelling_buf_ + splid * spelling_size_);
   } else {
@@ -788,10 +807,16 @@ unsigned char SpellingTrie::get_spelling_score(uint16 splid) const {
 }
 
 const char16* SpellingTrie::get_spelling_str16(uint16 splid) {
+  if (NULL == splstr16_queried_ || spelling_size_ == 0)
+    return NULL;
   splstr16_queried_[0] = '\0';
+  if (0 == splid)
+    return splstr16_queried_;
 
   if (splid >= kFullSplIdStart) {
     splid -= kFullSplIdStart;
+    if (static_cast<size_t>(splid) >= spelling_num_ || NULL == spelling_buf_)
+      return splstr16_queried_;
     for (size_t pos = 0; pos < spelling_size_; pos++) {
       splstr16_queried_[pos] = static_cast<char16>
           (spelling_buf_[splid * spelling_size_ + pos]);
@@ -823,11 +848,13 @@ const char16* SpellingTrie::get_spelling_str16(uint16 splid) {
 
 size_t SpellingTrie::get_spelling_str16(uint16 splid, char16 *splstr16,
                                         size_t splstr16_len) {
-  if (NULL == splstr16 || splstr16_len < kMaxPinyinSize + 1) return 0;
+  if (NULL == splstr16 || splstr16_len < kMaxPinyinSize + 1 || 0 == splid) return 0;
 
   if (splid >= kFullSplIdStart) {
     splid -= kFullSplIdStart;
-    for (size_t pos = 0; pos <= kMaxPinyinSize; pos++) {
+    if (static_cast<size_t>(splid) >= spelling_num_ || NULL == spelling_buf_)
+      return 0;
+    for (size_t pos = 0; pos <= kMaxPinyinSize && pos < spelling_size_; pos++) {
       splstr16[pos] = static_cast<char16>
           (spelling_buf_[splid * spelling_size_ + pos]);
       if (static_cast<char16>('\0') == splstr16[pos]) {

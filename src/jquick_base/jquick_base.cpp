@@ -258,7 +258,18 @@ void weakref_impl::deref_weak() {
 
 REF_BASE::REF_BASE() : mRefs(new weakref_impl(this)) {}
 
-REF_BASE::~REF_BASE() = default;
+REF_BASE::~REF_BASE() {
+    if (mRefs) {
+        if (mRefs->mBase == this) {
+            mRefs->mBase = nullptr;
+        }
+        if (jquick_atomic_acquire_load(&mRefs->mStrong) == 0 &&
+            jquick_atomic_acquire_load(&mRefs->mWeak) == 0) {
+            delete mRefs;
+        }
+        mRefs = nullptr;
+    }
+}
 
 void REF_BASE::UNREF() {
     decStrong();
@@ -384,6 +395,16 @@ Looper::Looper(bool allowNonCallbacks)
 
 Looper::~Looper() {
     if (tls_looper == this) tls_looper = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_main_looper_mutex);
+        for (auto it = g_thread_loopers.begin(); it != g_thread_loopers.end(); ) {
+            if (it->second.get() == this) {
+                it = g_thread_loopers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     auto *q = static_cast<LooperQueueImpl *>(mInternalQueue);
     if (q) {
         for (auto &st : q->tasks) {
@@ -397,11 +418,16 @@ Looper::~Looper() {
 }
 
 sp<Looper> Looper::myLooper() {
-    if (tls_looper) return sp<Looper>(tls_looper);
     uintptr_t tid = jquick_thread_get_current();
-    std::lock_guard<std::mutex> lk(g_main_looper_mutex);
-    auto it = g_thread_loopers.find(tid);
-    return (it != g_thread_loopers.end()) ? it->second : sp<Looper>();
+    {
+        std::lock_guard<std::mutex> lk(g_main_looper_mutex);
+        auto it = g_thread_loopers.find(tid);
+        if (it != g_thread_loopers.end()) return it->second;
+    }
+    if (tls_looper && tls_looper->getThreadId() == tid) {
+        return sp<Looper>(tls_looper);
+    }
+    return sp<Looper>();
 }
 
 sp<Looper> Looper::getMainLooper() {
@@ -504,6 +530,11 @@ void Looper::quit(bool /*safe*/) {
 void Looper::enqueueAt(Task *task, int64_t due_ms, int what, Handler *owner, void *obj) {
     if (!task) return;
     jquick_mutex_lock(mQueueMutex);
+    if (__atomic_load_n(&mRunning, __ATOMIC_ACQUIRE) == 0) {
+        jquick_mutex_unlock(mQueueMutex);
+        task->tryCleanup();
+        return;
+    }
     auto *q = static_cast<LooperQueueImpl *>(mInternalQueue);
     insertTaskLocked(q, task, due_ms, what, owner, obj);
     jquick_condition_signal(mQueueCond);
@@ -823,6 +854,7 @@ bool Handler::sendMessageAtTime(int what, int arg1, int arg2, void *obj, long lo
             msg.obj = o;
             msg.when = when;
             msg.flags = fl;
+            msg.target = owner;
         }
         void run() override {
             if (owner.get()) owner->dispatchMessage(&msg);
@@ -961,6 +993,12 @@ static void *jquick_thread_entry(void *arg) {
         if (handle) jquick_thread_set_name(handle, th->mName.c_str());
     }
     th->run();
+    {
+        uintptr_t tid = jquick_thread_get_current();
+        std::lock_guard<std::mutex> lk(g_main_looper_mutex);
+        g_thread_loopers.erase(tid);
+        tls_looper = nullptr;
+    }
     jquick_mutex_lock(th->mMutex);
     th->mRunning = false;
     void *toDestroy = th->mThread;
@@ -1063,6 +1101,12 @@ static void *handler_thread_entry(void *arg) {
     jquick_condition_broadcast(ht->mCond);
     jquick_mutex_unlock(ht->mMutex);
     ht->run();
+    {
+        uintptr_t tid = jquick_thread_get_current();
+        std::lock_guard<std::mutex> lk(g_main_looper_mutex);
+        g_thread_loopers.erase(tid);
+        tls_looper = nullptr;
+    }
     jquick_mutex_lock(ht->mMutex);
     ht->mRunning = false;
     void *toDestroy = ht->mThread;

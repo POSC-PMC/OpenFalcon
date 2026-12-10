@@ -636,7 +636,7 @@ char16* MatrixSearch::get_candidate(size_t cand_id, char16 *cand_str,
   // For this case: the current sentence is a word only, and the user fixed it,
   // so the result will be fixed to the sentence space, and
   // lpi_total_ will be set to 0.
-  if (0 == lpi_total_) {
+  if (0 == lpi_total_ || cand_id >= lpi_total_) {
     return get_candidate0(cand_str, max_len, NULL, false);
   }
 
@@ -830,6 +830,9 @@ size_t MatrixSearch::choose(size_t cand_id) {
   } else {
     cand_id--;
   }
+
+  if (cand_id >= lpi_total_)
+    return 0;
 
   // 2. It is not the full sentence candidate.
   // Find the length of the candidate.
@@ -1172,7 +1175,7 @@ void MatrixSearch::prepare_candidates() {
 
   lpi_total_ = 0;
   size_t lpi_num_full_match = 0;  // Number of items which are fully-matched.
-  while (lma_size > 0) {
+  while (lma_size > 0 && lpi_total_ < kMaxLmaPsbItems) {
     size_t lma_num;
     lma_num = get_lpis(spl_id_ + fixed_hzs_, lma_size,
                        lpi_items_ + lpi_total_,
@@ -1459,7 +1462,8 @@ size_t MatrixSearch::extend_dmi(DictExtPara *dep, DictMatchInfo *dmi_s) {
     lpi_total_ = lpi_num;
 
   if (NULL == dmi_s) {  // from root
-    assert(0 != handles[0]);
+    if (0 == handles[0] && NULL == user_dict_)
+      return 0;
     mtrx_dmi_fr = dmi_pool_used_;
   }
 
@@ -1702,7 +1706,7 @@ char16* MatrixSearch::get_candidate0(char16 *cand_str, size_t max_len,
 size_t MatrixSearch::get_lpis(const uint16* splid_str, size_t splid_str_len,
                               LmaPsbItem* lma_buf, size_t max_lma_buf,
                               const char16 *pfullsent, bool sort_by_psb) {
-  if (splid_str_len > kMaxLemmaSize)
+  if (splid_str_len > kMaxLemmaSize || 0 == max_lma_buf || NULL == lma_buf)
     return 0;
 
   size_t num1 = dict_trie_->get_lpis(splid_str, splid_str_len,
@@ -1723,12 +1727,14 @@ size_t MatrixSearch::get_lpis(const uint16* splid_str, size_t splid_str_len,
     LmaPsbStrItem *lpsis = reinterpret_cast<LmaPsbStrItem*>(lma_buf + num);
     size_t lpsi_num = (max_lma_buf - num) * sizeof(LmaPsbItem) /
         sizeof(LmaPsbStrItem);
-    assert(lpsi_num > num);
+    if (0 == lpsi_num)
+      return 0;
     if (num > lpsi_num) num = lpsi_num;
     lpsi_num = num;
 
     for (size_t pos = 0; pos < lpsi_num; pos++) {
       lpsis[pos].lpi = lma_buf[pos];
+      lpsis[pos].str[0] = static_cast<char16>('\0');
       get_lemma_str(lma_buf[pos].id, lpsis[pos].str, kMaxLemmaSize + 1);
     }
 
@@ -1801,6 +1807,8 @@ size_t MatrixSearch::get_lpis(const uint16* splid_str, size_t splid_str_len,
 uint16 MatrixSearch::get_lemma_str(LemmaIdType id_lemma, char16 *str_buf,
                                    uint16 str_max) {
   uint16 str_len = 0;
+  if (NULL != str_buf && str_max > 0)
+    str_buf[0] = static_cast<char16>('\0');
 
   if (is_system_lemma(id_lemma)) {
     str_len = dict_trie_->get_lemma_str(id_lemma, str_buf, str_max);
@@ -1866,6 +1874,7 @@ size_t MatrixSearch::inner_predict(const char16 *fixed_buf, uint16 fixed_len,
                                    char16 predict_buf[][kMaxPredictSize + 1],
                                    size_t buf_len) {
   size_t res_total = 0;
+  reset_search0();
   memset(npre_items_, 0, sizeof(NPredictItem) * npre_items_len_);
   // In order to shorten the comments, j-character candidates predicted by
   // i-character prefix are called P(i,j). All candiates predicted by

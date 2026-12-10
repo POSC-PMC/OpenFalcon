@@ -628,7 +628,9 @@ static const char *const kPreVueBootstrapJs = R"JS(
       // Allow component @click / NativeTextEditor to run first on current tick
       var selfEl = this;
       g.setTimeout(function() {
-        if (!__of_is_ime_active() && selfEl._listeners && (selfEl._listeners.input || selfEl._listeners.change)) {
+        if (!__of_is_ime_active() &&
+            (typeof __of_is_node_mounted !== "function" || __of_is_node_mounted(selfEl._nid)) &&
+            selfEl._listeners && (selfEl._listeners.input || selfEl._listeners.change)) {
           __of_open_element_ime(selfEl._nid, selfEl._attrs.value || "", selfEl._attrs.placeholder || "",
                                 Number(selfEl._attrs.maxlength) || -1);
         }

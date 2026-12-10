@@ -138,7 +138,7 @@ class MatrixSearch {
   static const bool kOnlyUserDictPredict = false;
 
   // The maximum buffer to store LmaPsbItems.
-  static const size_t kMaxLmaPsbItems = 1450;
+  static const size_t kMaxLmaPsbItems = 2560;
 
   // How many rows for each step.
   static const size_t kMaxNodeARow = 5;

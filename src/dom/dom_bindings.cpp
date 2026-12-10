@@ -30,6 +30,7 @@ int64_t bridgeMonotonicMs() {
 std::mutex g_bridgeRegistryMutex;
 std::unordered_map<JSContext *, DomBridge *> g_bridgeRegistry;
 std::unordered_map<JSRuntime *, DomBridge *> g_runtimeBridgeRegistry;
+std::atomic<uint64_t> g_nextDomBridgeContextGen{1};
 JSClassID g_domNodeGcClassId = 0;
 
 void registerBridgeContext(JSContext *ctx, DomBridge *bridge) {
@@ -414,7 +415,13 @@ JSValue js_of_insert_before(JSContext *ctx, JSValueConst, int, JSValueConst *arg
     DomNode *p = bridge->getNode(pid);
     DomNode *c = bridge->getNode(cid);
     DomNode *r = rid > 0 ? bridge->getNode(rid) : nullptr;
-    if (!p || !c) return JS_UNDEFINED;
+    if (!p || !c || p == c) return JS_UNDEFINED;
+    for (DomNode *anc = p; anc; anc = anc->parent) {
+        if (anc == c) return JS_UNDEFINED;
+    }
+    if (r && (r == c || r->parent != p)) {
+        r = nullptr;
+    }
 
     if (c->parent) {
         DomNode *oldP = c->parent;
@@ -459,161 +466,158 @@ JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
     if (!bridge) return JS_UNDEFINED;
     int32_t id = 0;
     JS_ToInt32(ctx, &id, argv[0]);
-    DomNode *n = bridge->getNode(id);
-    if (!n) return JS_UNDEFINED;
     const char *k = JS_ToCString(ctx, argv[1]);
     const char *v = JS_ToCString(ctx, argv[2]);
-    if (k) {
-        std::string ks(k);
-        std::string vs(v ? v : "");
-        if (ks == "__resetLoadmore") {
-            n->lastLoadmoreContentH = -1.0f;
-        } else if (n->tag == "slider" && ks == "index") {
-            auto existingIdx = n->attrs.find(ks);
-            bool sameIdx = (existingIdx != n->attrs.end() && existingIdx->second == vs);
+    if (!k) {
+        if (v) JS_FreeCString(ctx, v);
+        return JS_UNDEFINED;
+    }
+    std::string ks(k);
+    std::string vs(v ? v : "");
+    JS_FreeCString(ctx, k);
+    if (v) JS_FreeCString(ctx, v);
+
+    DomNode *n = bridge->getNode(id);
+    if (!n) return JS_UNDEFINED;
+    if (ks == "__resetLoadmore") {
+        n->lastLoadmoreContentH = -1.0f;
+    } else if (n->tag == "slider" && ks == "index") {
+        auto existingIdx = n->attrs.find(ks);
+        bool sameIdx = (existingIdx != n->attrs.end() && existingIdx->second == vs);
+        if (vs.empty()) n->attrs.erase(ks);
+        else n->attrs[ks] = vs;
+        int idx = vs.empty() ? 0 : std::max(0, std::atoi(vs.c_str()));
+        if (sameIdx && bridge->hasActiveAnimation()) {
+            return JS_UNDEFINED;
+        }
+        bridge->cancelScrollAnimation();
+        n->pendingSliderIndex = idx;
+        if (n->layoutValid) {
+            if (n->isHorizontalScroller() && n->layout.w > 0.5f) {
+                float maxX = std::max(0.0f, n->layout.contentW - n->layout.w);
+                n->scrollX = std::clamp(idx * n->layout.w, 0.0f, maxX);
+                n->scrollY = 0.0f;
+                n->pendingSliderIndex = -1;
+            } else if (!n->isHorizontalScroller() && n->layout.h > 0.5f) {
+                float maxY = std::max(0.0f, n->layout.contentH - n->layout.h);
+                n->scrollY = std::clamp(idx * n->layout.h, 0.0f, maxY);
+                n->scrollX = 0.0f;
+                n->pendingSliderIndex = -1;
+            }
+        } else {
+            n->markLayoutDirty();
+        }
+        bridge->markWindowDirty();
+    } else {
+        if (ks == "__anim_cmd") {
+            if (n->tag == "image-frame") {
+                if (vs == "start" || vs == "play") {
+                    n->imageFrameIndex = 0;
+                    n->imageFrameCompletedLoops = 0;
+                    n->imageFrameFinished = false;
+                    n->imageFramePlaying = !n->imageFrames.empty();
+                    n->imageFrameLastTickMs = 0;
+                    bridge->markWindowDirty();
+                } else if (vs == "resume") {
+                    n->imageFrameFinished = false;
+                    n->imageFramePlaying = !n->imageFrames.empty();
+                    n->imageFrameLastTickMs = 0;
+                    bridge->markWindowDirty();
+                } else if (vs == "pause") {
+                    n->imageFramePlaying = false;
+                } else if (vs == "stop") {
+                    n->imageFramePlaying = false;
+                    n->imageFrameIndex = 0;
+                    n->imageFrameCompletedLoops = 0;
+                    n->imageFrameFinished = false;
+                    bridge->markWindowDirty();
+                }
+            }
+            return JS_UNDEFINED;
+        }
+        if (n->tag == "seekbar" && ks == "value" &&
+            bridge->activeSeekbarNodeId() == id && bridge->isSeekbarDragging()) {
+            return JS_UNDEFINED;
+        }
+        auto existing = n->attrs.find(ks);
+        bool unchanged = vs.empty() ? (existing == n->attrs.end())
+                                    : (existing != n->attrs.end() && existing->second == vs);
+        if (!unchanged) {
             if (vs.empty()) n->attrs.erase(ks);
             else n->attrs[ks] = vs;
-            int idx = vs.empty() ? 0 : std::max(0, std::atoi(vs.c_str()));
-            if (sameIdx && bridge->hasActiveAnimation()) {
-                if (k) JS_FreeCString(ctx, k);
-                if (v) JS_FreeCString(ctx, v);
-                return JS_UNDEFINED;
-            }
-            bridge->cancelScrollAnimation();
-            n->pendingSliderIndex = idx;
-            if (n->layoutValid) {
-                if (n->isHorizontalScroller() && n->layout.w > 0.5f) {
-                    float maxX = std::max(0.0f, n->layout.contentW - n->layout.w);
-                    n->scrollX = std::clamp(idx * n->layout.w, 0.0f, maxX);
-                    n->scrollY = 0.0f;
-                    n->pendingSliderIndex = -1;
-                } else if (!n->isHorizontalScroller() && n->layout.h > 0.5f) {
-                    float maxY = std::max(0.0f, n->layout.contentH - n->layout.h);
-                    n->scrollY = std::clamp(idx * n->layout.h, 0.0f, maxY);
-                    n->scrollX = 0.0f;
-                    n->pendingSliderIndex = -1;
+            if (n->tag == "image-frame") {
+                if (ks == "src") {
+                    DomNode::parseImageFrameSrc(vs, n->imageFrames);
+                    n->imageFrameIndex = 0;
+                    n->imageFrameCompletedLoops = 0;
+                    n->imageFrameFinished = false;
+                    n->imageFrameLastTickMs = 0;
+                    n->imageFramePlaying = (n->imageFrameAutoPlay && !n->imageFrames.empty());
+                } else if (ks == "interval") {
+                    int iv = vs.empty() ? 40 : std::atoi(vs.c_str());
+                    n->imageFrameIntervalMs = std::max(16, iv);
+                } else if (ks == "fps") {
+                    int fps = vs.empty() ? 25 : std::max(1, std::atoi(vs.c_str()));
+                    n->imageFrameIntervalMs = std::max(16, 1000 / fps);
+                } else if (ks == "loopCount" || ks == "loop-count" || ks == "loop" || ks == "repeat") {
+                    if (vs == "true" || vs == "infinite") {
+                        n->imageFrameLoopCount = 0;
+                    } else if (vs == "false") {
+                        n->imageFrameLoopCount = 1;
+                    } else if (vs.empty()) {
+                        n->imageFrameLoopCount = 1;
+                    } else {
+                        int lc = std::atoi(vs.c_str());
+                        n->imageFrameLoopCount = (lc <= 0) ? 0 : lc;
+                    }
+                } else if (ks == "autoPlay" || ks == "auto-play" || ks == "autoplay") {
+                    bool ap = (vs != "false" && vs != "0");
+                    n->imageFrameAutoPlay = ap;
+                    if (ap && !n->imageFrames.empty() && !n->imageFramePlaying && !n->imageFrameFinished) {
+                        n->imageFramePlaying = true;
+                        n->imageFrameLastTickMs = 0;
+                    } else if (!ap) {
+                        n->imageFramePlaying = false;
+                    }
+                } else if (ks == "index" || ks == "frame") {
+                    int idx = vs.empty() ? 0 : std::max(0, std::atoi(vs.c_str()));
+                    n->imageFrameIndex = static_cast<size_t>(idx);
                 }
-            } else {
+            }
+            if (ks == "src" ||
+                (n->tag == "qrcode" &&
+                 (ks == "qrcodeText" || ks == "value" || ks == "text" || ks == "content" ||
+                  ks == "size" || ks == "backgroundSize" || ks == "qrSize" || ks == "qrScale"))) {
+                n->attrs.erase("__natW");
+                n->attrs.erase("__natH");
+                n->clearInlineImage();
+                n->notifiedImgHash = 0;
+                n->notifiedImgState = 0;
+                n->markLayoutDirty();
+            } else if (ks == "lines") {
+                n->style.maxLines = vs.empty() ? 0 : std::max(0, std::atoi(vs.c_str()));
+                n->markLayoutDirty();
+            } else if (ks == "show" || ks == "visible") {
+                if (n->tag == "modal") {
+                    n->style.displayNone = !isModalShown(n);
+                    const auto &prof = activeDeviceProfile();
+                    float vw = bridge->window() ? static_cast<float>(bridge->window()->logicalWidth()) : static_cast<float>(prof.screenWidth);
+                    float vh = bridge->window() ? static_cast<float>(bridge->window()->logicalHeight()) : static_cast<float>(prof.screenHeight);
+                    enforceModalStyle(n, n->style, vw, vh);
+                    n->markLayoutDirty();
+                }
+            } else if (n->tag == "seekbar" && (ks == "value" || ks == "min" || ks == "max" || ks == "step")) {
+                bridge->markWindowDirty();
+            } else if (ks == "value" || ks == "min" || ks == "max" || ks == "step" ||
+                       ks == "placeholder" || ks == "pseudoRef" || ks == "pseudo-ref" ||
+                       ks == "scrollDirection" || ks == "scroll-direction" || ks == "vertical" ||
+                       ks == "width" || ks == "height") {
+                n->invalidateTextCache();
                 n->markLayoutDirty();
             }
             bridge->markWindowDirty();
-        } else {
-            if (ks == "__anim_cmd") {
-                if (n->tag == "image-frame") {
-                    if (vs == "start" || vs == "play") {
-                        n->imageFrameIndex = 0;
-                        n->imageFrameCompletedLoops = 0;
-                        n->imageFrameFinished = false;
-                        n->imageFramePlaying = !n->imageFrames.empty();
-                        n->imageFrameLastTickMs = 0;
-                        bridge->markWindowDirty();
-                    } else if (vs == "resume") {
-                        n->imageFrameFinished = false;
-                        n->imageFramePlaying = !n->imageFrames.empty();
-                        n->imageFrameLastTickMs = 0;
-                        bridge->markWindowDirty();
-                    } else if (vs == "pause") {
-                        n->imageFramePlaying = false;
-                    } else if (vs == "stop") {
-                        n->imageFramePlaying = false;
-                        n->imageFrameIndex = 0;
-                        n->imageFrameCompletedLoops = 0;
-                        n->imageFrameFinished = false;
-                        bridge->markWindowDirty();
-                    }
-                }
-                if (k) JS_FreeCString(ctx, k);
-                if (v) JS_FreeCString(ctx, v);
-                return JS_UNDEFINED;
-            }
-            if (n->tag == "seekbar" && ks == "value" &&
-                bridge->activeSeekbarNodeId() == id && bridge->isSeekbarDragging()) {
-                if (k) JS_FreeCString(ctx, k);
-                if (v) JS_FreeCString(ctx, v);
-                return JS_UNDEFINED;
-            }
-            auto existing = n->attrs.find(ks);
-            bool unchanged = vs.empty() ? (existing == n->attrs.end())
-                                        : (existing != n->attrs.end() && existing->second == vs);
-            if (!unchanged) {
-                if (vs.empty()) n->attrs.erase(ks);
-                else n->attrs[ks] = vs;
-                if (n->tag == "image-frame") {
-                    if (ks == "src") {
-                        DomNode::parseImageFrameSrc(vs, n->imageFrames);
-                        n->imageFrameIndex = 0;
-                        n->imageFrameCompletedLoops = 0;
-                        n->imageFrameFinished = false;
-                        n->imageFrameLastTickMs = 0;
-                        n->imageFramePlaying = (n->imageFrameAutoPlay && !n->imageFrames.empty());
-                    } else if (ks == "interval") {
-                        int iv = vs.empty() ? 40 : std::atoi(vs.c_str());
-                        n->imageFrameIntervalMs = std::max(16, iv);
-                    } else if (ks == "fps") {
-                        int fps = vs.empty() ? 25 : std::max(1, std::atoi(vs.c_str()));
-                        n->imageFrameIntervalMs = std::max(16, 1000 / fps);
-                    } else if (ks == "loopCount" || ks == "loop-count" || ks == "loop" || ks == "repeat") {
-                        if (vs == "true" || vs == "infinite") {
-                            n->imageFrameLoopCount = 0;
-                        } else if (vs == "false") {
-                            n->imageFrameLoopCount = 1;
-                        } else if (vs.empty()) {
-                            n->imageFrameLoopCount = 1;
-                        } else {
-                            int lc = std::atoi(vs.c_str());
-                            n->imageFrameLoopCount = (lc <= 0) ? 0 : lc;
-                        }
-                    } else if (ks == "autoPlay" || ks == "auto-play" || ks == "autoplay") {
-                        bool ap = (vs != "false" && vs != "0");
-                        n->imageFrameAutoPlay = ap;
-                        if (ap && !n->imageFrames.empty() && !n->imageFramePlaying && !n->imageFrameFinished) {
-                            n->imageFramePlaying = true;
-                            n->imageFrameLastTickMs = 0;
-                        } else if (!ap) {
-                            n->imageFramePlaying = false;
-                        }
-                    } else if (ks == "index" || ks == "frame") {
-                        int idx = vs.empty() ? 0 : std::max(0, std::atoi(vs.c_str()));
-                        n->imageFrameIndex = static_cast<size_t>(idx);
-                    }
-                }
-                if (ks == "src" ||
-                    (n->tag == "qrcode" &&
-                     (ks == "qrcodeText" || ks == "value" || ks == "text" || ks == "content" ||
-                      ks == "size" || ks == "backgroundSize" || ks == "qrSize" || ks == "qrScale"))) {
-                    n->attrs.erase("__natW");
-                    n->attrs.erase("__natH");
-                    n->clearInlineImage();
-                    n->notifiedImgHash = 0;
-                    n->notifiedImgState = 0;
-                    n->markLayoutDirty();
-                } else if (ks == "lines") {
-                    n->style.maxLines = vs.empty() ? 0 : std::max(0, std::atoi(vs.c_str()));
-                    n->markLayoutDirty();
-                } else if (ks == "show" || ks == "visible") {
-                    if (n->tag == "modal") {
-                        n->style.displayNone = !isModalShown(n);
-                        const auto &prof = activeDeviceProfile();
-                        float vw = bridge->window() ? static_cast<float>(bridge->window()->logicalWidth()) : static_cast<float>(prof.screenWidth);
-                        float vh = bridge->window() ? static_cast<float>(bridge->window()->logicalHeight()) : static_cast<float>(prof.screenHeight);
-                        enforceModalStyle(n, n->style, vw, vh);
-                        n->markLayoutDirty();
-                    }
-                } else if (n->tag == "seekbar" && (ks == "value" || ks == "min" || ks == "max" || ks == "step")) {
-                    bridge->markWindowDirty();
-                } else if (ks == "value" || ks == "min" || ks == "max" || ks == "step" ||
-                           ks == "placeholder" || ks == "pseudoRef" || ks == "pseudo-ref" ||
-                           ks == "scrollDirection" || ks == "scroll-direction" || ks == "vertical" ||
-                           ks == "width" || ks == "height") {
-                    n->invalidateTextCache();
-                    n->markLayoutDirty();
-                }
-                bridge->markWindowDirty();
-            }
         }
     }
-    if (k) JS_FreeCString(ctx, k);
-    if (v) JS_FreeCString(ctx, v);
     return JS_UNDEFINED;
 }
 
@@ -622,11 +626,11 @@ JSValue js_of_set_text(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
     if (!bridge) return JS_UNDEFINED;
     int32_t id = 0;
     JS_ToInt32(ctx, &id, argv[0]);
-    DomNode *n = bridge->getNode(id);
-    if (!n) return JS_UNDEFINED;
     const char *t = JS_ToCString(ctx, argv[1]);
     std::string nextTxt(t ? t : "");
     if (t) JS_FreeCString(ctx, t);
+    DomNode *n = bridge->getNode(id);
+    if (!n) return JS_UNDEFINED;
     if (n->text != nextTxt) {
         n->text = std::move(nextTxt);
         n->invalidateTextCache();
@@ -650,11 +654,9 @@ JSValue js_of_apply_cached_style(JSContext *ctx, JSValueConst, int argc, JSValue
 
 JSValue js_of_apply_style_batch(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     DomBridge *bridge = DomBridge::fromContext(ctx);
-    if (!bridge || argc < 2) return JS_UNDEFINED;
+    if (!bridge || argc < 2 || !JS_IsObject(argv[1])) return JS_UNDEFINED;
     int32_t id = 0;
     JS_ToInt32(ctx, &id, argv[0]);
-    DomNode *n = bridge->getNode(id);
-    if (!n || !JS_IsObject(argv[1])) return JS_UNDEFINED;
 
     ComputedStyle fresh;
     float vw = static_cast<float>(bridge->window()->logicalWidth());
@@ -688,6 +690,9 @@ JSValue js_of_apply_style_batch(JSContext *ctx, JSValueConst, int argc, JSValueC
         if (ck) JS_FreeCString(ctx, ck);
     }
 
+    DomNode *n = bridge->getNode(id);
+    if (!n) return JS_UNDEFINED;
+
     if (fresh.maxLines == 0) {
         auto itLines = n->attrs.find("lines");
         if (itLines != n->attrs.end() && !itLines->second.empty()) {
@@ -708,45 +713,46 @@ JSValue js_of_set_event_flag(JSContext *ctx, JSValueConst, int, JSValueConst *ar
     if (!bridge) return JS_UNDEFINED;
     int32_t id = 0;
     JS_ToInt32(ctx, &id, argv[0]);
+    const char *t = JS_ToCString(ctx, argv[1]);
+    if (!t) return JS_UNDEFINED;
+    std::string evName(t);
+    JS_FreeCString(ctx, t);
+    bool en = JS_ToBool(ctx, argv[2]) > 0;
     DomNode *n = bridge->getNode(id);
     if (!n) return JS_UNDEFINED;
-    const char *t = JS_ToCString(ctx, argv[1]);
-    bool en = JS_ToBool(ctx, argv[2]);
-    if (t) {
-        if (strcmp(t, "click") == 0 || strcmp(t, "tap") == 0) n->hasEventClick = en;
-        else if (strcmp(t, "itemclick") == 0) n->hasEventItemClick = en;
-        else if (strcmp(t, "longpress") == 0) n->hasEventLongPress = en;
-        else if (strcmp(t, "scroll") == 0) n->hasEventScroll = en;
-        else if (strcmp(t, "scrollstart") == 0) n->hasEventScrollStart = en;
-        else if (strcmp(t, "scrollend") == 0) n->hasEventScrollEnd = en;
-        else if (strcmp(t, "scrolltolower") == 0) n->hasEventScrollToLower = en;
-        else if (strncmp(t, "touch", 5) == 0) n->hasEventTouch = en;
-        else if (strcmp(t, "input") == 0 || strcmp(t, "change") == 0) n->hasEventInput = en;
-        else if (strcmp(t, "changing") == 0) n->hasEventChanging = en;
-        else if (strcmp(t, "dismiss") == 0) n->hasEventDismiss = en;
-        else if (strcmp(t, "appear") == 0) {
-            n->hasEventAppear = en;
-            bridge->registerAppearNode(id, n->hasEventAppear || n->hasEventDisappear);
-            if (en) bridge->markWindowDirty();
-        } else if (strcmp(t, "disappear") == 0) {
-            n->hasEventDisappear = en;
-            bridge->registerAppearNode(id, n->hasEventAppear || n->hasEventDisappear);
-        } else if (strcmp(t, "load") == 0) {
-            n->hasEventLoad = en;
-            if (en) bridge->markWindowDirty();
-        } else if (strcmp(t, "error") == 0) {
-            n->hasEventError = en;
-            if (en) bridge->markWindowDirty();
-        } else if (strcmp(t, "loadmore") == 0) {
-            n->hasEventLoadmore = en;
-        } else if (strcmp(t, "end") == 0) {
-            n->hasEventEnd = en;
-        } else if (strcmp(t, "finish") == 0) {
-            n->hasEventFinish = en;
-        } else if (en && isCompatAuditEnabled()) {
-            recordCompatIssue("unhandled_dom_event", "<" + n->tag + "> @" + t, "", bridge->appId());
-        }
-        JS_FreeCString(ctx, t);
+    const char *ts = evName.c_str();
+    if (strcmp(ts, "click") == 0 || strcmp(ts, "tap") == 0) n->hasEventClick = en;
+    else if (strcmp(ts, "itemclick") == 0) n->hasEventItemClick = en;
+    else if (strcmp(ts, "longpress") == 0) n->hasEventLongPress = en;
+    else if (strcmp(ts, "scroll") == 0) n->hasEventScroll = en;
+    else if (strcmp(ts, "scrollstart") == 0) n->hasEventScrollStart = en;
+    else if (strcmp(ts, "scrollend") == 0) n->hasEventScrollEnd = en;
+    else if (strcmp(ts, "scrolltolower") == 0) n->hasEventScrollToLower = en;
+    else if (strncmp(ts, "touch", 5) == 0) n->hasEventTouch = en;
+    else if (strcmp(ts, "input") == 0 || strcmp(ts, "change") == 0) n->hasEventInput = en;
+    else if (strcmp(ts, "changing") == 0) n->hasEventChanging = en;
+    else if (strcmp(ts, "dismiss") == 0) n->hasEventDismiss = en;
+    else if (strcmp(ts, "appear") == 0) {
+        n->hasEventAppear = en;
+        bridge->registerAppearNode(id, n->hasEventAppear || n->hasEventDisappear);
+        if (en) bridge->markWindowDirty();
+    } else if (strcmp(ts, "disappear") == 0) {
+        n->hasEventDisappear = en;
+        bridge->registerAppearNode(id, n->hasEventAppear || n->hasEventDisappear);
+    } else if (strcmp(ts, "load") == 0) {
+        n->hasEventLoad = en;
+        if (en) bridge->markWindowDirty();
+    } else if (strcmp(ts, "error") == 0) {
+        n->hasEventError = en;
+        if (en) bridge->markWindowDirty();
+    } else if (strcmp(ts, "loadmore") == 0) {
+        n->hasEventLoadmore = en;
+    } else if (strcmp(ts, "end") == 0) {
+        n->hasEventEnd = en;
+    } else if (strcmp(ts, "finish") == 0) {
+        n->hasEventFinish = en;
+    } else if (en && isCompatAuditEnabled()) {
+        recordCompatIssue("unhandled_dom_event", "<" + n->tag + "> @" + evName, "", bridge->appId());
     }
     return JS_UNDEFINED;
 }
@@ -858,8 +864,36 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
     if (!bridge || argc < 2) return JS_UNDEFINED;
     int32_t id = 0;
     JS_ToInt32(ctx, &id, argv[0]);
+    const char *opCstr = JS_ToCString(ctx, argv[1]);
+    if (!opCstr) return JS_UNDEFINED;
+    std::string opStr(opCstr);
+    JS_FreeCString(ctx, opCstr);
+
+    // Extract all JS arguments before fetching DomNode * / CanvasDrawState & so
+    // getter/GC re-entrancy cannot invalidate the node pointer mid-call.
+    double dArgs[8] = {0.0};
+    for (int i = 2; i < argc && i < 8; ++i) {
+        if (JS_IsNumber(argv[i]) || JS_IsBool(argv[i]) || JS_IsString(argv[i])) {
+            JS_ToFloat64(ctx, &dArgs[i], argv[i]);
+        }
+    }
+    bool arcNeg = (opStr == "arc" && argc > 7 && JS_ToBool(ctx, argv[7]) > 0);
+    std::string fsStr, ssStr, fntStr, txtStr;
+    bool hasFs = false, hasSs = false, hasFnt = false, hasTxt = false;
+    if (opStr == "state" && argc >= 8) {
+        const char *fs = JS_ToCString(ctx, argv[2]);
+        const char *ss = JS_ToCString(ctx, argv[3]);
+        const char *fnt = JS_ToCString(ctx, argv[5]);
+        if (fs) { fsStr = fs; hasFs = true; JS_FreeCString(ctx, fs); }
+        if (ss) { ssStr = ss; hasSs = true; JS_FreeCString(ctx, ss); }
+        if (fnt) { fntStr = fnt; hasFnt = true; JS_FreeCString(ctx, fnt); }
+    } else if ((opStr == "fillText" && argc >= 5) || (opStr == "measureText" && argc >= 3)) {
+        const char *txt = JS_ToCString(ctx, argv[2]);
+        if (txt) { txtStr = txt; hasTxt = true; JS_FreeCString(ctx, txt); }
+    }
+
     DomNode *n = bridge->getNode(id);
-    if (!n) return JS_UNDEFINED;
+    if (!n) return (opStr == "measureText") ? JS_NewFloat64(ctx, 0.0) : JS_UNDEFINED;
 
     int cw = n->attrs.count("width") ? std::max(1, std::atoi(n->attrs["width"].c_str()))
                                      : std::max(1, static_cast<int>(n->layout.w > 0 ? n->layout.w : 300));
@@ -878,25 +912,16 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
         st.cr = cairo_create(n->canvasSurface);
     }
     cairo_t *cr = st.cr;
-    const char *op = JS_ToCString(ctx, argv[1]);
-    if (!op) return JS_UNDEFINED;
-
     auto argD = [&](int idx) -> double {
-        double d = 0.0;
-        if (idx < argc) JS_ToFloat64(ctx, &d, argv[idx]);
-        return d;
+        return (idx >= 0 && idx < 8) ? dArgs[idx] : 0.0;
     };
 
-    if (strcmp(op, "state") == 0 && argc >= 8) {
-        const char *fs = JS_ToCString(ctx, argv[2]);
-        const char *ss = JS_ToCString(ctx, argv[3]);
-        const char *fnt = JS_ToCString(ctx, argv[5]);
-        if (fs) { st.fill = parseCssColor(fs); JS_FreeCString(ctx, fs); }
-        if (ss) { st.stroke = parseCssColor(ss); JS_FreeCString(ctx, ss); }
+    if (opStr == "state" && argc >= 8) {
+        if (hasFs) st.fill = parseCssColor(fsStr);
+        if (hasSs) st.stroke = parseCssColor(ssStr);
         st.lineWidth = argD(4);
-        if (fnt) {
-            std::string fsStr(fnt);
-            std::string fsLower = fsStr;
+        if (hasFnt) {
+            std::string fsLower = fntStr;
             for (char &c : fsLower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             st.fontBold = (fsLower.find("bold") != std::string::npos ||
                            fsLower.find("600") != std::string::npos ||
@@ -920,22 +945,21 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
                 }
             }
             if (parsedPx <= 1.0) {
-                double cand = std::strtod(fnt, nullptr);
+                double cand = std::strtod(fntStr.c_str(), nullptr);
                 if (cand > 1.0) parsedPx = cand;
             }
             if (parsedPx > 1.0) st.fontSize = parsedPx;
-            JS_FreeCString(ctx, fnt);
         }
         st.alpha = std::clamp(argD(7), 0.0, 1.0);
-    } else if (strcmp(op, "save") == 0) {
+    } else if (opStr == "save") {
         cairo_save(cr);
-    } else if (strcmp(op, "restore") == 0) {
+    } else if (opStr == "restore") {
         cairo_restore(cr);
-    } else if (strcmp(op, "scale") == 0) {
+    } else if (opStr == "scale") {
         cairo_scale(cr, argD(2), argD(3));
-    } else if (strcmp(op, "translate") == 0) {
+    } else if (opStr == "translate") {
         cairo_translate(cr, argD(2), argD(3));
-    } else if (strcmp(op, "clearRect") == 0) {
+    } else if (opStr == "clearRect") {
         cairo_save(cr);
         cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
         cairo_rectangle(cr, argD(2), argD(3), argD(4), argD(5));
@@ -943,74 +967,68 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
         cairo_restore(cr);
         ++n->canvasGen;
         bridge->markWindowDirty();
-    } else if (strcmp(op, "fillRect") == 0) {
+    } else if (opStr == "fillRect") {
         cairo_set_source_rgba(cr, st.fill.r, st.fill.g, st.fill.b, st.fill.a * st.alpha);
         cairo_rectangle(cr, argD(2), argD(3), argD(4), argD(5));
         cairo_fill(cr);
         ++n->canvasGen;
         bridge->markWindowDirty();
-    } else if (strcmp(op, "strokeRect") == 0) {
+    } else if (opStr == "strokeRect") {
         cairo_set_source_rgba(cr, st.stroke.r, st.stroke.g, st.stroke.b, st.stroke.a * st.alpha);
         cairo_set_line_width(cr, st.lineWidth);
         cairo_rectangle(cr, argD(2), argD(3), argD(4), argD(5));
         cairo_stroke(cr);
         ++n->canvasGen;
         bridge->markWindowDirty();
-    } else if (strcmp(op, "beginPath") == 0) {
+    } else if (opStr == "beginPath") {
         cairo_new_path(cr);
-    } else if (strcmp(op, "closePath") == 0) {
+    } else if (opStr == "closePath") {
         cairo_close_path(cr);
-    } else if (strcmp(op, "moveTo") == 0) {
+    } else if (opStr == "moveTo") {
         cairo_move_to(cr, argD(2), argD(3));
-    } else if (strcmp(op, "lineTo") == 0) {
+    } else if (opStr == "lineTo") {
         cairo_line_to(cr, argD(2), argD(3));
-    } else if (strcmp(op, "arc") == 0) {
-        if (argc > 7 && JS_ToBool(ctx, argv[7]))
+    } else if (opStr == "arc") {
+        if (arcNeg)
             cairo_arc_negative(cr, argD(2), argD(3), argD(4), argD(5), argD(6));
         else
             cairo_arc(cr, argD(2), argD(3), argD(4), argD(5), argD(6));
-    } else if (strcmp(op, "fill") == 0) {
+    } else if (opStr == "fill") {
         cairo_set_source_rgba(cr, st.fill.r, st.fill.g, st.fill.b, st.fill.a * st.alpha);
         cairo_fill(cr);
         ++n->canvasGen;
         bridge->markWindowDirty();
-    } else if (strcmp(op, "stroke") == 0) {
+    } else if (opStr == "stroke") {
         cairo_set_source_rgba(cr, st.stroke.r, st.stroke.g, st.stroke.b, st.stroke.a * st.alpha);
         cairo_set_line_width(cr, st.lineWidth);
         cairo_stroke(cr);
         ++n->canvasGen;
         bridge->markWindowDirty();
-    } else if (strcmp(op, "fillText") == 0 && argc >= 5) {
-        const char *txt = JS_ToCString(ctx, argv[2]);
-        if (txt) {
+    } else if (opStr == "fillText" && argc >= 5) {
+        if (hasTxt) {
             selectUiFontFace(cr, defaultUiFontFamily(),
                              st.fontItalic ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL,
                              st.fontBold ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
             cairo_set_font_size(cr, st.fontSize);
             cairo_set_source_rgba(cr, st.fill.r, st.fill.g, st.fill.b, st.fill.a * st.alpha);
             cairo_move_to(cr, argD(3), argD(4));
-            cairo_show_text(cr, txt);
-            JS_FreeCString(ctx, txt);
+            cairo_show_text(cr, txtStr.c_str());
             ++n->canvasGen;
             bridge->markWindowDirty();
         }
-    } else if (strcmp(op, "measureText") == 0 && argc >= 3) {
-        const char *txt = JS_ToCString(ctx, argv[2]);
+    } else if (opStr == "measureText" && argc >= 3) {
         double w = 0.0;
-        if (txt) {
+        if (hasTxt) {
             selectUiFontFace(cr, defaultUiFontFamily(),
                              st.fontItalic ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL,
                              st.fontBold ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
             cairo_set_font_size(cr, st.fontSize);
             cairo_text_extents_t ext{};
-            cairo_text_extents(cr, txt, &ext);
+            cairo_text_extents(cr, txtStr.c_str(), &ext);
             w = ext.x_advance > 0.0 ? ext.x_advance : ext.width;
-            JS_FreeCString(ctx, txt);
         }
-        JS_FreeCString(ctx, op);
         return JS_NewFloat64(ctx, w);
     }
-    JS_FreeCString(ctx, op);
     return JS_UNDEFINED;
 }
 
@@ -1103,6 +1121,14 @@ JSValue js_of_is_ime_active(JSContext *ctx, JSValueConst, int, JSValueConst *) {
     return JS_NewBool(ctx, bridge && bridge->isForeground() && bridge->window()->isImeActive());
 }
 
+JSValue js_of_is_node_mounted(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge || argc < 1) return JS_FALSE;
+    int32_t id = 0;
+    if (JS_ToInt32(ctx, &id, argv[0]) != 0 || id <= 0) return JS_FALSE;
+    return JS_NewBool(ctx, bridge->isNodeInActiveTree(id));
+}
+
 JSValue js_of_open_element_ime(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     DomBridge *bridge = DomBridge::fromContext(ctx);
     if (!bridge || !bridge->isForeground() || argc < 4) return JS_UNDEFINED;
@@ -1117,6 +1143,8 @@ JSValue js_of_open_element_ime(JSContext *ctx, JSValueConst, int argc, JSValueCo
     if (val) JS_FreeCString(ctx, val);
     if (ph) JS_FreeCString(ctx, ph);
 
+    if (!bridge->isNodeInActiveTree(nid)) return JS_UNDEFINED;
+
     int initialPage = 0;
     if (DomNode *n = bridge->getNode(nid)) {
         auto it = n->attrs.find("type");
@@ -1130,11 +1158,12 @@ JSValue js_of_open_element_ime(JSContext *ctx, JSValueConst, int argc, JSValueCo
         }
     }
 
+    const uint64_t ctxGen = bridge->contextGeneration();
     bridge->window()->openIme(
         "dom-ime-" + std::to_string(nid), initVal, placeholder, maxLen,
-        [ctx, nid](const std::string &, const std::string &finalText, bool confirmed) {
+        [ctx, ctxGen, nid](const std::string &, const std::string &finalText, bool confirmed) {
             DomBridge *b = DomBridge::fromContext(ctx);
-            if (!confirmed || !b) return;
+            if (!confirmed || !b || b->contextGeneration() != ctxGen) return;
             if (DomNode *n = b->getNode(nid)) {
                 n->attrs["value"] = finalText;
                 b->markWindowDirty();
@@ -1162,7 +1191,8 @@ JSValue js_of_open_element_ime(JSContext *ctx, JSValueConst, int argc, JSValueCo
             JS_FreeValue(ctx, fn);
             JS_FreeValue(ctx, global);
         },
-        initialPage);
+        initialPage,
+        ctx);
     return JS_UNDEFINED;
 }
 
@@ -1630,6 +1660,7 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     detachContext();
     const auto &prof = activeDeviceProfile();
     mCtx = ctx;
+    mContextGen = g_nextDomBridgeContextGen.fetch_add(1, std::memory_order_relaxed);
     mAppId = appId;
     mWorkspaceDir = workspaceDir;
     mDataDir = dataDir;
@@ -1662,13 +1693,14 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
                std::function<void(const std::string &, const std::string &)> onFinish) -> bool {
                 DomBridge *dom = DomBridge::fromContext(c);
                 if (!dom || !dom->isForeground() || !dom->window()) return false;
+                const uint64_t ctxGen = dom->contextGeneration();
                 dom->window()->openIme(
                     uuid, initText, placeholder, maxLen,
-                    [c, onFinish = std::move(onFinish)](const std::string &id,
-                                                        const std::string &finalText,
-                                                        bool confirmed) {
+                    [c, ctxGen, onFinish = std::move(onFinish)](const std::string &id,
+                                                                const std::string &finalText,
+                                                                bool confirmed) {
                         DomBridge *d = DomBridge::fromContext(c);
-                        if (!d) return;
+                        if (!d || d->contextGeneration() != ctxGen) return;
                         size_t cpCount = 0;
                         for (unsigned char ch : finalText) {
                             if ((ch & 0xC0) != 0x80) ++cpCount;
@@ -1701,7 +1733,8 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
                         drainPendingMicrotasks(c);
                         d->markWindowDirty();
                     },
-                    initialPage);
+                    initialPage,
+                    c);
                 return true;
             },
             [](JSContext *c, const std::string &uuid) -> bool {
@@ -1799,6 +1832,7 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     regFn("__of_set_viewport", js_of_set_viewport, 3);
     regFn("__of_show_toast", js_of_show_toast, 2);
     regFn("__of_is_ime_active", js_of_is_ime_active, 0);
+    regFn("__of_is_node_mounted", js_of_is_node_mounted, 1);
     regFn("__of_open_element_ime", js_of_open_element_ime, 4);
     regFn("__of_require_jsapi", js_of_require_jsapi, 1);
     regFn("__of_launch_app", js_of_launch_app, 2);
@@ -1912,7 +1946,8 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
 
 void DomBridge::detachContext() {
     flushKvStoreNow();
-    if (mIsForeground && mWindow && mWindow->isImeActive()) {
+    if (mWindow && mWindow->isImeActive() &&
+        (mIsForeground || (mCtx && mWindow->imeOwnerTag() == mCtx))) {
         mWindow->closeIme("", /*invokeCancel=*/false);
     }
     if (mCtx) {
@@ -1938,7 +1973,16 @@ void DomBridge::detachContext() {
     mSeekbarNodeId = 0;
     mClickTargetId = 0;
     mLongPressNodeId = 0;
+    mContextGen = 0;
     mCtx = nullptr;
+}
+
+bool DomBridge::isNodeInActiveTree(int nodeId) const {
+    if (!mActiveRoot || nodeId <= 0) return false;
+    for (const DomNode *cur = getNode(nodeId); cur; cur = cur->parent) {
+        if (cur == mActiveRoot) return true;
+    }
+    return false;
 }
 
 int DomBridge::createNode(const std::string &tag) {
@@ -1959,7 +2003,17 @@ DomNode *DomBridge::getNode(int id) const {
 }
 
 void DomBridge::setActiveRoot(int nodeId) {
-    mActiveRoot = getNode(nodeId);
+    DomNode *nextRoot = getNode(nodeId);
+    if (nextRoot != mActiveRoot && mWindow) {
+        if (mActiveRoot && mWindow->slideOverlayRoot() == mActiveRoot) {
+            mWindow->clearSlideOverlay();
+        }
+        if (mWindow->isImeActive() && mWindow->imeOwnerTag() == mCtx &&
+            mWindow->activeImeUuid().rfind("dom-ime-", 0) == 0) {
+            mWindow->closeIme("", /*invokeCancel=*/false);
+        }
+    }
+    mActiveRoot = nextRoot;
     if (mActiveRoot) mActiveRoot->markLayoutDirty();
     markWindowDirty();
 }
@@ -1969,6 +2023,16 @@ void DomBridge::destroySingleNode(int id) {
     auto it = mNodes.find(id);
     if (it == mNodes.end()) return;
     DomNode *n = it->second.get();
+    if (mWindow) {
+        if (mWindow->slideOverlayRoot() == n) {
+            mWindow->clearSlideOverlay();
+        }
+        std::string domImeUuid = "dom-ime-" + std::to_string(id);
+        if (mWindow->isImeActive() && mWindow->imeOwnerTag() == mCtx &&
+            mWindow->activeImeUuid() == domImeUuid) {
+            mWindow->closeIme(domImeUuid, /*invokeCancel=*/false);
+        }
+    }
     if (mActiveRoot == n) mActiveRoot = nullptr;
     if (n->parent) {
         auto &sibs = n->parent->children;
@@ -2032,6 +2096,24 @@ void DomBridge::destroySubtree(int rootId) {
 
 void DomBridge::destroyAllNodes() {
     cancelScrollAnimation();
+    if (mWindow && mWindow->hasSlideOverlay()) {
+        DomNode *ovRoot = mWindow->slideOverlayRoot();
+        bool ownsOverlay = (ovRoot == mActiveRoot && ovRoot != nullptr);
+        if (!ownsOverlay && ovRoot) {
+            for (const auto &kv : mNodes) {
+                if (kv.second.get() == ovRoot) {
+                    ownsOverlay = true;
+                    break;
+                }
+            }
+        }
+        if (!ownsOverlay && !mAppId.empty() && mWindow->slideOverlayAppId() == mAppId) {
+            ownsOverlay = true;
+        }
+        if (ownsOverlay) {
+            mWindow->clearSlideOverlay();
+        }
+    }
     for (auto &kv : mCanvasStates) {
         if (kv.second.cr) cairo_destroy(kv.second.cr);
     }
@@ -2040,7 +2122,6 @@ void DomBridge::destroyAllNodes() {
     mAppearNodes.clear();
     mImageFrameNodes.clear();
     mNodes.clear();
-    mNextNodeId = 1;
 }
 
 void DomBridge::registerAppearNode(int nodeId, bool enabled) {
@@ -2785,15 +2866,21 @@ void DomBridge::flushPreRenderEvents(bool forceFinalScroll) {
             if (maxX > 0.0f && sc->scrollX >= maxX - offset &&
                 std::fabs(sc->layout.contentW - sc->lastLoadmoreContentH) > 1.0f) {
                 sc->lastLoadmoreContentH = sc->layout.contentW;
-                if (sc->hasEventLoadmore) emitDomEvent(sc->id, "loadmore", lx, ly, false);
-                if (getNode(scId) && sc->hasEventScrollToLower) emitDomEvent(sc->id, "scrolltolower", lx, ly, false);
+                if (sc->hasEventLoadmore) {
+                    emitDomEvent(sc->id, "loadmore", lx, ly, false);
+                    sc = getNode(scId);
+                }
+                if (sc && sc->hasEventScrollToLower) emitDomEvent(sc->id, "scrolltolower", lx, ly, false);
             }
         } else {
             if (maxY > 0.0f && sc->scrollY >= maxY - offset &&
                 std::fabs(sc->layout.contentH - sc->lastLoadmoreContentH) > 1.0f) {
                 sc->lastLoadmoreContentH = sc->layout.contentH;
-                if (sc->hasEventLoadmore) emitDomEvent(sc->id, "loadmore", lx, ly, false);
-                if (getNode(scId) && sc->hasEventScrollToLower) emitDomEvent(sc->id, "scrolltolower", lx, ly, false);
+                if (sc->hasEventLoadmore) {
+                    emitDomEvent(sc->id, "loadmore", lx, ly, false);
+                    sc = getNode(scId);
+                }
+                if (sc && sc->hasEventScrollToLower) emitDomEvent(sc->id, "scrolltolower", lx, ly, false);
             }
         }
     }

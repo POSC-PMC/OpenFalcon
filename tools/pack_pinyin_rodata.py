@@ -57,8 +57,14 @@ def convert(in_path: str, out_path: str) -> None:
     off += 4
     start_pos = struct.unpack_from(f"<{K_MAX_LEMMA_SIZE + 1}I", data, off)
     off += (K_MAX_LEMMA_SIZE + 1) * 4
-    start_id = struct.unpack_from(f"<{K_MAX_LEMMA_SIZE + 1}I", data, off)
+    start_id = list(struct.unpack_from(f"<{K_MAX_LEMMA_SIZE + 1}I", data, off))
     off += (K_MAX_LEMMA_SIZE + 1) * 4
+    for i in range(K_MAX_LEMMA_SIZE):
+        if start_pos[i + 1] >= start_pos[i]:
+            cnt = (start_pos[i + 1] - start_pos[i]) // (i + 1)
+            min_end_id = start_id[i] + cnt
+            if start_id[i + 1] < min_end_id:
+                start_id[i + 1] = min_end_id
 
     scis_hz_bytes = scis_num * 2
     scis_splid_bytes = scis_num * 2

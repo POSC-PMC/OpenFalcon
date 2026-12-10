@@ -28,6 +28,7 @@
 #include <inttypes.h>
 #include <string.h>
 #include <assert.h>
+#include <pthread.h>
 #include <sys/time.h>
 #include <time.h>
 #if defined(__has_include) && __has_include(<fenv.h>)
@@ -1594,6 +1595,64 @@ static inline BOOL js_check_stack_overflow(JSRuntime *rt, size_t alloca_size)
 }
 #endif
 
+static pthread_mutex_t g_live_rt_mutex = PTHREAD_MUTEX_INITIALIZER;
+static JSRuntime **g_live_rts = NULL;
+static size_t g_live_rt_count = 0;
+static size_t g_live_rt_cap = 0;
+
+static void qjs_register_live_rt(JSRuntime *rt)
+{
+    if (!rt) return;
+    pthread_mutex_lock(&g_live_rt_mutex);
+    for (size_t i = 0; i < g_live_rt_count; i++) {
+        if (g_live_rts[i] == rt) {
+            pthread_mutex_unlock(&g_live_rt_mutex);
+            return;
+        }
+    }
+    if (g_live_rt_count == g_live_rt_cap) {
+        size_t new_cap = g_live_rt_cap ? g_live_rt_cap * 2 : 16;
+        JSRuntime **new_arr = (JSRuntime **)realloc(g_live_rts, new_cap * sizeof(JSRuntime *));
+        if (new_arr) {
+            g_live_rts = new_arr;
+            g_live_rt_cap = new_cap;
+        }
+    }
+    if (g_live_rt_count < g_live_rt_cap) {
+        g_live_rts[g_live_rt_count++] = rt;
+    }
+    pthread_mutex_unlock(&g_live_rt_mutex);
+}
+
+static void qjs_unregister_live_rt(JSRuntime *rt)
+{
+    if (!rt) return;
+    pthread_mutex_lock(&g_live_rt_mutex);
+    for (size_t i = 0; i < g_live_rt_count; i++) {
+        if (g_live_rts[i] == rt) {
+            g_live_rts[i] = g_live_rts[g_live_rt_count - 1];
+            g_live_rt_count--;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_live_rt_mutex);
+}
+
+JS_BOOL QJS_IsLiveRuntime(JSRuntime *rt)
+{
+    JS_BOOL found = FALSE;
+    if (!rt) return FALSE;
+    pthread_mutex_lock(&g_live_rt_mutex);
+    for (size_t i = 0; i < g_live_rt_count; i++) {
+        if (g_live_rts[i] == rt) {
+            found = TRUE;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_live_rt_mutex);
+    return found;
+}
+
 JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
 {
     JSRuntime *rt;
@@ -1649,6 +1708,7 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
 
     rt->current_exception = JS_UNINITIALIZED;
 
+    qjs_register_live_rt(rt);
     return rt;
  fail:
     JS_FreeRuntime(rt);
@@ -1995,6 +2055,7 @@ void JS_FreeRuntime(JSRuntime *rt)
         }
     }
     js_free_rt(rt, rt->class_array);
+    qjs_unregister_live_rt(rt);
 
 #ifdef DUMP_LEAKS
     /* only the atoms defined in JS_InitAtoms() should be left */
@@ -2266,6 +2327,8 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
         mark_func(rt, &ctx->array_shape->header);
 }
 
+static void qjs_clear_mvvm_hook_for_ctx(JSContext *ctx);
+
 void JS_FreeContext(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
@@ -2330,6 +2393,7 @@ void JS_FreeContext(JSContext *ctx)
 
     list_del(&ctx->link);
     remove_gc_object(&ctx->header);
+    qjs_clear_mvvm_hook_for_ctx(ctx);
     js_free_rt(ctx->rt, ctx);
 }
 
@@ -56358,9 +56422,13 @@ double QJS_GetId(JSContext *ctx)
 
 void QJS_MarkContext(JSRuntime *rt, JSContext *ctx, JS_MarkFunc *mark_func)
 {
-    (void)rt;
-    (void)ctx;
-    (void)mark_func;
+    if (rt && ctx && mark_func)
+        mark_func(rt, &ctx->header);
+}
+
+JS_BOOL QJS_CanFreeRuntime(JSRuntime *rt)
+{
+    return rt && list_empty(&rt->gc_obj_list) && list_empty(&rt->weakref_list);
 }
 
 static int js_prof_dummy_init(JSContext *ctx, JSModuleDef *m)
@@ -56380,32 +56448,59 @@ typedef struct {
     void *hook;
     void *opaque;
 } QJSMvvmSlot;
-static QJSMvvmSlot g_mvvm_hooks[16];
+static pthread_mutex_t g_mvvm_mutex = PTHREAD_MUTEX_INITIALIZER;
+static QJSMvvmSlot g_mvvm_hooks[64];
+
+static void qjs_clear_mvvm_hook_for_ctx(JSContext *ctx)
+{
+    int i;
+    if (!ctx) return;
+    pthread_mutex_lock(&g_mvvm_mutex);
+    for (i = 0; i < (int)countof(g_mvvm_hooks); i++) {
+        if (g_mvvm_hooks[i].ctx == ctx) {
+            g_mvvm_hooks[i].ctx = NULL;
+            g_mvvm_hooks[i].hook = NULL;
+            g_mvvm_hooks[i].opaque = NULL;
+        }
+    }
+    pthread_mutex_unlock(&g_mvvm_mutex);
+}
 
 void QJS_SetMVVMHook(JSContext *ctx, void *hook, void *opaque)
 {
     int i;
+    if (!ctx) return;
+    pthread_mutex_lock(&g_mvvm_mutex);
     for (i = 0; i < (int)countof(g_mvvm_hooks); i++) {
         if (g_mvvm_hooks[i].ctx == ctx || g_mvvm_hooks[i].ctx == NULL) {
             g_mvvm_hooks[i].ctx = ctx;
             g_mvvm_hooks[i].hook = hook;
             g_mvvm_hooks[i].opaque = opaque;
+            pthread_mutex_unlock(&g_mvvm_mutex);
             return;
         }
     }
+    pthread_mutex_unlock(&g_mvvm_mutex);
 }
 
 void *QJS_GetMVVMHook(JSContext *ctx, void **popaque)
 {
     int i;
-    for (i = 0; i < (int)countof(g_mvvm_hooks); i++) {
-        if (g_mvvm_hooks[i].ctx == ctx) {
-            if (popaque) *popaque = g_mvvm_hooks[i].opaque;
-            return g_mvvm_hooks[i].hook;
+    void *hook = NULL;
+    void *opaque = NULL;
+    if (ctx) {
+        pthread_mutex_lock(&g_mvvm_mutex);
+        for (i = 0; i < (int)countof(g_mvvm_hooks); i++) {
+            if (g_mvvm_hooks[i].ctx == ctx) {
+                hook = g_mvvm_hooks[i].hook;
+                opaque = g_mvvm_hooks[i].opaque;
+                break;
+            }
         }
+        pthread_mutex_unlock(&g_mvvm_mutex);
     }
-    if (popaque) *popaque = NULL;
-    return NULL;
+    if (popaque) *popaque = opaque;
+    return hook;
 }
 
 int QJS_SetObjectMVVMFlag(JSContext *ctx, JSValueConst obj)
@@ -56465,12 +56560,21 @@ static void qjs_dbuf_print_value_cb(void *opaque, const char *buf, size_t len)
     dbuf_put((DynBuf *)opaque, (const uint8_t *)buf, len);
 }
 
+static BOOL qjs_is_valid_atom(JSRuntime *rt, JSAtom atom)
+{
+    if (!rt || atom == JS_ATOM_NULL)
+        return FALSE;
+    if (__JS_AtomIsTaggedInt(atom))
+        return TRUE;
+    return atom < rt->atom_size && !atom_is_free(rt->atom_array[atom]);
+}
+
 static void qjs_dbuf_put_atom(JSContext *ctx, DynBuf *s, JSAtom atom)
 {
     char buf[ATOM_GET_STR_BUF_SIZE];
     const char *str;
-    if (atom == JS_ATOM_NULL) {
-        dbuf_putstr(s, "<null>");
+    if (!ctx || !qjs_is_valid_atom(ctx->rt, atom)) {
+        dbuf_putstr(s, "<invalid_atom>");
         return;
     }
     str = JS_AtomGetStr(ctx, buf, sizeof(buf), atom);
@@ -56577,8 +56681,7 @@ static void qjs_dump_single_bytecode_dbuf(JSContext *ctx, DynBuf *s, JSFunctionB
     for (pos = 0; pos < len; pos = pos_next) {
         op = tab[pos];
         if (op >= OP_COUNT) {
-            pos_next = pos + 1;
-            continue;
+            break;
         }
         oi = &short_opcode_info(op);
         pos_next = pos + oi->size;
@@ -56621,8 +56724,7 @@ static void qjs_dump_single_bytecode_dbuf(JSContext *ctx, DynBuf *s, JSFunctionB
         op = tab[pos];
         if (op >= OP_COUNT) {
             dbuf_printf(s, "  %5d:  invalid_opcode(0x%02x)\n", pos, op);
-            pos++;
-            continue;
+            break;
         }
         oi = &short_opcode_info(op);
         size = oi->size;
@@ -56816,7 +56918,7 @@ static void qjs_scan_record_atom(JSContext *ctx, JSValue map_obj, JSAtom atom)
 {
     JSValue cur;
     int32_t n = 0;
-    if (atom == JS_ATOM_NULL)
+    if (!ctx || !qjs_is_valid_atom(ctx->rt, atom))
         return;
     cur = JS_GetProperty(ctx, map_obj, atom);
     if (JS_IsNumber(cur))
@@ -56847,8 +56949,7 @@ static void qjs_scan_bytecode_rec(JSContext *ctx, JSFunctionBytecode *b,
         JSAtom atom;
         op = tab[pos];
         if (op >= OP_COUNT) {
-            pos++;
-            continue;
+            break;
         }
         oi = &short_opcode_info(op);
         size = oi->size;

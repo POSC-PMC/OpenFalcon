@@ -108,10 +108,10 @@ public:
         if (prevStrong == 1) {
             REF_BASE *base = refs->mBase;
             refs->mBase = nullptr;
+            delete base;
             if (jquick_atomic_dec(&refs->mWeak) == 1) {
                 delete refs;
             }
-            delete base;
         } else {
             if (jquick_atomic_dec(&refs->mWeak) == 1) {
                 delete refs;
@@ -133,7 +133,9 @@ public:
         if (m_ptr) m_ptr->incStrong();
     }
     ~sp() {
-        if (m_ptr) m_ptr->decStrong();
+        T *old = m_ptr;
+        m_ptr = nullptr;
+        if (old) old->decStrong();
     }
     sp<T> &operator=(const sp<T> &o) {
         T *old = m_ptr;
@@ -189,18 +191,31 @@ struct ScheduledTask {
     Task *task;
 };
 
+class Handler;
+class Worker;
+
 struct Message {
     int what = 0;
     int arg1 = 0;
     int arg2 = 0;
     void *obj = nullptr;
+    Task *callback = nullptr;
     int64_t when = 0;
     int flags = 0;
-    Task *callback = nullptr;
+    sp<Handler> target;
+    Message *next = nullptr;
 };
-
-class Handler;
-class Worker;
+#if INTPTR_MAX == INT64_MAX
+static_assert(offsetof(Message, callback) == 24, "Message::callback 64-bit offset must be 24");
+static_assert(offsetof(Message, when) == 32, "Message::when 64-bit offset must be 32");
+static_assert(offsetof(Message, flags) == 40, "Message::flags 64-bit offset must be 40");
+static_assert(sizeof(Message) == 64, "Message 64-bit ABI size must be 64");
+#else
+static_assert(offsetof(Message, callback) == 16, "Message::callback 32-bit offset must be 16");
+static_assert(offsetof(Message, when) == 24, "Message::when 32-bit offset must be 24");
+static_assert(offsetof(Message, flags) == 32, "Message::flags 32-bit offset must be 32");
+static_assert(sizeof(Message) == 48, "Message 32-bit ABI size must be 48");
+#endif
 
 uint32_t JenkinsHashMix(uint32_t hash, uint32_t data);
 uint32_t JenkinsHashWhiten(uint32_t hash);

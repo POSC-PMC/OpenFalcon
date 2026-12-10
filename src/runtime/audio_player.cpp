@@ -504,6 +504,10 @@ bool AudioPlayerEngine::play(const std::string &appId,
         {
             std::lock_guard<std::mutex> lk2(mMutex);
             if (mCurrent == stream) {
+                if (stream->worker.joinable() &&
+                    stream->worker.get_id() == std::this_thread::get_id()) {
+                    stream->worker.detach();
+                }
                 mCurrent.reset();
             }
         }

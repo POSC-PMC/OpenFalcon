@@ -144,14 +144,14 @@ bool loadZipInMemory(const std::string &zipPath, VirtualFileMap &outMap, std::st
     uint16_t totalEntries = rdLe16(&data[static_cast<size_t>(eocdPos + 10)]);
     uint32_t cdSize = rdLe32(&data[static_cast<size_t>(eocdPos + 12)]);
     uint32_t cdOffset = rdLe32(&data[static_cast<size_t>(eocdPos + 16)]);
-    if (static_cast<uint64_t>(cdOffset) + cdSize > data.size()) {
+    if (cdOffset > data.size() || cdSize > data.size() - cdOffset) {
         outErr = "corrupt ZIP central directory in " + zipPath;
         return false;
     }
 
     outMap.sourceLabel = zipPath;
     size_t pos = cdOffset;
-    for (uint16_t i = 0; i < totalEntries && pos + 46 <= data.size(); ++i) {
+    for (uint16_t i = 0; i < totalEntries && data.size() >= 46 && pos <= data.size() - 46; ++i) {
         if (rdLe32(&data[pos]) != 0x02014b50u) break;
         uint16_t method = rdLe16(&data[pos + 10]);
         uint32_t compSize = rdLe32(&data[pos + 20]);
@@ -161,9 +161,12 @@ bool loadZipInMemory(const std::string &zipPath, VirtualFileMap &outMap, std::st
         uint16_t commentLen = rdLe16(&data[pos + 32]);
         uint32_t localHdrOff = rdLe32(&data[pos + 42]);
 
-        if (pos + 46 + nameLen + extraLen + commentLen > data.size()) break;
+        const size_t entryMetaLen = static_cast<size_t>(nameLen) +
+                                    static_cast<size_t>(extraLen) +
+                                    static_cast<size_t>(commentLen);
+        if (entryMetaLen > data.size() - 46 - pos) break;
         std::string entryName(reinterpret_cast<const char *>(&data[pos + 46]), nameLen);
-        pos += 46 + nameLen + extraLen + commentLen;
+        pos += 46 + entryMetaLen;
 
         while (!entryName.empty() && entryName[0] == '/') entryName.erase(0, 1);
         if (entryName.empty() || entryName.back() == '/') continue;
@@ -176,11 +179,14 @@ bool loadZipInMemory(const std::string &zipPath, VirtualFileMap &outMap, std::st
                                endsWith(entryName, ".so"));
         if (!isTarget) continue;
 
-        if (localHdrOff + 30 > data.size() || rdLe32(&data[localHdrOff]) != 0x04034b50u) continue;
+        if (data.size() < 30 || localHdrOff > data.size() - 30 ||
+            rdLe32(&data[localHdrOff]) != 0x04034b50u) continue;
         uint16_t lnLen = rdLe16(&data[localHdrOff + 26]);
         uint16_t leLen = rdLe16(&data[localHdrOff + 28]);
-        size_t payloadOff = static_cast<size_t>(localHdrOff) + 30 + lnLen + leLen;
-        if (payloadOff + compSize > data.size()) continue;
+        const size_t lfVarLen = static_cast<size_t>(lnLen) + static_cast<size_t>(leLen);
+        if (lfVarLen > data.size() - 30 - localHdrOff) continue;
+        size_t payloadOff = static_cast<size_t>(localHdrOff) + 30 + lfVarLen;
+        if (compSize > data.size() - payloadOff) continue;
 
         std::vector<uint8_t> content;
         if (method == 0) {
@@ -298,7 +304,8 @@ bool parseElfDynamic(const std::string &relPath, const std::vector<uint8_t> &buf
         uint64_t shoff = rdLe64(&buf[40]);
         uint16_t shentsize = rdLe16(&buf[58]);
         uint16_t shnum = rdLe16(&buf[60]);
-        if (shoff == 0 || shentsize < 64 || shoff + static_cast<uint64_t>(shentsize) * shnum > buf.size()) {
+        if (shoff == 0 || shentsize < 64 || shoff > buf.size() ||
+            (shnum > 0 && shentsize > (buf.size() - shoff) / shnum)) {
             return true;
         }
         auto shPtr = [&](uint16_t idx) -> const uint8_t * {
@@ -311,13 +318,13 @@ bool parseElfDynamic(const std::string &relPath, const std::vector<uint8_t> &buf
             uint64_t secOff = rdLe64(sh + 24);
             uint64_t secSz = rdLe64(sh + 32);
             uint64_t entSz = rdLe64(sh + 56);
-            if (secOff + secSz > buf.size()) continue;
+            if (secOff > buf.size() || secSz > buf.size() - secOff) continue;
 
             const uint8_t *strSh = shPtr(static_cast<uint16_t>(shLink));
             if (!strSh) continue;
             uint64_t strOff = rdLe64(strSh + 24);
             uint64_t strSz = rdLe64(strSh + 32);
-            if (strOff + strSz > buf.size()) continue;
+            if (strOff > buf.size() || strSz > buf.size() - strOff) continue;
             const char *strTab = reinterpret_cast<const char *>(&buf[static_cast<size_t>(strOff)]);
 
             auto safeStr = [&](uint32_t off) -> std::string {
@@ -370,7 +377,8 @@ bool parseElfDynamic(const std::string &relPath, const std::vector<uint8_t> &buf
         uint32_t shoff = rdLe32(&buf[32]);
         uint16_t shentsize = rdLe16(&buf[46]);
         uint16_t shnum = rdLe16(&buf[48]);
-        if (shoff == 0 || shentsize < 40 || static_cast<uint64_t>(shoff) + static_cast<uint64_t>(shentsize) * shnum > buf.size()) {
+        if (shoff == 0 || shentsize < 40 || shoff > buf.size() ||
+            (shnum > 0 && shentsize > (buf.size() - shoff) / shnum)) {
             return true;
         }
         auto shPtr = [&](uint16_t idx) -> const uint8_t * {
@@ -383,13 +391,13 @@ bool parseElfDynamic(const std::string &relPath, const std::vector<uint8_t> &buf
             uint32_t secSz = rdLe32(sh + 20);
             uint32_t shLink = rdLe32(sh + 24);
             uint32_t entSz = rdLe32(sh + 36);
-            if (static_cast<uint64_t>(secOff) + secSz > buf.size()) continue;
+            if (secOff > buf.size() || secSz > buf.size() - secOff) continue;
 
             const uint8_t *strSh = shPtr(static_cast<uint16_t>(shLink));
             if (!strSh) continue;
             uint32_t strOff = rdLe32(strSh + 16);
             uint32_t strSz = rdLe32(strSh + 20);
-            if (static_cast<uint64_t>(strOff) + strSz > buf.size()) continue;
+            if (strOff > buf.size() || strSz > buf.size() - strOff) continue;
             const char *strTab = reinterpret_cast<const char *>(&buf[strOff]);
 
             auto safeStr = [&](uint32_t off) -> std::string {
@@ -483,7 +491,8 @@ bool parseElfAbiDetails(const std::vector<uint8_t> &buf, ElfAbiDetails &out) {
         uint64_t shoff = rdLe64(&buf[40]);
         uint16_t shentsize = rdLe16(&buf[58]);
         uint16_t shnum = rdLe16(&buf[60]);
-        if (shoff == 0 || shentsize < 64 || shoff + static_cast<uint64_t>(shentsize) * shnum > buf.size()) {
+        if (shoff == 0 || shentsize < 64 || shoff > buf.size() ||
+            (shnum > 0 && shentsize > (buf.size() - shoff) / shnum)) {
             return false;
         }
         secs.resize(shnum);
@@ -501,7 +510,8 @@ bool parseElfAbiDetails(const std::vector<uint8_t> &buf, ElfAbiDetails &out) {
         uint32_t shoff = rdLe32(&buf[32]);
         uint16_t shentsize = rdLe16(&buf[46]);
         uint16_t shnum = rdLe16(&buf[48]);
-        if (shoff == 0 || shentsize < 40 || static_cast<uint64_t>(shoff) + static_cast<uint64_t>(shentsize) * shnum > buf.size()) {
+        if (shoff == 0 || shentsize < 40 || shoff > buf.size() ||
+            (shnum > 0 && shentsize > (buf.size() - shoff) / shnum)) {
             return false;
         }
         secs.resize(shnum);
@@ -522,11 +532,14 @@ bool parseElfAbiDetails(const std::vector<uint8_t> &buf, ElfAbiDetails &out) {
     auto vaddrToFileOff = [&](uint64_t va, size_t needBytes, size_t &outOff) -> bool {
         for (const auto &s : secs) {
             if (s.type == SHT_NOBITS || (s.flags & SHF_ALLOC) == 0 || s.size == 0) continue;
-            if (va >= s.addr && va + needBytes <= s.addr + s.size) {
-                uint64_t foff = s.off + (va - s.addr);
-                if (foff + needBytes <= buf.size()) {
-                    outOff = static_cast<size_t>(foff);
-                    return true;
+            if (needBytes <= s.size && va >= s.addr && va - s.addr <= s.size - needBytes) {
+                uint64_t relOff = va - s.addr;
+                if (s.off <= buf.size() && relOff <= buf.size() - s.off) {
+                    uint64_t foff = s.off + relOff;
+                    if (needBytes <= buf.size() - foff) {
+                        outOff = static_cast<size_t>(foff);
+                        return true;
+                    }
                 }
             }
         }
@@ -542,7 +555,8 @@ bool parseElfAbiDetails(const std::vector<uint8_t> &buf, ElfAbiDetails &out) {
         dynsymSecIdx = i;
         if (secs[i].link >= secs.size()) break;
         const auto &strSec = secs[secs[i].link];
-        if (strSec.off + strSec.size > buf.size() || secs[i].off + secs[i].size > buf.size()) break;
+        if (strSec.off > buf.size() || strSec.size > buf.size() - strSec.off ||
+            secs[i].off > buf.size() || secs[i].size > buf.size() - secs[i].off) break;
         const char *strTab = reinterpret_cast<const char *>(&buf[static_cast<size_t>(strSec.off)]);
         auto safeStr = [&](uint32_t off) -> std::string {
             if (off >= strSec.size) return {};
@@ -597,7 +611,8 @@ bool parseElfAbiDetails(const std::vector<uint8_t> &buf, ElfAbiDetails &out) {
         if (secs[i].type != SHT_SYMTAB) continue;
         if (secs[i].link >= secs.size()) continue;
         const auto &strSec = secs[secs[i].link];
-        if (strSec.off + strSec.size > buf.size() || secs[i].off + secs[i].size > buf.size()) continue;
+        if (strSec.off > buf.size() || strSec.size > buf.size() - strSec.off ||
+            secs[i].off > buf.size() || secs[i].size > buf.size() - secs[i].off) continue;
         const char *strTab = reinterpret_cast<const char *>(&buf[static_cast<size_t>(strSec.off)]);
         auto safeStr = [&](uint32_t off) -> std::string {
             if (off >= strSec.size) return {};
@@ -626,7 +641,7 @@ bool parseElfAbiDetails(const std::vector<uint8_t> &buf, ElfAbiDetails &out) {
     if (dynsymSecIdx < secs.size()) {
         for (const auto &sec : secs) {
             if (sec.type != SHT_REL && sec.type != SHT_RELA) continue;
-            if (sec.link != dynsymSecIdx || sec.off + sec.size > buf.size()) continue;
+            if (sec.link != dynsymSecIdx || sec.off > buf.size() || sec.size > buf.size() - sec.off) continue;
             if (out.is64Bit) {
                 size_t minEnt = (sec.type == SHT_RELA) ? 24 : 16;
                 size_t step = (sec.entSize >= minEnt) ? static_cast<size_t>(sec.entSize) : minEnt;

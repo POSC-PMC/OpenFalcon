@@ -494,6 +494,10 @@ PackageManager *PackageManager::instance() {
 
 namespace Updater {
 
+namespace {
+std::mutex g_updaterCbMutex;
+} // namespace
+
 AppUpdateManager::AppUpdateManager() = default;
 AppUpdateManager::~AppUpdateManager() = default;
 
@@ -511,10 +515,12 @@ void AppUpdateManager::updateAppInfo(const std::string & /*infoJson*/) {
 }
 
 void AppUpdateManager::registerAppUpdateInfoCallback(const UpdateInfoCb &cb) {
+    std::lock_guard<std::mutex> lk(g_updaterCbMutex);
     mInfoCb = cb;
 }
 
 void AppUpdateManager::registerAppUpdateInfoReportCallback(const UpdateReportCb &cb) {
+    std::lock_guard<std::mutex> lk(g_updaterCbMutex);
     mReportCb = cb;
 }
 
@@ -692,8 +698,13 @@ public:
     bool isVisible() const;
 
 private:
+#if INTPTR_MAX == INT64_MAX
+    uint8_t mPad[48]{};
+#else
     uint8_t mPad[24]{};
+#endif
     bool mVisible = true;
+    uint8_t mTailReserved[256]{};
 };
 
 WindowManager *WindowManager::instance() {

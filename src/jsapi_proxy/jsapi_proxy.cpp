@@ -20,7 +20,7 @@ std::mutex g_plugin_cache_mutex;
 std::map<std::string, std::map<std::string, JQuickCModuleLoaderFn>> g_plugin_loader_cache;
 std::mutex g_lifecycle_mutex;
 std::vector<JQuick::AppLifecycleCallback> g_lifecycle_cbs;
-bool g_screen_flipped = false;
+std::atomic<bool> g_screen_flipped{false};
 void (*g_screen_flipped_cb)(bool) = nullptr;
 
 std::mutex g_app_ctrl_mutex;
@@ -39,7 +39,7 @@ std::string g_top_app;
 std::map<std::string, std::string> g_prev_app_map;
 std::string g_last_prev_app;
 std::map<std::string, std::string> g_curr_page_map;
-bool g_is_secondary_startup = false;
+std::atomic<bool> g_is_secondary_startup{false};
 
 std::mutex g_env_mutex;
 std::map<std::string, std::string> g_custom_env_str = {
@@ -130,7 +130,7 @@ void notifyAppLifecycle(LifecycleState state, const std::string &appid) {
 }
 
 void setScreenFlip(bool flip) {
-    g_screen_flipped = flip;
+    g_screen_flipped.store(flip, std::memory_order_release);
     void (*cb)(bool) = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_lifecycle_mutex);
@@ -141,7 +141,7 @@ void setScreenFlip(bool flip) {
 }
 
 bool isScreenFlipped() {
-    return g_screen_flipped;
+    return g_screen_flipped.load(std::memory_order_acquire);
 }
 
 void registerScreenFlippedCallback(void (*cb)(bool)) {
@@ -302,11 +302,11 @@ void setCurrentPageName(const std::string &appid, const std::string &pageName) {
 }
 
 void setIsSecondaryStartUp(bool val) {
-    g_is_secondary_startup = val;
+    g_is_secondary_startup.store(val, std::memory_order_release);
 }
 
 bool isSecondaryStartUp() {
-    return g_is_secondary_startup;
+    return g_is_secondary_startup.load(std::memory_order_acquire);
 }
 
 bool injectKeyEvent(KeyAction action, KeyCode code, int flags) {
@@ -754,7 +754,7 @@ std::string g_falcon_js_ctx;
 std::map<std::string, falcon::QJSModuleLoaderStrFn> g_falcon_str_loaders;
 std::map<std::string, std::map<std::string, falcon::QJSModuleLoaderStrFn>> g_falcon_app_str_loaders;
 std::map<std::string, std::vector<void *>> g_falcon_lib_handles;
-bool (*g_post_msg_fn)(void (*)(void *, int, char **), void *, int, char **) = nullptr;
+std::atomic<bool (*)(void (*)(void *, int, char **), void *, int, char **)> g_post_msg_fn{nullptr};
 
 struct StrLoaderSlot {
     std::string modName;
@@ -855,7 +855,7 @@ void recordLibHandle(const std::string &appid, void *handle) {
 }
 
 void setPostMessageFunction(bool (*fn)(void (*)(void *, int, char **), void *, int, char **)) {
-    g_post_msg_fn = fn;
+    g_post_msg_fn.store(fn, std::memory_order_release);
 }
 
 QJSModuleExtension::QJSModuleExtension() = default;
@@ -892,7 +892,8 @@ void QJSModuleExtension::registerModuleLoader(const std::string &appid,
 }
 
 bool QJSModuleExtension::postMessage(void (*cb)(void *, int, char **), void *opaque, int argc, char **argv) {
-    return g_post_msg_fn ? g_post_msg_fn(cb, opaque, argc, argv) : false;
+    auto fn = g_post_msg_fn.load(std::memory_order_acquire);
+    return fn ? fn(cb, opaque, argc, argv) : false;
 }
 } // namespace falcon
 

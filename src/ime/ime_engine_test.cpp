@@ -8,6 +8,12 @@ const RuntimePlatformProfile &activeDeviceProfile() {
     static RuntimePlatformProfile prof;
     return prof;
 }
+MemoryPolicyConfig activeMemoryProfile() {
+    return activeDeviceProfile().memory;
+}
+std::string activeDefaultFontFamily() {
+    return activeDeviceProfile().defaultFontFamily;
+}
 } // namespace openfalcon
 
 #include <algorithm>
@@ -79,6 +85,43 @@ int main() {
         CHECK(!r.candidates.empty());
         CHECK(r.candidates[0].text == "西安");
         std::printf("[PASS] Separator: xi'an -> %s\n", r.candidates[0].text.c_str());
+    }
+
+    // 5b. Regression checks: high-homophone 2-letter/4-letter queries, 34x 'z' milestone cap,
+    // last 4-char lemma ID 65101 ("龙头企业"), and predictNext after partial choose26
+    {
+        auto rSs = eng.search26("ss", false);
+        CHECK(!rSs.candidates.empty());
+        auto rZz = eng.search26("zz", false);
+        CHECK(!rZz.candidates.empty());
+        auto rZzzz = eng.search26("zzzz", false);
+        CHECK(!rZzzz.candidates.empty());
+        auto rLongZ = eng.search26(std::string(34, 'z'), false);
+        (void)rLongZ;
+        auto rLongTou = eng.search26("longtouqiye", false);
+        CHECK(containsCand(rLongTou.candidates, "龙头企业"));
+        auto rLtqy = eng.search26("ltqy", false);
+        CHECK(containsCand(rLtqy.candidates, "龙头企业"));
+
+        auto rNh = eng.search26("nihao", false);
+        int niIdx = -1;
+        for (const auto &c : rNh.candidates) {
+            if (c.text == "你" && c.engineIndex > 0) {
+                niIdx = c.engineIndex;
+                break;
+            }
+        }
+        CHECK(niIdx > 0);
+        std::string cmt;
+        Search26Result rem2;
+        CHECK(!eng.choose26(static_cast<size_t>(niIdx), "你", "nihao", false, cmt, rem2));
+        auto preds = eng.predictNext("你");
+        (void)preds;
+        std::string remDisp;
+        Search26Result rUndo;
+        (void)eng.cancelLastChoice26(remDisp, rUndo);
+        eng.reset26();
+        std::printf("[PASS] Regression: ss/zz/zzzz/34z, longtouqiye/ltqy (65101), predictNext after choose26\n");
     }
 
     // 5. Segmented selection & cancelLastChoice26

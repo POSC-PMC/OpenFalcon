@@ -46,14 +46,16 @@ bool scaledFontHasAllGlyphs(cairo_t *cr, const char *s, size_t len) {
     return ok;
 }
 
-const std::vector<const char *> &registeredFallbackFamilies(cairo_font_slant_t slant,
-                                                            cairo_font_weight_t weight) {
+std::vector<const char *> registeredFallbackFamilies(cairo_font_slant_t slant,
+                                                   cairo_font_weight_t weight) {
     const int idx = ((slant != CAIRO_FONT_SLANT_NORMAL) ? 2 : 0) +
                     ((weight == CAIRO_FONT_WEIGHT_BOLD) ? 1 : 0);
+    static std::mutex sRegFamMtx;
     static std::vector<std::unique_ptr<std::string>> sPool;
     static std::vector<const char *> sLists[4];
     static uint64_t sEpochs[4] = {0, 0, 0, 0};
 
+    std::lock_guard<std::mutex> lk(sRegFamMtx);
     const uint64_t ep = fontManagerEpoch();
     if (sEpochs[idx] != ep) {
         sLists[idx].clear();
@@ -352,7 +354,7 @@ void runWithCairoFontFallback(cairo_t *cr,
     }
 
     // Fallback path: split into runs by glyph coverage (e.g. IPA in Noto Sans vs CJK in Noto Sans SC)
-    const auto &regFams = registeredFallbackFamilies(slant, weight);
+    const std::vector<const char *> regFams = registeredFallbackFamilies(slant, weight);
     const char *runFam = nullptr;
     size_t runStart = 0;
     std::string runBuf;
@@ -592,8 +594,9 @@ void collectDomRuns(DomNode *node,
                     float vw,
                     float vh,
                     std::vector<RichRun> &runs,
-                    std::vector<std::string> *outImgSrcs) {
-    if (!node || node->style.displayNone || node->tag == "#comment") return;
+                    std::vector<std::string> *outImgSrcs,
+                    int depth = 0) {
+    if (!node || depth > 64 || node->style.displayNone || node->tag == "#comment") return;
 
     const std::string tag = toLowerCopy(node->tag);
     if (tag == "#text") {
@@ -712,7 +715,7 @@ void collectDomRuns(DomNode *node,
     size_t beforeCount = runs.size();
     if (!node->children.empty()) {
         for (DomNode *ch : node->children) {
-            collectDomRuns(ch, cur, curPseudo, rootFontSize, vw, vh, runs, outImgSrcs);
+            collectDomRuns(ch, cur, curPseudo, rootFontSize, vw, vh, runs, outImgSrcs, depth + 1);
         }
     } else if (!node->text.empty()) {
         std::string txt = decodeHtmlEntities(node->text);
@@ -750,7 +753,9 @@ void collectJsonRuns(const JQuick::Json &jnode,
                      float vh,
                      float pxScale,
                      std::vector<RichRun> &runs,
-                     std::vector<std::string> *outImgSrcs) {
+                     std::vector<std::string> *outImgSrcs,
+                     int depth = 0) {
+    if (depth > 32) return;
     if (!jnode.is_object()) {
         if (jnode.is_string() && !jnode.string_value().empty()) {
             RichRun r;
@@ -857,7 +862,7 @@ void collectJsonRuns(const JQuick::Json &jnode,
     const JQuick::Json &jch = jnode["children"];
     if (jch.is_array()) {
         for (const auto &c : jch.array_items()) {
-            collectJsonRuns(c, cur, curPseudo, rootFontSize, vw, vh, pxScale, runs, outImgSrcs);
+            collectJsonRuns(c, cur, curPseudo, rootFontSize, vw, vh, pxScale, runs, outImgSrcs, depth + 1);
         }
     }
 
@@ -956,8 +961,8 @@ double measureRichTextString(cairo_t *cr, const std::string &txt, const RichText
     return measureCairoTextWithFallback(cr, txt.c_str(), st.fontSize, st.fontWeight, st.fontItalic);
 }
 
-void hashSubtree(DomNode *node, float vw, float vh, Hash64 &h) {
-    if (!node) return;
+void hashSubtree(DomNode *node, float vw, float vh, Hash64 &h, int depth = 0) {
+    if (!node || depth > 64) return;
     h.addStr(node->tag);
     h.addInt(node->style.displayNone ? 1 : 0);
     if (node->style.displayNone || node->tag == "#comment") return;
@@ -983,7 +988,7 @@ void hashSubtree(DomNode *node, float vw, float vh, Hash64 &h) {
     h.addFloat(st.height.resolve(vh, vw, vh));
     h.addInt(static_cast<int32_t>(node->children.size()));
     for (DomNode *ch : node->children) {
-        hashSubtree(ch, vw, vh, h);
+        hashSubtree(ch, vw, vh, h, depth + 1);
     }
 }
 

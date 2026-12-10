@@ -122,8 +122,8 @@ public:
     int surfaceWidth() const { return mBufW; }
     int surfaceHeight() const { return mBufH; }
 
-    void markDirty() { mDirty = true; }
-    bool isDirty() const { return mDirty; }
+    void markDirty() { mDirty.store(true, std::memory_order_release); }
+    bool isDirty() const { return mDirty.load(std::memory_order_acquire); }
 
     void showToast(const std::string &msg, int64_t durationMs = 2200);
     int64_t checkTimers(int64_t nowMs);
@@ -132,9 +132,11 @@ public:
     // Supports direct pen-tip scan-to-input (no scan button needed) and tap-start/tap-stop voice input
     void openIme(const std::string &uuid, const std::string &initialText,
                  const std::string &placeholder, int maxLen, ImeFinishCallback cb,
-                 int initialPage = 0);
+                 int initialPage = 0, void *ownerTag = nullptr);
     void closeIme(const std::string &uuid, bool invokeCancel = false);
     bool isImeActive() const;
+    void *imeOwnerTag() const { return isImeActive() ? mImeOwnerTag : nullptr; }
+    std::string activeImeUuid() const;
     void setImeVoiceCallback(ImeVoiceCallback cb);
     void setImeScanState(bool scanning);
     void setImeVoiceState(bool recording, bool transcribing);
@@ -157,6 +159,8 @@ public:
                          const std::string &overlayAppId);
     void clearSlideOverlay();
     bool hasSlideOverlay() const { return mSlideOverlay.root != nullptr; }
+    DomNode *slideOverlayRoot() const { return mSlideOverlay.root; }
+    const std::string &slideOverlayAppId() const { return mSlideOverlay.appId; }
 
     // Save current 800x254 logical viewport to PNG (or raw physical framebuffer on KMS/FBDEV)
     bool captureViewportPng(const std::string &outPath, DomNode *root);
@@ -255,6 +259,16 @@ private:
         int origH = 0;
     };
 
+    struct DownloadSyncState {
+        std::mutex mtx;
+        uint64_t cacheEpoch = 1;
+        bool windowAlive = true;
+        std::atomic<bool> hasCompletedDecodes{false};
+        std::unordered_set<std::string> pendingDownloads;
+        std::unordered_set<std::string> failedDownloads;
+        std::vector<CompletedImageDecode> completedDecodes;
+    };
+
 #if defined(OF_DISPLAY_WAYLAND)
     struct wl_display *mDisplay = nullptr;
     struct wl_registry *mRegistry = nullptr;
@@ -290,7 +304,7 @@ private:
     } mSlideOverlay;
 
     bool mConfigured = false;
-    bool mDirty = true;
+    std::atomic<bool> mDirty{true};
     bool mFrameCallbackPending = false;
     int64_t mLastPresentMs = 0;
     double mPointerX = 0.0;
@@ -344,12 +358,7 @@ private:
     std::unordered_map<std::string, int64_t> mFailedLocalImages;
     size_t mScaledSpriteBytes = 0;
     std::unordered_map<std::string, CachedImageEntry> mScaledSprites;
-    std::mutex mDownloadMutex;
-    uint64_t mCacheEpoch = 1;
-    std::atomic<bool> mHasCompletedDecodes{false};
-    std::unordered_set<std::string> mPendingDownloads;
-    std::unordered_set<std::string> mFailedDownloads;
-    std::vector<CompletedImageDecode> mCompletedDecodes;
+    std::shared_ptr<DownloadSyncState> mDownloadState = std::make_shared<DownloadSyncState>();
     std::vector<PendingImageEvent> mPendingImageEvents;
 
     PreTouchCallback mPreTouchCb;
@@ -369,6 +378,7 @@ private:
     };
 
     std::unique_ptr<ime::ImeController> mIme;
+    void *mImeOwnerTag = nullptr;
 
     struct PowerMenuState {
         bool active = false;

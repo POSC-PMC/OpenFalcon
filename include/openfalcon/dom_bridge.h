@@ -6,6 +6,7 @@
 #include "openfalcon/renderer.h"
 #include "openfalcon/touch_filter.h"
 
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
@@ -123,6 +124,8 @@ public:
 
     WlCairoWindow *window() const { return mWindow; }
     JSContext *context() const { return mCtx; }
+    uint64_t contextGeneration() const { return mContextGen; }
+    bool isNodeInActiveTree(int nodeId) const;
     const std::string &appId() const { return mAppId; }
     const std::string &workspaceDir() const { return mWorkspaceDir; }
 
@@ -151,6 +154,7 @@ private:
 
     WlCairoWindow *mWindow = nullptr;
     JSContext *mCtx = nullptr;
+    uint64_t mContextGen = 0;
     bool mIsForeground = true;
     bool mHasActiveServices = false;
     bool mHasPendingNavFlags = false;

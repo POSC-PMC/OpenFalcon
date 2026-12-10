@@ -145,14 +145,33 @@ size_t ImeController::snapToUtf8Boundary(size_t pos) const {
     return pos;
 }
 
+void ImeController::clearHitGeometry() {
+    mKeys.clear();
+    mInputBoxRect = RectF{};
+    mInputGlyphBounds.clear();
+    mCandStripRect = RectF{};
+    mCandStripItems.clear();
+    mCandGridRect = RectF{};
+    mCandGridItems.clear();
+    mFilterColRect = RectF{};
+    mFilterItems.clear();
+    mPredStripRect = RectF{};
+    mPredItems.clear();
+}
+
 void ImeController::open(const std::string &uuid, const std::string &initialText,
                          const std::string &placeholder, int maxLen, FinishCallback cb,
                          int initialPage) {
+    if (mActive) {
+        close("", /*invokeCancel=*/true);
+    }
     loadPreferences();
     mActive = true;
     ++mOpenSeq;
     mScanning = false;
+    mVoiceRecording = false;
     mVoiceTranscribing = false;
+    clearHitGeometry();
     mUuid = uuid;
     mInitialText = initialText;
     mText = initialText;
@@ -241,7 +260,7 @@ void ImeController::close(const std::string &uuid, bool invokeCancel) {
     mVoiceTranscribing = false;
     mBackspaceRepeatDueMs = -1;
     mPressedAction.clear();
-    mKeys.clear();
+    clearHitGeometry();
     mPreedit.clear();
     mCandidates.clear();
     mSyllableFilters.clear();
@@ -533,6 +552,8 @@ void ImeController::finishIme(bool confirmed) {
     mVoiceRecording = false;
     mVoiceTranscribing = false;
     mBackspaceRepeatDueMs = -1;
+    mPressedAction.clear();
+    clearHitGeometry();
     mPreedit.clear();
     mCandidates.clear();
     mSyllableFilters.clear();

@@ -628,6 +628,10 @@ int64_t KmsDisplayBackend::nextFrameWaitMs(int64_t nowMs) const {
 
 void KmsDisplayBackend::blitCanvasToTarget(uint8_t *dst, uint32_t dstPitch, int dstW, int dstH, int dstBpp) const {
     if (!mCanvasSurface || !dst || dstPitch == 0 || dstW <= 0 || dstH <= 0) return;
+    if (dstBpp != 16 && dstBpp != 24 && dstBpp != 32) return;
+    const uint32_t bytesPerPx = static_cast<uint32_t>(dstBpp / 8);
+    dstW = std::min(dstW, static_cast<int>(dstPitch / bytesPerPx));
+    if (dstW <= 0) return;
     const uint8_t *srcBase = cairo_image_surface_get_data(mCanvasSurface);
     const int srcW = cairo_image_surface_get_width(mCanvasSurface);
     const int srcH = cairo_image_surface_get_height(mCanvasSurface);
@@ -706,6 +710,74 @@ void KmsDisplayBackend::blitCanvasToTarget(uint8_t *dst, uint32_t dstPitch, int 
                 uint16_t *__restrict dstRow = stage16 + static_cast<uint32_t>(sy) * dstStride16;
                 for (int sx = 0; sx < copyW; ++sx) {
                     dstRow[sx] = argb8888ToRgb565(srcRow[sx]);
+                }
+            }
+        }
+        memcpy(dst, mRotateBuf.data(), totalBytes);
+    } else if (dstBpp == 24) {
+        auto writePixel24 = [](uint8_t *p, uint32_t argb) {
+            p[0] = static_cast<uint8_t>(argb & 0xFFu);
+            p[1] = static_cast<uint8_t>((argb >> 8) & 0xFFu);
+            p[2] = static_cast<uint8_t>((argb >> 16) & 0xFFu);
+        };
+        if (mPanelRotation == 0) {
+            const int copyW = std::min(srcW, dstW);
+            const int copyH = std::min(srcH, dstH);
+            if (copyW <= 0 || copyH <= 0) return;
+            if (mRotateBuf.size() < static_cast<size_t>(copyW) * 3) {
+                mRotateBuf.resize(static_cast<size_t>(copyW) * 3);
+            }
+            for (int sy = 0; sy < copyH; ++sy) {
+                const uint32_t *__restrict srcRow =
+                    reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
+                uint8_t *__restrict rowBuf = mRotateBuf.data();
+                for (int sx = 0; sx < copyW; ++sx) {
+                    writePixel24(rowBuf + static_cast<size_t>(sx) * 3, srcRow[sx]);
+                }
+                memcpy(dst + static_cast<size_t>(sy) * dstPitch, rowBuf, static_cast<size_t>(copyW) * 3);
+            }
+            return;
+        }
+        if (mRotateBuf.size() < totalBytes) {
+            mRotateBuf.assign(totalBytes, 0);
+        }
+        uint8_t *stage24 = mRotateBuf.data();
+        if (mPanelRotation == 270) {
+            const int copyW = std::min(srcW, dstH);
+            const int copyH = std::min(srcH, dstW);
+            const int srcYBase = (srcH > dstW) ? (srcH - dstW) / 2 : 0;
+            if (copyW <= 0 || copyH <= 0) return;
+            for (int sy = 0; sy < copyH; ++sy) {
+                const uint32_t *__restrict srcRow =
+                    reinterpret_cast<const uint32_t *>(srcBase + (srcYBase + sy) * srcStride);
+                for (int sx = 0; sx < copyW; ++sx) {
+                    size_t off = static_cast<size_t>(copyW - 1 - sx) * dstPitch + static_cast<size_t>(sy) * 3;
+                    writePixel24(stage24 + off, srcRow[sx]);
+                }
+            }
+        } else if (mPanelRotation == 90) {
+            const int copyW = std::min(srcW, dstH);
+            const int copyH = std::min(srcH, dstW);
+            const int srcYBase = (srcH > dstW) ? (srcH - dstW) / 2 : 0;
+            if (copyW <= 0 || copyH <= 0) return;
+            for (int sy = 0; sy < copyH; ++sy) {
+                const uint32_t *__restrict srcRow =
+                    reinterpret_cast<const uint32_t *>(srcBase + (srcYBase + sy) * srcStride);
+                for (int sx = 0; sx < copyW; ++sx) {
+                    size_t off = static_cast<size_t>(sx) * dstPitch + static_cast<size_t>(copyH - 1 - sy) * 3;
+                    writePixel24(stage24 + off, srcRow[sx]);
+                }
+            }
+        } else if (mPanelRotation == 180) {
+            const int copyW = std::min(srcW, dstW);
+            const int copyH = std::min(srcH, dstH);
+            if (copyW <= 0 || copyH <= 0) return;
+            for (int sy = 0; sy < copyH; ++sy) {
+                const uint32_t *__restrict srcRow =
+                    reinterpret_cast<const uint32_t *>(srcBase + sy * srcStride);
+                uint8_t *dstRow = stage24 + static_cast<size_t>(copyH - 1 - sy) * dstPitch;
+                for (int sx = 0; sx < copyW; ++sx) {
+                    writePixel24(dstRow + static_cast<size_t>(copyW - 1 - sx) * 3, srcRow[sx]);
                 }
             }
         }
@@ -843,11 +915,17 @@ void KmsDisplayBackend::renderAndPresent(const std::function<void(cairo_t *cr)> 
         return;
     }
 #endif
-    if (mFbMap) {
+    if (mFbMap && mFbMapSize > 0 && mFbPitch > 0) {
+        const int safeFbH = static_cast<int>(
+            std::min<size_t>(static_cast<size_t>(std::max(0, mFbH)), mFbMapSize / mFbPitch));
+        if (safeFbH <= 0) return;
+        const size_t pageBytes = static_cast<size_t>(mFbPitch) * static_cast<size_t>(safeFbH);
+        if (mFbDoubleBuffered && pageBytes * 2 > mFbMapSize) {
+            mFbDoubleBuffered = false;
+        }
         if (mFbDoubleBuffered && mFbFd >= 0) {
             const int backPage = 1 - mFbFrontPage;
-            const size_t pageBytes = static_cast<size_t>(mFbPitch) * static_cast<size_t>(mFbH);
-            blitCanvasToTarget(mFbMap + static_cast<size_t>(backPage) * pageBytes, mFbPitch, mFbW, mFbH, mFbBpp);
+            blitCanvasToTarget(mFbMap + static_cast<size_t>(backPage) * pageBytes, mFbPitch, mFbW, safeFbH, mFbBpp);
             int64_t tBlit = kmsMonotonicUs();
             mLastBlitRotateUs = tBlit - tPaint;
 
@@ -862,7 +940,7 @@ void KmsDisplayBackend::renderAndPresent(const std::function<void(cairo_t *cr)> 
             }
             if (haveVinfo) {
                 vinfo.xoffset = 0;
-                vinfo.yoffset = static_cast<uint32_t>(backPage * mFbH);
+                vinfo.yoffset = static_cast<uint32_t>(backPage * safeFbH);
                 if (ioctl(mFbFd, FBIOPAN_DISPLAY, &vinfo) == 0) {
                     mFbFrontPage = backPage;
                     memcpy(mFbVinfoStorage, &vinfo, sizeof(vinfo));
@@ -872,14 +950,14 @@ void KmsDisplayBackend::renderAndPresent(const std::function<void(cairo_t *cr)> 
                     vinfo.yoffset = 0;
                     (void)ioctl(mFbFd, FBIOPAN_DISPLAY, &vinfo);
                     memcpy(mFbVinfoStorage, &vinfo, sizeof(vinfo));
-                    blitCanvasToTarget(mFbMap, mFbPitch, mFbW, mFbH, mFbBpp);
+                    blitCanvasToTarget(mFbMap, mFbPitch, mFbW, safeFbH, mFbBpp);
                 }
             } else {
-                blitCanvasToTarget(mFbMap, mFbPitch, mFbW, mFbH, mFbBpp);
+                blitCanvasToTarget(mFbMap, mFbPitch, mFbW, safeFbH, mFbBpp);
             }
             mLastPresentIoctlUs = kmsMonotonicUs() - tBlit;
         } else {
-            blitCanvasToTarget(mFbMap, mFbPitch, mFbW, mFbH, mFbBpp);
+            blitCanvasToTarget(mFbMap, mFbPitch, mFbW, safeFbH, mFbBpp);
             mLastBlitRotateUs = kmsMonotonicUs() - tPaint;
             mLastPresentIoctlUs = 0;
         }

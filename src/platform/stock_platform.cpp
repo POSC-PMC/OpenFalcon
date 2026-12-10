@@ -36,6 +36,8 @@ bool isSecondaryPath(const std::string &p) {
     return p.rfind("/oem/secondary/", 0) == 0 || p.rfind("/userdisk/secondary/", 0) == 0;
 }
 
+} // namespace
+
 void ensureStockDbusSessionEnv() {
     if (const char *cur = std::getenv("DBUS_SESSION_BUS_ADDRESS"); cur && cur[0]) {
         return;
@@ -81,22 +83,42 @@ void ensureStockDbusSessionEnv() {
         }
     }
 
-    void *ipcHandle = dlopen("libyddal_base_ipc.so", RTLD_LAZY | RTLD_NOLOAD);
-    if (!ipcHandle) {
-        ipcHandle = RTLD_DEFAULT;
-    }
+    void *openedHandle = dlopen("libyddal_base_ipc.so", RTLD_LAZY | RTLD_NOLOAD);
+    void *lookupHandle = openedHandle ? openedHandle : RTLD_DEFAULT;
+    using InstanceFn = void *(*)();
     using YDbusEnvFn = void (*)(void *);
-    auto ctor = reinterpret_cast<YDbusEnvFn>(dlsym(ipcHandle, "_ZN11YDALBASEAPI8YDbusEnvC1Ev"));
-    auto initFn = reinterpret_cast<YDbusEnvFn>(dlsym(ipcHandle, "_ZN11YDALBASEAPI8YDbusEnv4initEv"));
-    if (ctor && initFn) {
-        alignas(16) unsigned char dummy[64] = {};
-        ctor(dummy);
-        initFn(dummy);
+    auto instanceFn = reinterpret_cast<InstanceFn>(
+        dlsym(lookupHandle, "_ZN11YDALBASEAPI10YSingletonINS_8YDbusEnvEE8instanceEv"));
+    auto ctor = reinterpret_cast<YDbusEnvFn>(
+        dlsym(lookupHandle, "_ZN11YDALBASEAPI8YDbusEnvC1Ev"));
+    auto initFn = reinterpret_cast<YDbusEnvFn>(
+        dlsym(lookupHandle, "_ZN11YDALBASEAPI8YDbusEnv4initEv"));
+    if (instanceFn && initFn) {
+        void *inst = instanceFn();
+        if (inst) {
+            initFn(inst);
+        }
         if (const char *addr = std::getenv("DBUS_SESSION_BUS_ADDRESS"); addr && addr[0]) {
-            fprintf(stderr, "[OpenFalcon/Stock] Seeded DBUS_SESSION_BUS_ADDRESS via YDbusEnv::init()\n");
+            fprintf(stderr, "[OpenFalcon/Stock] Seeded DBUS_SESSION_BUS_ADDRESS via YSingleton<YDbusEnv>::init()\n");
+        }
+    } else if (ctor && initFn) {
+        static void *sFallbackStorage = std::calloc(1, 1024);
+        static bool sFallbackInited = false;
+        if (sFallbackStorage && !sFallbackInited) {
+            sFallbackInited = true;
+            ctor(sFallbackStorage);
+            initFn(sFallbackStorage);
+            if (const char *addr = std::getenv("DBUS_SESSION_BUS_ADDRESS"); addr && addr[0]) {
+                fprintf(stderr, "[OpenFalcon/Stock] Seeded DBUS_SESSION_BUS_ADDRESS via YDbusEnv::init()\n");
+            }
         }
     }
+    if (openedHandle) {
+        dlclose(openedHandle);
+    }
 }
+
+namespace {
 
 WlCairoWindow *g_stockWin = nullptr;
 bool g_stockGripRightRotates180 = true;
@@ -119,10 +141,8 @@ public:
         mWestonSpinMtimeNsec = -1;
         mWestonSpinSize = -1;
 
-        // Ensure fontconfig/libc have zh_CN UTF-8 locale even when launched from minimal daemon env
-        setenv("LC_ALL", "zh_CN.utf8", 0);
-        setenv("LANG", "zh_CN.utf8", 0);
-        ensureStockDbusSessionEnv();
+        // Note: LC_ALL / LANG / DBUS_SESSION_BUS_ADDRESS are seeded early in falcon_entry()
+        // before worker/Wayland/EGL threads start, avoiding runtime setenv()/getenv() races.
 
         g_stockWin = window;
         g_stockGripRightRotates180 = mProfile.gripRightRotates180;

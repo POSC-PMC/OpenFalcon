@@ -113,4 +113,8 @@ public:
 
 std::unique_ptr<IPlatformBackend> createPlatformBackend(const RuntimePlatformProfile &profile);
 
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+void ensureStockDbusSessionEnv();
+#endif
+
 } // namespace openfalcon

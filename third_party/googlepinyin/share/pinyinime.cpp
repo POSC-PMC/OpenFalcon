@@ -169,7 +169,7 @@ extern "C" {
 
   size_t im_get_predicts(const char16 *his_buf,
                          char16 (*&pre_buf)[kMaxPredictSize + 1]) {
-    if (NULL == his_buf)
+    if (NULL == his_buf || NULL == matrix_search)
       return 0;
 
     size_t fixed_len = utf16_strlen(his_buf);

@@ -77,6 +77,7 @@ public:
     void close(const std::string &uuid, bool invokeCancel = false);
 
     bool isActive() const { return mActive; }
+    const std::string &activeUuid() const { return mUuid; }
     bool isVoiceRecording() const { return mVoiceRecording; }
 
     void setVoiceCallback(VoiceCallback cb) { mVoiceCb = std::move(cb); }
@@ -138,6 +139,7 @@ private:
     void selectT9Filter(const std::string &syl);
     void selectPrediction(size_t idx);
     void finishIme(bool confirmed);
+    void clearHitGeometry();
 
     int findNearestKeyIndex(float px, float py, float gapTolerance) const;
     int findKeyIndexByAction(const std::string &act) const;

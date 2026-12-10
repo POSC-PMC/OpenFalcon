@@ -9,6 +9,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 
 namespace {
 
@@ -23,7 +24,8 @@ std::atomic<int64_t> g_lastSetBrightnessMs{0};
 
 JSClassID g_jq_base_ref_class_id = 0;
 JSClassID g_jq_base_obj_class_id = 0;
-JSRuntime *g_jq_tpl_last_rt = nullptr;
+std::mutex g_tpl_rt_mutex;
+std::unordered_map<const JQTemplate *, JSRuntime *> g_tpl_runtimes;
 
 std::mutex g_async_pool_mutex;
 std::map<std::string, JQuick::HandlerThread *> g_async_module_threads;
@@ -46,13 +48,20 @@ JQuick::sp<JQuick::Looper> getOrCreateModuleAsyncLooper(const std::string &modNa
 static JQBaseRef *promoteWeakRef(JQuick::weakref_impl *w) {
     if (!w) return nullptr;
     jquick_atomic_inc(&w->mWeak);
-    int32_t prev = jquick_atomic_inc(&w->mStrong);
-    if (prev <= 0 || !w->mBase) {
-        jquick_atomic_dec(&w->mStrong);
-        w->deref_weak();
-        return nullptr;
+    int32_t cur = jquick_atomic_acquire_load(&w->mStrong);
+    while (cur > 0) {
+        if (jquick_atomic_cas(cur, cur + 1, &w->mStrong)) {
+            if (!w->mBase) {
+                jquick_atomic_dec(&w->mStrong);
+                w->deref_weak();
+                return nullptr;
+            }
+            return static_cast<JQBaseRef *>(w->mBase);
+        }
+        cur = jquick_atomic_acquire_load(&w->mStrong);
     }
-    return static_cast<JQBaseRef *>(w->mBase);
+    w->deref_weak();
+    return nullptr;
 }
 
 } // namespace
@@ -201,13 +210,29 @@ void JQBaseObject::OnGCCollect() {}
 void JQBaseObject::OnGCMark(JSRuntime *, JSValue, JS_MarkFunc *) {}
 
 void JQBaseObject::_on_js_attach(JSContext *ctx, JSValue val) {
-    if (mCtx && !JS_IsUndefined(mJsObj)) {
+    JQuick::sp<JQBaseObject> keepAlive(this);
+    if (mCtx) {
+        if (!JS_IsUndefined(mJsObj) && JS_VALUE_GET_TAG(mJsObj) == JS_TAG_OBJECT &&
+            g_jq_base_obj_class_id != 0 &&
+            JS_GetOpaque(mJsObj, g_jq_base_obj_class_id) == this) {
+            JS_SetOpaque(mJsObj, nullptr);
+            this->decStrong();
+        }
+        __OnGCCollect();
         JS_FreeContext(mCtx);
         mCtx = nullptr;
         mJsObj = JS_UNDEFINED;
     }
     mCtx = ctx ? JS_DupContext(ctx) : nullptr;
     mJsObj = val;
+    if (ctx) {
+        JQuick::sp<JQuick::Looper> lp = JQuick::getJSLooper(ctx);
+        if (!lp.get()) lp = JQuick::Looper::myLooper();
+        if (!lp.get()) lp = JQuick::Looper::getMainLooper();
+        if (lp.get() && (!mHandler.get() || mHandler->mLooper != lp.get())) {
+            mHandler = JQuick::sp<JQuick::Handler>(new JQuick::Handler(lp));
+        }
+    }
     OnInit();
 }
 
@@ -259,6 +284,9 @@ void JQBaseObject::__OnGCMark(JSRuntime *rt, JSValue val, JS_MarkFunc *mark_func
 }
 
 void JQBaseObject::_on_js_gc_mark(JSRuntime *rt, JSValue val, JS_MarkFunc *mark_func) {
+    if (mCtx && JS_GetRuntime(mCtx) == rt) {
+        QJS_MarkContext(rt, mCtx, mark_func);
+    }
     __OnGCMark(rt, val, mark_func);
     OnGCMark(rt, val, mark_func);
 }
@@ -491,12 +519,16 @@ void JQBaseObject::_SignalDoPublish(JQBaseObject *obj, unsigned int prop,
 
 JQTemplate::JQTemplate(JSContext *ctx)
     : JQBaseObject(nullptr, JS_UNDEFINED), mTplCtx(ctx) {
-    if (ctx && !g_jq_tpl_last_rt) {
-        g_jq_tpl_last_rt = JS_GetRuntime(ctx);
+    if (ctx) {
+        std::lock_guard<std::mutex> lk(g_tpl_rt_mutex);
+        g_tpl_runtimes[this] = JS_GetRuntime(ctx);
     }
 }
 
-JQTemplate::~JQTemplate() = default;
+JQTemplate::~JQTemplate() {
+    std::lock_guard<std::mutex> lk(g_tpl_rt_mutex);
+    g_tpl_runtimes.erase(this);
+}
 
 JQObjectProperty::JQObjectProperty() = default;
 
@@ -526,10 +558,44 @@ JQObjectProperty::~JQObjectProperty() = default;
 JQObjectTemplate::JQObjectTemplate(JSContext *ctx) : JQTemplate(ctx) {}
 
 JQObjectTemplate::~JQObjectTemplate() {
-    JSRuntime *rt = mTplCtx ? JS_GetRuntime(mTplCtx) : g_jq_tpl_last_rt;
-    if (rt) {
-        for (auto &kv : mProperties) {
-            JS_FreeAtomRT(rt, kv.first);
+    JSRuntime *rt = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_tpl_rt_mutex);
+        auto it = g_tpl_runtimes.find(this);
+        if (it != g_tpl_runtimes.end()) {
+            rt = it->second;
+        }
+    }
+    if (rt && QJS_IsLiveRuntime(rt) && !mProperties.empty()) {
+        if (JQuick::is_main_jsthread(rt) || !JQuick::getJSLooper(rt).get()) {
+            for (auto &kv : mProperties) {
+                JS_FreeAtomRT(rt, kv.first);
+            }
+        } else {
+            std::vector<uint32_t> atoms;
+            atoms.reserve(mProperties.size());
+            for (const auto &kv : mProperties) {
+                atoms.push_back(kv.first);
+            }
+            class FreeAtomsTask : public JQuick::Task {
+            public:
+                JSRuntime *rt;
+                std::vector<uint32_t> atoms;
+                FreeAtomsTask(JSRuntime *r, std::vector<uint32_t> a)
+                    : rt(r), atoms(std::move(a)) {}
+                void run() override {
+                    if (!QJS_IsLiveRuntime(rt)) return;
+                    for (uint32_t a : atoms) {
+                        JS_FreeAtomRT(rt, a);
+                    }
+                }
+            };
+            if (auto lp = JQuick::getJSLooper(rt); lp.get()) {
+                auto *task = new FreeAtomsTask(rt, std::move(atoms));
+                if (!lp->enqueueIfRunning(task, jquick_get_current_time(), 0)) {
+                    delete task;
+                }
+            }
         }
     }
     mProperties.clear();
@@ -770,21 +836,25 @@ JSValue JQObjectTemplate::Caller(JSContext *ctx, JSValueConst this_val, int argc
                 }
 
                 if (startEditHook(ctx, uuid, initText, placeholder, maxLen, initialPage,
-                              [ctx, weakTarget](const std::string &id,
-                                                const std::string &jsonPayload) {
+                              [weakTarget](const std::string &id,
+                                           const std::string &jsonPayload) {
                                   if (!weakTarget) return;
                                   JQBaseRef *ref = promoteWeakRef(weakTarget.get());
                                   if (!ref) return;
-                                  JSAtom sigAtom = JS_NewAtom(ctx, "textEditFinished");
-                                  std::vector<JSValue> sigArgs = {
-                                      JS_NewString(ctx, id.c_str()),
-                                      JS_NewString(ctx, jsonPayload.c_str())
-                                  };
-                                  JQBaseObject::_SignalDoPublish(
-                                      static_cast<JQBaseObject *>(ref), sigAtom, ctx, sigArgs);
-                                  JS_FreeValue(ctx, sigArgs[0]);
-                                  JS_FreeValue(ctx, sigArgs[1]);
-                                  JS_FreeAtom(ctx, sigAtom);
+                                  auto *targetObj = static_cast<JQBaseObject *>(ref);
+                                  JSContext *targetCtx = targetObj->mCtx;
+                                  if (targetCtx && !JS_IsUndefined(targetObj->mJsObj)) {
+                                      JSAtom sigAtom = JS_NewAtom(targetCtx, "textEditFinished");
+                                      std::vector<JSValue> sigArgs = {
+                                          JS_NewString(targetCtx, id.c_str()),
+                                          JS_NewString(targetCtx, jsonPayload.c_str())
+                                      };
+                                      JQBaseObject::_SignalDoPublish(
+                                          targetObj, sigAtom, targetCtx, sigArgs);
+                                      JS_FreeValue(targetCtx, sigArgs[0]);
+                                      JS_FreeValue(targetCtx, sigArgs[1]);
+                                      JS_FreeAtom(targetCtx, sigAtom);
+                                  }
                                   ref->decStrong();
                               })) {
                     return JS_NewString(ctx, uuid.c_str());
@@ -1162,6 +1232,7 @@ JSValue JQFunctionTemplate::InstanceCtor(JSContext *ctx, JSValueConst new_target
 
     JQBaseObject *cppObj = JQBaseObject::FromJSObject(instance);
     if (cppObj || fnTpl->mCallHandler) {
+        JQuick::sp<JQBaseObject> cppPin(cppObj);
         JQFunctionCallbackInfo info;
         info.mCtx = ctx;
         info.mArgc = argc;
@@ -1178,7 +1249,11 @@ JSValue JQFunctionTemplate::InstanceCtor(JSContext *ctx, JSValueConst new_target
             if (!JS_IsUndefined(ret)) {
                 JS_FreeValue(ctx, instance);
                 info.mReturnValue.mVal = JS_UNDEFINED;
+                if (JS_IsException(ret) || JQBaseObject::FromJSObject(ret) != cppObj) {
+                    return ret;
+                }
                 instance = ret;
+                info.mThisVal = instance;
             }
         }
         if (cppObj) {
@@ -1223,7 +1298,29 @@ JSValue JQFunctionTemplate::GetFunction() {
 // JQPublishObject
 // ============================================================================
 
-JQPublishObject::JQPublishObject() : JQBaseObject(nullptr, JS_UNDEFINED) {}
+JQPublishObject::JQPublishObject() : JQBaseObject(nullptr, JS_UNDEFINED) {
+    hookGCMark([](JQBaseObject *self, JSRuntime *rt, JSValue, JS_MarkFunc *mark_func) {
+        auto *pub = static_cast<JQPublishObject *>(self);
+        if (!pub) return;
+        for (const auto &kv : pub->mTopicListeners) {
+            for (const auto &entry : kv.second) {
+                JS_MarkValue(rt, entry.second, mark_func);
+            }
+        }
+    });
+    hookGCCollect([](JQBaseObject *self, JSContext *ctx) {
+        auto *pub = static_cast<JQPublishObject *>(self);
+        if (!pub) return;
+        if (ctx) {
+            for (auto &kv : pub->mTopicListeners) {
+                for (auto &entry : kv.second) {
+                    JS_FreeValue(ctx, entry.second);
+                }
+            }
+        }
+        pub->mTopicListeners.clear();
+    });
+}
 
 JQPublishObject::~JQPublishObject() {
     if (mCtx) {
@@ -1290,10 +1387,47 @@ void JQPublishObject::_UnsubscribeTopic(JQFunctionCallbackInfo &info) {
 // JQValue & JQObject
 // ============================================================================
 
+JQValue::JQValue(const JQValue &other)
+    : mCtx(other.mCtx),
+      mVal((other.mAutoFree && other.mCtx) ? JS_DupValue(other.mCtx, other.mVal) : other.mVal),
+      mAutoFree(other.mAutoFree) {}
+
+JQValue &JQValue::operator=(const JQValue &other) {
+    if (this == &other) return *this;
+    if (mAutoFree && mCtx) {
+        JS_FreeValue(mCtx, mVal);
+    }
+    mCtx = other.mCtx;
+    mAutoFree = other.mAutoFree;
+    mVal = (mAutoFree && mCtx) ? JS_DupValue(mCtx, other.mVal) : other.mVal;
+    return *this;
+}
+
 JQValue::~JQValue() {
     if (mAutoFree && mCtx) {
         JS_FreeValue(mCtx, mVal);
     }
+}
+
+JQObject::JQObject(const JQObject &other)
+    : JQValue(other) {
+    if (mCtx) {
+        for (const auto &kv : other.mKeyValueMap) {
+            mKeyValueMap.emplace(kv.first, JS_DupValue(mCtx, kv.second));
+        }
+    }
+}
+
+JQObject &JQObject::operator=(const JQObject &other) {
+    if (this == &other) return *this;
+    _clearKeyValueMap();
+    JQValue::operator=(other);
+    if (mCtx) {
+        for (const auto &kv : other.mKeyValueMap) {
+            mKeyValueMap.emplace(kv.first, JS_DupValue(mCtx, kv.second));
+        }
+    }
+    return *this;
 }
 
 JQObject::~JQObject() {

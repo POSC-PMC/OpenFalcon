@@ -255,7 +255,7 @@ bool DictTrie::load_dict(FILE *fp) {
 }
 
 bool DictTrie::load_dict_aligned(const uint8 *&p, const uint8 *end) {
-  if (NULL == p || p + 16 > end)
+  if (NULL == p || end < p || static_cast<size_t>(end - p) < 16)
     return false;
 
   uint32 le0_u32 = 0;
@@ -276,7 +276,8 @@ bool DictTrie::load_dict_aligned(const uint8 *&p, const uint8 *end) {
   size_t ge1_bytes = static_cast<size_t>(ge1_u32) * sizeof(LmaNodeGE1);
   size_t ge1_pad = (ge1_bytes + 7u) & ~size_t(7u);
   size_t idx_pad = (static_cast<size_t>(idx_len_u32) + 7u) & ~size_t(7u);
-  if (p + le0_pad + ge1_pad + idx_pad > end)
+  size_t rem = static_cast<size_t>(end - p);
+  if (rem < le0_pad || rem - le0_pad < ge1_pad || rem - le0_pad - ge1_pad < idx_pad)
     return false;
 
   free_resource(false);
@@ -612,9 +613,8 @@ MileStoneHandle DictTrie::extend_dict1(MileStoneHandle from_handle,
                 mile_stones_[mile_stones_pos_].mark_start =
                   parsing_marks_pos_;
               parsing_marks_pos_++;
+              ret_val++;
             }
-
-            ret_val++;
           }
           break;
         }  // for son_pos
@@ -622,7 +622,7 @@ MileStoneHandle DictTrie::extend_dict1(MileStoneHandle from_handle,
     }  // for h_pos
   }
 
-  if (ret_val > 0) {
+  if (ret_val > 0 && mile_stones_pos_ < kMaxMileStone) {
     mile_stones_[mile_stones_pos_].mark_num = ret_val;
     ret_handle = mile_stones_pos_;
     mile_stones_pos_++;
@@ -690,9 +690,8 @@ MileStoneHandle DictTrie::extend_dict2(MileStoneHandle from_handle,
                 mile_stones_[mile_stones_pos_].mark_start =
                   parsing_marks_pos_;
               parsing_marks_pos_++;
+              ret_val++;
             }
-
-            ret_val++;
           }
           break;
         }
@@ -700,7 +699,7 @@ MileStoneHandle DictTrie::extend_dict2(MileStoneHandle from_handle,
     }  // for ext_pos
   }  // for h_pos
 
-  if (ret_val > 0) {
+  if (ret_val > 0 && mile_stones_pos_ < kMaxMileStone) {
     mile_stones_[mile_stones_pos_].mark_num = ret_val;
     ret_handle = mile_stones_pos_;
     mile_stones_pos_++;
@@ -917,6 +916,9 @@ size_t DictTrie::get_lpis(const uint16* splid_str, uint16 splid_str_len,
 
   // If the length is 1, and the splid is a one-char Yunmu like 'a', 'o', 'e',
   // only those candidates for the full matched one-char id will be returned.
+  if (0 == max_lma_buf || NULL == lma_buf)
+    return 0;
+
   if (1 == splid_str_len && spl_trie_->is_half_id_yunmu(splid_str[0]))
     node_to_num = node_to_num > 0 ? 1 : 0;
 
@@ -933,8 +935,10 @@ size_t DictTrie::get_lpis(const uint16* splid_str, uint16 splid_str_len,
         lma_buf[ch_pos].psb =
             static_cast<LmaScoreType>(ngram.get_uni_psb(lma_buf[ch_pos].id));
 
-        if (lma_num + homo_pos >= max_lma_buf - 1)
+        if (ch_pos + 1 >= max_lma_buf) {
+          num_of_homo = homo_pos + 1;
           break;
+        }
       }
     } else {  // Get from LmaNodeGE1 nodes
       LmaNodeGE1* node_ge1 = node_to_ge1[node_pos];
@@ -947,8 +951,10 @@ size_t DictTrie::get_lpis(const uint16* splid_str, uint16 splid_str_len,
         lma_buf[ch_pos].psb =
             static_cast<LmaScoreType>(ngram.get_uni_psb(lma_buf[ch_pos].id));
 
-        if (lma_num + homo_pos >= max_lma_buf - 1)
+        if (ch_pos + 1 >= max_lma_buf) {
+          num_of_homo = homo_pos + 1;
           break;
+        }
       }
     }
 

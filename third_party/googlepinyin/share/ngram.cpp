@@ -219,7 +219,7 @@ bool NGram::load_ngram(FILE *fp) {
 }
 
 bool NGram::load_ngram_aligned(const uint8 *&p, const uint8 *end) {
-  if (NULL == p || p + 8 > end)
+  if (NULL == p || end < p || static_cast<size_t>(end - p) < 8)
     return false;
 
   initialized_ = false;
@@ -240,7 +240,8 @@ bool NGram::load_ngram_aligned(const uint8 *&p, const uint8 *end) {
   size_t fc_pad = (fc_bytes + 7u) & ~size_t(7u);
   size_t idx_bytes = static_cast<size_t>(idx_num_u32) * sizeof(CODEBOOK_TYPE);
   size_t idx_pad = (idx_bytes + 7u) & ~size_t(7u);
-  if (p + fc_pad + idx_pad > end)
+  size_t rem = static_cast<size_t>(end - p);
+  if (rem < fc_pad || rem - fc_pad < idx_pad)
     return false;
 
   owns_buf_ = false;

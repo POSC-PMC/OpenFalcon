@@ -29,8 +29,8 @@ void roundedPath(cairo_t *cr, double x, double y, double w, double h, double r) 
     cairo_close_path(cr);
 }
 
-const char *uiFontFamily() {
-    return openfalcon::activeDeviceProfile().defaultFontFamily.c_str();
+std::string uiFontFamily() {
+    return openfalcon::activeDefaultFontFamily();
 }
 
 double textAdvance(cairo_t *cr, const std::string &s) {
@@ -156,7 +156,7 @@ void drawKeyRect(cairo_t *cr, const KeyRect &k, bool pressed, bool compact, bool
     // Optional top-right altUp hint (suppressed when is9KeyMain already shows subLabel digit)
     if (!k.altUpLabel.empty() && !(is9KeyMain && !k.subLabel.empty()) &&
         k.w >= 26.0f && k.h >= 24.0f) {
-        openfalcon::selectUiFontFace(cr, uiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        openfalcon::selectUiFontFace(cr, uiFontFamily().c_str(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
         cairo_set_font_size(cr, compact ? 9.5 : 10.5);
         cairo_set_source_rgba(cr, 0.48, 0.50, 0.55, 0.92);
         double aw = textAdvance(cr, k.altUpLabel);
@@ -181,7 +181,7 @@ void drawKeyRect(cairo_t *cr, const KeyRect &k, bool pressed, bool compact, bool
 
     if (is9KeyMain && !k.subLabel.empty()) {
         // 9-key: big center/top letters + bottom small digit
-        openfalcon::selectUiFontFace(cr, uiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+        openfalcon::selectUiFontFace(cr, uiFontFamily().c_str(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
         double mainSz = compact ? (k.label.size() > 3 ? 12.5 : 14.5) : (k.label.size() > 3 ? 15.0 : 17.5);
         cairo_set_font_size(cr, mainSz);
         cairo_font_extents_t fext{};
@@ -196,7 +196,7 @@ void drawKeyRect(cairo_t *cr, const KeyRect &k, bool pressed, bool compact, bool
         cairo_move_to(cr, mx, k.y + k.h * 0.44 + (fext.ascent - fext.descent) * 0.38);
         cairo_show_text(cr, k.label.c_str());
 
-        openfalcon::selectUiFontFace(cr, uiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        openfalcon::selectUiFontFace(cr, uiFontFamily().c_str(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
         cairo_set_font_size(cr, compact ? 10.5 : 11.5);
         double sw = textAdvance(cr, k.subLabel);
         cairo_set_source_rgba(cr, 0.55, 0.58, 0.65, 1.0);
@@ -205,7 +205,7 @@ void drawKeyRect(cairo_t *cr, const KeyRect &k, bool pressed, bool compact, bool
         return;
     }
 
-    openfalcon::selectUiFontFace(cr, uiFontFamily(), CAIRO_FONT_SLANT_NORMAL,
+    openfalcon::selectUiFontFace(cr, uiFontFamily().c_str(), CAIRO_FONT_SLANT_NORMAL,
                                  (k.style == 2 || k.style == 4) ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
     size_t len = k.label.size();
     double fontSz = compact ? (len > 5 ? 12.0 : (len > 2 ? 13.5 : 16.5))
@@ -277,7 +277,7 @@ void ImePainter::drawInputBox(ImeController &ctrl, cairo_t *cr, float x, float y
     cairo_rectangle(cr, x + 7.0, y + 2.0, textClipW, h - 4.0);
     cairo_clip(cr);
 
-    openfalcon::selectUiFontFace(cr, uiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    openfalcon::selectUiFontFace(cr, uiFontFamily().c_str(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
     cairo_set_font_size(cr, compact ? 15.5 : 18.5);
     cairo_font_extents_t fext{};
     cairo_font_extents(cr, &fext);
@@ -350,7 +350,7 @@ void ImePainter::drawInputBox(ImeController &ctrl, cairo_t *cr, float x, float y
 
     if (!statusBadge.empty()) {
         cairo_save(cr);
-        openfalcon::selectUiFontFace(cr, uiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        openfalcon::selectUiFontFace(cr, uiFontFamily().c_str(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
         cairo_set_font_size(cr, compact ? 12.5 : 14.0);
         double bw = textAdvance(cr, statusBadge);
         if (ctrl.mVoiceRecording) cairo_set_source_rgba(cr, 0.98, 0.42, 0.42, 1.0);
@@ -373,7 +373,7 @@ void ImePainter::drawInputBox(ImeController &ctrl, cairo_t *cr, float x, float y
         cairo_save(cr);
         cairo_rectangle(cr, px, y + 2.0, pw, h - 4.0);
         cairo_clip(cr);
-        openfalcon::selectUiFontFace(cr, uiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        openfalcon::selectUiFontFace(cr, uiFontFamily().c_str(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
         cairo_set_font_size(cr, compact ? 13.5 : 15.0);
         cairo_font_extents_t pfext{};
         cairo_font_extents(cr, &pfext);
@@ -434,7 +434,7 @@ void ImePainter::paint26KeyLayout(ImeController &ctrl, cairo_t *cr, float W, flo
         // In-place top bar morph: [pinyin capsule] [scrollable candidate strip] [▾] [✕] [确定]
         std::string capText = ctrl.mFixedPrefix +
                               (ctrl.mDisplayPinyin.empty() ? ctrl.mPreedit : ctrl.mDisplayPinyin);
-        openfalcon::selectUiFontFace(cr, uiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+        openfalcon::selectUiFontFace(cr, uiFontFamily().c_str(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
         cairo_set_font_size(cr, compact ? 13.5 : 15.0);
         float capW = std::clamp(static_cast<float>(textAdvance(cr, capText)) + 18.0f,
                                 compact ? 64.0f : 74.0f,
@@ -459,7 +459,7 @@ void ImePainter::paint26KeyLayout(ImeController &ctrl, cairo_t *cr, float W, flo
         cairo_save(cr);
         cairo_rectangle(cr, stripX + 3.0, topY + 2.0, stripW - 6.0, topH - 4.0);
         cairo_clip(cr);
-        openfalcon::selectUiFontFace(cr, uiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        openfalcon::selectUiFontFace(cr, uiFontFamily().c_str(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
         cairo_set_font_size(cr, compact ? 15.5 : 18.0);
         cairo_font_extents_t fext{};
         cairo_font_extents(cr, &fext);
@@ -533,7 +533,7 @@ void ImePainter::paint26KeyLayout(ImeController &ctrl, cairo_t *cr, float W, flo
         cairo_rectangle(cr, gridX + 3.0, y0 + 3.0, gridW - 6.0, gridH - 6.0);
         cairo_clip(cr);
 
-        openfalcon::selectUiFontFace(cr, uiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        openfalcon::selectUiFontFace(cr, uiFontFamily().c_str(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
         cairo_set_font_size(cr, compact ? 15.5 : 18.0);
         cairo_font_extents_t fext{};
         cairo_font_extents(cr, &fext);
@@ -569,9 +569,11 @@ void ImePainter::paint26KeyLayout(ImeController &ctrl, cairo_t *cr, float W, flo
                 cairo_stroke(cr);
 
                 cairo_set_source_rgba(cr, 0.96, 0.97, 0.99, 1.0);
-                cairo_move_to(cr, crct.x + (cw - tw) * 0.5,
+                std::string label = (tw > cw - 12.0) ? fitTextEllipsis(cr, cand.text, cw - 12.0) : cand.text;
+                double drawTw = (label.size() == cand.text.size()) ? tw : textAdvance(cr, label);
+                cairo_move_to(cr, crct.x + std::max(6.0, (cw - drawTw) * 0.5),
                               crct.y + (cellH + fext.ascent - fext.descent) * 0.5);
-                cairo_show_text(cr, cand.text.c_str());
+                cairo_show_text(cr, label.c_str());
                 ctrl.mCandGridItems.push_back(HitItem{crct, static_cast<int>(i), cand.text});
             }
             cx += cw + cellGap;
@@ -790,7 +792,7 @@ void ImePainter::paint9KeySplitLayout(ImeController &ctrl, cairo_t *cr, float W,
         cairo_save(cr);
         cairo_rectangle(cr, wsX + 2.0, midY + 2.0, filterW - 4.0, midH - 4.0);
         cairo_clip(cr);
-        openfalcon::selectUiFontFace(cr, uiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        openfalcon::selectUiFontFace(cr, uiFontFamily().c_str(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
         cairo_set_font_size(cr, compact ? 13.0 : 15.0);
         cairo_font_extents_t fext{};
         cairo_font_extents(cr, &fext);
@@ -847,14 +849,14 @@ void ImePainter::paint9KeySplitLayout(ImeController &ctrl, cairo_t *cr, float W,
 
         // Compact pinyin preview header inside candidate grid
         const float hdrH = compact ? 18.0f : 22.0f;
-        openfalcon::selectUiFontFace(cr, uiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+        openfalcon::selectUiFontFace(cr, uiFontFamily().c_str(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
         cairo_set_font_size(cr, compact ? 11.5 : 13.0);
         cairo_set_source_rgba(cr, 0.36, 0.72, 1.0, 1.0);
         std::string pyPreview = fitTextEllipsis(cr, ctrl.mDisplayPinyin, cGridW - 14.0);
         cairo_move_to(cr, cGridX + 7.0, midY + hdrH - 4.0);
         cairo_show_text(cr, pyPreview.c_str());
 
-        openfalcon::selectUiFontFace(cr, uiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        openfalcon::selectUiFontFace(cr, uiFontFamily().c_str(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
         cairo_set_font_size(cr, compact ? 14.5 : 17.0);
         cairo_font_extents_t cfext{};
         cairo_font_extents(cr, &cfext);
@@ -864,6 +866,12 @@ void ImePainter::paint9KeySplitLayout(ImeController &ctrl, cairo_t *cr, float W,
         float gx = cGridX + 5.0f;
         float gy = midY + hdrH + 2.0f - ctrl.mCandGridScrollY;
         float totalCandH = hdrH + cellH + 8.0f;
+
+        cairo_save(cr);
+        cairo_rectangle(cr, cGridX + 2.0, midY + hdrH,
+                        std::max(0.0f, cGridW - 4.0f),
+                        std::max(0.0f, midH - hdrH - 2.0f));
+        cairo_clip(cr);
 
         for (size_t i = 0; i < ctrl.mCandidates.size(); ++i) {
             const auto &cand = ctrl.mCandidates[i];
@@ -875,7 +883,7 @@ void ImePainter::paint9KeySplitLayout(ImeController &ctrl, cairo_t *cr, float W,
                 totalCandH += cellH + cellGap;
             }
             RectF crct{gx, gy, cw, cellH};
-            if (crct.y + crct.h >= midY + hdrH && crct.y <= midY + midH) {
+            if (crct.y + crct.h > midY + hdrH && crct.y <= midY + midH) {
                 roundedPath(cr, crct.x, crct.y, crct.w, crct.h, 5.0);
                 if (i == 0) {
                     cairo_set_source_rgba(cr, 0.06, 0.24, 0.48, 1.0);
@@ -890,13 +898,24 @@ void ImePainter::paint9KeySplitLayout(ImeController &ctrl, cairo_t *cr, float W,
                 cairo_stroke(cr);
 
                 cairo_set_source_rgba(cr, 0.96, 0.97, 0.99, 1.0);
-                cairo_move_to(cr, crct.x + (cw - tw) * 0.5,
+                std::string label = (tw > cw - 10.0) ? fitTextEllipsis(cr, cand.text, cw - 10.0) : cand.text;
+                double drawTw = (label.size() == cand.text.size()) ? tw : textAdvance(cr, label);
+                cairo_move_to(cr, crct.x + std::max(5.0, (cw - drawTw) * 0.5),
                               crct.y + (cellH + cfext.ascent - cfext.descent) * 0.5);
-                cairo_show_text(cr, cand.text.c_str());
-                ctrl.mCandGridItems.push_back(HitItem{crct, static_cast<int>(i), cand.text});
+                cairo_show_text(cr, label.c_str());
+                RectF hitRect = crct;
+                if (hitRect.y < midY + hdrH) {
+                    float trim = (midY + hdrH) - hitRect.y;
+                    hitRect.y += trim;
+                    hitRect.h = std::max(0.0f, hitRect.h - trim);
+                }
+                if (hitRect.h > 2.0f) {
+                    ctrl.mCandGridItems.push_back(HitItem{hitRect, static_cast<int>(i), cand.text});
+                }
             }
             gx += cw + cellGap;
         }
+        cairo_restore(cr);
         ctrl.mCandGridMaxScrollY = std::max(0.0f, totalCandH - (midH - hdrH));
         if (ctrl.mCandGridScrollY > ctrl.mCandGridMaxScrollY) ctrl.mCandGridScrollY = ctrl.mCandGridMaxScrollY;
         drawScrollbarThumb(cr, cGridX + cGridW - 3.5f, midY + hdrH + 2.0f, midH - hdrH - 4.0f,
@@ -915,7 +934,7 @@ void ImePainter::paint9KeySplitLayout(ImeController &ctrl, cairo_t *cr, float W,
         if (!isNum9 && !ctrl.mPredictions.empty() && midH >= 64.0f) {
             float prH = compact ? 24.0f : 30.0f;
             ctrl.mPredStripRect = RectF{wsX + 4.0f, curY, wsW - 8.0f, prH};
-            openfalcon::selectUiFontFace(cr, uiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+            openfalcon::selectUiFontFace(cr, uiFontFamily().c_str(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
             cairo_set_font_size(cr, compact ? 13.5 : 15.5);
             cairo_font_extents_t pfext{};
             cairo_font_extents(cr, &pfext);
@@ -1067,7 +1086,7 @@ void ImePainter::paintKeyPopup(const ImeController &ctrl, cairo_t *cr, float W, 
     cairo_set_line_width(cr, 1.4);
     cairo_stroke(cr);
 
-    openfalcon::selectUiFontFace(cr, uiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    openfalcon::selectUiFontFace(cr, uiFontFamily().c_str(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
     cairo_set_font_size(cr, compact ? (popText.size() > 2 ? 15.0 : 21.0)
                                     : (popText.size() > 2 ? 17.0 : 25.0));
     cairo_font_extents_t fext{};

@@ -147,8 +147,8 @@ class DictTrie : AtomDictBase {
   bool save_dict(FILE *fp);
 #endif  // ___BUILD_MODEL___
 
-  static const int kMaxMileStone = 100;
-  static const int kMaxParsingMark = 600;
+  static const int kMaxMileStone = 512;
+  static const int kMaxParsingMark = 4096;
   static const MileStoneHandle kFirstValidMileStoneHandle = 1;
 
   friend class DictParser;

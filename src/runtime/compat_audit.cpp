@@ -292,6 +292,9 @@ void attachCompatAuditProto(JSContext *ctx, JSValueConst obj, const char *scopeL
             JS_NewString(ctx, scopeLabel ? scopeLabel : "module")
         };
         JSValue r = JS_Call(ctx, fn, global, 2, args);
+        if (JS_IsException(r) && JS_HasException(ctx)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
         JS_FreeValue(ctx, r);
         JS_FreeValue(ctx, args[0]);
         JS_FreeValue(ctx, args[1]);

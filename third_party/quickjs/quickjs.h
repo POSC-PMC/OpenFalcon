@@ -1184,6 +1184,8 @@ void QJS_DumpAtomsOfCtx(JSContext *ctx, struct DynBuf *s);
 void QJS_DumpClassArray(JSContext *ctx, struct DynBuf *s);
 double QJS_GetId(JSContext *ctx);
 void QJS_MarkContext(JSRuntime *rt, JSContext *ctx, JS_MarkFunc *mark_func);
+JS_BOOL QJS_IsLiveRuntime(JSRuntime *rt);
+JS_BOOL QJS_CanFreeRuntime(JSRuntime *rt);
 JSModuleDef *js_init_module_prof(JSContext *ctx, const char *module_name);
 void QJS_SetMVVMHook(JSContext *ctx, void *hook, void *opaque);
 void *QJS_GetMVVMHook(JSContext *ctx, void **popaque);

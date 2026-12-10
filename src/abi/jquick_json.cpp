@@ -189,13 +189,13 @@ struct Statics {
 };
 
 static const Statics &statics() {
-    static const Statics s{};
-    return s;
+    static const Statics *s = new Statics();
+    return *s;
 }
 
 static const Json &static_null() {
-    static const Json json_null;
-    return json_null;
+    static const Json *json_null = new Json();
+    return *json_null;
 }
 
 JsonValue::~JsonValue() = default;
@@ -232,27 +232,37 @@ Json::Json(const Json::object &values) : m_ptr(new JsonObject(values)) {}
 Json::Json(Json::object &&values) : m_ptr(new JsonObject(std::move(values))) {}
 Json::~Json() = default;
 
-Json::Type Json::type() const { return m_ptr->type(); }
-double Json::number_value() const { return m_ptr->number_value(); }
-int Json::int_value() const { return m_ptr->int_value(); }
-bool Json::bool_value() const { return m_ptr->bool_value(); }
-const std::string &Json::string_value() const { return m_ptr->string_value(); }
-const Json::array &Json::array_items() const { return m_ptr->array_items(); }
-const Json::object &Json::object_items() const { return m_ptr->object_items(); }
-const Json &Json::operator[](size_t i) const { return (*m_ptr)[i]; }
-const Json &Json::operator[](const std::string &key) const { return (*m_ptr)[key]; }
-void Json::dump(std::string &out) const { m_ptr->dump(out); }
+Json::Type Json::type() const { return m_ptr.get() ? m_ptr->type() : Json::NUL; }
+double Json::number_value() const { return m_ptr.get() ? m_ptr->number_value() : 0.0; }
+int Json::int_value() const { return m_ptr.get() ? m_ptr->int_value() : 0; }
+bool Json::bool_value() const { return m_ptr.get() ? m_ptr->bool_value() : false; }
+const std::string &Json::string_value() const { return m_ptr.get() ? m_ptr->string_value() : statics().empty_string; }
+const Json::array &Json::array_items() const { return m_ptr.get() ? m_ptr->array_items() : statics().empty_vector; }
+const Json::object &Json::object_items() const { return m_ptr.get() ? m_ptr->object_items() : statics().empty_map; }
+const Json &Json::operator[](size_t i) const { return m_ptr.get() ? (*m_ptr)[i] : static_null(); }
+const Json &Json::operator[](const std::string &key) const { return m_ptr.get() ? (*m_ptr)[key] : static_null(); }
+void Json::dump(std::string &out) const {
+    if (m_ptr.get()) {
+        m_ptr->dump(out);
+    } else {
+        out += "null";
+    }
+}
 
 bool Json::operator==(const Json &other) const {
-    if (m_ptr.get() == other.m_ptr.get()) return true;
-    if (m_ptr->type() != other.m_ptr->type()) return false;
-    return m_ptr->equals(other.m_ptr.get());
+    const JsonValue *lhs = m_ptr.get() ? m_ptr.get() : statics().null.get();
+    const JsonValue *rhs = other.m_ptr.get() ? other.m_ptr.get() : statics().null.get();
+    if (lhs == rhs) return true;
+    if (lhs->type() != rhs->type()) return false;
+    return lhs->equals(rhs);
 }
 
 bool Json::operator<(const Json &other) const {
-    if (m_ptr.get() == other.m_ptr.get()) return false;
-    if (m_ptr->type() != other.m_ptr->type()) return m_ptr->type() < other.m_ptr->type();
-    return m_ptr->less(other.m_ptr.get());
+    const JsonValue *lhs = m_ptr.get() ? m_ptr.get() : statics().null.get();
+    const JsonValue *rhs = other.m_ptr.get() ? other.m_ptr.get() : statics().null.get();
+    if (lhs == rhs) return false;
+    if (lhs->type() != rhs->type()) return lhs->type() < rhs->type();
+    return lhs->less(rhs);
 }
 
 namespace {

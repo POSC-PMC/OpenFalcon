@@ -490,14 +490,14 @@ bool PackageManager::extractZipArchive(const std::string &zipPath, const std::st
     uint16_t totalEntries = rdLe16(&data[eocdPos + 10]);
     uint32_t cdSize = rdLe32(&data[eocdPos + 12]);
     uint32_t cdOffset = rdLe32(&data[eocdPos + 16]);
-    if (static_cast<uint64_t>(cdOffset) + cdSize > data.size()) {
+    if (cdOffset > data.size() || cdSize > data.size() - cdOffset) {
         outErr = "Corrupt ZIP central directory";
         return false;
     }
 
     mkdirp(destDir);
     size_t pos = cdOffset;
-    for (uint16_t i = 0; i < totalEntries && pos + 46 <= data.size(); ++i) {
+    for (uint16_t i = 0; i < totalEntries && data.size() >= 46 && pos <= data.size() - 46; ++i) {
         if (rdLe32(&data[pos]) != 0x02014b50u) {
             outErr = "Corrupt central directory entry";
             return false;
@@ -510,9 +510,12 @@ bool PackageManager::extractZipArchive(const std::string &zipPath, const std::st
         uint16_t commentLen = rdLe16(&data[pos + 32]);
         uint32_t localHdrOff = rdLe32(&data[pos + 42]);
 
-        if (pos + 46 + nameLen + extraLen + commentLen > data.size()) break;
+        const size_t entryMetaLen = static_cast<size_t>(nameLen) +
+                                    static_cast<size_t>(extraLen) +
+                                    static_cast<size_t>(commentLen);
+        if (entryMetaLen > data.size() - 46 - pos) break;
         std::string entryName(reinterpret_cast<const char *>(&data[pos + 46]), nameLen);
-        pos += 46 + nameLen + extraLen + commentLen;
+        pos += 46 + entryMetaLen;
 
         while (!entryName.empty() && entryName[0] == '/') entryName.erase(0, 1);
         if (entryName.empty() || !isSafeRelativePath(entryName)) continue;
@@ -526,15 +529,25 @@ bool PackageManager::extractZipArchive(const std::string &zipPath, const std::st
         size_t slash = outPath.rfind('/');
         if (slash != std::string::npos) mkdirp(outPath.substr(0, slash));
 
-        if (localHdrOff + 30 > data.size() || rdLe32(&data[localHdrOff]) != 0x04034b50u) {
+        if (data.size() < 30 || localHdrOff > data.size() - 30 ||
+            rdLe32(&data[localHdrOff]) != 0x04034b50u) {
             outErr = "Corrupt local file header for " + entryName;
             return false;
         }
         uint16_t lfNameLen = rdLe16(&data[localHdrOff + 26]);
         uint16_t lfExtraLen = rdLe16(&data[localHdrOff + 28]);
-        size_t payloadOff = localHdrOff + 30 + lfNameLen + lfExtraLen;
-        if (payloadOff + compSize > data.size()) {
+        const size_t lfVarLen = static_cast<size_t>(lfNameLen) + static_cast<size_t>(lfExtraLen);
+        if (lfVarLen > data.size() - 30 - localHdrOff) {
+            outErr = "Corrupt local file header lengths for " + entryName;
+            return false;
+        }
+        const size_t payloadOff = static_cast<size_t>(localHdrOff) + 30 + lfVarLen;
+        if (compSize > data.size() - payloadOff) {
             outErr = "Truncated entry data for " + entryName;
+            return false;
+        }
+        if (uncompSize > 256u * 1024u * 1024u) {
+            outErr = "Entry too large: " + entryName;
             return false;
         }
 
@@ -1131,6 +1144,14 @@ bool PackageManager::installAmr(JSContext *parseCtx, const std::string &amrPath,
         outErr = "Invalid or missing manifest.json in .amr package";
         return false;
     }
+    if (info.appid[0] == '.' ||
+        info.appid.find('/') != std::string::npos ||
+        info.appid.find('\\') != std::string::npos ||
+        info.appid.find("..") != std::string::npos) {
+        rmrf(stageDir);
+        outErr = "Invalid appid in manifest.json";
+        return false;
+    }
     outAppId = info.appid;
 
     std::string finalDir = std::string(kUserPkgRoot) + "/" + info.appid;
@@ -1271,7 +1292,10 @@ bool PackageManager::installAmr(JSContext *parseCtx, const std::string &amrPath,
 
 bool PackageManager::uninstallApp(JSContext *parseCtx, const std::string &appId, std::string &outErr) {
     std::lock_guard<std::recursive_mutex> lk(mMutex);
-    if (appId.empty() || appId.find('/') != std::string::npos || appId.find("..") != std::string::npos) {
+    if (appId.empty() || appId[0] == '.' ||
+        appId.find('/') != std::string::npos ||
+        appId.find('\\') != std::string::npos ||
+        appId.find("..") != std::string::npos) {
         outErr = "Invalid appID";
         return false;
     }

@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <dirent.h>
 #include <dlfcn.h>
 #if __has_include(<execinfo.h>)
@@ -39,6 +40,7 @@
 #include <sys/stat.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -657,6 +659,16 @@ public:
             wakeMainLooper();
         });
 
+        // Ensure main thread has a valid Looper before any native JSAPI plugin or IPC thread initializes
+        mMainThreadId = jquick_thread_get_current();
+        JQuick::Looper::prepareMainLooper();
+        mBootstrapLooper = JQuick::Looper::myLooper();
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            mActiveLooper = mBootstrapLooper;
+            mAcceptingControlTasks = true;
+        }
+
         if (!mControlServer.start(resolvedSockPath, [this](const std::string &m, const std::string &p, const std::string &b) {
                 return handleControlCommand(m, p, b);
             })) {
@@ -672,9 +684,6 @@ public:
             }
         }
 
-        // Ensure main thread has a valid Looper before any native JSAPI plugin initializes
-        JQuick::Looper::prepareMainLooper();
-
         if ((mProfile.quirks.resolveHomeAliasFromRegistry && (mHomeAppId.empty() || mHomeAppId == "HOME")) ||
             mHomeAppId.empty() || !mProfile.quirks.readOnlyStockFs ||
             !mPkgMgr.registryFilePath().empty()) {
@@ -682,10 +691,11 @@ public:
             JSRuntime *tmpRt = JS_NewRuntime();
             JSContext *tmpCtx = JS_NewContext(tmpRt);
             mPkgMgr.ensureDirectoriesAndRegistry(tmpCtx);
-            (void)mPkgMgr.listInstalledApps(tmpCtx, true);
+            refreshAppLookupCaches(tmpCtx);
             if (mProfile.quirks.resolveHomeAliasFromRegistry) {
                 std::string resolvedHome = mPkgMgr.resolveAppIdAlias(tmpCtx, "HOME");
                 if (!resolvedHome.empty() && resolvedHome != "HOME") {
+                    std::lock_guard<std::mutex> lk(mControlMutex);
                     mHomeAppId = resolvedHome;
                 }
             }
@@ -693,6 +703,7 @@ public:
             JS_FreeRuntime(tmpRt);
         } else {
             mPkgMgr.ensureDirectoriesAndRegistry(nullptr);
+            refreshAppLookupCaches(nullptr);
         }
 
         g_activeHost = this;
@@ -822,7 +833,10 @@ public:
         if (!homeOk && mHomeAppId != "openpen-home" && !mHomeAppDir.empty()) {
             fprintf(stderr, "[OpenFalcon] Home app '%s' not found; falling back to built-in openpen-home\n",
                     bootApp.c_str());
-            mHomeAppId = "openpen-home";
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                mHomeAppId = "openpen-home";
+            }
             homeOk = launchApp(mHomeAppId, "index");
         }
         if (homeOk && mSession && mSession->bootFailed &&
@@ -860,15 +874,15 @@ public:
         }
         const std::string prevApp = mCurrentAppId;
         for (JsSession *sess : targets) {
-            if (!sess || !sess->ctx) continue;
+            if (!isLiveSession(sess) || !sess->ctx) continue;
             withSessionLooperScope(sess, [&]() {
                 if (!sess->appId.empty()) falcon::setJSModuleContext(sess->appId);
                 int fired = openfalcon::dispatchStockPackageEventToJs(sess->ctx, type, info);
-                if (fired > 0) {
+                if (fired > 0 && isLiveSession(sess)) {
                     if (sess->rtOpaque.mainLooper.get()) {
                         (void)sess->rtOpaque.mainLooper->drainDueTasks();
                     }
-                    if (sess->rt) {
+                    if (isLiveSession(sess) && sess->rt) {
                         drainRuntimeJobs(sess->rt);
                     }
                 }
@@ -882,6 +896,7 @@ public:
         TempJsParser parser;
         if (parser.ctx) {
             mPkgMgr.reload(parser.ctx);
+            refreshAppLookupCaches(parser.ctx);
         } else {
             mPkgMgr.invalidateCache();
         }
@@ -930,6 +945,40 @@ public:
         JS_FreeValue(ctx, g);
     }
 
+    void refreshAppLookupCaches(JSContext *parseCtx) {
+        auto apps = mPkgMgr.listInstalledApps(parseCtx, true);
+        std::unordered_map<std::string, std::string> dirCache;
+        std::unordered_map<std::string, std::string> aliasCache;
+        for (const auto &a : apps) {
+            if (a.appid.empty()) continue;
+            if (!a.pkgDir.empty()) {
+                dirCache[a.appid] = openfalcon::resolveAppDataDirectory(a.appid, a.pkgDir);
+            }
+            aliasCache[a.appid] = a.appid;
+            if (!a.category.empty() && aliasCache.find(a.category) == aliasCache.end()) {
+                aliasCache[a.category] = a.appid;
+            }
+            for (const auto &alias : a.bootupAliases) {
+                if (!alias.empty() && aliasCache.find(alias) == aliasCache.end()) {
+                    aliasCache[alias] = a.appid;
+                }
+            }
+        }
+        if (mSession && !mSession->appId.empty()) {
+            if (!mSession->dataDir.empty()) dirCache[mSession->appId] = mSession->dataDir;
+            aliasCache[mSession->appId] = mSession->appId;
+        }
+        for (const auto &bg : mBackgroundSessions) {
+            if (bg && !bg->appId.empty()) {
+                if (!bg->dataDir.empty()) dirCache[bg->appId] = bg->dataDir;
+                aliasCache[bg->appId] = bg->appId;
+            }
+        }
+        std::lock_guard<std::mutex> lk(mControlMutex);
+        mAppDataDirCache.swap(dirCache);
+        mAppAliasCache.swap(aliasCache);
+    }
+
     bool findAppFast(const std::string &idOrAlias, openfalcon::MiniAppInfo &outInfo) {
         if (idOrAlias.empty()) return false;
         if (mPkgMgr.findApp(nullptr, idOrAlias, outInfo)) {
@@ -942,6 +991,14 @@ public:
 
     std::string resolveAppDataDir(const std::string &appId) {
         if (appId.empty()) return {};
+        if (mMainThreadId != 0 && jquick_thread_get_current() != mMainThreadId) {
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                auto it = mAppDataDirCache.find(appId);
+                if (it != mAppDataDirCache.end()) return it->second;
+            }
+            return openfalcon::resolveAppDataDirectory(appId);
+        }
         if (JsSession *live = findLiveSession(appId)) {
             if (!live->dataDir.empty()) return live->dataDir;
             return openfalcon::resolveAppDataDirectory(appId, live->workspaceDir);
@@ -954,7 +1011,15 @@ public:
     }
 
     std::string resolveAppAlias(const std::string &idOrAlias) {
-        if (idOrAlias.empty() || idOrAlias == mHomeAppId) return idOrAlias;
+        if (idOrAlias.empty()) return idOrAlias;
+        if (mMainThreadId != 0 && jquick_thread_get_current() != mMainThreadId) {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            if (idOrAlias == mHomeAppId) return idOrAlias;
+            auto it = mAppAliasCache.find(idOrAlias);
+            if (it != mAppAliasCache.end()) return it->second;
+            return idOrAlias;
+        }
+        if (idOrAlias == mHomeAppId) return idOrAlias;
         if (findLiveSession(idOrAlias) != nullptr) return idOrAlias;
         openfalcon::MiniAppInfo info;
         if (findAppFast(idOrAlias, info) && !info.appid.empty()) {
@@ -1045,6 +1110,24 @@ public:
         JQuick::Looper::setMainLooper(JQuick::sp<JQuick::Looper>());
         mExtraControlServer.stop();
         mControlServer.stop();
+        {
+            std::deque<std::shared_ptr<ControlSyncTask>> leftover;
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                mAcceptingControlTasks = false;
+                leftover.swap(mPendingControlTasks);
+                mActiveLooper = JQuick::sp<JQuick::Looper>();
+            }
+            for (auto &task : leftover) {
+                if (!task) continue;
+                {
+                    std::lock_guard<std::mutex> lk(task->mtx);
+                    task->canceled = true;
+                    task->done = true;
+                }
+                task->cv.notify_all();
+            }
+        }
         if (mSession) {
             destroySession(std::move(mSession));
         }
@@ -1056,6 +1139,11 @@ public:
             destroySession(std::move(bg));
         }
         reapRetiredSessions(true);
+        if (mBootstrapLooper.get()) {
+            mBootstrapLooper->stop();
+            mBootstrapLooper->clearPendingTasks();
+            mBootstrapLooper = JQuick::sp<JQuick::Looper>();
+        }
         if (mBackend) {
             mBackend->shutdown();
             mBackend.reset();
@@ -1345,6 +1433,8 @@ public:
             std::lock_guard<std::mutex> lk(mControlMutex);
             mCurrentAppIdCopy = appId;
             mActiveLooper = mSession->rtOpaque.mainLooper;
+            mAppDataDirCache[appId] = dataDir;
+            mAppAliasCache[appId] = appId;
         }
         JQuick::setTopApp(appId);
         JQuick::Looper::setMainLooper(mSession->rtOpaque.mainLooper);
@@ -1600,6 +1690,14 @@ public:
             if (wlFd >= 0) pfds.push_back(pollfd{wlFd, POLLIN, 0});
 
             size_t looperFdCount = 0;
+            if (mBootstrapLooper.get() &&
+                (!mSession || mSession->rtOpaque.mainLooper.get() != mBootstrapLooper.get())) {
+                int fd = mBootstrapLooper->getWakeFd();
+                if (fd >= 0) {
+                    pfds.push_back(pollfd{fd, POLLIN, 0});
+                    ++looperFdCount;
+                }
+            }
             if (mSession && mSession->rtOpaque.mainLooper.get()) {
                 int fd = mSession->rtOpaque.mainLooper->getWakeFd();
                 if (fd >= 0) {
@@ -1924,6 +2022,15 @@ private:
         return hooks;
     }
 
+    bool isLiveSession(const JsSession *ptr) const {
+        if (!ptr) return false;
+        if (mSession.get() == ptr) return true;
+        for (const auto &bg : mBackgroundSessions) {
+            if (bg.get() == ptr) return true;
+        }
+        return false;
+    }
+
     JsSession *findLiveSession(const std::string &appId) const {
         if (mSession && mSession->appId == appId) return mSession.get();
         for (const auto &bg : mBackgroundSessions) {
@@ -2061,6 +2168,11 @@ private:
         JQuick::Looper::setMainLooper(savedMainLooper);
 
         JsSession *rawPtr = sess.get();
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            mAppDataDirCache[sess->appId] = sess->dataDir;
+            mAppAliasCache[sess->appId] = sess->appId;
+        }
         mBackgroundSessions.push_back(std::move(sess));
         fprintf(stderr, "[OpenFalcon] Started headless service session '%s'\n", appId.c_str());
         return rawPtr;
@@ -2161,6 +2273,11 @@ private:
             destroySession(std::move(sess));
             return;
         }
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            mAppDataDirCache[sess->appId] = sess->dataDir;
+            mAppAliasCache[sess->appId] = sess->appId;
+        }
         mBackgroundSessions.push_back(std::move(sess));
         trimProcessHeap();
         fprintf(stderr, "[OpenFalcon] Prewarmed resident panel '%s' in background\n", appId.c_str());
@@ -2251,8 +2368,13 @@ private:
                     drainRuntimeJobs(s->rt);
                 });
             }
-            auto dead = std::move(mBackgroundSessions[i]);
-            mBackgroundSessions.erase(mBackgroundSessions.begin() + static_cast<std::ptrdiff_t>(i));
+            auto it = std::find_if(mBackgroundSessions.begin(), mBackgroundSessions.end(),
+                                   [s](const std::unique_ptr<JsSession> &p) { return p.get() == s; });
+            if (it == mBackgroundSessions.end()) {
+                continue;
+            }
+            auto dead = std::move(*it);
+            mBackgroundSessions.erase(it);
             fprintf(stderr, "[OpenFalcon] Reaping idle unconnected headless service '%s'\n",
                     dead->appId.c_str());
             destroySession(std::move(dead));
@@ -2450,7 +2572,7 @@ private:
         JQuick::sp<JQuick::Looper> looper;
         {
             std::lock_guard<std::mutex> lk(mControlMutex);
-            looper = mActiveLooper;
+            looper = mActiveLooper.get() ? mActiveLooper : mBootstrapLooper;
         }
         if (looper.get()) {
             class MarkDirtyTask : public JQuick::Task {
@@ -2463,54 +2585,59 @@ private:
         }
     }
 
-    bool runOnMainThreadTimed(const std::function<void()> &fn, int timeoutMs = 3000) {
-        JQuick::sp<JQuick::Looper> looper;
-        {
-            std::lock_guard<std::mutex> lk(mControlMutex);
-            looper = mActiveLooper;
+    void drainPendingControlTasks() {
+        for (;;) {
+            std::shared_ptr<ControlSyncTask> task;
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                if (mPendingControlTasks.empty()) break;
+                task = std::move(mPendingControlTasks.front());
+                mPendingControlTasks.pop_front();
+            }
+            if (!task) continue;
+            bool shouldRun = false;
+            {
+                std::lock_guard<std::mutex> lk(task->mtx);
+                if (!task->canceled) {
+                    task->started = true;
+                    shouldRun = true;
+                } else {
+                    task->done = true;
+                }
+            }
+            if (shouldRun && task->work) {
+                task->work();
+            }
+            {
+                std::lock_guard<std::mutex> lk(task->mtx);
+                task->done = true;
+            }
+            task->cv.notify_all();
         }
-        if (!looper.get()) return false;
-        if (jquick_thread_get_current() == looper->getThreadId()) {
+    }
+
+    bool runOnMainThreadTimed(const std::function<void()> &fn, int timeoutMs = 3000) {
+        if (mMainThreadId != 0 && jquick_thread_get_current() == mMainThreadId) {
             fn();
             return true;
         }
-
-        struct SyncState {
-            std::mutex mtx;
-            std::condition_variable cv;
-            bool done = false;
-            bool canceled = false;
-            std::function<void()> work;
-        };
-        auto state = std::make_shared<SyncState>();
+        auto state = std::make_shared<ControlSyncTask>();
         state->work = fn;
-
-        class MainSyncTask : public JQuick::Task {
-        public:
-            std::shared_ptr<SyncState> st;
-            explicit MainSyncTask(std::shared_ptr<SyncState> s) : st(std::move(s)) {}
-            void run() override {
-                bool shouldRun = false;
-                {
-                    std::lock_guard<std::mutex> lk(st->mtx);
-                    if (!st->canceled) shouldRun = true;
-                }
-                if (shouldRun && st->work) {
-                    st->work();
-                }
-                {
-                    std::lock_guard<std::mutex> lk(st->mtx);
-                    st->done = true;
-                }
-                st->cv.notify_all();
-            }
-        };
-
-        looper->enqueueAt(new MainSyncTask(state), jquick_get_current_time(), 0);
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            if (!mAcceptingControlTasks) return false;
+            mPendingControlTasks.push_back(state);
+        }
+        wakeMainLooper();
         std::unique_lock<std::mutex> lk(state->mtx);
         if (!state->cv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&]() { return state->done; })) {
-            state->canceled = true;
-            return false;
+            if (!state->started) {
+                state->canceled = true;
+                return false;
+            }
+            // Main thread already started executing state->work() with [&] stack references; wait to avoid UAF
+            state->cv.wait(lk, [&]() { return state->done; });
+            return true;
         }
         return true;
     }
@@ -2555,11 +2682,22 @@ private:
     }
 
     int64_t drainAllLoopersAndJobs() {
+        drainPendingControlTasks();
         int64_t nextWakeMs = -1;
         auto merge = [&](int64_t w) {
             if (w < 0) return;
             if (nextWakeMs < 0 || w < nextWakeMs) nextWakeMs = w;
         };
+
+        if (mBootstrapLooper.get() &&
+            (!mSession || mSession->rtOpaque.mainLooper.get() != mBootstrapLooper.get())) {
+            int64_t peek = mBootstrapLooper->peekNextDelayMs();
+            if (peek == 0) {
+                merge(mBootstrapLooper->drainDueTasks());
+            } else {
+                merge(peek);
+            }
+        }
 
         if (mSession && mSession->rtOpaque.mainLooper.get()) {
             int64_t peek = mSession->rtOpaque.mainLooper->peekNextDelayMs();
@@ -2640,17 +2778,21 @@ private:
                                  "__of_on_native_custom_env('" + jsonEscapeStr(key) + "'," + jsLit + ");";
 
             auto pushToSession = [&](JsSession *sess) {
-                if (!sess || !sess->ctx) return;
+                if (!isLiveSession(sess) || !sess->ctx) return;
                 withSessionLooperScope(sess, [&]() {
                     JSValue r = JS_Eval(sess->ctx, callJs.c_str(), callJs.size(),
                                         "<custom_env>", JS_EVAL_TYPE_GLOBAL);
                     JS_FreeValue(sess->ctx, r);
-                    if (sess->rt) drainRuntimeJobs(sess->rt);
+                    if (isLiveSession(sess) && sess->rt) drainRuntimeJobs(sess->rt);
                 });
             };
-            pushToSession(mSession.get());
+            std::vector<JsSession *> targets;
+            if (mSession) targets.push_back(mSession.get());
             for (const auto &bg : mBackgroundSessions) {
-                pushToSession(bg.get());
+                if (bg) targets.push_back(bg.get());
+            }
+            for (JsSession *sess : targets) {
+                pushToSession(sess);
             }
         }
     }
@@ -3032,7 +3174,7 @@ private:
                 fprintf(stderr, "[OpenFalcon] Unmounting idle background UI of service session '%s'\n",
                         svcSess->appId.c_str());
                 closeUiPagesKeepServices(svcSess);
-                if (svcSess->domBridge && svcSess->domBridge->activeRoot() != nullptr) {
+                if (isLiveSession(svcSess) && svcSess->domBridge && svcSess->domBridge->activeRoot() != nullptr) {
                     svcSess->domBridge->setActiveRoot(0);
                 }
                 continue;
@@ -3050,9 +3192,6 @@ private:
         if (mRt) JS_RunGC(mRt);
         for (const auto &bg : mBackgroundSessions) {
             if (bg && bg->rt) JS_RunGC(bg->rt);
-        }
-        for (const auto &rs : mRetiredSessions) {
-            if (rs && rs->rt) JS_RunGC(rs->rt);
         }
     }
 
@@ -3119,9 +3258,7 @@ private:
         if (s->rt) {
             if (mRt == s->rt) mRt = nullptr;
             JS_RunGC(s->rt);
-            JSMemoryUsage mu{};
-            JS_ComputeMemoryUsage(s->rt, &mu);
-            if (mu.obj_count == 0) {
+            if (QJS_CanFreeRuntime(s->rt) != 0) {
                 JS_FreeRuntime(s->rt);
                 s->rt = nullptr;
             } else {
@@ -3172,9 +3309,7 @@ private:
             if (shuttingDown || (s->reapAttempts < 3 && now >= s->nextReapMs)) {
                 JS_RunGC(s->rt);
                 freedAny = true;
-                JSMemoryUsage mu{};
-                JS_ComputeMemoryUsage(s->rt, &mu);
-                if (mu.obj_count == 0) {
+                if (QJS_CanFreeRuntime(s->rt) != 0) {
                     JS_FreeRuntime(s->rt);
                     s->rt = nullptr;
                     it = mRetiredSessions.erase(it);
@@ -3224,9 +3359,7 @@ private:
                 }
                 if (s->rt) {
                     JS_RunGC(s->rt);
-                    JSMemoryUsage mu{};
-                    JS_ComputeMemoryUsage(s->rt, &mu);
-                    if (mu.obj_count == 0) {
+                    if (QJS_CanFreeRuntime(s->rt) != 0) {
                         JS_FreeRuntime(s->rt);
                         s->rt = nullptr;
                         it = mRetiredSessions.erase(it);
@@ -3394,7 +3527,12 @@ private:
     }
 
     std::string handleControlCommand(const std::string & /*method*/, const std::string &uri, const std::string &body) {
-        setCrashBreadcrumb(mCurrentAppIdCopy.c_str(), "ipc", uri.c_str());
+        std::string curApp;
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            curApp = mCurrentAppIdCopy;
+        }
+        setCrashBreadcrumb(curApp.c_str(), "ipc", uri.c_str());
         TempJsParser parser;
         if (!parser.ctx) {
             return "{\"ret\":-1,\"code\":-1,\"message\":\"parser init failed\"}";
@@ -3508,8 +3646,8 @@ private:
             if (appId.empty()) {
                 return "{\"ret\":-1,\"code\":-1,\"success\":false,\"message\":\"missing appID\"}";
             }
-            if (mBackend) mBackend->stopAudioForApp(appId);
             (void)runOnMainThreadTimed([&]() {
+                if (mBackend) mBackend->stopAudioForApp(appId);
                 stopAppById(appId);
             });
             if (!mPkgMgr.uninstallApp(parser.ctx, appId, err)) {
@@ -5088,6 +5226,7 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
         if (mPanelSlide.active) {
             if (mPanelSlide.pullingToShow && !mProfile.topPanelAppId.empty() &&
                 mCurrentAppId != mProfile.topPanelAppId) {
+                bool appliedOverlay = false;
                 if (JsSession *panelSess = findLiveSession(mProfile.topPanelAppId)) {
                     if (panelSess->domBridge && panelSess->domBridge->activeRoot()) {
                         panelSess->domBridge->ensureLayout();
@@ -5096,7 +5235,11 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
                                                 panelSess->workspaceDir,
                                                 panelSess->dataDir,
                                                 panelSess->appId);
+                        appliedOverlay = true;
                     }
+                }
+                if (!appliedOverlay && mWindow.hasSlideOverlay()) {
+                    mWindow.clearSlideOverlay();
                 }
                 if (captureOutPath) {
                     return mWindow.captureViewportPng(*captureOutPath, fgDom->activeRoot());
@@ -5149,7 +5292,21 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     int64_t mLastIdleGcMallocSize = -1;
 
     std::mutex mControlMutex;
+    uintptr_t mMainThreadId = 0;
+    JQuick::sp<JQuick::Looper> mBootstrapLooper;
     JQuick::sp<JQuick::Looper> mActiveLooper;
+    struct ControlSyncTask {
+        std::mutex mtx;
+        std::condition_variable cv;
+        bool started = false;
+        bool done = false;
+        bool canceled = false;
+        std::function<void()> work;
+    };
+    std::deque<std::shared_ptr<ControlSyncTask>> mPendingControlTasks;
+    bool mAcceptingControlTasks = false;
+    std::unordered_map<std::string, std::string> mAppDataDirCache;
+    std::unordered_map<std::string, std::string> mAppAliasCache;
     std::string mCurrentAppIdCopy;
     std::string mPendingLaunchApp;
     std::string mPendingLaunchPage;
@@ -5210,6 +5367,14 @@ extern "C" __attribute__((visibility("default"))) int falcon_entry(int argc, cha
 #endif
 #endif
     g_quitSignal = 0;
+    setenv("LC_ALL", "zh_CN.utf8", 0);
+    setenv("LANG", "zh_CN.utf8", 0);
+    if (!getenv("PATH") || !getenv("PATH")[0]) {
+        setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
+    }
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+    openfalcon::ensureStockDbusSessionEnv();
+#endif
     g_quitWakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     struct sigaction sa{};
     sa.sa_handler = onSignal;
