@@ -60,6 +60,7 @@ public:
         mWindow = window;
         mHostCbs = hostCbs;
 
+#if !defined(OF_DISPLAY_SHM_PROXY)
         mPowerMgr = std::make_unique<PowerManager>(window, nullptr);
         mPowerMgr->init();
 
@@ -114,6 +115,7 @@ public:
                 mHostCbs.enqueueAidEvent(evType, rawJson);
             }
         });
+#endif
 
         return true;
     }

@@ -30,6 +30,10 @@ public:
     void attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
                        const std::string &appId, const std::string &workspaceDir,
                        const std::string &dataDir, bool foreground = true);
+    void attachProxyMetadata(const std::string &appId,
+                             const std::string &workspaceDir,
+                             const std::string &dataDir,
+                             bool foreground = true);
     void detachContext();
 
     void setForeground(bool fg);

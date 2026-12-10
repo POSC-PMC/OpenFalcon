@@ -1704,6 +1704,20 @@ void DomBridge::uncancelTimer(int id) {
     mCancelledTimers.erase(id);
 }
 
+void DomBridge::attachProxyMetadata(const std::string &appId,
+                                    const std::string &workspaceDir,
+                                    const std::string &dataDir,
+                                    bool foreground) {
+    mAppId = appId;
+    mWorkspaceDir = workspaceDir;
+    mDataDir = dataDir;
+    mIsForeground = foreground;
+    mHasPendingNavFlags = false;
+    if (foreground && mWindow) {
+        mWindow->setAppWorkspace(workspaceDir, dataDir, appId);
+    }
+}
+
 void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
                               const std::string &appId, const std::string &workspaceDir,
                               const std::string &dataDir, bool foreground) {

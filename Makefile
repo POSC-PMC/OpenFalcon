@@ -56,6 +56,7 @@ R3_TOOLCHAIN_BIN ?= $(abspath ../build/r3-toolchain/bin)
 R3_SYSROOT ?= $(abspath ../build/r3-sysroot)
 R3_DEPS_DIR ?= $(abspath ../build/r3-deps)
 R3_BUILD_DIR ?= build/r3-stock
+COMPAT32_UCLIBC_BUILD_DIR ?= build/compat32-uclibc
 
 X7P_SYSROOT ?= $(abspath ../build/x7p-sysroot)
 X7P_DEPS_DIR ?= $(abspath ../build/x7p-deps)
@@ -66,7 +67,7 @@ X5_SYSROOT ?= $(abspath ../build/x5-sysroot)
 X5_DEPS_DIR ?= $(abspath ../build/x5-deps)
 X5_BUILD_DIR ?= build/x5-stock
 
-.PHONY: all p5-stock r3-stock x7p-stock x5-stock clean install
+.PHONY: all p5-stock r3-stock compat32-uclibc x7p-stock x5-stock clean install
 
 all:
 	@cmake -S . -B $(BUILD_DIR) $(CMAKE_GEN) \
@@ -111,6 +112,28 @@ r3-stock:
 		-DOF_GLIBC_COMPAT_229=OFF
 	@cmake --build $(R3_BUILD_DIR) --parallel
 	@cp -f third_party/vue2/vue.runtime.common.prod.js $(R3_BUILD_DIR)/vue.runtime.common.prod.js
+
+compat32-uclibc:
+	@cmake -S . -B $(COMPAT32_UCLIBC_BUILD_DIR) $(CMAKE_GEN) \
+		-DCMAKE_SYSTEM_NAME=Linux \
+		-DCMAKE_SYSTEM_PROCESSOR=arm \
+		-DCMAKE_C_COMPILER=$(R3_TOOLCHAIN_BIN)/arm-linux-gcc \
+		-DCMAKE_CXX_COMPILER=$(R3_TOOLCHAIN_BIN)/arm-linux-g++ \
+		-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
+		-DCMAKE_C_FLAGS="-mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard" \
+		-DCMAKE_CXX_FLAGS="-mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard" \
+		-DOF_SYSROOT=$(R3_SYSROOT) \
+		-DOF_DEPS_DIR=$(R3_DEPS_DIR) \
+		-DOF_PLATFORM=openpenos \
+		-DOF_BUILD_TARGET=miniapp_bin \
+		-DOF_DISPLAY=shm_proxy \
+		-DOF_STATIC_CAIRO=ON \
+		-DOF_USE_ASOUND=OFF \
+		-DOF_GLIBC_COMPAT_229=OFF \
+		-DOF_DYNAMIC_LINKER=/userdisk/openfalcon/compat32-uclibc/lib/ld-uClibc.so.1 \
+		-DOF_CUSTOM_RPATH=/userdisk/openfalcon/compat32-uclibc/lib
+	@cmake --build $(COMPAT32_UCLIBC_BUILD_DIR) --parallel
+	@cp -f third_party/vue2/vue.runtime.common.prod.js $(COMPAT32_UCLIBC_BUILD_DIR)/vue.runtime.common.prod.js
 
 x7p-stock:
 	@cmake -S . -B $(X7P_BUILD_DIR) $(CMAKE_GEN) \

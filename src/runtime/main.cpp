@@ -9,7 +9,12 @@
 #include "openfalcon/platform_backend.h"
 #include "openfalcon/platform_config.h"
 #include "openfalcon/renderer.h"
+#if defined(OF_DISPLAY_SHM_PROXY)
+#include "openfalcon/shm_proxy_display.h"
+#endif
+#include "openfalcon/subengine_ipc.h"
 #include "openfalcon/system_jsapis.h"
+#include "openfalcon/vhal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -38,12 +43,20 @@
 #include <set>
 #include <string>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
 #include <unordered_map>
 #include <vector>
-#if defined(__GLIBC__)
+#if defined(__GLIBC__) && !defined(__UCLIBC__)
 #include <malloc.h>
 #endif
 #include <sys/resource.h>
@@ -51,7 +64,7 @@
 namespace {
 
 inline void trimProcessHeap() {
-#if defined(__GLIBC__)
+#if defined(__GLIBC__) && !defined(__UCLIBC__)
     malloc_trim(0);
 #endif
 }
@@ -785,6 +798,554 @@ FailedPluginDiag inspectFailedPluginElf(const std::string &fullPath,
     return diag;
 }
 
+bool forwardHttpUnixCommand(const std::string &sockPath,
+                            const std::string &method,
+                            const std::string &uri,
+                            const std::string &jsonBody,
+                            std::string &outBody) {
+    if (sockPath.empty()) return false;
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+
+    struct timeval rcvTv{3, 0};
+    struct timeval sndTv{2, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTv, sizeof(rcvTv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTv, sizeof(sndTv));
+
+    struct sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (sockPath.size() >= sizeof(addr.sun_path)) {
+        ::close(fd);
+        return false;
+    }
+    std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sockPath.c_str());
+
+    if (::connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return false;
+    }
+
+    std::string req = method + " " + uri + " HTTP/1.1\r\n"
+                      "Host: localhost\r\n"
+                      "Content-Type: application/json\r\n"
+                      "Connection: close\r\n"
+                      "Content-Length: " + std::to_string(jsonBody.size()) + "\r\n\r\n" +
+                      jsonBody;
+
+    size_t sent = 0;
+    while (sent < req.size()) {
+        ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            ::close(fd);
+            return false;
+        }
+        sent += static_cast<size_t>(n);
+    }
+
+    std::string resp;
+    char buf[4096];
+    for (;;) {
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n > 0) {
+            resp.append(buf, static_cast<size_t>(n));
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    ::close(fd);
+
+    size_t sep = resp.find("\r\n\r\n");
+    outBody = (sep != std::string::npos) ? resp.substr(sep + 4) : resp;
+    return !outBody.empty();
+}
+
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+struct SubEngineCandidate {
+    bool needed = false;
+    std::string libcKind;
+    std::string compatBaseDir;
+    std::string binPath;
+    std::string libDir;
+};
+
+SubEngineCandidate detectSubEngineForApp(const std::string &workspaceDir) {
+    SubEngineCandidate cand;
+    std::string libsDir = workspaceDir + "/libs";
+    DIR *d = ::opendir(libsDir.c_str());
+    if (!d) return cand;
+
+    bool hasElf64 = false;
+    bool hasElf32Arm = false;
+    bool hasUclibc = false;
+
+    auto scanDir = [&](const std::string &dirPath) {
+        DIR *sub = ::opendir(dirPath.c_str());
+        if (!sub) return;
+        struct dirent *ent = nullptr;
+        while ((ent = ::readdir(sub)) != nullptr) {
+            std::string fn = ent->d_name;
+            if (fn.size() <= 3 || fn.find(".so") == std::string::npos) continue;
+            std::string full = dirPath + "/" + fn;
+            struct stat st{};
+            if (::stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            FailedPluginDiag diag = inspectFailedPluginElf(full, "", "");
+            if (diag.elfBits == 64) {
+                hasElf64 = true;
+            } else if (diag.elfBits == 32 && (diag.elfArch == "ARM" || diag.elfArch == "armv7")) {
+                hasElf32Arm = true;
+                if (diag.libcKind == "uClibc") hasUclibc = true;
+            }
+        }
+        ::closedir(sub);
+    };
+
+    scanDir(libsDir);
+    struct dirent *ent = nullptr;
+    while ((ent = ::readdir(d)) != nullptr) {
+        std::string dn = ent->d_name;
+        if (dn == "." || dn == "..") continue;
+        std::string subPath = libsDir + "/" + dn;
+        struct stat st{};
+        if (::stat(subPath.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            scanDir(subPath);
+        }
+    }
+    ::closedir(d);
+
+    if (hasElf64 || !hasElf32Arm) {
+        return cand;
+    }
+
+    cand.needed = true;
+    cand.libcKind = hasUclibc ? "uClibc" : "glibc";
+
+    std::string bin;
+    if (hasUclibc) {
+        if (const char *eb = std::getenv("OPENFALCON_COMPAT32_UCLIBC_BIN")) {
+            if (eb[0]) bin = eb;
+        }
+        if (bin.empty()) bin = "/userdisk/openfalcon/compat32-uclibc/bin/miniapp32";
+    } else {
+        if (const char *eb = std::getenv("OPENFALCON_COMPAT32_GLIBC_BIN")) {
+            if (eb[0]) bin = eb;
+        }
+        if (bin.empty()) bin = "/userdisk/openfalcon/compat32-glibc/bin/miniapp32";
+    }
+
+    if (::access(bin.c_str(), X_OK) != 0) {
+        cand.binPath.clear();
+        return cand;
+    }
+
+    cand.binPath = bin;
+    size_t sl = bin.rfind('/');
+    std::string binDir = (sl == std::string::npos) ? std::string(".") : bin.substr(0, sl);
+    size_t sl2 = binDir.rfind('/');
+    cand.compatBaseDir = (sl2 == std::string::npos) ? binDir : binDir.substr(0, sl2);
+    cand.libDir = cand.compatBaseDir + "/lib";
+    return cand;
+}
+
+class SubEngineHostController {
+public:
+    SubEngineHostController() = default;
+    ~SubEngineHostController() { shutdown(); }
+
+    bool start(const SubEngineCandidate &cand,
+               const std::string &appId,
+               const std::string &workspaceDir,
+               const std::string &entryPage,
+               const std::string &profilePath,
+               openfalcon::DomBridge *domBridge,
+               int logicalW,
+               int logicalH,
+               bool initialRotate180,
+               std::string &outStartupToast) {
+        shutdown();
+        if (cand.binPath.empty() || !domBridge || logicalW <= 0 || logicalH <= 0) {
+            return false;
+        }
+
+        mDom = domBridge;
+        mAppId = appId;
+        mLogicalW = logicalW;
+        mLogicalH = logicalH;
+
+        const size_t stride = static_cast<size_t>(logicalW) * 4ULL;
+        const size_t frameBytes = stride * static_cast<size_t>(logicalH);
+        mUiShmSize = openfalcon::kOfSubEngineShmPageAlign + frameBytes * 2ULL;
+        const size_t vfbSize = frameBytes * 2ULL;
+
+        mUiShmFd = static_cast<int>(::syscall(SYS_memfd_create, "of-sub32-ui", MFD_CLOEXEC));
+        mVfbShmFd = static_cast<int>(::syscall(SYS_memfd_create, "of-sub32-vfb", MFD_CLOEXEC));
+        if (mUiShmFd < 0 || mVfbShmFd < 0 ||
+            ::ftruncate(mUiShmFd, static_cast<off_t>(mUiShmSize)) != 0 ||
+            ::ftruncate(mVfbShmFd, static_cast<off_t>(vfbSize)) != 0) {
+            shutdown();
+            return false;
+        }
+
+        void *uiMap = ::mmap(nullptr, mUiShmSize, PROT_READ | PROT_WRITE, MAP_SHARED, mUiShmFd, 0);
+        if (uiMap == MAP_FAILED) {
+            shutdown();
+            return false;
+        }
+        mUiShmMap = static_cast<uint8_t *>(uiMap);
+        std::memset(mUiShmMap, 0, openfalcon::kOfSubEngineShmPageAlign);
+
+        mHdr = reinterpret_cast<openfalcon::OfSubEngineShmHeader *>(mUiShmMap);
+        mHdr->magic = openfalcon::kOfSubEngineShmMagic;
+        mHdr->version = openfalcon::kOfSubEngineShmVersion;
+        mHdr->width = static_cast<uint32_t>(logicalW);
+        mHdr->height = static_cast<uint32_t>(logicalH);
+        mHdr->stride = static_cast<uint32_t>(stride);
+        mHdr->frameBytes = static_cast<uint32_t>(frameBytes);
+        mHdr->uiOffset[0] = openfalcon::kOfSubEngineShmPageAlign;
+        mHdr->uiOffset[1] = static_cast<uint32_t>(openfalcon::kOfSubEngineShmPageAlign + frameBytes);
+        __atomic_store_n(&mHdr->rotate180, initialRotate180 ? 1u : 0u, __ATOMIC_RELEASE);
+
+        for (int i = 0; i < 2; ++i) {
+            mSlotSurfaces[i] = cairo_image_surface_create_for_data(
+                mUiShmMap + mHdr->uiOffset[i],
+                CAIRO_FORMAT_ARGB32, logicalW, logicalH, static_cast<int>(stride));
+            if (!mSlotSurfaces[i] || cairo_surface_status(mSlotSurfaces[i]) != CAIRO_STATUS_SUCCESS) {
+                shutdown();
+                return false;
+            }
+        }
+
+        int sv[2] = {-1, -1};
+        if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
+            shutdown();
+            return false;
+        }
+
+        static std::atomic<uint64_t> sSeq{1};
+        uint64_t seq = sSeq.fetch_add(1, std::memory_order_relaxed);
+        mSockPath = "/tmp/of-sub32-" + std::to_string(static_cast<int>(::getpid())) +
+                    "-" + std::to_string(seq) + ".sock";
+        ::unlink(mSockPath.c_str());
+
+        std::string shmFdEnv = std::to_string(mUiShmFd);
+        std::string vfbFdEnv = std::to_string(mVfbShmFd);
+        std::string ipcFdEnv = std::to_string(sv[1]);
+        std::string ldLibPath = cand.libDir + ":" + workspaceDir + "/libs:" +
+                                workspaceDir + "/libs/armeabi-v7a:" + workspaceDir + "/libs/arm";
+        std::string vuePath = cand.compatBaseDir + "/vue.runtime.common.prod.js";
+        std::string effectivePage = entryPage.empty() ? std::string("index") : entryPage;
+
+        pid_t pid = ::fork();
+        if (pid < 0) {
+            ::close(sv[0]);
+            ::close(sv[1]);
+            shutdown();
+            return false;
+        }
+
+        if (pid == 0) {
+            ::setpgid(0, 0);
+            ::close(sv[0]);
+            ::fcntl(mUiShmFd, F_SETFD, 0);
+            ::fcntl(mVfbShmFd, F_SETFD, 0);
+            ::fcntl(sv[1], F_SETFD, 0);
+
+            // Close all inherited FDs except stdio + our 3 IPC descriptors
+            if (DIR *fdDir = ::opendir("/proc/self/fd")) {
+                int dfd = dirfd(fdDir);
+                std::vector<int> toClose;
+                struct dirent *ent = nullptr;
+                while ((ent = ::readdir(fdDir)) != nullptr) {
+                    if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+                    int fd = std::atoi(ent->d_name);
+                    if (fd >= 3 && fd != dfd && fd != mUiShmFd && fd != mVfbShmFd && fd != sv[1]) {
+                        toClose.push_back(fd);
+                    }
+                }
+                ::closedir(fdDir);
+                for (int fd : toClose) ::close(fd);
+            }
+
+            ::unsetenv("LD_PRELOAD");
+            ::unsetenv("OPENFALCON_EXTRA_SOCKET");
+            ::setenv("OPENFALCON_SHM_FD", shmFdEnv.c_str(), 1);
+            ::setenv("OPENFALCON_VFB_FD", vfbFdEnv.c_str(), 1);
+            ::setenv("OPENFALCON_IPC_FD", ipcFdEnv.c_str(), 1);
+            ::setenv("LD_LIBRARY_PATH", ldLibPath.c_str(), 1);
+            if (::access(vuePath.c_str(), R_OK) == 0) {
+                ::setenv("OPENFALCON_VUE_RUNTIME", vuePath.c_str(), 1);
+            }
+            ::setenv("CURL_CA_BUNDLE", "/etc/ssl/certs/ca-certificates.crt", 1);
+            ::setenv("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt", 1);
+            ::setenv("OPENFALCON_SOCKET", mSockPath.c_str(), 1);
+
+            std::vector<const char *> argv;
+            argv.push_back(cand.binPath.c_str());
+            argv.push_back("--subengine");
+            if (!profilePath.empty() && ::access(profilePath.c_str(), R_OK) == 0) {
+                argv.push_back("--profile");
+                argv.push_back(profilePath.c_str());
+            }
+            argv.push_back("--socket");
+            argv.push_back(mSockPath.c_str());
+            argv.push_back("--app");
+            argv.push_back(appId.c_str());
+            argv.push_back("--page");
+            argv.push_back(effectivePage.c_str());
+            argv.push_back(nullptr);
+
+            ::execv(cand.binPath.c_str(), const_cast<char *const *>(argv.data()));
+            _exit(127);
+        }
+
+        ::close(sv[1]);
+        mPid = pid;
+        mIpcFd = sv[0];
+        int fl = ::fcntl(mIpcFd, F_GETFL, 0);
+        if (fl >= 0) (void)::fcntl(mIpcFd, F_SETFL, fl | O_NONBLOCK);
+        mLastRotate180 = initialRotate180;
+
+        mCanvasNodeId = mDom->createNode("canvas");
+        if (openfalcon::DomNode *root = mDom->getNode(mCanvasNodeId)) {
+            root->style.width = openfalcon::CssLength{openfalcon::UnitType::Px, static_cast<float>(logicalW)};
+            root->style.height = openfalcon::CssLength{openfalcon::UnitType::Px, static_cast<float>(logicalH)};
+            root->layout.x = 0.0f;
+            root->layout.y = 0.0f;
+            root->layout.w = static_cast<float>(logicalW);
+            root->layout.h = static_cast<float>(logicalH);
+            mDom->setActiveRoot(mCanvasNodeId);
+        }
+
+        // Wait briefly for the first rendered frame so launch transition renders Frame 0 seamlessly
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        bool gotFrame = false;
+        while (!gotFrame && std::chrono::steady_clock::now() < deadline) {
+            struct pollfd pfd{mIpcFd, POLLIN, 0};
+            int prc = ::poll(&pfd, 1, 50);
+            if (prc > 0) {
+                bool dirty = false;
+                bool wantNav = false;
+                std::string nApp, nPage, toast;
+                bool nForce = false;
+                pollEvents(dirty, toast, wantNav, nApp, nPage, nForce);
+                if (!toast.empty()) outStartupToast = toast;
+                if (mLastFrameSeq > 0) gotFrame = true;
+                if (mExited) break;
+            }
+            if (mHdr && __atomic_load_n(&mHdr->bootDone, __ATOMIC_ACQUIRE) != 0 && mLastFrameSeq > 0) {
+                gotFrame = true;
+            }
+        }
+
+        if (mExited && mLastFrameSeq == 0) {
+            shutdown();
+            return false;
+        }
+        if (!gotFrame && mHdr && mSlotSurfaces[0]) {
+            bindFrameSlot(__atomic_load_n(&mHdr->uiReadySlot, __ATOMIC_ACQUIRE) & 1u);
+        }
+        return true;
+    }
+
+    void detachDomBeforeDestroy() {
+        mDom = nullptr;
+        mCanvasNodeId = 0;
+    }
+
+    void shutdown() {
+        if (mIpcFd >= 0 && !mExited && mPid > 0) {
+            openfalcon::OfSubEngineMsg msg{};
+            msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::Shutdown);
+            (void)::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL);
+        }
+        if (mPid > 0 && !mExited) {
+            ::kill(-mPid, SIGTERM);
+            for (int i = 0; i < 12; ++i) {
+                int st = 0;
+                pid_t r = ::waitpid(mPid, &st, WNOHANG);
+                if (r == mPid) {
+                    mExited = true;
+                    break;
+                }
+                ::usleep(10000);
+            }
+            if (!mExited) {
+                ::kill(-mPid, SIGKILL);
+                int st = 0;
+                while (::waitpid(mPid, &st, 0) < 0 && errno == EINTR) {}
+                mExited = true;
+            }
+        } else if (mPid > 0) {
+            int st = 0;
+            (void)::waitpid(mPid, &st, WNOHANG);
+        }
+        mPid = -1;
+
+        if (mDom && mCanvasNodeId > 0) {
+            if (openfalcon::DomNode *n = mDom->getNode(mCanvasNodeId)) {
+                if (n->canvasSurface) {
+                    cairo_surface_destroy(n->canvasSurface);
+                    n->canvasSurface = nullptr;
+                }
+            }
+        }
+        mDom = nullptr;
+        mCanvasNodeId = 0;
+
+        for (int i = 0; i < 2; ++i) {
+            if (mSlotSurfaces[i]) {
+                cairo_surface_destroy(mSlotSurfaces[i]);
+                mSlotSurfaces[i] = nullptr;
+            }
+        }
+        if (mUiShmMap && mUiShmSize > 0) {
+            ::munmap(mUiShmMap, mUiShmSize);
+            mUiShmMap = nullptr;
+            mUiShmSize = 0;
+        }
+        mHdr = nullptr;
+        if (mIpcFd >= 0) { ::close(mIpcFd); mIpcFd = -1; }
+        if (mUiShmFd >= 0) { ::close(mUiShmFd); mUiShmFd = -1; }
+        if (mVfbShmFd >= 0) { ::close(mVfbShmFd); mVfbShmFd = -1; }
+        if (!mSockPath.empty()) {
+            ::unlink(mSockPath.c_str());
+            mSockPath.clear();
+        }
+    }
+
+    int ipcFd() const { return mIpcFd; }
+    pid_t pid() const { return mPid; }
+    const std::string &sockPath() const { return mSockPath; }
+    bool hasExited() const { return mExited; }
+    bool requestedNavExit() const { return mRequestedNavExit; }
+    int lastExitStatus() const { return mLastExitStatus; }
+    uint32_t lastFrameSeq() const { return mLastFrameSeq; }
+
+    bool sendTouch(openfalcon::TouchPhase phase, float lx, float ly, int64_t eventTimeMs) {
+        if (mIpcFd < 0 || mExited) return false;
+        openfalcon::OfSubEngineMsg msg{};
+        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::TouchEvent);
+        msg.param0 = static_cast<uint32_t>(phase);
+        msg.x = lx;
+        msg.y = ly;
+        msg.timestampMs = eventTimeMs;
+        return ::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(msg));
+    }
+
+    bool sendNavigateBack() {
+        if (mIpcFd < 0 || mExited) return false;
+        openfalcon::OfSubEngineMsg msg{};
+        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::NavigateBack);
+        return ::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(msg));
+    }
+
+    void syncRotate180(bool rotate180) {
+        if (rotate180 == mLastRotate180) return;
+        sendRotate180(rotate180);
+    }
+
+    void sendRotate180(bool rotate180) {
+        mLastRotate180 = rotate180;
+        if (mIpcFd < 0 || mExited) return;
+        openfalcon::OfSubEngineMsg msg{};
+        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::SetRotate180);
+        msg.param0 = rotate180 ? 1u : 0u;
+        (void)::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL);
+    }
+
+    void sendLifecycleShow(bool visible) {
+        if (mIpcFd < 0 || mExited) return;
+        openfalcon::OfSubEngineMsg msg{};
+        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::LifecycleShow);
+        msg.param0 = visible ? 1u : 0u;
+        (void)::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL);
+    }
+
+    void pollEvents(bool &outDirty,
+                    std::string &outToast,
+                    bool &outNavRequested,
+                    std::string &outNavAppId,
+                    std::string &outNavPage,
+                    bool &outNavForceClose) {
+        if (mIpcFd < 0) return;
+        for (;;) {
+            openfalcon::OfSubEngineMsg msg{};
+            ssize_t n = ::recv(mIpcFd, &msg, sizeof(msg), MSG_DONTWAIT);
+            if (n <= 0) {
+                if (n == 0) {
+                    mExited = true;
+                } else if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (static_cast<size_t>(n) < sizeof(openfalcon::OfSubEngineMsg)) continue;
+            switch (static_cast<openfalcon::OfSubMsgType>(msg.type)) {
+                case openfalcon::OfSubMsgType::FramePresented:
+                    mLastFrameSeq = msg.param0;
+                    bindFrameSlot(msg.param1);
+                    outDirty = true;
+                    break;
+                case openfalcon::OfSubMsgType::ToastRequest:
+                    outToast = std::string(msg.text, strnlen(msg.text, sizeof(msg.text)));
+                    break;
+                case openfalcon::OfSubMsgType::NavRequest:
+                    mRequestedNavExit = true;
+                    outNavRequested = true;
+                    outNavForceClose = (msg.param0 != 0);
+                    outNavAppId = std::string(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
+                    outNavPage = std::string(msg.text, strnlen(msg.text, sizeof(msg.text)));
+                    break;
+                default:
+                    break;
+            }
+        }
+        if (mPid > 0 && !mExited) {
+            int st = 0;
+            pid_t r = ::waitpid(mPid, &st, WNOHANG);
+            if (r == mPid) {
+                mExited = true;
+                mLastExitStatus = st;
+            }
+        }
+    }
+
+private:
+    void bindFrameSlot(uint32_t slot) {
+        if (!mDom || mCanvasNodeId <= 0) return;
+        openfalcon::DomNode *node = mDom->getNode(mCanvasNodeId);
+        cairo_surface_t *surf = mSlotSurfaces[slot & 1u];
+        if (!node || !surf) return;
+        cairo_surface_t *old = node->canvasSurface;
+        node->canvasSurface = cairo_surface_reference(surf);
+        ++node->canvasGen;
+        if (old) cairo_surface_destroy(old);
+    }
+
+    pid_t mPid = -1;
+    int mUiShmFd = -1;
+    int mVfbShmFd = -1;
+    int mIpcFd = -1;
+    uint8_t *mUiShmMap = nullptr;
+    size_t mUiShmSize = 0;
+    openfalcon::OfSubEngineShmHeader *mHdr = nullptr;
+    cairo_surface_t *mSlotSurfaces[2] = {nullptr, nullptr};
+    openfalcon::DomBridge *mDom = nullptr;
+    int mCanvasNodeId = 0;
+    int mLogicalW = 0;
+    int mLogicalH = 0;
+    std::string mSockPath;
+    std::string mAppId;
+    bool mLastRotate180 = false;
+    bool mExited = false;
+    bool mRequestedNavExit = false;
+    int mLastExitStatus = 0;
+    uint32_t mLastFrameSeq = 0;
+};
+#endif
+
 class RuntimeHost {
 public:
     bool init(bool stripMode,
@@ -792,7 +1353,19 @@ public:
               const std::string &profilePath = "",
               int stripOverride = -1,
               const std::string &initialAppOverride = "",
-              const std::string &initialPageOverride = "index") {
+              const std::string &initialPageOverride = "index",
+              bool isSubEngine = false) {
+        mIsSubEngine = isSubEngine;
+#if defined(OF_DISPLAY_SHM_PROXY)
+        mIsSubEngine = true;
+#endif
+        if (mIsSubEngine) {
+            openfalcon::vhalSetSubEngineMode(true);
+        }
+        mActiveProfilePath = profilePath;
+        if (mActiveProfilePath.empty() && ::access("/userdisk/openfalcon/current/device_profile.json", R_OK) == 0) {
+            mActiveProfilePath = "/userdisk/openfalcon/current/device_profile.json";
+        }
         openfalcon::initCompatAuditFromEnv();
         openfalcon::initGuardrailFromEnv();
         mMainThread = pthread_self();
@@ -801,15 +1374,29 @@ public:
                 mWindow.showToast(msg, 2600);
             }
         });
-        (void)openfalcon::reapStrayInputGrabs("startup");
+        if (!mIsSubEngine) {
+            (void)openfalcon::reapStrayInputGrabs("startup");
+        }
         JQuick::initJsapiTraceFromEnv();
         mProfile = openfalcon::detectPlatformProfile(stripMode, profilePath, stripOverride);
-        mHomeAppId = (initialAppOverride == "openpen-home") ? std::string("openpen-home")
-                                                            : mProfile.defaultHomeAppId;
-        mPkgMgr.setReadOnlyStockMode(mProfile.quirks.readOnlyStockFs);
+        if (mIsSubEngine) {
+            mHomeAppId = "__host_home__";
+            mProfile.defaultHomeAppId = "__host_home__";
+            mProfile.quirks.useStockJsapiExport = false;
+            mProfile.quirks.enableStockEdgeGestures = false;
+            mProfile.bootServices.clear();
+            mProfile.topPanelAppId.clear();
+            mProfile.protectedResidentAppIds.clear();
+            mProfile.memory.maxIdleBackgroundApps = 0;
+            openfalcon::setActiveDeviceProfile(mProfile);
+        } else {
+            mHomeAppId = (initialAppOverride == "openpen-home") ? std::string("openpen-home")
+                                                                : mProfile.defaultHomeAppId;
+        }
+        mPkgMgr.setReadOnlyStockMode(mIsSubEngine ? true : mProfile.quirks.readOnlyStockFs);
 
         std::string resolvedSockPath = sockPath;
-        if (!mProfile.storage.tempDir.empty() && mProfile.storage.tempDir != "/tmp") {
+        if (!mIsSubEngine && !mProfile.storage.tempDir.empty() && mProfile.storage.tempDir != "/tmp") {
             std::string cur;
             for (size_t pos = 0; pos < mProfile.storage.tempDir.size();) {
                 size_t sl = mProfile.storage.tempDir.find('/', pos + 1);
@@ -865,10 +1452,34 @@ public:
         }
 
         if (!mWindow.init(mProfile.stripMode, mProfile.screenWidth, mProfile.screenHeight,
-                          mProfile.yOffset, !mProfile.quirks.readOnlyStockFs)) {
+                          mProfile.yOffset, !mIsSubEngine && !mProfile.quirks.readOnlyStockFs)) {
             return false;
         }
         openfalcon::setActiveWindowRotated180(mWindow.isRotated180());
+
+#if defined(OF_DISPLAY_SHM_PROXY)
+        if (auto *shm = mWindow.shmProxyBackend()) {
+            shm->setBackCallback([this]() {
+                requestHardwareBackFromPlugin();
+            });
+            shm->setRotateCallback([](bool rot180) {
+                openfalcon::setActiveWindowRotated180(rot180);
+            });
+            shm->setLifecycleShowCallback([this](bool vis) {
+                if (mSession && mSession->domBridge) {
+                    mSession->domBridge->dispatchLifecycleAppShow(vis);
+                }
+                if (!mCurrentAppId.empty()) {
+                    JQuick::notifyAppLifecycle(vis ? JQuick::LifecycleOnShow : JQuick::LifecycleOnHide, mCurrentAppId);
+                }
+                if (vis) mWindow.markDirty();
+            });
+            shm->setShutdownCallback([this]() {
+                g_quitSignal = 1;
+                wakeMainLooper();
+            });
+        }
+#endif
 
         mBackend = openfalcon::createPlatformBackend(mProfile);
 
@@ -881,6 +1492,12 @@ public:
                                                        mCurrentAppId, mHomeAppId, dom)) {
                 return;
             }
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+            if (mSession && mSession->subEngine) {
+                mSession->subEngine->sendTouch(phase, lx, ly, eventTimeMs);
+                return;
+            }
+#endif
             if (dom) {
                 dom->onTouch(phase, lx, ly, eventTimeMs);
             }
@@ -911,12 +1528,14 @@ public:
             })) {
             fprintf(stderr, "[OpenFalcon] Warning: could not bind debug socket %s\n", resolvedSockPath.c_str());
         }
-        if (const char *extraSock = getenv("OPENFALCON_EXTRA_SOCKET")) {
-            if (extraSock[0] && resolvedSockPath != extraSock) {
-                if (!mExtraControlServer.start(extraSock, [this](const std::string &m, const std::string &p, const std::string &b) {
-                        return handleControlCommand(m, p, b);
-                    })) {
-                    fprintf(stderr, "[OpenFalcon] Warning: could not bind extra debug socket %s\n", extraSock);
+        if (!mIsSubEngine) {
+            if (const char *extraSock = getenv("OPENFALCON_EXTRA_SOCKET")) {
+                if (extraSock[0] && resolvedSockPath != extraSock) {
+                    if (!mExtraControlServer.start(extraSock, [this](const std::string &m, const std::string &p, const std::string &b) {
+                            return handleControlCommand(m, p, b);
+                        })) {
+                        fprintf(stderr, "[OpenFalcon] Warning: could not bind extra debug socket %s\n", extraSock);
+                    }
                 }
             }
         }
@@ -1067,7 +1686,7 @@ public:
         std::string bootApp = initialAppOverride.empty() ? mHomeAppId : initialAppOverride;
         std::string bootPage = initialPageOverride.empty() ? std::string("index") : initialPageOverride;
         bool homeOk = launchApp(bootApp, bootPage);
-        if (!homeOk && mHomeAppId != "openpen-home" && !mHomeAppDir.empty()) {
+        if (!mIsSubEngine && !homeOk && mHomeAppId != "openpen-home" && !mHomeAppDir.empty()) {
             fprintf(stderr, "[OpenFalcon] Home app '%s' not found; falling back to built-in openpen-home\n",
                     bootApp.c_str());
             {
@@ -1076,6 +1695,11 @@ public:
             }
             homeOk = launchApp(mHomeAppId, "index");
         }
+#if defined(OF_DISPLAY_SHM_PROXY)
+        if (auto *shm = mWindow.shmProxyBackend()) {
+            shm->notifyBootResult(mSession ? mSession->bootFailed : !homeOk);
+        }
+#endif
         if (homeOk && mSession && mSession->bootFailed &&
             (!mSession->domBridge || !mSession->domBridge->activeRoot())) {
             homeOk = false;
@@ -1085,7 +1709,7 @@ public:
             shutdown();
             return false;
         }
-        if (initialAppOverride != "openpen-home") {
+        if (!mIsSubEngine && initialAppOverride != "openpen-home") {
             for (const auto &svc : mProfile.bootServices) {
                 enqueueStartService(svc);
             }
@@ -1432,6 +2056,19 @@ public:
         std::string bp = jsonEscapeStr(basePage);
         std::string ep = jsonEscapeStr(entryPage.empty() ? "index" : entryPage);
 
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+        if (mSession && mSession->subEngine && appId == mCurrentAppId) {
+            if (!entryPage.empty()) {
+                std::string reqBody = "{\"appID\":\"" + jsonEscapeStr(appId) +
+                                      "\",\"page\":\"" + jsonEscapeStr(entryPage) + "\"}";
+                std::string dummy;
+                (void)forwardHttpUnixCommand(mSession->subEngine->sockPath(), "POST", "/start", reqBody, dummy);
+            }
+            mWindow.markDirty();
+            return true;
+        }
+#endif
+
         if (mCtx && appId == mCurrentAppId) {
             if (!entryPage.empty()) {
                 std::string navCall =
@@ -1493,6 +2130,41 @@ public:
                 mSession = std::move(target);
                 setCrashBreadcrumb(mSession->appId.c_str(), "resume", entryPage.c_str());
                 mSession->lastActiveMs = monotonicNowMs();
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+                if (mSession->subEngine) {
+                    mRt = nullptr;
+                    mCtx = nullptr;
+                    mCurrentAppId = mSession->appId;
+                    mCurrentWorkspace = mSession->workspaceDir;
+                    {
+                        JQuick::sp<JQuick::Looper> oldActiveLooper;
+                        {
+                            std::lock_guard<std::mutex> lk(mControlMutex);
+                            mCurrentAppIdCopy = mCurrentAppId;
+                            mActiveSubEnginePid = mSession->subEngine->pid();
+                            mActiveSubEngineSockPath = mSession->subEngine->sockPath();
+                            oldActiveLooper = std::move(mActiveLooper);
+                            mActiveLooper = mBootstrapLooper;
+                        }
+                    }
+                    JQuick::setTopApp(mCurrentAppId);
+                    JQuick::Looper::setMainLooper(mBootstrapLooper);
+                    openfalcon::vhalSetCurrentAppId(mCurrentAppId);
+                    if (mBackend) mBackend->onActiveDomChanged(mSession->domBridge.get());
+                    mSession->domBridge->setForeground(true);
+                    mSession->subEngine->sendRotate180(mWindow.isRotated180());
+                    mSession->subEngine->sendLifecycleShow(true);
+                    if (!entryPage.empty() && basePage != "index") {
+                        std::string reqBody = "{\"appID\":\"" + jsonEscapeStr(appId) +
+                                              "\",\"page\":\"" + jsonEscapeStr(entryPage) + "\"}";
+                        std::string dummy;
+                        (void)forwardHttpUnixCommand(mSession->subEngine->sockPath(), "POST", "/start", reqBody, dummy);
+                    }
+                    updateLastLaunchSnapshot();
+                    mWindow.markDirty();
+                    return true;
+                }
+#endif
                 mRt = mSession->rt;
                 mCtx = mSession->ctx;
                 mCurrentAppId = mSession->appId;
@@ -1503,12 +2175,15 @@ public:
                     {
                         std::lock_guard<std::mutex> lk(mControlMutex);
                         mCurrentAppIdCopy = mCurrentAppId;
+                        mActiveSubEnginePid = 0;
+                        mActiveSubEngineSockPath.clear();
                         oldActiveLooper = std::move(mActiveLooper);
                         mActiveLooper = mSession->rtOpaque.mainLooper;
                     }
                 }
                 JQuick::setTopApp(mCurrentAppId);
                 JQuick::Looper::setMainLooper(mSession->rtOpaque.mainLooper);
+                openfalcon::vhalSetCurrentAppId(mCurrentAppId);
                 if (mBackend) mBackend->onActiveDomChanged(mSession->domBridge.get());
                 mSession->domBridge->setForeground(true);
                 if (mCtx) {
@@ -1636,6 +2311,84 @@ public:
         mCurrentWorkspace = workspaceDir;
         setCrashBreadcrumb(appId.c_str(), "launch", entryPage.c_str());
         std::string dataDir = openfalcon::resolveAppDataDirectory(appId, workspaceDir);
+        openfalcon::vhalSetCurrentAppId(appId);
+
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+        {
+            SubEngineCandidate subCand = detectSubEngineForApp(workspaceDir);
+            if (subCand.needed && !subCand.binPath.empty()) {
+                mRt = nullptr;
+                mCtx = nullptr;
+                mSession = std::make_unique<JsSession>();
+                mSession->appId = appId;
+                mSession->workspaceDir = workspaceDir;
+                mSession->dataDir = dataDir;
+                mSession->ofManifest = ofManifest;
+                mSession->lastActiveMs = monotonicNowMs();
+                mSession->hasNativeJsapi = true;
+                mSession->domBridge = std::make_unique<openfalcon::DomBridge>(&mWindow);
+                mSession->domBridge->attachProxyMetadata(appId, workspaceDir, dataDir, true);
+
+                auto subCtrl = std::make_unique<SubEngineHostController>();
+                std::string startupToast;
+                if (subCtrl->start(subCand, appId, workspaceDir, entryPage, mActiveProfilePath,
+                                   mSession->domBridge.get(),
+                                   mWindow.logicalWidth(), mWindow.logicalHeight(),
+                                   mWindow.isRotated180(), startupToast)) {
+                    mSession->subEngine = std::move(subCtrl);
+                    {
+                        JQuick::sp<JQuick::Looper> oldActiveLooper;
+                        {
+                            std::lock_guard<std::mutex> lk(mControlMutex);
+                            mCurrentAppIdCopy = appId;
+                            mActiveSubEnginePid = mSession->subEngine->pid();
+                            mActiveSubEngineSockPath = mSession->subEngine->sockPath();
+                            mAppDataDirCache[appId] = dataDir;
+                            mAppAliasCache[appId] = appId;
+                            oldActiveLooper = std::move(mActiveLooper);
+                            mActiveLooper = mBootstrapLooper;
+                        }
+                    }
+                    JQuick::setTopApp(appId);
+                    JQuick::Looper::setMainLooper(mBootstrapLooper);
+                    if (mBackend) mBackend->onActiveDomChanged(mSession->domBridge.get());
+                    if (!startupToast.empty()) mWindow.showToast(startupToast, 2600);
+                    updateLastLaunchSnapshot();
+                    const bool screenOffAtLaunch = mBackend && mBackend->isScreenOff();
+                    if (!screenOffAtLaunch && mSession->domBridge->activeRoot() &&
+                        mWindow.canPresentFrame(monotonicNowMs())) {
+                        mSession->domBridge->ensureLayout();
+                        mWindow.renderAndPresent(mSession->domBridge->activeRoot());
+                        mWindow.flush();
+                    } else {
+                        mWindow.markDirty();
+                    }
+                    fprintf(stderr,
+                            "[OpenFalcon] Launched '%s' in 32-bit %s sub-engine (pid=%d) in %lld ms\n",
+                            appId.c_str(), subCand.libcKind.c_str(),
+                            static_cast<int>(mSession->subEngine->pid()),
+                            static_cast<long long>(monotonicNowMs() - launchT0Ms));
+                    return true;
+                }
+                // Sub-engine failed immediately before rendering Frame 0: clean up & restore previous app/home
+                mSession->domBridge.reset();
+                mSession.reset();
+                mCurrentAppId.clear();
+                mCurrentWorkspace.clear();
+                {
+                    std::lock_guard<std::mutex> lk(mControlMutex);
+                    mCurrentAppIdCopy.clear();
+                    mActiveSubEnginePid = 0;
+                    mActiveSubEngineSockPath.clear();
+                }
+                mWindow.showToast("32位子引擎启动失败", 2400);
+                if (appId != mHomeAppId) {
+                    launchApp(popPreviousAppOrHome(), "index", false, false);
+                }
+                return false;
+            }
+        }
+#endif
 
         mSession = std::make_unique<JsSession>();
         mSession->appId = appId;
@@ -1677,6 +2430,8 @@ public:
             {
                 std::lock_guard<std::mutex> lk(mControlMutex);
                 mCurrentAppIdCopy = appId;
+                mActiveSubEnginePid = 0;
+                mActiveSubEngineSockPath.clear();
                 oldActiveLooper = std::move(mActiveLooper);
                 mActiveLooper = mSession->rtOpaque.mainLooper;
                 mAppDataDirCache[appId] = dataDir;
@@ -1716,7 +2471,7 @@ public:
         openfalcon::registerServiceRuntimeGlobals(mCtx);
         registerRuntimeGlobalHooks(mCtx);
         configureSessionEntryGlobals(mCtx, ofManifest);
-        if (appId == "8001687764241400") {
+        if (appId == "8001687764241400" || appId == "8001687764241342") {
             static const char kCalcShuntingShim[] = R"JS(
 (function(g) {
   var kPrec = { "+": 1, "-": 1, "*": 2, "/": 2, "u-": 3, "^": 4 };
@@ -2031,6 +2786,17 @@ public:
             mWindow.appendPollFds(pfds);
             size_t evStartIdx = pfds.size();
             if (mBackend) mBackend->appendPollFds(pfds);
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+            size_t subEngineIdx = pfds.size();
+            int subEngineFd = -1;
+            if (mSession && mSession->subEngine) {
+                mSession->subEngine->syncRotate180(mWindow.isRotated180());
+                if (mSession->subEngine->ipcFd() >= 0) {
+                    subEngineFd = mSession->subEngine->ipcFd();
+                    pfds.push_back(pollfd{subEngineFd, POLLIN, 0});
+                }
+            }
+#endif
 
             bool preparedWlRead = false;
             if (wlFd >= 0) {
@@ -2101,6 +2867,31 @@ public:
             }
             mWindow.processPollEvents(pfds, winStartIdx);
             if (mBackend) mBackend->processPollEvents(pfds, evStartIdx);
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+            if (mSession && mSession->subEngine) {
+                const bool hasSubEv = (subEngineFd >= 0 && subEngineIdx < pfds.size() &&
+                                       (pfds[subEngineIdx].revents & (POLLIN | POLLHUP | POLLERR)) != 0);
+                if (hasSubEv || mSession->subEngine->hasExited()) {
+                    bool dirty = false;
+                    bool navReq = false;
+                    bool navForce = false;
+                    std::string toastMsg, navApp, navPage;
+                    mSession->subEngine->pollEvents(dirty, toastMsg, navReq, navApp, navPage, navForce);
+                    if (dirty) mWindow.markDirty();
+                    if (!toastMsg.empty()) mWindow.showToast(toastMsg, 2400);
+                    if (navReq) {
+                        std::string nextApp = navApp.empty() ? popPreviousAppOrHome() : navApp;
+                        std::string nextPage = navPage.empty() ? "index" : navPage;
+                        launchApp(nextApp, nextPage, /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
+                    } else if (mSession->subEngine->hasExited()) {
+                        fprintf(stderr, "[OpenFalcon] 32-bit sub-engine for '%s' exited unexpectedly (status=%d)\n",
+                                mSession->appId.c_str(), mSession->subEngine->lastExitStatus());
+                        mWindow.showToast("32位应用已退出", 2200);
+                        launchApp(popPreviousAppOrHome(), "index", /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
+                    }
+                }
+            }
+#endif
         }
     }
 
@@ -2130,6 +2921,9 @@ private:
         std::string guardReason;
         std::vector<std::string> activeShims;
         std::vector<std::string> cmoduleNames;
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+        std::unique_ptr<SubEngineHostController> subEngine;
+#endif
     };
 
     static void configureSessionEntryGlobals(JSContext *ctx,
@@ -3318,12 +4112,32 @@ private:
                 mWindow.closeIme("", true);
                 return;
             }
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+            if (mSession && mSession->subEngine) {
+                if (!mSession->subEngine->sendNavigateBack()) {
+                    launchApp(popPreviousAppOrHome(), "index", /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
+                }
+                return;
+            }
+#endif
             if (auto *dom = activeDom()) {
                 if (dom->dispatchNavigateBack()) {
                     drainJobs();
                     mWindow.markDirty();
                     return;
                 }
+            }
+            if (mIsSubEngine) {
+                if (mSession && mSession->domBridge) {
+                    mSession->domBridge->flushKvStoreNow();
+                }
+#if defined(OF_DISPLAY_SHM_PROXY)
+                if (auto *shm = mWindow.shmProxyBackend()) {
+                    shm->sendNavRequest("", "index", true);
+                }
+#endif
+                g_quitSignal = 1;
+                return;
             }
             if (!mCurrentAppId.empty() && mCurrentAppId != mHomeAppId) {
                 if (!mProfile.topPanelAppId.empty() && mCurrentAppId == mProfile.topPanelAppId &&
@@ -3417,6 +4231,19 @@ private:
             }
         }
         if (!pendingApp.empty()) {
+            if (mIsSubEngine && pendingApp != mCurrentAppId) {
+                if (mSession && mSession->domBridge) {
+                    mSession->domBridge->flushKvStoreNow();
+                }
+#if defined(OF_DISPLAY_SHM_PROXY)
+                if (auto *shm = mWindow.shmProxyBackend()) {
+                    std::string targetApp = (pendingApp == "__host_home__") ? std::string("") : pendingApp;
+                    shm->sendNavRequest(targetApp, pendingPage, forceClose);
+                }
+#endif
+                g_quitSignal = 1;
+                return;
+            }
             if (wakeScreen && mBackend) {
                 mBackend->setScreenOff(false);
             }
@@ -3427,6 +4254,26 @@ private:
 
     void suspendCurrentSession() {
         if (!mSession) return;
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+        if (mSession->subEngine) {
+            if (mWindow.isImeActive()) mWindow.closeIme("", false);
+            if (mBackend) mBackend->onSessionClosing(mSession->domBridge.get(), mSession->appId);
+            if (mSession->domBridge) mSession->domBridge->setForeground(false);
+            mSession->subEngine->sendLifecycleShow(false);
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                mActiveSubEnginePid = 0;
+                mActiveSubEngineSockPath.clear();
+            }
+            mSession->lastActiveMs = monotonicNowMs();
+            mBackgroundSessions.push_back(std::move(mSession));
+            mRt = nullptr;
+            mCtx = nullptr;
+            pruneBackgroundSessions();
+            scheduleDeferredLaunchCleanup();
+            return;
+        }
+#endif
         const bool keepServiceOnly = (!mSession->domBridge || !mSession->domBridge->activeRoot() || mSession->bootFailed)
                                      && mSession->hasActiveServices;
         if ((!mSession->domBridge || !mSession->domBridge->activeRoot() || mSession->bootFailed) && !keepServiceOnly) {
@@ -3531,6 +4378,20 @@ private:
             s->domBridge->detachContext();
             s->domBridge.reset();
         }
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+        if (s->subEngine) {
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                if (mActiveSubEnginePid == s->subEngine->pid()) {
+                    mActiveSubEnginePid = 0;
+                    mActiveSubEngineSockPath.clear();
+                }
+            }
+            s->subEngine->detachDomBeforeDestroy();
+            s->subEngine->shutdown();
+            s->subEngine.reset();
+        }
+#endif
         if (s->rtOpaque.mainLooper.get()) {
             s->rtOpaque.mainLooper->stop();
             s->rtOpaque.mainLooper->clearPendingTasks();
@@ -3918,7 +4779,7 @@ private:
         return out;
     }
 
-    std::string handleControlCommand(const std::string & /*method*/, const std::string &uri, const std::string &body) {
+    std::string handleControlCommand(const std::string &method, const std::string &uri, const std::string &body) {
         if (uri == "/ping") {
             CrashBreadcrumbs bc{};
             int64_t ageMs = -1;
@@ -3926,16 +4787,19 @@ private:
             std::string activeApp;
             LastLaunchSnapshot snap;
             size_t pendingTasks = 0;
+            pid_t subPid = 0;
             {
                 std::unique_lock<std::mutex> lk(mControlMutex, std::try_to_lock);
                 if (lk.owns_lock()) {
                     activeApp = mCurrentAppIdCopy;
                     snap = mLastLaunchSnapshot;
                     pendingTasks = mPendingControlTasks.size();
+                    subPid = mActiveSubEnginePid;
                 }
             }
             return std::string("{\"ret\":0,\"code\":0,\"pong\":true,\"pid\":") +
                    std::to_string(static_cast<int>(getpid())) +
+                   ",\"subEnginePid\":" + std::to_string(static_cast<int>(subPid)) +
                    ",\"activeApp\":\"" + jsonEscapeStr(activeApp) +
                    "\",\"pendingControlTasks\":" + std::to_string(pendingTasks) +
                    ",\"breadcrumb\":{\"appId\":\"" + jsonEscapeStr(bc.appId) +
@@ -3944,6 +4808,24 @@ private:
                    "\",\"ageMs\":" + std::to_string(ageMs) + "}" +
                    ",\"lastLaunchApp\":\"" + jsonEscapeStr(snap.appId) +
                    "\",\"lastLaunchGuard\":\"" + jsonEscapeStr(snap.guardReason) + "\"}";
+        }
+
+        if (uri == "/dumpDom" || uri == "/compat" || uri == "/dumpVue" ||
+            uri == "/eval" || uri == "/disasm" || uri == "/decompile" ||
+            uri == "/trace" || uri == "/guardrail" || uri == "/mod-diag" ||
+            uri == "/logs") {
+            std::string subSock;
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                subSock = mActiveSubEngineSockPath;
+            }
+            if (!subSock.empty()) {
+                std::string fwdResp;
+                if (forwardHttpUnixCommand(subSock, method, uri, body, fwdResp)) {
+                    return fwdResp;
+                }
+                return "{\"ret\":-1,\"code\":-1,\"message\":\"sub-engine control socket unreachable\"}";
+            }
         }
 
         std::string curApp;
@@ -4169,8 +5051,13 @@ private:
                         ++bgCount;
                     }
                 }
+                pid_t fgSubPid = 0;
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+                if (mSession && mSession->subEngine) fgSubPid = mSession->subEngine->pid();
+#endif
                 std::string out = "{\"ret\":0,\"code\":0,\"activeApp\":\"" + jsonEscapeStr(mCurrentAppId) +
-                                  "\",\"backgroundCount\":" + std::to_string(bgCount) + ",\"apps\":[";
+                                  "\",\"subEnginePid\":" + std::to_string(static_cast<int>(fgSubPid)) +
+                                  ",\"backgroundCount\":" + std::to_string(bgCount) + ",\"apps\":[";
                 for (size_t i = 0; i < items.size(); ++i) {
                     if (i > 0) out += ",";
                     out += "{\"appid\":\"" + jsonEscapeStr(items[i].appid) +
@@ -5802,6 +6689,10 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     };
     std::vector<PendingHostJsMsg> mPendingHostJsMsgs;
     std::set<std::string> mNormalizedBootServices;
+    bool mIsSubEngine = false;
+    std::string mActiveProfilePath;
+    pid_t mActiveSubEnginePid = 0;
+    std::string mActiveSubEngineSockPath;
     std::atomic<bool> mPendingPkgSync{false};
     int mStockPkgObsId = 0;
     pthread_t mMainThread{};
@@ -5887,6 +6778,7 @@ extern "C" __attribute__((visibility("default"))) int falcon_entry(int argc, cha
     std::string profilePath;
     std::string initialApp;
     std::string initialPage = "index";
+    bool isSubEngine = false;
 
     for (int i = 1; i < argc; ++i) {
         if (!argv[i]) continue;
@@ -5897,10 +6789,15 @@ extern "C" __attribute__((visibility("default"))) int falcon_entry(int argc, cha
         } else if (a == "--strip" || a == "--x3s-strip") {
             stripMode = true;
             stripOverride = 1;
+        } else if (a == "--subengine") {
+            isSubEngine = true;
         } else if (a == "--profile" && i + 1 < argc) profilePath = argv[++i];
         else if (a == "--socket" && i + 1 < argc) sockPath = argv[++i];
         else if (a == "--app" && i + 1 < argc) initialApp = argv[++i];
         else if (a == "--page" && i + 1 < argc) initialPage = argv[++i];
+    }
+    if (isSubEngine) {
+        (void)::setpgid(0, 0);
     }
     if (const char *envWin = getenv("OPENFALCON_WINDOWED")) {
         if (strcmp(envWin, "1") == 0) {
@@ -5919,7 +6816,7 @@ extern "C" __attribute__((visibility("default"))) int falcon_entry(int argc, cha
     }
 
     RuntimeHost host;
-    if (!host.init(stripMode, sockPath, profilePath, stripOverride, initialApp, initialPage)) {
+    if (!host.init(stripMode, sockPath, profilePath, stripOverride, initialApp, initialPage, isSubEngine)) {
         return 1;
     }
     host.runLoop();

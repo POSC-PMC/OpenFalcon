@@ -705,6 +705,16 @@ static bool loadNativeJsapiPluginImpl(const char *so_path, int dl_flags, void **
     }
 
     auto before = snapshotCModuleLoaders();
+#if defined(__UCLIBC__)
+    // uClibc ld.so does not expose the standalone binary's DT_NEEDED libs into RTLD_GLOBAL for RTLD_LOCAL plugin dlopen().
+    static std::once_flag sPromoteUclibcOnce;
+    std::call_once(sPromoteUclibcOnce, []() {
+        for (const char *rtLib : {"libquickjs.so", "libJQuickBase.so", "libjsapi_proxy.so",
+                                  "libstdc++.so.6", "libgcc_s.so.1", "libatomic.so.1"}) {
+            (void)dlopen(rtLib, RTLD_LAZY | RTLD_GLOBAL);
+        }
+    });
+#endif
     void *handle = dlopen(so_path, dl_flags);
     if (!handle) {
         const char *raw = dlerror();

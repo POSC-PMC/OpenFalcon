@@ -62,9 +62,10 @@ bool probeDrmOverlayPlane(int planeId);
 void setActiveWindowRotated180(bool rotated180);
 bool isActiveWindowRotated180();
 
-// Patch third-party plugin ELF GOT/PLT hooks (e.g. gst_parse_launch via dlsym) and register media cleanup callbacks.
+// Patch third-party plugin ELF GOT/PLT hooks (e.g. VHAL + gst_parse_launch via dlsym) and register media cleanup callbacks.
 void installPluginMediaHooks(const std::string &pluginSoPath);
 void forceReleasePluginMediaPipelines();
+std::string rewriteGstPipelineForDevice(const std::string &desc);
 
 // Classifies a shell command string (and any referenced script file on disk) for hazardous operations.
 GuardrailVerdict classifyShellCommand(const std::string &cmd, const std::string &appId = "");

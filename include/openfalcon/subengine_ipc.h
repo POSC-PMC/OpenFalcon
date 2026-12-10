@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <cstdint>
+
+namespace openfalcon {
+
+constexpr uint32_t kOfSubEngineShmMagic = 0x4F465348u; // "OFSH"
+constexpr uint32_t kOfSubEngineShmVersion = 1u;
+constexpr uint32_t kOfSubEngineShmPageAlign = 4096u;
+
+struct alignas(8) OfSubEngineShmHeader {
+    uint32_t magic;       // kOfSubEngineShmMagic
+    uint32_t version;     // kOfSubEngineShmVersion
+    uint32_t width;       // logical viewport width
+    uint32_t height;      // logical viewport height
+    uint32_t stride;      // width * 4 (ARGB32)
+    uint32_t frameBytes;  // stride * height
+    uint32_t uiOffset[2]; // byte offsets for double-buffered UI planes
+    uint32_t uiReadySlot; // 0 or 1
+    uint32_t uiFrameSeq;  // incremented by child on each presented frame
+    uint32_t vfbActive;   // 1 when child holds virtual /dev/fb0 open
+    uint32_t vfbYOffset;  // current pan yoffset (0 or height)
+    uint32_t vfbFrameSeq; // incremented when virtual /dev/fb0 updates
+    uint32_t rotate180;   // 1 when host screen is rotated 180 deg
+    uint32_t bootDone;    // 1 once sub-engine initial launch finishes
+    uint32_t bootFailed;  // 1 if sub-engine initial launch failed
+};
+static_assert(sizeof(OfSubEngineShmHeader) == 64, "OfSubEngineShmHeader must be 64 bytes");
+
+enum class OfSubMsgType : uint32_t {
+    // Child -> Host
+    FramePresented = 1,
+    NavRequest     = 2,
+    ToastRequest   = 3,
+
+    // Host -> Child
+    TouchEvent     = 100,
+    NavigateBack   = 101,
+    SetRotate180   = 102,
+    LifecycleShow  = 103,
+    Shutdown       = 104,
+};
+
+struct alignas(8) OfSubEngineMsg {
+    uint32_t type;        // OfSubMsgType
+    uint32_t param0;      // TouchPhase / rotate180 / forceClose / frameSeq
+    uint32_t param1;      // uiReadySlot / durationMs / visible
+    uint32_t reserved;
+    float x;              // logical x
+    float y;              // logical y
+    int64_t timestampMs;  // monotonic event time
+    char appId[80];       // NavRequest target appId (empty => return to Host home)
+    char text[144];       // NavRequest page or ToastRequest UTF-8 text
+};
+static_assert(sizeof(OfSubEngineMsg) == 256, "OfSubEngineMsg must be 256 bytes");
+
+} // namespace openfalcon

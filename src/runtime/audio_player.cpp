@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/audio_player.h"
 
+#if defined(OF_HAVE_ASOUND)
 #include <alsa/asoundlib.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -333,13 +335,19 @@ bool AudioPlayerEngine::play(const std::string &appId,
                 kill(pid, SIGKILL);
             }
 
+#if defined(OF_HAVE_ASOUND)
             snd_pcm_t *pcm = nullptr;
             bool pcmReady = false;
+#else
+            pid_t sinkPid = -1;
+            int sinkWriteFd = -1;
+#endif
             std::vector<uint8_t> pcmBuf(kChunkBytes);
             uint64_t framesPlayedThisPass = 0;
             uint64_t totalBytesDecoded = 0;
 
             auto ensurePcmOpen = [&]() -> bool {
+#if defined(OF_HAVE_ASOUND)
                 if (pcmReady && pcm) return true;
                 if (pcm) {
                     snd_pcm_close(pcm);
@@ -368,15 +376,72 @@ bool AudioPlayerEngine::play(const std::string &appId,
                 }
                 pcmReady = true;
                 return true;
+#else
+                if (sinkPid > 0 && sinkWriteFd >= 0) return true;
+                int aFds[2] = {-1, -1};
+                if (pipe2(aFds, O_CLOEXEC) != 0) {
+                    errMsg = "aplay pipe failed";
+                    return false;
+                }
+                pid_t ap = fork();
+                if (ap < 0) {
+                    close(aFds[0]);
+                    close(aFds[1]);
+                    errMsg = "aplay fork failed";
+                    return false;
+                }
+                if (ap == 0) {
+                    signal(SIGINT, SIG_DFL);
+                    signal(SIGTERM, SIG_DFL);
+                    signal(SIGPIPE, SIG_DFL);
+                    dup2(aFds[0], STDIN_FILENO);
+                    int devNull = open("/dev/null", O_RDWR);
+                    if (devNull >= 0) {
+                        dup2(devNull, STDOUT_FILENO);
+                        dup2(devNull, STDERR_FILENO);
+                        if (devNull > 2) close(devNull);
+                    }
+                    close(aFds[0]);
+                    close(aFds[1]);
+                    closeExtraFdsFrom(3);
+                    const char *aArgv[] = {"aplay", "-q", "-f", "S16_LE", "-r", "48000", "-c", "2", nullptr};
+                    execvp("aplay", const_cast<char *const *>(aArgv));
+                    _exit(127);
+                }
+                close(aFds[0]);
+                sinkPid = ap;
+                sinkWriteFd = aFds[1];
+                return true;
+#endif
+            };
+
+            auto closeAudioSink = [&](bool drain) {
+#if defined(OF_HAVE_ASOUND)
+                if (pcm) {
+                    if (drain) snd_pcm_drain(pcm);
+                    else snd_pcm_drop(pcm);
+                    snd_pcm_close(pcm);
+                    pcm = nullptr;
+                }
+                pcmReady = false;
+#else
+                if (sinkWriteFd >= 0) {
+                    close(sinkWriteFd);
+                    sinkWriteFd = -1;
+                }
+                if (sinkPid > 0) {
+                    if (!drain) kill(sinkPid, SIGKILL);
+                    int st = 0;
+                    while (waitpid(sinkPid, &st, 0) < 0 && errno == EINTR) {}
+                    sinkPid = -1;
+                }
+#endif
             };
 
             bool aborted = false;
             while (!stream->stopRequested.load(std::memory_order_acquire)) {
                 if (stream->paused.load(std::memory_order_acquire)) {
-                    if (pcm) {
-                        snd_pcm_drop(pcm);
-                        pcmReady = false;
-                    }
+                    closeAudioSink(false);
                     std::unique_lock<std::mutex> slk(stream->stateMutex);
                     stream->stateCv.wait_for(slk, std::chrono::milliseconds(200), [&]() {
                         return stream->stopRequested.load(std::memory_order_acquire) ||
@@ -420,10 +485,10 @@ bool AudioPlayerEngine::play(const std::string &appId,
                 size_t remFrames = framesToWrite;
                 while (remFrames > 0 && !stream->stopRequested.load(std::memory_order_acquire)) {
                     if (stream->paused.load(std::memory_order_acquire)) {
-                        snd_pcm_drop(pcm);
-                        pcmReady = false;
+                        closeAudioSink(false);
                         break;
                     }
+#if defined(OF_HAVE_ASOUND)
                     snd_pcm_sframes_t written = snd_pcm_writei(pcm, ptr, remFrames);
                     if (written < 0) {
                         written = snd_pcm_recover(pcm, static_cast<int>(written), 1);
@@ -433,6 +498,16 @@ bool AudioPlayerEngine::play(const std::string &appId,
                         }
                         continue;
                     }
+#else
+                    ssize_t wb = write(sinkWriteFd, ptr, remFrames * kBytesPerFrame);
+                    if (wb <= 0) {
+                        if (wb < 0 && errno == EINTR) continue;
+                        aborted = true;
+                        break;
+                    }
+                    ssize_t written = wb / static_cast<ssize_t>(kBytesPerFrame);
+                    if (written <= 0) break;
+#endif
                     ptr += static_cast<size_t>(written) * kBytesPerFrame;
                     remFrames -= static_cast<size_t>(written);
                     framesPlayedThisPass += static_cast<uint64_t>(written);
@@ -443,20 +518,12 @@ bool AudioPlayerEngine::play(const std::string &appId,
                     stream->currentPosMs.store(passStartMs + mediaElapsedMs, std::memory_order_relaxed);
                 }
 
-                if (fill < kChunkBytes) {
+                if (aborted || fill < kChunkBytes) {
                     break; // Reached EOF on partial final chunk
                 }
             }
 
-            if (pcm) {
-                if (!stream->stopRequested.load(std::memory_order_acquire) && !aborted && totalBytesDecoded > 0) {
-                    snd_pcm_drain(pcm);
-                } else {
-                    snd_pcm_drop(pcm);
-                }
-                snd_pcm_close(pcm);
-                pcm = nullptr;
-            }
+            closeAudioSink(!stream->stopRequested.load(std::memory_order_acquire) && !aborted && totalBytesDecoded > 0);
 
             int status = 0;
             {

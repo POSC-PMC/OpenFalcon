@@ -3,6 +3,7 @@
 #include "openfalcon/dom_bridge.h"
 #include "openfalcon/platform_config.h"
 #include "openfalcon/renderer.h"
+#include "openfalcon/vhal.h"
 
 #include <algorithm>
 #include <cctype>
@@ -328,7 +329,7 @@ void replaceAllInStr(std::string &s, const std::string &from, const std::string 
     }
 }
 
-std::string rewriteGstPipelineForDevice(const std::string &desc) {
+std::string rewriteGstPipelineForDeviceImpl(const std::string &desc) {
     if (desc.empty()) return desc;
     const ResolvedVideoBackend vb = resolveVideoBackend();
     if (vb.kind == VideoSinkKind::Blocked) return desc;
@@ -408,149 +409,13 @@ void *wrappedGstParseLaunch(const char *desc, void **err) {
     GstParseLaunchFn realFn = g_realGstParseLaunch.load(std::memory_order_acquire);
     if (!realFn) return nullptr;
     if (!desc) return realFn(desc, err);
-    std::string rewritten = rewriteGstPipelineForDevice(desc);
+    std::string rewritten = rewriteGstPipelineForDeviceImpl(desc);
     return realFn(rewritten.c_str(), err);
-}
-
-void *pluginDlsymInterceptor(void *handle, const char *symbol) {
-    void *sym = ::dlsym(handle, symbol);
-    if (sym && symbol && std::strcmp(symbol, "gst_parse_launch") == 0) {
-        g_realGstParseLaunch.store(reinterpret_cast<GstParseLaunchFn>(sym), std::memory_order_release);
-        return reinterpret_cast<void *>(&wrappedGstParseLaunch);
-    }
-    return sym;
 }
 
 std::mutex g_pluginHookMutex;
 std::unordered_set<std::string> g_hookedPluginPaths;
 std::vector<void (*)()> g_mediaCleanupFns;
-
-#if defined(__linux__)
-#if defined(__LP64__) || defined(_LP64) || UINTPTR_MAX == 0xffffffffffffffffULL
-using OfElfSym  = Elf64_Sym;
-using OfElfRel  = Elf64_Rel;
-using OfElfRela = Elf64_Rela;
-using OfElfDyn  = Elf64_Dyn;
-using OfElfPhdr = Elf64_Phdr;
-using OfElfAddr = Elf64_Addr;
-#define OF_ELF_R_SYM(i) ELF64_R_SYM(i)
-#else
-using OfElfSym  = Elf32_Sym;
-using OfElfRel  = Elf32_Rel;
-using OfElfRela = Elf32_Rela;
-using OfElfDyn  = Elf32_Dyn;
-using OfElfPhdr = Elf32_Phdr;
-using OfElfAddr = Elf32_Addr;
-#define OF_ELF_R_SYM(i) ELF32_R_SYM(i)
-#endif
-
-struct PluginGotPatchCtx {
-    std::string canonPath;
-    std::string baseName;
-    int patchedSlots = 0;
-};
-
-int dlIteratePatchDlsymCb(struct dl_phdr_info *info, size_t /*size*/, void *data) {
-    if (!info || !info->dlpi_name || !info->dlpi_name[0] || !data) return 0;
-    auto *pctx = static_cast<PluginGotPatchCtx *>(data);
-    std::string curName(info->dlpi_name);
-    std::string curCanon = resolveRealOrNearestParent(curName);
-    if (curCanon != pctx->canonPath && curName != pctx->canonPath) {
-        size_t sl = curName.rfind('/');
-        std::string curBase = (sl == std::string::npos) ? curName : curName.substr(sl + 1);
-        if (curBase != pctx->baseName) return 0;
-    }
-
-    const OfElfDyn *dyn = nullptr;
-    for (int i = 0; i < info->dlpi_phnum; ++i) {
-        const OfElfPhdr &ph = info->dlpi_phdr[i];
-        if (ph.p_type == PT_DYNAMIC) {
-            dyn = reinterpret_cast<const OfElfDyn *>(info->dlpi_addr + ph.p_vaddr);
-            break;
-        }
-    }
-    if (!dyn) return 0;
-
-    OfElfAddr strtabAddr = 0;
-    OfElfAddr symtabAddr = 0;
-    OfElfAddr jmprelAddr = 0;
-    size_t jmprelSize = 0;
-    OfElfAddr pltrelType = DT_RELA;
-    OfElfAddr relaAddr = 0;
-    size_t relaSize = 0;
-    OfElfAddr relAddr = 0;
-    size_t relSize = 0;
-
-    auto normAddr = [&](OfElfAddr val) -> OfElfAddr {
-        if (val == 0) return 0;
-        return (val < info->dlpi_addr) ? (info->dlpi_addr + val) : val;
-    };
-
-    for (const OfElfDyn *d = dyn; d->d_tag != DT_NULL; ++d) {
-        switch (d->d_tag) {
-            case DT_STRTAB:   strtabAddr = normAddr(d->d_un.d_ptr); break;
-            case DT_SYMTAB:   symtabAddr = normAddr(d->d_un.d_ptr); break;
-            case DT_JMPREL:   jmprelAddr = normAddr(d->d_un.d_ptr); break;
-            case DT_PLTRELSZ: jmprelSize = static_cast<size_t>(d->d_un.d_val); break;
-            case DT_PLTREL:   pltrelType = static_cast<OfElfAddr>(d->d_un.d_val); break;
-            case DT_RELA:     relaAddr   = normAddr(d->d_un.d_ptr); break;
-            case DT_RELASZ:   relaSize   = static_cast<size_t>(d->d_un.d_val); break;
-            case DT_REL:      relAddr    = normAddr(d->d_un.d_ptr); break;
-            case DT_RELSZ:    relSize    = static_cast<size_t>(d->d_un.d_val); break;
-            default: break;
-        }
-    }
-    if (!strtabAddr || !symtabAddr) return 0;
-
-    const char *strtab = reinterpret_cast<const char *>(strtabAddr);
-    const OfElfSym *symtab = reinterpret_cast<const OfElfSym *>(symtabAddr);
-    const long pageSz = ::sysconf(_SC_PAGESIZE);
-    const uintptr_t pageMask = (pageSz > 0) ? ~(static_cast<uintptr_t>(pageSz) - 1) : ~uintptr_t(4095);
-
-    auto patchSlot = [&](OfElfAddr rOffset, unsigned long rSym) {
-        const OfElfSym &sym = symtab[rSym];
-        const char *sname = strtab + sym.st_name;
-        if (!sname || std::strcmp(sname, "dlsym") != 0) return;
-        void **slot = reinterpret_cast<void **>(info->dlpi_addr + rOffset);
-        uintptr_t page = reinterpret_cast<uintptr_t>(slot) & pageMask;
-        ::mprotect(reinterpret_cast<void *>(page), static_cast<size_t>(pageSz > 0 ? pageSz : 4096),
-                   PROT_READ | PROT_WRITE);
-        *slot = reinterpret_cast<void *>(&pluginDlsymInterceptor);
-        ++pctx->patchedSlots;
-    };
-
-    if (jmprelAddr && jmprelSize > 0) {
-        if (pltrelType == DT_RELA) {
-            const auto *ents = reinterpret_cast<const OfElfRela *>(jmprelAddr);
-            size_t cnt = jmprelSize / sizeof(OfElfRela);
-            for (size_t i = 0; i < cnt; ++i) {
-                patchSlot(ents[i].r_offset, OF_ELF_R_SYM(ents[i].r_info));
-            }
-        } else {
-            const auto *ents = reinterpret_cast<const OfElfRel *>(jmprelAddr);
-            size_t cnt = jmprelSize / sizeof(OfElfRel);
-            for (size_t i = 0; i < cnt; ++i) {
-                patchSlot(ents[i].r_offset, OF_ELF_R_SYM(ents[i].r_info));
-            }
-        }
-    }
-    if (relaAddr && relaSize > 0) {
-        const auto *ents = reinterpret_cast<const OfElfRela *>(relaAddr);
-        size_t cnt = relaSize / sizeof(OfElfRela);
-        for (size_t i = 0; i < cnt; ++i) {
-            patchSlot(ents[i].r_offset, OF_ELF_R_SYM(ents[i].r_info));
-        }
-    }
-    if (relAddr && relSize > 0) {
-        const auto *ents = reinterpret_cast<const OfElfRel *>(relAddr);
-        size_t cnt = relSize / sizeof(OfElfRel);
-        for (size_t i = 0; i < cnt; ++i) {
-            patchSlot(ents[i].r_offset, OF_ELF_R_SYM(ents[i].r_info));
-        }
-    }
-    return 0;
-}
-#endif
 
 int64_t guardrailNowMs() {
     using namespace std::chrono;
@@ -946,7 +811,7 @@ JSValue cmoduleProxyTrampoline(JSContext *ctx, JSValueConst this_val,
                 if ((memberPath == "Shell.exec" || memberPath == "Shell.execAsync") &&
                     cmd.find("kmssink") != std::string::npos &&
                     resolveVideoBackend().kind != VideoSinkKind::Blocked) {
-                    rewrittenCmd = rewriteGstPipelineForDevice(cmd);
+                    rewrittenCmd = rewriteGstPipelineForDeviceImpl(cmd);
                 }
                 const std::string &cmdToCheck = rewrittenCmd.empty() ? cmd : rewrittenCmd;
                 GuardrailVerdict v = classifyShellCommand(cmdToCheck, appId);
@@ -1370,17 +1235,24 @@ void installPluginMediaHooks(const std::string &pluginSoPath) {
         ::dlclose(h);
     }
 
-#if defined(__linux__)
-    PluginGotPatchCtx ctx;
-    ctx.canonPath = canon;
-    size_t sl = canon.rfind('/');
-    ctx.baseName = (sl == std::string::npos) ? canon : canon.substr(sl + 1);
-    dl_iterate_phdr(dlIteratePatchDlsymCb, &ctx);
+    openfalcon::installPluginVhalHooks(canon);
     const ResolvedVideoBackend vb = resolveVideoBackend();
     std::fprintf(stderr,
-                 "[OpenFalcon/Video] Hooked plugin %s (dlsym_slots=%d, backend=%s)\n",
-                 ctx.baseName.c_str(), ctx.patchedSlots, vb.summary.c_str());
-#endif
+                 "[OpenFalcon/Video] Hooked plugin %s (backend=%s)\n",
+                 canon.c_str(), vb.summary.c_str());
+}
+
+void *vhalLookupPluginDlsym(void *handle, const char *symbol) {
+    void *sym = ::dlsym(handle, symbol);
+    if (sym && symbol && std::strcmp(symbol, "gst_parse_launch") == 0) {
+        g_realGstParseLaunch.store(reinterpret_cast<GstParseLaunchFn>(sym), std::memory_order_release);
+        return reinterpret_cast<void *>(&wrappedGstParseLaunch);
+    }
+    return sym;
+}
+
+std::string rewriteGstPipelineForDevice(const std::string &desc) {
+    return rewriteGstPipelineForDeviceImpl(desc);
 }
 
 void forceReleasePluginMediaPipelines() {
@@ -1609,6 +1481,7 @@ bool checkFsMutationAllowed(const std::string &appId,
         const bool inAllowedRoot =
             (!canonDataDir.empty() && hasPathPrefix(canon, canonDataDir)) ||
             hasPathPrefix(canon, "/userdata/miniapp/data/mini_app/data") ||
+            hasPathPrefix(canon, "/userdata/applog") ||
             hasPathPrefix(canon, "/userdisk") ||
             hasPathPrefix(canon, "/data") ||
             hasPathPrefix(canon, "/tmp") ||
@@ -1808,17 +1681,21 @@ int onCModuleInitialized(JSContext *ctx, JSModuleDef *m, void * /*opaque*/) {
 
 std::string exportGuardrailSummaryJson() {
     const ResolvedVideoBackend vb = resolveVideoBackend();
+    const std::string vhalStats = exportVhalStatsJsonObject();
     std::lock_guard<std::mutex> lk(g_guardMutex);
     return std::string("{\"mode\":\"") + guardrailModeName(guardrailMode()) +
            "\",\"videoBackend\":\"" + jsonEscape(vb.summary) +
            "\",\"blockedCount\":" + std::to_string(g_totalBlockedCount) +
            ",\"sanitizedCount\":" + std::to_string(g_totalSanitizedCount) +
            ",\"warnedCount\":" + std::to_string(g_totalWarnedCount) +
-           ",\"eventCount\":" + std::to_string(g_guardEvents.size()) + "}";
+           ",\"eventCount\":" + std::to_string(g_guardEvents.size()) +
+           ",\"vhalStats\":" + vhalStats + "}";
 }
 
 std::string exportGuardrailDiagJson(size_t tail, bool clear) {
     const ResolvedVideoBackend vb = resolveVideoBackend();
+    const std::string vhalStats = exportVhalStatsJsonObject();
+    const std::string vhalAudit = exportVhalAuditJsonArray(tail, clear);
     std::lock_guard<std::mutex> lk(g_guardMutex);
     std::string out = "{\"ret\":0,\"code\":0";
     out += ",\"mode\":\"" + std::string(guardrailModeName(guardrailMode())) + "\"";
@@ -1826,6 +1703,8 @@ std::string exportGuardrailDiagJson(size_t tail, bool clear) {
     out += ",\"blockedCount\":" + std::to_string(g_totalBlockedCount);
     out += ",\"sanitizedCount\":" + std::to_string(g_totalSanitizedCount);
     out += ",\"warnedCount\":" + std::to_string(g_totalWarnedCount);
+    out += ",\"vhalStats\":" + vhalStats;
+    out += ",\"vhalAudit\":" + vhalAudit;
     out += ",\"events\":[";
     size_t start = (tail < g_guardEvents.size()) ? (g_guardEvents.size() - tail) : 0;
     for (size_t i = start; i < g_guardEvents.size(); ++i) {

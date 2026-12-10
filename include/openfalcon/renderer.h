@@ -57,6 +57,9 @@ struct ShmBuffer {
 #if defined(OF_DISPLAY_KMS)
 class KmsDisplayBackend;
 #endif
+#if defined(OF_DISPLAY_SHM_PROXY)
+class ShmProxyDisplayBackend;
+#endif
 
 enum class TouchPhase : uint8_t {
     Down = 0,
@@ -203,6 +206,9 @@ public:
 #if defined(OF_DISPLAY_WAYLAND)
     struct xdg_wm_base *wmBase() const { return mWmBase; }
 #endif
+#if defined(OF_DISPLAY_SHM_PROXY)
+    ShmProxyDisplayBackend *shmProxyBackend() const { return mShmProxy.get(); }
+#endif
     bool configured() const { return mConfigured; }
     void setConfigured(bool c) { mConfigured = c; mDirty = true; }
 
@@ -345,6 +351,9 @@ private:
 #endif
 #if defined(OF_DISPLAY_KMS)
     std::unique_ptr<KmsDisplayBackend> mKms;
+#endif
+#if defined(OF_DISPLAY_SHM_PROXY)
+    std::unique_ptr<ShmProxyDisplayBackend> mShmProxy;
 #endif
 
     cairo_surface_t *mMeasureSurface = nullptr;

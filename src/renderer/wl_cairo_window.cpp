@@ -10,6 +10,10 @@
 #include "openfalcon/kms_display.h"
 #endif
 
+#if defined(OF_DISPLAY_SHM_PROXY)
+#include "openfalcon/shm_proxy_display.h"
+#endif
+
 #if defined(OF_DISPLAY_WAYLAND)
 #include "wl_gles_renderer.h"
 #include "xdg-shell-client-protocol.h"
@@ -91,7 +95,7 @@ extern "C" __attribute__((visibility("hidden"))) struct wl_proxy *wl_proxy_marsh
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
-#if defined(__GLIBC__)
+#if defined(__GLIBC__) && !defined(__UCLIBC__)
 #include <malloc.h>
 #endif
 
@@ -1999,6 +2003,24 @@ bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stri
     mConfigured = true;
     mDirty = true;
     return true;
+#elif defined(OF_DISPLAY_SHM_PROXY)
+    // 64-bit host handles final 180-degree grip rotation and strip offset; sub-engine draws upright 0..logicalW/H.
+    mRotate180 = false;
+    mShmProxy = std::make_unique<ShmProxyDisplayBackend>();
+    mShmProxy->setTouchCallback([this](TouchPhase phase, float lx, float ly, int64_t eventTimeMs) {
+        injectLogicalTouch(phase, lx, ly, eventTimeMs);
+    });
+    mShmProxy->setWakeCallback([this]() {
+        mDirty = true;
+        if (mAsyncWakeCb) mAsyncWakeCb();
+    });
+    if (!mShmProxy->init(mLogicalW, mLogicalH)) {
+        mShmProxy.reset();
+        return false;
+    }
+    mConfigured = true;
+    mDirty = true;
+    return true;
 #elif defined(OF_DISPLAY_WAYLAND)
     mDisplay = wl_display_connect(nullptr);
     if (!mDisplay && bootstrapSelfManagedWeston(mBufW, mBufH)) {
@@ -2073,6 +2095,11 @@ void WlCairoWindow::shutdown() {
     if (mKms) {
         mKms->shutdown();
         mKms.reset();
+    }
+#elif defined(OF_DISPLAY_SHM_PROXY)
+    if (mShmProxy) {
+        mShmProxy->shutdown();
+        mShmProxy.reset();
     }
 #elif defined(OF_DISPLAY_WAYLAND)
     if (mFrameCallback) {
@@ -2189,6 +2216,8 @@ void WlCairoWindow::onSurfaceFrameDone() {
 bool WlCairoWindow::canPresentFrame(int64_t nowMs) const {
 #if defined(OF_DISPLAY_KMS)
     return mKms ? mKms->canPresentFrame(nowMs) : true;
+#elif defined(OF_DISPLAY_SHM_PROXY)
+    return mShmProxy ? mShmProxy->canPresentFrame(nowMs) : true;
 #else
     return !mFrameCallbackPending || (nowMs - mLastPresentMs >= 25);
 #endif
@@ -2197,6 +2226,8 @@ bool WlCairoWindow::canPresentFrame(int64_t nowMs) const {
 int64_t WlCairoWindow::nextFrameWaitMs(int64_t nowMs) const {
 #if defined(OF_DISPLAY_KMS)
     return mKms ? mKms->nextFrameWaitMs(nowMs) : 0;
+#elif defined(OF_DISPLAY_SHM_PROXY)
+    return mShmProxy ? mShmProxy->nextFrameWaitMs(nowMs) : 0;
 #else
     if (!mFrameCallbackPending) return 0;
     int64_t elapsed = nowMs - mLastPresentMs;
@@ -2208,6 +2239,8 @@ int64_t WlCairoWindow::nextFrameWaitMs(int64_t nowMs) const {
 void WlCairoWindow::appendPollFds(std::vector<struct pollfd> &pfds) const {
 #if defined(OF_DISPLAY_KMS)
     if (mKms) mKms->appendPollFds(pfds);
+#elif defined(OF_DISPLAY_SHM_PROXY)
+    if (mShmProxy) mShmProxy->appendPollFds(pfds);
 #elif defined(OF_DISPLAY_WAYLAND)
     if (mWlEvdevFd >= 0) {
         pfds.push_back(pollfd{mWlEvdevFd, POLLIN, 0});
@@ -2220,6 +2253,8 @@ void WlCairoWindow::appendPollFds(std::vector<struct pollfd> &pfds) const {
 void WlCairoWindow::processPollEvents(const std::vector<struct pollfd> &pfds, size_t startIdx) {
 #if defined(OF_DISPLAY_KMS)
     if (mKms) mKms->processPollEvents(pfds, startIdx);
+#elif defined(OF_DISPLAY_SHM_PROXY)
+    if (mShmProxy) mShmProxy->processPollEvents(pfds, startIdx);
 #elif defined(OF_DISPLAY_WAYLAND)
     if (mWlEvdevFd >= 0 && startIdx < pfds.size() && (pfds[startIdx].revents & POLLIN)) {
         drainWaylandEvdevEvents();
@@ -2262,6 +2297,11 @@ void WlCairoWindow::setAppWorkspace(const std::string &workspaceDir,
 }
 
 void WlCairoWindow::showToast(const std::string &msg, int64_t durationMs) {
+#if defined(OF_DISPLAY_SHM_PROXY)
+    if (mShmProxy && mShmProxy->sendToastRequest(msg, durationMs)) {
+        return;
+    }
+#endif
     mToast.text = msg;
     mToast.expireMs = monotonicMs() + std::max<int64_t>(500, durationMs);
     mDirty = true;
@@ -2291,6 +2331,12 @@ int64_t WlCairoWindow::checkTimers(int64_t nowMs) {
         }
         mergeWait(imeWait);
     }
+#if defined(OF_DISPLAY_SHM_PROXY)
+    if (mShmProxy && mShmProxy->needsVfbPoll()) {
+        mDirty = true;
+        mergeWait(33);
+    }
+#endif
     return nextWait;
 }
 
@@ -2395,7 +2441,7 @@ void WlCairoWindow::trimImageCache() {
     for (auto &d : staleDecodes) {
         if (d.surface) cairo_surface_destroy(d.surface);
     }
-#if defined(__GLIBC__)
+#if defined(__GLIBC__) && !defined(__UCLIBC__)
     malloc_trim(0);
 #endif
 }
@@ -2426,6 +2472,8 @@ bool WlCairoWindow::isGpuAccelerated() const {
 std::string WlCairoWindow::rendererName() const {
 #if defined(OF_DISPLAY_KMS)
     return mKms ? mKms->rendererName() : "Cairo-KMS";
+#elif defined(OF_DISPLAY_SHM_PROXY)
+    return mShmProxy ? mShmProxy->rendererName() : "Cairo-SHM-Proxy";
 #elif defined(OF_DISPLAY_WAYLAND)
     if (mGlRenderer && mGlRenderer->isReady()) {
         return mGlRenderer->rendererSummary();
@@ -2447,6 +2495,8 @@ size_t WlCairoWindow::glTextureCacheCount() const {
 int64_t WlCairoWindow::lastFrameUs() const {
 #if defined(OF_DISPLAY_KMS)
     return mKms ? mKms->lastFrameUs() : 0;
+#elif defined(OF_DISPLAY_SHM_PROXY)
+    return mShmProxy ? mShmProxy->lastFrameUs() : 0;
 #elif defined(OF_DISPLAY_WAYLAND)
     return (mGlRenderer && mGlRenderer->isReady()) ? mGlRenderer->lastFrameUs() : mLastShmFrameUs;
 #else
@@ -4012,6 +4062,33 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
     mKms->renderAndPresent([this, root](cairo_t *cr) {
         paintScene(cr, root, mRotate180);
     });
+    mLastPresentMs = monotonicMs();
+    mDirty = false;
+#elif defined(OF_DISPLAY_SHM_PROXY)
+    if (!mConfigured || !mShmProxy || !mShmProxy->isReady()) return;
+    bool hasHole = false;
+    auto checkHole = [&](auto &self, DomNode *n) -> void {
+        if (!n || hasHole || n->style.displayNone) return;
+        if (!n->style.visibilityHidden && n->style.opacity > 0.002f &&
+            n->layout.w > 0.5f && n->layout.h > 0.5f && n->tag == "hole") {
+            hasHole = true;
+            return;
+        }
+        for (DomNode *ch : n->children) {
+            self(self, ch);
+            if (hasHole) return;
+        }
+    };
+    if (root) {
+        computeFlexLayout(root, static_cast<float>(mLogicalW), static_cast<float>(mLogicalH), mMeasureCr);
+        checkHole(checkHole, root);
+    }
+    bool savedStrip = mStripMode;
+    mStripMode = false;
+    mShmProxy->renderAndPresent([this, root](cairo_t *cr) {
+        paintScene(cr, root, false);
+    }, hasHole);
+    mStripMode = savedStrip;
     mLastPresentMs = monotonicMs();
     mDirty = false;
 #elif defined(OF_DISPLAY_WAYLAND)

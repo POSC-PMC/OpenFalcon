@@ -8,16 +8,19 @@ set_property(CACHE OF_PLATFORM PROPERTY STRINGS openpenos youdao_stock host)
 set(OF_BUILD_TARGET "miniapp_bin" CACHE STRING "Primary runtime artifact: miniapp_bin | libfalcon_so")
 set_property(CACHE OF_BUILD_TARGET PROPERTY STRINGS miniapp_bin libfalcon_so)
 
-set(OF_DISPLAY "wayland" CACHE STRING "Display backend: wayland | kms")
-set_property(CACHE OF_DISPLAY PROPERTY STRINGS wayland kms)
+set(OF_DISPLAY "wayland" CACHE STRING "Display backend: wayland | kms | shm_proxy")
+set_property(CACHE OF_DISPLAY PROPERTY STRINGS wayland kms shm_proxy)
 
 option(OF_GLIBC_COMPAT_229 "Emit hidden shims for Buildroot glibc <= 2.29 / GLIBCXX <= 3.4.27" OFF)
 option(OF_GLIBC_COMPAT_236 "Emit hidden shims for Buildroot glibc <= 2.36 / GLIBCXX <= 3.4.29" OFF)
 option(OF_STATIC_CAIRO "Link Cairo/Pixman/FreeType statically with hidden visibility" OFF)
 option(OF_USE_DRM "Enable libdrm KMS dumb-buffer scanout in kms_display.cpp" ON)
 option(OF_USE_TSLIB "Enable tslib touchscreen filtering in kms_display.cpp" ON)
+option(OF_USE_ASOUND "Enable libasound ALSA output in audio_player.cpp" ON)
 set(OF_SYSROOT "" CACHE PATH "Explicit sysroot path for cross toolchains built without --with-sysroot")
 set(OF_DEPS_DIR "" CACHE PATH "Optional staging prefix for cross-compiled static deps & headers")
+set(OF_DYNAMIC_LINKER "" CACHE STRING "Optional ELF PT_INTERP dynamic linker override (e.g. compat32 uClibc)")
+set(OF_CUSTOM_RPATH "" CACHE STRING "Optional custom RPATH for standalone sub-engine binary")
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
@@ -229,8 +232,10 @@ elseif(OF_DISPLAY STREQUAL "kms")
     if(OF_USE_TSLIB)
         add_compile_definitions(OF_HAVE_TSLIB=1)
     endif()
+elseif(OF_DISPLAY STREQUAL "shm_proxy")
+    add_compile_definitions(OF_DISPLAY_SHM_PROXY=1 OF_USE_FREETYPE_FONTS=1)
 else()
-    message(FATAL_ERROR "Unsupported OF_DISPLAY='${OF_DISPLAY}'. Expected 'wayland' or 'kms'.")
+    message(FATAL_ERROR "Unsupported OF_DISPLAY='${OF_DISPLAY}'. Expected 'wayland', 'kms', or 'shm_proxy'.")
 endif()
 
 if(OF_STATIC_CAIRO)
@@ -291,6 +296,15 @@ add_library(jsapi_proxy SHARED
 set_target_properties(jsapi_proxy PROPERTIES OUTPUT_NAME "jsapi_proxy")
 target_link_libraries(jsapi_proxy PRIVATE JQuickBase quickjs dl pthread)
 
+if(OF_CUSTOM_RPATH)
+    foreach(OF_CORE_SHLIB quickjs JQuickBase jsapi_proxy)
+        set_target_properties(${OF_CORE_SHLIB} PROPERTIES
+            BUILD_WITH_INSTALL_RPATH TRUE
+            INSTALL_RPATH "${OF_CUSTOM_RPATH}:\$ORIGIN"
+        )
+    endforeach()
+endif()
+
 # 3.5. Static googlepinyin core (Apache-2.0, hidden visibility inside runtime)
 add_library(googlepinyin_core STATIC
     third_party/googlepinyin/share/dictlist.cpp
@@ -338,6 +352,7 @@ set(OF_RUNTIME_SRCS
     src/ime/ime_painter.cpp
     src/runtime/compat_audit.cpp
     src/runtime/guardrail.cpp
+    src/runtime/vhal.cpp
     src/runtime/main.cpp
     ${OF_COMPAT_SRCS}
 )
@@ -391,6 +406,26 @@ elseif(OF_DISPLAY STREQUAL "kms")
     else()
         list(APPEND OF_DISPLAY_LIBS ${OF_KMS_OPT_LIBS} cairo freetype png16 jpeg z)
     endif()
+elseif(OF_DISPLAY STREQUAL "shm_proxy")
+    list(APPEND OF_RUNTIME_SRCS
+        src/renderer/wl_cairo_window.cpp
+        src/renderer/shm_proxy_display.cpp
+    )
+    if(OF_STATIC_CAIRO AND OF_DEPS_DIR)
+        list(APPEND OF_DISPLAY_LIBS
+            "${OF_DEPS_DIR}/lib/libcairo.a"
+            "${OF_DEPS_DIR}/lib/libpixman-1.a"
+            "${OF_DEPS_DIR}/lib/libfreetype.a"
+            png16 jpeg z
+        )
+        list(APPEND OF_EXTRA_TARGET_LINK_OPTS "-Wl,--gc-sections" "-Wl,--exclude-libs,ALL")
+    else()
+        list(APPEND OF_DISPLAY_LIBS cairo freetype png16 jpeg z)
+    endif()
+endif()
+
+if(OF_DYNAMIC_LINKER)
+    list(APPEND OF_EXTRA_TARGET_LINK_OPTS "-Wl,--dynamic-linker,${OF_DYNAMIC_LINKER}")
 endif()
 
 set(OF_PLATFORM_LIBS "")
@@ -405,7 +440,10 @@ else()
         src/runtime/aid_client.cpp
         src/runtime/audio_player.cpp
     )
-    list(APPEND OF_PLATFORM_LIBS asound)
+    if(OF_USE_ASOUND)
+        add_compile_definitions(OF_HAVE_ASOUND=1)
+        list(APPEND OF_PLATFORM_LIBS asound)
+    endif()
 endif()
 
 if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
@@ -423,9 +461,17 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
     )
 else()
     add_executable(miniapp ${OF_RUNTIME_SRCS})
+    set(OF_BIN_RPATH "\$ORIGIN/../lib/${OF_MULTIARCH}:\$ORIGIN")
+    if(OF_CUSTOM_RPATH)
+        set(OF_BIN_RPATH "${OF_CUSTOM_RPATH}:\$ORIGIN")
+        set_target_properties(miniapp PROPERTIES
+            BUILD_WITH_INSTALL_RPATH TRUE
+            INSTALL_RPATH "${OF_BIN_RPATH}"
+        )
+    endif()
     target_link_options(miniapp PRIVATE
         "-rdynamic"
-        "-Wl,-rpath,\$ORIGIN/../lib/${OF_MULTIARCH}:\$ORIGIN"
+        "-Wl,-rpath,${OF_BIN_RPATH}"
         "-Wl,--exclude-libs,libgooglepinyin_core.a"
         ${OF_EXTRA_TARGET_LINK_OPTS}
     )
