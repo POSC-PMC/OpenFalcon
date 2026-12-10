@@ -17,6 +17,7 @@
 #include "openfalcon/vhal.h"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -51,6 +52,7 @@
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include <unordered_set>
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 0x0001U
 #endif
@@ -3753,8 +3755,7 @@ private:
 
     static void drainRuntimeJobs(JSRuntime *rt) {
         if (!rt) return;
-        JSContext *ctx1 = nullptr;
-        while (JS_ExecutePendingJob(rt, &ctx1) > 0) {}
+        openfalcon::drainPendingMicrotasksAndRejections(rt);
     }
 
     void drainForegroundJobs() {
@@ -4813,7 +4814,7 @@ private:
         if (uri == "/dumpDom" || uri == "/compat" || uri == "/dumpVue" ||
             uri == "/eval" || uri == "/disasm" || uri == "/decompile" ||
             uri == "/trace" || uri == "/guardrail" || uri == "/mod-diag" ||
-            uri == "/logs") {
+            uri == "/logs" || uri == "/net-diag") {
             std::string subSock;
             {
                 std::lock_guard<std::mutex> lk(mControlMutex);
@@ -5621,7 +5622,8 @@ private:
                 if (!ran) return buildBusyMainThreadJson(uri);
             }
             return "{\"ret\":0,\"code\":0,\"logs\":" +
-                   openfalcon::exportJsLogRingJson(static_cast<size_t>(tail), act == "clear") + "}";
+                   openfalcon::exportJsLogRingJson(static_cast<size_t>(tail), act == "clear") +
+                   ",\"jsErrors\":" + openfalcon::exportJsErrorDiagJson(32, act == "clear") + "}";
         }
 
         if (uri == "/doctor") {
@@ -5833,11 +5835,334 @@ private:
                 }
                 out += "],\"guardrail\":" + openfalcon::exportGuardrailSummaryJson() +
                        ",\"cmodTrace\":" + openfalcon::exportCModuleTraceJson(30, false) +
+                       ",\"jsErrors\":" + openfalcon::exportJsErrorDiagJson(20, false) +
                        ",\"logsTail\":" + openfalcon::exportJsLogRingJson(20, false) + "}";
                 resp = std::move(out);
             });
             if (!ran) return buildBusyMainThreadJson(uri);
             return resp;
+        }
+
+        if (uri == "/net-diag") {
+            auto hexIpv4ToStr = [](const std::string &hex) -> std::string {
+                if (hex.size() != 8) return hex;
+                uint32_t v = 0;
+                if (sscanf(hex.c_str(), "%8x", &v) != 1) return hex;
+                struct in_addr ia{};
+                ia.s_addr = v;
+                char buf[INET_ADDRSTRLEN] = {};
+                const char *s = inet_ntop(AF_INET, &ia, buf, sizeof(buf));
+                return s ? std::string(s) : hex;
+            };
+            auto hexIpv6ToStr = [](const std::string &hex) -> std::string {
+                if (hex.size() != 32) return hex;
+                struct in6_addr ia{};
+                for (int w = 0; w < 4; ++w) {
+                    uint32_t word = 0;
+                    if (sscanf(hex.c_str() + w * 8, "%8x", &word) != 1) return hex;
+                    std::memcpy(&ia.s6_addr[w * 4], &word, 4);
+                }
+                char buf[INET6_ADDRSTRLEN] = {};
+                const char *s = inet_ntop(AF_INET6, &ia, buf, sizeof(buf));
+                return s ? std::string(s) : hex;
+            };
+            auto decodeAddrPort = [&](const std::string &tok, bool isV6) -> std::string {
+                size_t col = tok.rfind(':');
+                if (col == std::string::npos) return tok;
+                std::string ipHex = tok.substr(0, col);
+                unsigned int port = 0;
+                sscanf(tok.substr(col + 1).c_str(), "%x", &port);
+                std::string ip = isV6 ? hexIpv6ToStr(ipHex) : hexIpv4ToStr(ipHex);
+                return isV6 ? ("[" + ip + "]:" + std::to_string(port))
+                            : (ip + ":" + std::to_string(port));
+            };
+            auto tcpStateName = [](const std::string &stHex) -> const char * {
+                unsigned int st = 0;
+                sscanf(stHex.c_str(), "%x", &st);
+                switch (st) {
+                    case 1:  return "ESTABLISHED";
+                    case 2:  return "SYN_SENT";
+                    case 3:  return "SYN_RECV";
+                    case 4:  return "FIN_WAIT1";
+                    case 5:  return "FIN_WAIT2";
+                    case 6:  return "TIME_WAIT";
+                    case 7:  return "CLOSE";
+                    case 8:  return "CLOSE_WAIT";
+                    case 9:  return "LAST_ACK";
+                    case 10: return "LISTEN";
+                    case 11: return "CLOSING";
+                    default: return "UNKNOWN";
+                }
+            };
+
+            // 1. Loaded network / crypto / C-runtime libs from /proc/self/maps
+            std::vector<std::string> netLibs;
+            {
+                std::unordered_set<std::string> seen;
+                std::ifstream mifs("/proc/self/maps");
+                std::string line;
+                while (std::getline(mifs, line)) {
+                    size_t sl = line.find('/');
+                    if (sl == std::string::npos) continue;
+                    std::string p = line.substr(sl);
+                    while (!p.empty() && (p.back() == '\n' || p.back() == '\r' || p.back() == ' ')) {
+                        p.pop_back();
+                    }
+                    if (p.empty() || !seen.insert(p).second) continue;
+                    if (p.find("curl") != std::string::npos ||
+                        p.find("ssl") != std::string::npos ||
+                        p.find("crypto") != std::string::npos ||
+                        p.find("mbed") != std::string::npos ||
+                        p.find("sqlite") != std::string::npos ||
+                        p.find("uClibc") != std::string::npos ||
+                        p.find("/libc.") != std::string::npos ||
+                        p.find("/libc-") != std::string::npos ||
+                        p.find("resolv") != std::string::npos ||
+                        p.find("nss_") != std::string::npos ||
+                        p.find("jsapi_bridge") != std::string::npos ||
+                        p.find("/libs/") != std::string::npos) {
+                        netLibs.push_back(std::move(p));
+                    }
+                }
+            }
+
+            // 2. DNS nameservers & active IPv4 routes
+            std::vector<std::string> nameservers;
+            {
+                std::ifstream rifs("/etc/resolv.conf");
+                std::string line;
+                while (std::getline(rifs, line)) {
+                    if (line.rfind("nameserver", 0) != 0) continue;
+                    size_t p = 10;
+                    while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
+                    size_t end = p;
+                    while (end < line.size() && !std::isspace(static_cast<unsigned char>(line[end]))) ++end;
+                    if (end > p) nameservers.push_back(line.substr(p, end - p));
+                }
+            }
+            struct RouteInfo {
+                std::string iface;
+                std::string dest;
+                std::string gateway;
+                bool isDefault = false;
+            };
+            std::vector<RouteInfo> routes;
+            {
+                std::ifstream rtifs("/proc/net/route");
+                std::string line;
+                std::getline(rtifs, line); // header
+                while (std::getline(rtifs, line) && routes.size() < 16) {
+                    char iface[64] = {}, destHex[16] = {}, gwHex[16] = {};
+                    if (sscanf(line.c_str(), "%63s %15s %15s", iface, destHex, gwHex) == 3) {
+                        if (std::strcmp(iface, "lo") == 0) continue;
+                        RouteInfo r;
+                        r.iface = iface;
+                        r.dest = hexIpv4ToStr(destHex);
+                        r.gateway = hexIpv4ToStr(gwHex);
+                        r.isDefault = (r.dest == "0.0.0.0" && r.gateway != "0.0.0.0");
+                        routes.push_back(std::move(r));
+                    }
+                }
+            }
+
+            // 3. TLS CA bundle status
+            const char *envCa = std::getenv("CURL_CA_BUNDLE");
+            const std::string caPath = (envCa && envCa[0]) ? envCa : "/etc/ssl/certs/ca-certificates.crt";
+            struct stat caSt{};
+            const bool caExists = (stat(caPath.c_str(), &caSt) == 0);
+            const bool caReadable = caExists && (access(caPath.c_str(), R_OK) == 0);
+            const long long caSize = caExists ? static_cast<long long>(caSt.st_size) : 0;
+
+            // 4. Owned sockets from /proc/self/fd matched against /proc/self/net/{tcp,tcp6,udp,udp6}
+            std::unordered_set<std::string> ownedSocketInodes;
+            if (DIR *fddir = opendir("/proc/self/fd")) {
+                struct dirent *de = nullptr;
+                char linkBuf[256];
+                while ((de = readdir(fddir)) != nullptr) {
+                    if (de->d_name[0] == '.') continue;
+                    std::string fdPath = std::string("/proc/self/fd/") + de->d_name;
+                    ssize_t n = readlink(fdPath.c_str(), linkBuf, sizeof(linkBuf) - 1);
+                    if (n > 8) {
+                        linkBuf[n] = '\0';
+                        if (std::strncmp(linkBuf, "socket:[", 8) == 0) {
+                            char *rb = std::strchr(linkBuf + 8, ']');
+                            if (rb) {
+                                *rb = '\0';
+                                ownedSocketInodes.emplace(linkBuf + 8);
+                            }
+                        }
+                    }
+                }
+                closedir(fddir);
+            }
+            struct NetSocketInfo {
+                std::string proto;
+                std::string local;
+                std::string remote;
+                std::string state;
+                std::string inode;
+            };
+            std::vector<NetSocketInfo> sockets;
+            struct NetTableSpec {
+                const char *proto;
+                const char *path;
+                bool isV6;
+            };
+            static constexpr NetTableSpec kNetTables[] = {
+                {"tcp",  "/proc/self/net/tcp",  false},
+                {"tcp6", "/proc/self/net/tcp6", true},
+                {"udp",  "/proc/self/net/udp",  false},
+                {"udp6", "/proc/self/net/udp6", true},
+            };
+            for (const auto &tbl : kNetTables) {
+                if (ownedSocketInodes.empty()) break;
+                std::ifstream nifs(tbl.path);
+                if (!nifs.is_open()) continue;
+                std::string line;
+                std::getline(nifs, line); // header
+                while (std::getline(nifs, line) && sockets.size() < 64) {
+                    char localTok[80] = {}, remTok[80] = {}, stHex[16] = {}, inodeBuf[32] = {};
+                    // Format: sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode ...
+                    int parsed = sscanf(line.c_str(), " %*d: %79s %79s %15s %*s %*s %*s %*u %*d %31s",
+                                        localTok, remTok, stHex, inodeBuf);
+                    if (parsed == 4 && ownedSocketInodes.count(inodeBuf) > 0) {
+                        NetSocketInfo si;
+                        si.proto = tbl.proto;
+                        si.local = decodeAddrPort(localTok, tbl.isV6);
+                        si.remote = decodeAddrPort(remTok, tbl.isV6);
+                        si.state = tcpStateName(stHex);
+                        si.inode = inodeBuf;
+                        sockets.push_back(std::move(si));
+                    }
+                }
+            }
+
+            // 5. Thread names, states & wchan
+            struct ThreadInfo {
+                std::string tid;
+                std::string name;
+                std::string state;
+                std::string wchan;
+            };
+            std::vector<ThreadInfo> threads;
+            if (DIR *tdir = opendir("/proc/self/task")) {
+                struct dirent *de = nullptr;
+                while ((de = readdir(tdir)) != nullptr && threads.size() < 64) {
+                    if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+                    ThreadInfo ti;
+                    ti.tid = de->d_name;
+                    std::string base = std::string("/proc/self/task/") + ti.tid;
+                    if (std::ifstream cifs(base + "/comm"); cifs.is_open()) {
+                        std::getline(cifs, ti.name);
+                        while (!ti.name.empty() && (ti.name.back() == '\n' || ti.name.back() == '\r')) {
+                            ti.name.pop_back();
+                        }
+                    }
+                    if (std::ifstream sifs(base + "/stat"); sifs.is_open()) {
+                        std::string sl;
+                        std::getline(sifs, sl);
+                        size_t rp = sl.rfind(')');
+                        if (rp != std::string::npos && rp + 2 < sl.size()) {
+                            ti.state = std::string(1, sl[rp + 2]);
+                        }
+                    }
+                    if (std::ifstream wifs(base + "/wchan"); wifs.is_open()) {
+                        std::getline(wifs, ti.wchan);
+                        while (!ti.wchan.empty() && (ti.wchan.back() == '\n' || ti.wchan.back() == '\r')) {
+                            ti.wchan.pop_back();
+                        }
+                    }
+                    threads.push_back(std::move(ti));
+                }
+                closedir(tdir);
+            }
+
+            // 6. Optional quick check (non-blocking if main thread is busy) for Vue __ob__ pollution
+            std::string vuePollutedStatus = "skipped";
+            runOnMainThreadTimed([&]() {
+                if (!mSession || !mSession->ctx) {
+                    vuePollutedStatus = "no_session";
+                    return;
+                }
+                bool hasBridgeMod = false;
+                for (const auto &cn : mSession->cmoduleNames) {
+                    if (cn == "bridge") {
+                        hasBridgeMod = true;
+                        break;
+                    }
+                }
+                if (!hasBridgeMod) {
+                    vuePollutedStatus = "no_bridge_cmodule";
+                    return;
+                }
+                static const char *kCheckJs =
+                    "(function(){"
+                    "var b=typeof require==='function'?require('bridge'):null;"
+                    "if(!b)return 'missing';"
+                    "if(b.__ob__)return 'polluted:bridge';"
+                    "for(var k in b){try{var v=b[k];if(v&&typeof v==='object'&&v.__ob__)return 'polluted:bridge.'+k;}catch(e){}}"
+                    "return 'clean';"
+                    "})()";
+                JSValue r = JS_Eval(mSession->ctx, kCheckJs, std::strlen(kCheckJs), "<net_diag>", JS_EVAL_TYPE_GLOBAL);
+                if (JS_IsException(r)) {
+                    JS_FreeValue(mSession->ctx, JS_GetException(mSession->ctx));
+                    vuePollutedStatus = "eval_error";
+                } else {
+                    const char *cs = JS_ToCString(mSession->ctx, r);
+                    vuePollutedStatus = cs ? cs : "unknown";
+                    if (cs) JS_FreeCString(mSession->ctx, cs);
+                    JS_FreeValue(mSession->ctx, r);
+                }
+            }, 500);
+
+            std::string out = "{\"ret\":0,\"code\":0";
+            out += ",\"process\":{\"pid\":" + std::to_string(static_cast<int>(getpid())) +
+                   ",\"bits\":" + std::to_string(static_cast<int>(sizeof(void *) * 8)) +
+                   ",\"isSubEngine\":" + (mIsSubEngine ? "true" : "false") +
+                   ",\"activeApp\":\"" + jsonEscapeStr(curApp) + "\"}";
+            out += ",\"cmoduleVueIntegrity\":\"" + jsonEscapeStr(vuePollutedStatus) + "\"";
+            out += ",\"loadedNetLibs\":[";
+            for (size_t i = 0; i < netLibs.size(); ++i) {
+                if (i > 0) out += ",";
+                out += "\"" + jsonEscapeStr(netLibs[i]) + "\"";
+            }
+            out += "],\"dns\":{\"nameservers\":[";
+            for (size_t i = 0; i < nameservers.size(); ++i) {
+                if (i > 0) out += ",";
+                out += "\"" + jsonEscapeStr(nameservers[i]) + "\"";
+            }
+            out += "],\"routes\":[";
+            for (size_t i = 0; i < routes.size(); ++i) {
+                if (i > 0) out += ",";
+                out += "{\"iface\":\"" + jsonEscapeStr(routes[i].iface) +
+                       "\",\"dest\":\"" + jsonEscapeStr(routes[i].dest) +
+                       "\",\"gateway\":\"" + jsonEscapeStr(routes[i].gateway) +
+                       "\",\"default\":" + (routes[i].isDefault ? "true" : "false") + "}";
+            }
+            out += "]}";
+            out += ",\"tls\":{\"caBundlePath\":\"" + jsonEscapeStr(caPath) +
+                   "\",\"exists\":" + (caExists ? "true" : "false") +
+                   ",\"readable\":" + (caReadable ? "true" : "false") +
+                   ",\"sizeBytes\":" + std::to_string(caSize) + "}";
+            out += ",\"sockets\":[";
+            for (size_t i = 0; i < sockets.size(); ++i) {
+                if (i > 0) out += ",";
+                out += "{\"proto\":\"" + sockets[i].proto +
+                       "\",\"local\":\"" + jsonEscapeStr(sockets[i].local) +
+                       "\",\"remote\":\"" + jsonEscapeStr(sockets[i].remote) +
+                       "\",\"state\":\"" + sockets[i].state +
+                       "\",\"inode\":\"" + sockets[i].inode + "\"}";
+            }
+            out += "],\"threads\":[";
+            for (size_t i = 0; i < threads.size(); ++i) {
+                if (i > 0) out += ",";
+                out += "{\"tid\":" + threads[i].tid +
+                       ",\"name\":\"" + jsonEscapeStr(threads[i].name) +
+                       "\",\"state\":\"" + jsonEscapeStr(threads[i].state) +
+                       "\",\"wchan\":\"" + jsonEscapeStr(threads[i].wchan) + "\"}";
+            }
+            out += "],\"jsErrors\":" + openfalcon::exportJsErrorDiagJson(20, false) + "}";
+            return out;
         }
 
         return "{\"ret\":-1,\"code\":-1,\"message\":\"unknown endpoint\"}";

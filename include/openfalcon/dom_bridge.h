@@ -258,4 +258,11 @@ bool isVerboseJsLogEnabled();
 void setVerboseJsLogEnabled(bool enabled);
 std::string exportJsLogRingJson(size_t tail = 100, bool clear = false);
 
+void recordJsErrorDiagnostic(const std::string &appId,
+                             const std::string &source,
+                             const std::string &message);
+void recordPendingJsException(JSContext *ctx, const char *source);
+void drainPendingMicrotasksAndRejections(JSRuntime *rt, JSContext *hintCtx = nullptr);
+std::string exportJsErrorDiagJson(size_t tail = 32, bool clear = false);
+
 } // namespace openfalcon

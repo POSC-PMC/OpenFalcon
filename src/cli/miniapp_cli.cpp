@@ -98,7 +98,8 @@ void printUsage() {
         "  trace [status|record <path>|replay <path>|off|cmod-on|cmod-off|cmod-clear] Control JSAPI / CModule tracer\n"
         "  pkg-diag                  Inspect package registry, flags (0x4000), and JQuick bridge state\n"
         "  pkg-reload                Reload packages.json from disk and notify Stock HOME live\n"
-        "  mod-diag                  Inspect loaded native .so plugins, C modules, shims, and JS logs\n");
+        "  mod-diag                  Inspect loaded native .so plugins, C modules, shims, and JS logs\n"
+        "  net-diag                  Inspect runtime/sub-engine network libs, DNS/TLS, sockets, threads & JS errors\n");
 }
 
 bool extractJsonStringValue(const std::string &json, const std::string &key, std::string &out) {
@@ -406,6 +407,10 @@ int main(int argc, char **argv) {
     } else if (cmd == "mod-diag" || cmd == "modDiag") {
         method = "GET";
         uri = "/mod-diag";
+        body.clear();
+    } else if (cmd == "net-diag" || cmd == "netDiag") {
+        method = "GET";
+        uri = "/net-diag";
         body.clear();
     } else if (cmd == "-h" || cmd == "--help" || cmd == "help") {
         printUsage();

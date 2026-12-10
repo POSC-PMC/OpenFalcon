@@ -950,6 +950,29 @@ JSValue cmoduleProxyTrampoline(JSContext *ctx, JSValueConst this_val,
     JSValue ret = JS_Call(ctx, origFn, this_val, argc, argv);
     if (JS_IsException(ret)) {
         finishTrace(JS_UNDEFINED, false, true);
+        JSValue ex = JS_GetException(ctx);
+        std::string errMsg;
+        const char *es = JS_ToCString(ctx, ex);
+        if (es) {
+            errMsg = es;
+            JS_FreeCString(ctx, es);
+        }
+        if (JS_IsObject(ex)) {
+            JSValue stackVal = JS_GetPropertyStr(ctx, ex, "stack");
+            if (!JS_IsUndefined(stackVal) && !JS_IsNull(stackVal) && !JS_IsException(stackVal)) {
+                const char *ss = JS_ToCString(ctx, stackVal);
+                if (ss && ss[0]) {
+                    if (!errMsg.empty()) errMsg += " | ";
+                    errMsg += ss;
+                }
+                if (ss) JS_FreeCString(ctx, ss);
+            } else if (JS_IsException(stackVal)) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            }
+            JS_FreeValue(ctx, stackVal);
+        }
+        recordJsErrorDiagnostic(appId, "cmodule:" + memberPath, errMsg);
+        return JS_Throw(ctx, ex);
     } else {
         finishTrace(ret, false, false);
     }
@@ -968,6 +991,65 @@ void *getBuiltinObjectProtoPtr(JSContext *ctx) {
     return ptr;
 }
 
+void protectCModuleObjectFromVueReactivity(JSContext *ctx,
+                                           JSValueConst obj,
+                                           int depth,
+                                           std::unordered_set<void *> &visited) {
+    if (!ctx || !JS_IsObject(obj) || depth > 3 || JS_IsFunction(ctx, obj) || JS_IsArray(ctx, obj)) {
+        return;
+    }
+    void *ptr = JS_VALUE_GET_PTR(obj);
+    if (!ptr || ptr == getBuiltinObjectProtoPtr(ctx) || !visited.insert(ptr).second) {
+        return;
+    }
+
+    // Define non-enumerable `_isVue: true` so Vue 2's observe() never installs
+    // reactiveGetter/reactiveSetter on native CModule namespaces like bridge.Fetch.
+    JSAtom vueAtom = JS_NewAtom(ctx, "_isVue");
+    if (vueAtom != JS_ATOM_NULL) {
+        JSPropertyDescriptor existing{};
+        int has = JS_GetOwnProperty(ctx, &existing, obj, vueAtom);
+        if (has > 0) {
+            JS_FreeValue(ctx, existing.value);
+            JS_FreeValue(ctx, existing.getter);
+            JS_FreeValue(ctx, existing.setter);
+        } else if (has == 0) {
+            if (JS_DefinePropertyValue(ctx, obj, vueAtom, JS_TRUE, JS_PROP_CONFIGURABLE) < 0) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            }
+        }
+        JS_FreeAtom(ctx, vueAtom);
+    }
+
+    if (depth >= 3) return;
+    JSPropertyEnum *tab = nullptr;
+    uint32_t len = 0;
+    if (JS_GetOwnPropertyNames(ctx, &tab, &len, obj, JS_GPN_STRING_MASK) < 0) {
+        return;
+    }
+    for (uint32_t i = 0; i < len; ++i) {
+        JSAtom atom = tab[i].atom;
+        const char *kCStr = JS_AtomToCString(ctx, atom);
+        if (!kCStr) continue;
+        std::string propName(kCStr);
+        JS_FreeCString(ctx, kCStr);
+        if (propName == "__proto__" || propName == "constructor" ||
+            propName == "_isVue" || propName == "__ob__") {
+            continue;
+        }
+        JSPropertyDescriptor desc{};
+        if (JS_GetOwnProperty(ctx, &desc, obj, atom) > 0) {
+            if ((desc.flags & JS_PROP_GETSET) == 0 && JS_IsObject(desc.value)) {
+                protectCModuleObjectFromVueReactivity(ctx, desc.value, depth + 1, visited);
+            }
+            JS_FreeValue(ctx, desc.value);
+            JS_FreeValue(ctx, desc.getter);
+            JS_FreeValue(ctx, desc.setter);
+        }
+    }
+    JS_FreePropertyEnum(ctx, tab, len);
+}
+
 std::string summarizeJsObjectSchema(JSContext *ctx, JSValueConst obj, int depth) {
     if (!ctx) return "undefined";
     if (JS_IsFunction(ctx, obj)) {
@@ -982,7 +1064,7 @@ std::string summarizeJsObjectSchema(JSContext *ctx, JSValueConst obj, int depth)
                         const char *k = JS_AtomToCString(ctx, tab[i].atom);
                         if (k) {
                             if (std::strcmp(k, "constructor") != 0 && std::strcmp(k, "__esModule") != 0 &&
-                                std::strcmp(k, "__ob__") != 0) {
+                                std::strcmp(k, "__ob__") != 0 && std::strcmp(k, "_isVue") != 0) {
                                 methods.emplace_back(k);
                             }
                             JS_FreeCString(ctx, k);
@@ -1016,7 +1098,7 @@ std::string summarizeJsObjectSchema(JSContext *ctx, JSValueConst obj, int depth)
             const char *k = JS_AtomToCString(ctx, tab[i].atom);
             if (k) {
                 if (std::strcmp(k, "constructor") != 0 && std::strcmp(k, "__esModule") != 0 &&
-                    std::strcmp(k, "__ob__") != 0) {
+                    std::strcmp(k, "__ob__") != 0 && std::strcmp(k, "_isVue") != 0) {
                     if (std::find(names.begin(), names.end(), k) == names.end()) {
                         names.emplace_back(k);
                     }
@@ -1071,7 +1153,7 @@ void wrapExternalModuleObject(JSContext *ctx,
             std::string propName(kCStr);
             JS_FreeCString(ctx, kCStr);
             if (propName == "__esModule" || propName == "constructor" || propName == "__proto__" ||
-                propName == "__ob__") {
+                propName == "__ob__" || propName == "_isVue") {
                 continue;
             }
 
@@ -1289,6 +1371,42 @@ bool probeDrmOverlayPlane(int planeId) {
     return g_drmPlane75Valid;
 }
 
+// Strip benign /dev/null and fd-dup redirections (e.g. `2>/dev/null`, `2>&1`) before checking `>` file writes.
+std::string stripBenignShellRedirections(const std::string &low) {
+    std::string out = low;
+    for (const char *fdDup : {"2>&1", "1>&2", ">&2", ">&1"}) {
+        size_t pos = 0;
+        const size_t n = std::strlen(fdDup);
+        while ((pos = out.find(fdDup, pos)) != std::string::npos) {
+            out.replace(pos, n, " ");
+        }
+    }
+    size_t pos = 0;
+    while ((pos = out.find('>', pos)) != std::string::npos) {
+        size_t start = pos;
+        if (start > 0 && (out[start - 1] == '1' || out[start - 1] == '2' || out[start - 1] == '&')) {
+            if (start == 1 || std::isspace(static_cast<unsigned char>(out[start - 2])) ||
+                out[start - 2] == ';' || out[start - 2] == '|' || out[start - 2] == '&' || out[start - 2] == '(') {
+                --start;
+            }
+        }
+        size_t p = pos + 1;
+        if (p < out.size() && out[p] == '>') ++p;
+        while (p < out.size() && (out[p] == ' ' || out[p] == '\t')) ++p;
+        if (out.compare(p, 9, "/dev/null") == 0) {
+            size_t end = p + 9;
+            if (end == out.size() || std::isspace(static_cast<unsigned char>(out[end])) ||
+                out[end] == ';' || out[end] == '|' || out[end] == '&' || out[end] == ')' || out[end] == '"' || out[end] == '\'') {
+                out.replace(start, end - start, " ");
+                pos = start;
+                continue;
+            }
+        }
+        ++pos;
+    }
+    return out;
+}
+
 GuardrailVerdict classifyShellCommand(const std::string &cmd, const std::string & /*appId*/) {
     GuardrailVerdict out;
     if (cmd.empty()) return out;
@@ -1412,10 +1530,11 @@ GuardrailVerdict classifyShellCommand(const std::string &cmd, const std::string 
     }
 
     // Check direct shell redirection or file ops targeting /oem, /usr, /etc, /boot
+    const std::string lowRedir = stripBenignShellRedirections(low);
     if ((low.find("cp ") != std::string::npos || low.find("mv ") != std::string::npos ||
          low.find("rm ") != std::string::npos || low.find("chmod ") != std::string::npos ||
          low.find("tee ") != std::string::npos || low.find("ln ") != std::string::npos ||
-         low.find(">") != std::string::npos) &&
+         lowRedir.find(">") != std::string::npos) &&
         (low.find("/oem/") != std::string::npos || low.find("/etc/") != std::string::npos ||
          low.find("/usr/") != std::string::npos || low.find("/boot/") != std::string::npos ||
          low.find("packages.json") != std::string::npos)) {
@@ -1625,6 +1744,7 @@ int onCModuleInitialized(JSContext *ctx, JSModuleDef *m, void * /*opaque*/) {
 
     void *objProtoPtr = getBuiltinObjectProtoPtr(ctx);
     std::unordered_set<void *> visitedObjs;
+    std::unordered_set<void *> vueProtectedObjs;
     for (int i = 0; i < expCount; ++i) {
         JSAtom expAtom = JS_ATOM_NULL;
         JSValue expVal = JS_GetModuleExportValueAt(ctx, m, i, &expAtom);
@@ -1632,6 +1752,10 @@ int onCModuleInitialized(JSContext *ctx, JSModuleDef *m, void * /*opaque*/) {
         std::string expName(eCStr ? eCStr : "");
         if (eCStr) JS_FreeCString(ctx, eCStr);
         if (expAtom != JS_ATOM_NULL) JS_FreeAtom(ctx, expAtom);
+
+        if (JS_IsObject(expVal)) {
+            protectCModuleObjectFromVueReactivity(ctx, expVal, 0, vueProtectedObjs);
+        }
 
         if (!expName.empty()) {
             schema.exports[expName] = summarizeJsObjectSchema(ctx, expVal, 0);

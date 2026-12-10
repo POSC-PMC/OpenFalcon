@@ -33,27 +33,158 @@ std::unordered_map<JSRuntime *, DomBridge *> g_runtimeBridgeRegistry;
 std::atomic<uint64_t> g_nextDomBridgeContextGen{1};
 JSClassID g_domNodeGcClassId = 0;
 
+DomBridge *lookupBridgeByRuntime(JSRuntime *rt);
+
+// Bounded always-on JS error & unhandled Promise rejection ring (safe across runtime teardown: no JSValue stored)
+struct JsErrorDiagEntry {
+    int64_t tsMs = 0;
+    uint64_t seq = 0;
+    uint64_t count = 1;
+    std::string appId;
+    std::string source;
+    std::string message;
+};
+
+struct PendingUnhandledRejection {
+    uintptr_t rtPtr = 0;
+    uintptr_t promisePtr = 0;
+    std::string appId;
+    std::string summary;
+};
+
+struct JsErrorDiagState {
+    std::mutex mtx;
+    uint64_t nextSeq = 1;
+    std::deque<JsErrorDiagEntry> entries;
+    std::vector<PendingUnhandledRejection> pending;
+};
+
+JsErrorDiagState &jsErrorDiagState() {
+    static JsErrorDiagState st;
+    return st;
+}
+
+std::string clipDiagStr(const std::string &s, size_t maxBytes) {
+    if (s.size() <= maxBytes) return s;
+    return s.substr(0, maxBytes) + "...";
+}
+
+std::string formatJsValueAndStack(JSContext *ctx, JSValueConst val) {
+    if (!ctx) return "(null ctx)";
+    std::string msg;
+    const char *cs = JS_ToCString(ctx, val);
+    if (cs) {
+        msg = cs;
+        JS_FreeCString(ctx, cs);
+    }
+    if (JS_IsObject(val)) {
+        JSValue stackVal = JS_GetPropertyStr(ctx, val, "stack");
+        if (!JS_IsUndefined(stackVal) && !JS_IsNull(stackVal) && !JS_IsException(stackVal)) {
+            const char *ss = JS_ToCString(ctx, stackVal);
+            if (ss && ss[0]) {
+                if (!msg.empty()) msg += " | ";
+                msg += ss;
+            }
+            if (ss) JS_FreeCString(ctx, ss);
+        } else if (JS_IsException(stackVal)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+        JS_FreeValue(ctx, stackVal);
+    }
+    if (msg.empty()) msg = "(unknown error)";
+    return clipDiagStr(msg, 768);
+}
+
+void hostPromiseRejectionTracker(JSContext *ctx,
+                                 JSValueConst promise,
+                                 JSValueConst reason,
+                                 JS_BOOL is_handled,
+                                 void * /*opaque*/) {
+    if (!ctx) return;
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    const uintptr_t rtPtr = reinterpret_cast<uintptr_t>(rt);
+    const uintptr_t promPtr = reinterpret_cast<uintptr_t>(JS_VALUE_GET_PTR(promise));
+
+    if (is_handled) {
+        auto &st = jsErrorDiagState();
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.pending.erase(
+            std::remove_if(st.pending.begin(), st.pending.end(),
+                           [&](const PendingUnhandledRejection &p) {
+                               return p.rtPtr == rtPtr && p.promisePtr == promPtr;
+                           }),
+            st.pending.end());
+        return;
+    }
+
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    std::string appId = bridge ? bridge->appId() : std::string();
+    if (appId.empty()) {
+        if (DomBridge *rbr = lookupBridgeByRuntime(rt)) {
+            appId = rbr->appId();
+        }
+    }
+    std::string summary = formatJsValueAndStack(ctx, reason);
+    if (summary.find("InternalError:") != std::string::npos) {
+        recordJsErrorDiagnostic(appId, "vm_internal_error", summary);
+    }
+
+    auto &st = jsErrorDiagState();
+    std::lock_guard<std::mutex> lk(st.mtx);
+    for (auto &p : st.pending) {
+        if (p.rtPtr == rtPtr && p.promisePtr == promPtr) {
+            p.appId = std::move(appId);
+            p.summary = std::move(summary);
+            return;
+        }
+    }
+    if (st.pending.size() >= 64) {
+        st.pending.erase(st.pending.begin());
+    }
+    st.pending.push_back(PendingUnhandledRejection{rtPtr, promPtr, std::move(appId), std::move(summary)});
+}
+
 void registerBridgeContext(JSContext *ctx, DomBridge *bridge) {
     if (!ctx) return;
-    std::lock_guard<std::mutex> lk(g_bridgeRegistryMutex);
-    g_bridgeRegistry[ctx] = bridge;
-    if (JSRuntime *rt = JS_GetRuntime(ctx)) {
-        g_runtimeBridgeRegistry[rt] = bridge;
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    {
+        std::lock_guard<std::mutex> lk(g_bridgeRegistryMutex);
+        g_bridgeRegistry[ctx] = bridge;
+        if (rt) {
+            g_runtimeBridgeRegistry[rt] = bridge;
+        }
+    }
+    if (rt) {
+        JS_SetHostPromiseRejectionTracker(rt, hostPromiseRejectionTracker, nullptr);
     }
 }
 
 void unregisterBridgeContext(JSContext *ctx, DomBridge *bridge) {
     if (!ctx) return;
-    std::lock_guard<std::mutex> lk(g_bridgeRegistryMutex);
-    auto it = g_bridgeRegistry.find(ctx);
-    if (it != g_bridgeRegistry.end() && it->second == bridge) {
-        g_bridgeRegistry.erase(it);
-    }
-    if (JSRuntime *rt = JS_GetRuntime(ctx)) {
-        auto rit = g_runtimeBridgeRegistry.find(rt);
-        if (rit != g_runtimeBridgeRegistry.end() && rit->second == bridge) {
-            g_runtimeBridgeRegistry.erase(rit);
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    {
+        std::lock_guard<std::mutex> lk(g_bridgeRegistryMutex);
+        auto it = g_bridgeRegistry.find(ctx);
+        if (it != g_bridgeRegistry.end() && it->second == bridge) {
+            g_bridgeRegistry.erase(it);
         }
+        if (rt) {
+            auto rit = g_runtimeBridgeRegistry.find(rt);
+            if (rit != g_runtimeBridgeRegistry.end() && rit->second == bridge) {
+                g_runtimeBridgeRegistry.erase(rit);
+            }
+        }
+    }
+    if (rt) {
+        const uintptr_t rtPtr = reinterpret_cast<uintptr_t>(rt);
+        auto &st = jsErrorDiagState();
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.pending.erase(
+            std::remove_if(st.pending.begin(), st.pending.end(),
+                           [&](const PendingUnhandledRejection &p) {
+                               return p.rtPtr == rtPtr;
+                           }),
+            st.pending.end());
     }
 }
 
@@ -101,9 +232,7 @@ void ensureDomNodeGcClass(JSRuntime *rt) {
 
 void drainPendingMicrotasks(JSContext *ctx) {
     if (!ctx) return;
-    JSRuntime *rt = JS_GetRuntime(ctx);
-    JSContext *ctx1 = nullptr;
-    while (JS_ExecutePendingJob(rt, &ctx1) > 0) {}
+    drainPendingMicrotasksAndRejections(JS_GetRuntime(ctx), ctx);
 }
 
 std::string jsonEscape(const std::string &s) {
@@ -4275,6 +4404,108 @@ std::string exportJsLogRingJson(size_t tail, bool clear) {
         ring.entries.clear();
         ring.totalBytes = 0;
         ring.dropped = 0;
+    }
+    return out;
+}
+
+void recordJsErrorDiagnostic(const std::string &appId,
+                             const std::string &source,
+                             const std::string &message) {
+    const int64_t nowMs = bridgeMonotonicMs();
+    std::string clippedMsg = clipDiagStr(message, 768);
+    std::string clippedSrc = clipDiagStr(source, 96);
+
+    auto &st = jsErrorDiagState();
+    std::lock_guard<std::mutex> lk(st.mtx);
+    if (!st.entries.empty()) {
+        auto &back = st.entries.back();
+        if (back.appId == appId && back.source == clippedSrc && back.message == clippedMsg) {
+            back.tsMs = nowMs;
+            ++back.count;
+            return;
+        }
+    }
+    JsErrorDiagEntry e;
+    e.tsMs = nowMs;
+    e.seq = st.nextSeq++;
+    e.count = 1;
+    e.appId = appId;
+    e.source = std::move(clippedSrc);
+    e.message = std::move(clippedMsg);
+    if (st.entries.size() >= 64) {
+        st.entries.pop_front();
+    }
+    st.entries.push_back(std::move(e));
+}
+
+void recordPendingJsException(JSContext *ctx, const char *source) {
+    if (!ctx) return;
+    JSValue ex = JS_GetException(ctx);
+    if (JS_IsUndefined(ex) || JS_IsNull(ex)) {
+        JS_FreeValue(ctx, ex);
+        return;
+    }
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    std::string appId = bridge ? bridge->appId() : std::string();
+    std::string msg = formatJsValueAndStack(ctx, ex);
+    JS_FreeValue(ctx, ex);
+    std::string src = (source && source[0]) ? source : "exception";
+    recordJsErrorDiagnostic(appId, src, msg);
+    appendJsLogRing('E', appId, ("[" + src + "] " + msg).c_str());
+}
+
+void drainPendingMicrotasksAndRejections(JSRuntime *rt, JSContext *hintCtx) {
+    if (!rt) return;
+    JSContext *ctx1 = hintCtx;
+    for (int i = 0; i < 4096; ++i) {
+        int err = JS_ExecutePendingJob(rt, &ctx1);
+        if (err == 0) break;
+        if (err < 0) {
+            JSContext *errCtx = ctx1 ? ctx1 : hintCtx;
+            if (errCtx) recordPendingJsException(errCtx, "microtask");
+        }
+    }
+
+    const uintptr_t rtPtr = reinterpret_cast<uintptr_t>(rt);
+    std::vector<PendingUnhandledRejection> flushed;
+    {
+        auto &st = jsErrorDiagState();
+        std::lock_guard<std::mutex> lk(st.mtx);
+        for (auto it = st.pending.begin(); it != st.pending.end();) {
+            if (it->rtPtr == rtPtr) {
+                flushed.push_back(std::move(*it));
+                it = st.pending.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const auto &rej : flushed) {
+        recordJsErrorDiagnostic(rej.appId, "unhandled_rejection", rej.summary);
+        appendJsLogRing('E', rej.appId, ("[unhandled_rejection] " + rej.summary).c_str());
+    }
+}
+
+std::string exportJsErrorDiagJson(size_t tail, bool clear) {
+    auto &st = jsErrorDiagState();
+    std::lock_guard<std::mutex> lk(st.mtx);
+    std::string out = "{\"count\":" + std::to_string(st.entries.size()) + ",\"entries\":[";
+    const size_t n = st.entries.size();
+    const size_t start = (tail > 0 && tail < n) ? (n - tail) : 0;
+    for (size_t i = start; i < n; ++i) {
+        if (i > start) out += ",";
+        const auto &e = st.entries[i];
+        out += "{\"seq\":" + std::to_string(e.seq) +
+               ",\"tsMs\":" + std::to_string(e.tsMs) +
+               ",\"count\":" + std::to_string(e.count) +
+               ",\"appId\":\"" + jsonEscapeLogStr(e.appId) + "\"" +
+               ",\"source\":\"" + jsonEscapeLogStr(e.source) + "\"" +
+               ",\"message\":\"" + jsonEscapeLogStr(e.message) + "\"}";
+    }
+    out += "]}";
+    if (clear) {
+        st.entries.clear();
+        st.pending.clear();
     }
     return out;
 }
