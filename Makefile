@@ -68,7 +68,7 @@ X5_SYSROOT ?= $(abspath ../build/x5-sysroot)
 X5_DEPS_DIR ?= $(abspath ../build/x5-deps)
 X5_BUILD_DIR ?= build/x5-stock
 
-.PHONY: all p5-stock x3s-stock r3-stock compat32-uclibc-deps compat32-uclibc compat32-uclibc-pack x7p-stock x5-stock stock-all clean install
+.PHONY: all p5-stock x3s-stock r3-stock compat32-uclibc-deps compat32-uclibc compat32-uclibc-pack x7p-stock x5-stock x6p-stock stock-all clean install
 
 all:
 	@cmake -S . -B $(BUILD_DIR) $(CMAKE_GEN) \
@@ -189,7 +189,11 @@ x5-stock:
 	@cmake --build $(X5_BUILD_DIR) --parallel
 	@cp -f third_party/vue2/vue.runtime.common.prod.js $(X5_BUILD_DIR)/vue.runtime.common.prod.js
 
-stock-all: r3-stock x5-stock p5-stock x7p-stock compat32-uclibc-pack
+# X6 Pro (YDPX6-1, CV1826 Melon) shares the 32-bit ARMv7 Cortex-A53 Buildroot glibc 2.23
+# fbdev+static-cairo runtime binary with X5, paired with profiles/youdao-x6pro-stock.json at packaging time.
+x6p-stock: x5-stock
+
+stock-all: r3-stock x5-stock x6p-stock p5-stock x7p-stock compat32-uclibc-pack
 
 install: all
 	install -d $(DESTDIR)/usr/bin

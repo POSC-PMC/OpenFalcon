@@ -78,6 +78,10 @@ constexpr StockModelPreset kKnownYoudaoModels[] = {
     {"Y02",     936,  "youdao-x7pro", "popcorn_platform", "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
     {"POPCORN", 936,  "youdao-x7pro", "popcorn_platform", "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
     {"X7",      936,  "youdao-x7pro", "popcorn_platform", "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
+    {"X61",     0,    "youdao-x6pro", "melon_platform",   "Youdao Dictionary Pen X6 Pro", "Youdao X6 Pro", true,  false},
+    {"X62",     0,    "youdao-x6pro", "melon_platform",   "Youdao Dictionary Pen X6 Pro", "Youdao X6 Pro", true,  true},
+    {"X6",      0,    "youdao-x6pro", "melon_platform",   "Youdao Dictionary Pen X6 Pro", "Youdao X6 Pro", true,  false},
+    {"S6",      0,    "youdao-s6",    "plum_platform",    "Youdao Dictionary Pen S6",     "Youdao S6",     true,  false},
     {"X5",      0,    "youdao-x5",    "coco_platform",    "Youdao Dictionary Pen X5",     "Youdao X5",     true,  false},
     {"P6",      0,    "youdao-p6",    "coco_platform",    "Youdao Dictionary Pen P6",     "Youdao P6",     true,  true},
     {"X3S",     800,  "youdao-x3s",   "x3s_platform",     "Youdao Dictionary Pen X3S",    "Youdao X3S",    true,  true},
@@ -159,11 +163,23 @@ void inferModelFromSkuAndScreen(const std::string &sku, RuntimePlatformProfile &
     }
     {
         std::string dtModel = readWholeFile("/proc/device-tree/model");
-        if (dtModel.find("Cv1826") != std::string::npos ||
-            dtModel.find("cv182") != std::string::npos ||
-            dtModel.find("Youdao Cherry") != std::string::npos) {
+        const char *dtToken = nullptr;
+        if (dtModel.find("Youdao Melon") != std::string::npos) {
+#if defined(__aarch64__)
+            dtToken = "X62";
+#else
+            dtToken = "X61";
+#endif
+        } else if (dtModel.find("Youdao Plum") != std::string::npos) {
+            dtToken = "S6";
+        } else if (dtModel.find("Cv1826") != std::string::npos ||
+                   dtModel.find("cv182") != std::string::npos ||
+                   dtModel.find("Youdao Cherry") != std::string::npos) {
+            dtToken = "X5";
+        }
+        if (dtToken) {
             for (const auto &m : kKnownYoudaoModels) {
-                if (std::strcmp(m.skuToken, "X5") == 0) {
+                if (std::strcmp(m.skuToken, dtToken) == 0) {
                     prof.boardId = m.boardId;
                     prof.platformId = m.platformId;
                     prof.deviceModel = m.deviceModel;
@@ -811,6 +827,14 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
             prof.surfaceWidth = 800;
             prof.surfaceHeight = 480;
         }
+    } else if (prof.platformId == "melon_platform") {
+        prof.desktopFallbackPlatforms = {
+            "melon_platform", "coco_platform", "almond_platform", "x3s_platform", "apollo_platform"
+        };
+        prof.iconFallbackKeys = {
+            "melon_platform", "theme-melon", "coco_platform", "theme-coco",
+            "almond_platform", "theme-almond", "x3s_platform", "theme-x3s", "default"
+        };
     } else if (prof.platformId == "popcorn_platform" || prof.platformId == "y02_1_platform") {
         prof.defaultFontFamily = "HarmonyOS Sans SC";
         prof.desktopFallbackPlatforms = {
