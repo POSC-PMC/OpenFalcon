@@ -17,6 +17,7 @@ option(OF_STATIC_CAIRO "Link Cairo/Pixman/FreeType statically with hidden visibi
 option(OF_USE_DRM "Enable libdrm KMS dumb-buffer scanout in kms_display.cpp" ON)
 option(OF_USE_TSLIB "Enable tslib touchscreen filtering in kms_display.cpp" ON)
 option(OF_USE_ASOUND "Enable libasound ALSA output in audio_player.cpp" ON)
+option(OF_BUILD_FLUTTER_SUBENGINE "Build standalone flutter_subengine Sidecar binary only" OFF)
 set(OF_SYSROOT "" CACHE PATH "Explicit sysroot path for cross toolchains built without --with-sysroot")
 set(OF_DEPS_DIR "" CACHE PATH "Optional staging prefix for cross-compiled static deps & headers")
 set(OF_DYNAMIC_LINKER "" CACHE STRING "Optional ELF PT_INTERP dynamic linker override (e.g. compat32 uClibc)")
@@ -265,6 +266,28 @@ include_directories(
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/quickjs"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/renderer"
 )
+
+if(OF_BUILD_FLUTTER_SUBENGINE)
+    add_executable(flutter_subengine
+        src/flutter_subengine/main.cpp
+        ${OF_COMPAT_SRCS}
+    )
+    target_include_directories(flutter_subengine PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flutter_embedder"
+    )
+    set(OF_FLUTTER_RPATH "\$ORIGIN/../lib:\$ORIGIN")
+    if(OF_CUSTOM_RPATH)
+        set(OF_FLUTTER_RPATH "\$ORIGIN/../lib:${OF_CUSTOM_RPATH}:\$ORIGIN")
+    endif()
+    set_target_properties(flutter_subengine PROPERTIES
+        BUILD_WITH_INSTALL_RPATH TRUE
+        INSTALL_RPATH "${OF_FLUTTER_RPATH}"
+    )
+    target_link_options(flutter_subengine PRIVATE "-Wl,--disable-new-dtags")
+    target_link_libraries(flutter_subengine PRIVATE dl pthread m)
+    return()
+endif()
 
 # 1. libquickjs.so
 add_library(quickjs SHARED

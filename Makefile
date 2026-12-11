@@ -58,6 +58,11 @@ R3_DEPS_DIR ?= $(abspath ../build/r3-deps)
 R3_BUILD_DIR ?= build/r3-stock
 COMPAT32_UCLIBC_BUILD_DIR ?= build/compat32-uclibc
 COMPAT32_UCLIBC_PACK_DIR ?= build/compat32-uclibc-pack
+BOOKWORM_SYSROOT ?= $(abspath ../build/bookworm-sysroot)
+FLUTTER_V1_BUILD_DIR ?= build/compat-flutter-v1
+FLUTTER_V1_PACK_DIR ?= build/compat-flutter-v1-pack
+HOST_FLUTTER_V1_BUILD_DIR ?= build/host-flutter-v1
+HOST_FLUTTER_V1_PACK_DIR ?= build/host-flutter-v1-pack
 
 X7P_SYSROOT ?= $(abspath ../build/x7p-sysroot)
 X7P_DEPS_DIR ?= $(abspath ../build/x7p-deps)
@@ -68,7 +73,7 @@ X5_SYSROOT ?= $(abspath ../build/x5-sysroot)
 X5_DEPS_DIR ?= $(abspath ../build/x5-deps)
 X5_BUILD_DIR ?= build/x5-stock
 
-.PHONY: all p5-stock x3s-stock r3-stock compat32-uclibc-deps compat32-uclibc compat32-uclibc-pack x7p-stock x5-stock x6p-stock stock-all clean install
+.PHONY: all p5-stock x3s-stock r3-stock compat32-uclibc-deps compat32-uclibc compat32-uclibc-pack compat-flutter-v1-deps compat-flutter-v1 compat-flutter-v1-pack host-flutter-v1-pack flutter-demo-amr addons-all x7p-stock x5-stock x6p-stock stock-all clean install
 
 all:
 	@cmake -S . -B $(BUILD_DIR) $(CMAKE_GEN) \
@@ -148,6 +153,41 @@ compat32-uclibc-pack: compat32-uclibc
 		COMPAT32_UCLIBC_BUILD_DIR=$(abspath $(COMPAT32_UCLIBC_BUILD_DIR)) \
 		COMPAT32_UCLIBC_PACK_DIR=$(abspath $(COMPAT32_UCLIBC_PACK_DIR)) \
 		./tools/build-compat32.sh package
+
+compat-flutter-v1-deps:
+	@BOOKWORM_SYSROOT=$(BOOKWORM_SYSROOT) ./tools/build-compat-flutter.sh deps --arch aarch64
+
+compat-flutter-v1: compat-flutter-v1-deps
+	@cmake -S . -B $(FLUTTER_V1_BUILD_DIR) $(CMAKE_GEN) \
+		-DCMAKE_SYSTEM_NAME=Linux \
+		-DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+		-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+		-DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+		-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
+		-DOF_SYSROOT=$(BOOKWORM_SYSROOT) \
+		-DOF_BUILD_FLUTTER_SUBENGINE=ON \
+		-DOF_CUSTOM_RPATH=/userdisk/openfalcon/compat-flutter-v1/lib
+	@cmake --build $(FLUTTER_V1_BUILD_DIR) --target flutter_subengine --parallel
+
+compat-flutter-v1-pack: compat-flutter-v1
+	@BOOKWORM_SYSROOT=$(BOOKWORM_SYSROOT) \
+		FLUTTER_V1_BUILD_DIR=$(abspath $(FLUTTER_V1_BUILD_DIR)) \
+		FLUTTER_V1_PACK_DIR=$(abspath $(FLUTTER_V1_PACK_DIR)) \
+		./tools/build-compat-flutter.sh package --arch aarch64
+
+host-flutter-v1-pack:
+	@./tools/build-compat-flutter.sh deps --arch x86_64
+	@cmake -S . -B $(HOST_FLUTTER_V1_BUILD_DIR) $(CMAKE_GEN) \
+		-DOF_BUILD_FLUTTER_SUBENGINE=ON
+	@cmake --build $(HOST_FLUTTER_V1_BUILD_DIR) --target flutter_subengine --parallel
+	@FLUTTER_V1_BUILD_DIR=$(abspath $(HOST_FLUTTER_V1_BUILD_DIR)) \
+		FLUTTER_V1_PACK_DIR=$(abspath $(HOST_FLUTTER_V1_PACK_DIR)) \
+		./tools/build-compat-flutter.sh package --arch x86_64
+
+flutter-demo-amr:
+	@./tools/build-flutter-amr.sh --with-host-x64
+
+addons-all: compat32-uclibc-pack compat-flutter-v1-pack
 
 x7p-stock:
 	@cmake -S . -B $(X7P_BUILD_DIR) $(CMAKE_GEN) \

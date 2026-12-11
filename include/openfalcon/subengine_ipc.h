@@ -30,28 +30,35 @@ static_assert(sizeof(OfSubEngineShmHeader) == 64, "OfSubEngineShmHeader must be 
 
 enum class OfSubMsgType : uint32_t {
     // Child -> Host
-    FramePresented = 1,
-    NavRequest     = 2,
-    ToastRequest   = 3,
+    FramePresented  = 1,
+    NavRequest      = 2,
+    ToastRequest    = 3,
+    ImeOpenRequest  = 5,
+    ImeCloseRequest = 6,
+    ChannelRpcReq   = 7,
 
     // Host -> Child
-    TouchEvent     = 100,
-    NavigateBack   = 101,
-    SetRotate180   = 102,
-    LifecycleShow  = 103,
-    Shutdown       = 104,
+    TouchEvent      = 100, // param0=TouchPhase, param1=pointerSlot
+    NavigateBack    = 101,
+    SetRotate180    = 102,
+    LifecycleShow   = 103,
+    Shutdown        = 104,
+    FrameAck        = 105, // param0=frameSeq, timestampMs=hostNowMs
+    ImeResult       = 106, // param0=confirmed(0/1), appId=uuid, text=UTF-8
+    ChannelRpcResp  = 107, // param0=reqId, param1=ok(0/1), text=JSON result/error
+    AidEvent        = 108, // appId=evType, text=rawJson
 };
 
 struct alignas(8) OfSubEngineMsg {
     uint32_t type;        // OfSubMsgType
-    uint32_t param0;      // TouchPhase / rotate180 / forceClose / frameSeq
-    uint32_t param1;      // uiReadySlot / durationMs / visible
+    uint32_t param0;      // TouchPhase / rotate180 / forceClose / frameSeq / reqId / maxLen
+    uint32_t param1;      // uiReadySlot / pointerSlot / durationMs / visible / ok / initialPage
     uint32_t reserved;
     float x;              // logical x
     float y;              // logical y
     int64_t timestampMs;  // monotonic event time
-    char appId[80];       // NavRequest target appId (empty => return to Host home)
-    char text[1936];      // NavRequest page or ToastRequest UTF-8 text
+    char appId[80];       // NavRequest target appId / IME uuid / RPC method / AidEvent type
+    char text[1936];      // NavRequest page / Toast text / IME JSON / RPC JSON / AidEvent JSON
 };
 static_assert(sizeof(OfSubEngineMsg) == 2048, "OfSubEngineMsg must be 2048 bytes");
 

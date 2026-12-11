@@ -594,6 +594,21 @@ bool jsonExtractFieldBool(const std::string &json, const std::string &key, bool 
     return defVal;
 }
 
+int jsonExtractFieldInt(const std::string &json, const std::string &key, int defVal) {
+    std::string needle = "\"" + key + "\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string::npos) return defVal;
+    size_t col = json.find(':', pos + needle.size());
+    if (col == std::string::npos) return defVal;
+    size_t v = col + 1;
+    while (v < json.size() && (json[v] == ' ' || json[v] == '\t')) ++v;
+    if (v >= json.size()) return defVal;
+    char *endp = nullptr;
+    long parsed = std::strtol(json.c_str() + v, &endp, 10);
+    if (endp == json.c_str() + v) return defVal;
+    return static_cast<int>(parsed);
+}
+
 std::string urlEncodeComponent(const std::string &s) {
     static const char kHex[] = "0123456789ABCDEF";
     std::string out;
@@ -868,16 +883,104 @@ bool forwardHttpUnixCommand(const std::string &sockPath,
 }
 
 #if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+enum class SubEngineKind : uint8_t {
+    None = 0,
+    Compat32Uclibc = 1,
+    Compat32Glibc = 2,
+    FlutterV1 = 3,
+};
+
 struct SubEngineCandidate {
     bool needed = false;
+    SubEngineKind kind = SubEngineKind::None;
     std::string libcKind;
     std::string compatBaseDir;
     std::string binPath;
     std::string libDir;
+    std::string ldLinuxPath;
+    std::string guardTitle;
+    std::string guardDetail;
 };
 
-SubEngineCandidate detectSubEngineForApp(const std::string &workspaceDir) {
+long readMemAvailableKB() {
+    std::ifstream ifs("/proc/meminfo");
+    if (!ifs.is_open()) return -1;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (line.rfind("MemAvailable:", 0) == 0) {
+            return std::atol(line.c_str() + 13);
+        }
+    }
+    return -1;
+}
+
+std::string readSmallTextFile(const std::string &path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) return {};
+    return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+}
+
+SubEngineCandidate detectSubEngineForApp(const std::string &workspaceDir,
+                                         const openfalcon::AppOpenFalconManifest &ofManifest,
+                                         const std::string &appNameForUi,
+                                         const openfalcon::RuntimePlatformProfile &profile) {
     SubEngineCandidate cand;
+
+    const std::string flutterDir = workspaceDir + "/of_flutter";
+    const bool isFlutterApp =
+        (ofManifest.runtime == "flutter-v1") ||
+        (::access((flutterDir + "/libapp.so").c_str(), R_OK) == 0) ||
+        (::access((flutterDir + "/libapp_x64.so").c_str(), R_OK) == 0);
+
+    if (isFlutterApp) {
+        cand.needed = true;
+        cand.kind = SubEngineKind::FlutterV1;
+        cand.libcKind = "flutter-v1";
+
+        if (openfalcon::runtimeDeviceTier(profile) != "pro") {
+            cand.guardTitle = "当前机型不支持此应用";
+            cand.guardDetail = "「" + appNameForUi + "」基于 Flutter v1 构建，需要高配 64 位机型，无法在 " +
+                               profile.shortModel + " 上运行";
+            return cand;
+        }
+
+        std::string baseDir = openfalcon::resolveFlutterV1AddonDir();
+        if (baseDir.empty()) {
+            cand.guardTitle = "缺少 Flutter 扩展引擎";
+            cand.guardDetail = "「" + appNameForUi + "」需要 Flutter 扩展引擎 v1（可在 OpenFalcon Hub 更新页安装 compat-flutter-v1）";
+            return cand;
+        }
+
+        std::string appAbiPath = flutterDir + "/abi.json";
+        std::string engAbiPath = baseDir + "/engine-abi.json";
+        std::string appAbiTxt = readSmallTextFile(appAbiPath);
+        std::string engAbiTxt = readSmallTextFile(engAbiPath);
+        if (!appAbiTxt.empty() && !engAbiTxt.empty()) {
+            std::string appRev = jsonExtractFieldStr(appAbiTxt, "engineRevision");
+            std::string engRev = jsonExtractFieldStr(engAbiTxt, "engineRevision");
+            if (!appRev.empty() && !engRev.empty() && appRev != engRev) {
+                cand.guardTitle = "Flutter 引擎版本不匹配";
+                cand.guardDetail = "「" + appNameForUi + "」要求引擎 " + appRev.substr(0, 10) +
+                                   "，当前已安装 " + engRev.substr(0, 10) + "，请更新应用或扩展引擎";
+                return cand;
+            }
+        }
+
+        cand.compatBaseDir = baseDir;
+        cand.binPath = baseDir + "/bin/flutter_subengine";
+        cand.libDir = baseDir + "/lib";
+        std::string ldCand = cand.libDir + "/ld-linux-aarch64.so.1";
+        if (::access(ldCand.c_str(), F_OK) == 0) {
+            if (::access(ldCand.c_str(), X_OK) != 0) {
+                (void)::chmod(ldCand.c_str(), 0755);
+            }
+            if (::access(ldCand.c_str(), X_OK) == 0) {
+                cand.ldLinuxPath = ldCand;
+            }
+        }
+        return cand;
+    }
+
     std::string libsDir = workspaceDir + "/libs";
     DIR *d = ::opendir(libsDir.c_str());
     if (!d) return cand;
@@ -925,6 +1028,7 @@ SubEngineCandidate detectSubEngineForApp(const std::string &workspaceDir) {
     }
 
     cand.needed = true;
+    cand.kind = hasUclibc ? SubEngineKind::Compat32Uclibc : SubEngineKind::Compat32Glibc;
     cand.libcKind = hasUclibc ? "uClibc" : "glibc";
 
     std::string bin;
@@ -980,14 +1084,34 @@ SubEngineCandidate detectSubEngineForApp(const std::string &workspaceDir) {
 
 class SubEngineHostController {
 public:
+    struct ImeOpenReq {
+        std::string uuid;
+        std::string text;
+        std::string placeholder;
+        int maxLen = 256;
+        int initialPage = 0;
+    };
+    struct ImeCloseReq {
+        std::string uuid;
+        bool invokeCancel = false;
+    };
+    struct ChannelRpcReqItem {
+        uint32_t reqId = 0;
+        std::string method;
+        std::string argsJson;
+    };
+
     SubEngineHostController() = default;
     ~SubEngineHostController() { shutdown(); }
 
     bool start(const SubEngineCandidate &cand,
                const std::string &appId,
                const std::string &workspaceDir,
+               const std::string &dataDir,
                const std::string &entryPage,
                const std::string &profilePath,
+               const openfalcon::AppOpenFalconManifest &ofManifest,
+               const openfalcon::RuntimePlatformProfile &profile,
                openfalcon::DomBridge *domBridge,
                int logicalW,
                int logicalH,
@@ -998,6 +1122,7 @@ public:
             return false;
         }
 
+        mKind = cand.kind;
         mDom = domBridge;
         mAppId = appId;
         mLogicalW = logicalW;
@@ -1008,11 +1133,14 @@ public:
         mUiShmSize = openfalcon::kOfSubEngineShmPageAlign + frameBytes * 2ULL;
         const size_t vfbSize = frameBytes * 2ULL;
 
-        mUiShmFd = static_cast<int>(::syscall(SYS_memfd_create, "of-sub32-ui", MFD_CLOEXEC));
-        mVfbShmFd = static_cast<int>(::syscall(SYS_memfd_create, "of-sub32-vfb", MFD_CLOEXEC));
-        if (mUiShmFd < 0 || mVfbShmFd < 0 ||
+        mUiShmFd = static_cast<int>(::syscall(SYS_memfd_create, "of-sub-ui", MFD_CLOEXEC));
+        if (mKind != SubEngineKind::FlutterV1) {
+            mVfbShmFd = static_cast<int>(::syscall(SYS_memfd_create, "of-sub-vfb", MFD_CLOEXEC));
+        }
+        if (mUiShmFd < 0 ||
+            (mKind != SubEngineKind::FlutterV1 && mVfbShmFd < 0) ||
             ::ftruncate(mUiShmFd, static_cast<off_t>(mUiShmSize)) != 0 ||
-            ::ftruncate(mVfbShmFd, static_cast<off_t>(vfbSize)) != 0) {
+            (mVfbShmFd >= 0 && ::ftruncate(mVfbShmFd, static_cast<off_t>(vfbSize)) != 0)) {
             shutdown();
             return false;
         }
@@ -1059,12 +1187,18 @@ public:
         ::unlink(mSockPath.c_str());
 
         std::string shmFdEnv = std::to_string(mUiShmFd);
-        std::string vfbFdEnv = std::to_string(mVfbShmFd);
+        std::string vfbFdEnv = (mVfbShmFd >= 0) ? std::to_string(mVfbShmFd) : std::string("-1");
         std::string ipcFdEnv = std::to_string(sv[1]);
-        std::string ldLibPath = cand.libDir + ":" + workspaceDir + "/libs:" +
-                                workspaceDir + "/libs/armeabi-v7a:" + workspaceDir + "/libs/arm";
+        std::string ldLibPath = (mKind == SubEngineKind::FlutterV1)
+                                    ? (cand.libDir + ":" + workspaceDir + "/of_flutter")
+                                    : (cand.libDir + ":" + workspaceDir + "/libs:" +
+                                       workspaceDir + "/libs/armeabi-v7a:" + workspaceDir + "/libs/arm");
         std::string vuePath = cand.compatBaseDir + "/vue.runtime.common.prod.js";
         std::string effectivePage = entryPage.empty() ? std::string("index") : entryPage;
+        std::string tmpDirEnv = openfalcon::resolveAppTempDirectory(appId, profile);
+        std::string sharedDirEnv = openfalcon::resolveSharedStorageDirectory(profile);
+        std::string designHeightStr = std::to_string(
+            static_cast<int>(ofManifest.designHeight >= 60.0f ? ofManifest.designHeight : 240.0f));
 
         pid_t pid = ::fork();
         if (pid < 0) {
@@ -1078,10 +1212,10 @@ public:
             ::setpgid(0, 0);
             ::close(sv[0]);
             ::fcntl(mUiShmFd, F_SETFD, 0);
-            ::fcntl(mVfbShmFd, F_SETFD, 0);
+            if (mVfbShmFd >= 0) ::fcntl(mVfbShmFd, F_SETFD, 0);
             ::fcntl(sv[1], F_SETFD, 0);
 
-            // Close all inherited FDs except stdio + our 3 IPC descriptors
+            // Close all inherited FDs except stdio + our IPC descriptors
             if (DIR *fdDir = ::opendir("/proc/self/fd")) {
                 int dfd = dirfd(fdDir);
                 std::vector<int> toClose;
@@ -1100,17 +1234,39 @@ public:
             ::unsetenv("LD_PRELOAD");
             ::unsetenv("OPENFALCON_EXTRA_SOCKET");
             ::setenv("OPENFALCON_SHM_FD", shmFdEnv.c_str(), 1);
-            ::setenv("OPENFALCON_VFB_FD", vfbFdEnv.c_str(), 1);
+            if (mVfbShmFd >= 0) {
+                ::setenv("OPENFALCON_VFB_FD", vfbFdEnv.c_str(), 1);
+            } else {
+                ::unsetenv("OPENFALCON_VFB_FD");
+            }
             ::setenv("OPENFALCON_IPC_FD", ipcFdEnv.c_str(), 1);
             ::setenv("LD_LIBRARY_PATH", ldLibPath.c_str(), 1);
-            if (::access(vuePath.c_str(), R_OK) == 0) {
-                ::setenv("OPENFALCON_VUE_RUNTIME", vuePath.c_str(), 1);
-            }
             ::setenv("CURL_CA_BUNDLE", "/etc/ssl/certs/ca-certificates.crt", 1);
             ::setenv("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt", 1);
             ::setenv("OPENFALCON_SOCKET", mSockPath.c_str(), 1);
 
+            if (mKind == SubEngineKind::FlutterV1) {
+                ::setenv("OPENFALCON_COMPAT_DIR", cand.compatBaseDir.c_str(), 1);
+                ::setenv("OPENFALCON_DIR_APP", workspaceDir.c_str(), 1);
+                ::setenv("OPENFALCON_DIR_DATA", dataDir.c_str(), 1);
+                ::setenv("OPENFALCON_DIR_TMP", tmpDirEnv.c_str(), 1);
+                ::setenv("OPENFALCON_DIR_SHARED", sharedDirEnv.c_str(), 1);
+                ::setenv("OPENFALCON_DESIGN_HEIGHT", designHeightStr.c_str(), 1);
+                ::setenv("OPENFALCON_BOARD_ID", profile.boardId.c_str(), 1);
+                ::setenv("OPENFALCON_PLATFORM_ID", profile.platformId.c_str(), 1);
+                ::setenv("OPENFALCON_DEVICE_MODEL", profile.deviceModel.c_str(), 1);
+                ::setenv("OPENFALCON_SHORT_MODEL", profile.shortModel.c_str(), 1);
+            } else if (::access(vuePath.c_str(), R_OK) == 0) {
+                ::setenv("OPENFALCON_VUE_RUNTIME", vuePath.c_str(), 1);
+            }
+
             std::vector<const char *> argv;
+            if (!cand.ldLinuxPath.empty()) {
+                argv.push_back("ld-linux-aarch64.so.1");
+                argv.push_back("--inhibit-cache");
+                argv.push_back("--library-path");
+                argv.push_back(ldLibPath.c_str());
+            }
             argv.push_back(cand.binPath.c_str());
             argv.push_back("--subengine");
             if (!profilePath.empty() && ::access(profilePath.c_str(), R_OK) == 0) {
@@ -1121,11 +1277,16 @@ public:
             argv.push_back(mSockPath.c_str());
             argv.push_back("--app");
             argv.push_back(appId.c_str());
+            if (mKind == SubEngineKind::FlutterV1) {
+                argv.push_back("--app-dir");
+                argv.push_back(workspaceDir.c_str());
+            }
             argv.push_back("--page");
             argv.push_back(effectivePage.c_str());
             argv.push_back(nullptr);
 
-            ::execv(cand.binPath.c_str(), const_cast<char *const *>(argv.data()));
+            const char *execTarget = cand.ldLinuxPath.empty() ? cand.binPath.c_str() : cand.ldLinuxPath.c_str();
+            ::execv(execTarget, const_cast<char *const *>(argv.data()));
             _exit(127);
         }
 
@@ -1148,7 +1309,8 @@ public:
         }
 
         // Wait briefly for the first rendered frame so launch transition renders Frame 0 seamlessly
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        const int waitMs = (mKind == SubEngineKind::FlutterV1) ? 3500 : 1500;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs);
         bool gotFrame = false;
         while (!gotFrame && std::chrono::steady_clock::now() < deadline) {
             struct pollfd pfd{mIpcFd, POLLIN, 0};
@@ -1244,6 +1406,7 @@ public:
         }
     }
 
+    SubEngineKind kind() const { return mKind; }
     int ipcFd() const { return mIpcFd; }
     pid_t pid() const { return mPid; }
     const std::string &sockPath() const { return mSockPath; }
@@ -1264,11 +1427,12 @@ public:
     int lastExitStatus() const { return mLastExitStatus; }
     uint32_t lastFrameSeq() const { return mLastFrameSeq; }
 
-    bool sendTouch(openfalcon::TouchPhase phase, float lx, float ly, int64_t eventTimeMs) {
+    bool sendTouch(openfalcon::TouchPhase phase, float lx, float ly, int64_t eventTimeMs, uint32_t pointerSlot = 0) {
         if (mIpcFd < 0 || mExited) return false;
         openfalcon::OfSubEngineMsg msg{};
         msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::TouchEvent);
         msg.param0 = static_cast<uint32_t>(phase);
+        msg.param1 = pointerSlot;
         msg.x = lx;
         msg.y = ly;
         msg.timestampMs = eventTimeMs;
@@ -1304,6 +1468,63 @@ public:
         (void)::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL);
     }
 
+    void sendFrameAckIfPending(int64_t nowMs) {
+        if (!mFrameAckPending || mIpcFd < 0 || mExited) return;
+        mFrameAckPending = false;
+        openfalcon::OfSubEngineMsg msg{};
+        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::FrameAck);
+        msg.param0 = mLastFrameSeq;
+        msg.timestampMs = nowMs;
+        (void)::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL);
+    }
+
+    void sendImeResult(const std::string &uuid, const std::string &text, bool confirmed) {
+        if (mIpcFd < 0 || mExited) return;
+        openfalcon::OfSubEngineMsg msg{};
+        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::ImeResult);
+        msg.param0 = confirmed ? 1u : 0u;
+        std::snprintf(msg.appId, sizeof(msg.appId), "%s", uuid.c_str());
+        std::snprintf(msg.text, sizeof(msg.text), "%s", text.c_str());
+        (void)::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL);
+    }
+
+    void sendChannelRpcResp(uint32_t reqId, bool ok, const std::string &payloadJson) {
+        if (mIpcFd < 0 || mExited) return;
+        openfalcon::OfSubEngineMsg msg{};
+        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::ChannelRpcResp);
+        msg.param0 = reqId;
+        msg.param1 = ok ? 1u : 0u;
+        std::snprintf(msg.text, sizeof(msg.text), "%s", payloadJson.c_str());
+        (void)::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL);
+    }
+
+    void sendAidEvent(const std::string &evType, const std::string &rawJson) {
+        if (mIpcFd < 0 || mExited) return;
+        openfalcon::OfSubEngineMsg msg{};
+        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::AidEvent);
+        std::snprintf(msg.appId, sizeof(msg.appId), "%s", evType.c_str());
+        std::snprintf(msg.text, sizeof(msg.text), "%s", rawJson.c_str());
+        (void)::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL);
+    }
+
+    std::vector<ImeOpenReq> takePendingImeOpens() {
+        std::vector<ImeOpenReq> out;
+        out.swap(mPendingImeOpens);
+        return out;
+    }
+
+    std::vector<ImeCloseReq> takePendingImeCloses() {
+        std::vector<ImeCloseReq> out;
+        out.swap(mPendingImeCloses);
+        return out;
+    }
+
+    std::vector<ChannelRpcReqItem> takePendingRpcs() {
+        std::vector<ChannelRpcReqItem> out;
+        out.swap(mPendingRpcs);
+        return out;
+    }
+
     void pollEvents(bool &outDirty,
                     std::string &outToast,
                     bool &outNavRequested,
@@ -1326,6 +1547,7 @@ public:
             switch (static_cast<openfalcon::OfSubMsgType>(msg.type)) {
                 case openfalcon::OfSubMsgType::FramePresented:
                     mLastFrameSeq = msg.param0;
+                    mFrameAckPending = true;
                     bindFrameSlot(msg.param1);
                     outDirty = true;
                     break;
@@ -1339,6 +1561,32 @@ public:
                     outNavPage = std::string(msg.text, strnlen(msg.text, sizeof(msg.text)));
                     mRequestedNavExit = (outNavForceClose || outNavAppId.empty());
                     break;
+                case openfalcon::OfSubMsgType::ImeOpenRequest: {
+                    std::string payload(msg.text, strnlen(msg.text, sizeof(msg.text)));
+                    ImeOpenReq req;
+                    req.uuid = std::string(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
+                    req.text = jsonExtractFieldStr(payload, "text");
+                    req.placeholder = jsonExtractFieldStr(payload, "placeholder");
+                    req.maxLen = std::max(1, static_cast<int>(msg.param0));
+                    req.initialPage = static_cast<int>(msg.param1);
+                    mPendingImeOpens.push_back(std::move(req));
+                    break;
+                }
+                case openfalcon::OfSubMsgType::ImeCloseRequest: {
+                    ImeCloseReq req;
+                    req.uuid = std::string(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
+                    req.invokeCancel = (msg.param0 != 0);
+                    mPendingImeCloses.push_back(std::move(req));
+                    break;
+                }
+                case openfalcon::OfSubMsgType::ChannelRpcReq: {
+                    ChannelRpcReqItem item;
+                    item.reqId = msg.param0;
+                    item.method = std::string(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
+                    item.argsJson = std::string(msg.text, strnlen(msg.text, sizeof(msg.text)));
+                    mPendingRpcs.push_back(std::move(item));
+                    break;
+                }
                 default:
                     break;
             }
@@ -1365,6 +1613,7 @@ private:
         if (old) cairo_surface_destroy(old);
     }
 
+    SubEngineKind mKind = SubEngineKind::None;
     pid_t mPid = -1;
     int mUiShmFd = -1;
     int mVfbShmFd = -1;
@@ -1382,8 +1631,12 @@ private:
     bool mLastRotate180 = false;
     bool mExited = false;
     bool mRequestedNavExit = false;
+    bool mFrameAckPending = false;
     int mLastExitStatus = 0;
     uint32_t mLastFrameSeq = 0;
+    std::vector<ImeOpenReq> mPendingImeOpens;
+    std::vector<ImeCloseReq> mPendingImeCloses;
+    std::vector<ChannelRpcReqItem> mPendingRpcs;
 };
 #endif
 
@@ -2380,10 +2633,15 @@ public:
         std::string dataDir = openfalcon::resolveAppDataDirectory(appId, workspaceDir);
         openfalcon::vhalSetCurrentAppId(appId);
 
+        std::string precomputedGuardTitle;
+        std::string precomputedGuardDetail;
 #if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
         {
-            SubEngineCandidate subCand = detectSubEngineForApp(workspaceDir);
-            if (subCand.needed && !subCand.binPath.empty()) {
+            SubEngineCandidate subCand = detectSubEngineForApp(workspaceDir, ofManifest, appNameForUi, mProfile);
+            if (subCand.needed && subCand.binPath.empty() && !subCand.guardTitle.empty()) {
+                precomputedGuardTitle = subCand.guardTitle;
+                precomputedGuardDetail = subCand.guardDetail;
+            } else if (subCand.needed && !subCand.binPath.empty()) {
                 mRt = nullptr;
                 mCtx = nullptr;
                 mSession = std::make_unique<JsSession>();
@@ -2392,13 +2650,14 @@ public:
                 mSession->dataDir = dataDir;
                 mSession->ofManifest = ofManifest;
                 mSession->lastActiveMs = monotonicNowMs();
-                mSession->hasNativeJsapi = true;
+                mSession->hasNativeJsapi = (subCand.kind != SubEngineKind::FlutterV1);
                 mSession->domBridge = std::make_unique<openfalcon::DomBridge>(&mWindow);
                 mSession->domBridge->attachProxyMetadata(appId, workspaceDir, dataDir, true);
 
                 auto subCtrl = std::make_unique<SubEngineHostController>();
                 std::string startupToast;
-                if (subCtrl->start(subCand, appId, workspaceDir, entryPage, mActiveProfilePath,
+                if (subCtrl->start(subCand, appId, workspaceDir, dataDir, entryPage, mActiveProfilePath,
+                                   ofManifest, mProfile,
                                    mSession->domBridge.get(),
                                    mWindow.logicalWidth(), mWindow.logicalHeight(),
                                    mWindow.isRotated180(), startupToast)) {
@@ -2431,7 +2690,7 @@ public:
                         mWindow.markDirty();
                     }
                     fprintf(stderr,
-                            "[OpenFalcon] Launched '%s' in 32-bit %s sub-engine (pid=%d) in %lld ms\n",
+                            "[OpenFalcon] Launched '%s' in %s sub-engine (pid=%d) in %lld ms\n",
                             appId.c_str(), subCand.libcKind.c_str(),
                             static_cast<int>(mSession->subEngine->pid()),
                             static_cast<long long>(monotonicNowMs() - launchT0Ms));
@@ -2448,7 +2707,10 @@ public:
                     mActiveSubEnginePid = 0;
                     mActiveSubEngineSockPath.clear();
                 }
-                mWindow.showToast("32位子引擎启动失败", 2400);
+                mWindow.showToast(subCand.kind == SubEngineKind::FlutterV1
+                                      ? "Flutter子引擎启动失败"
+                                      : "32位子引擎启动失败",
+                                  2400);
                 if (appId != mHomeAppId) {
                     launchApp(popPreviousAppOrHome(), "index", false, false);
                 }
@@ -2567,8 +2829,11 @@ public:
         }
 
         // Enforce openfalcon.minApiLevel & openfalcon.requires before executing app bundle
-        std::string guardTitle, guardDetail;
-        if (ofManifest.minApiLevel > openfalcon::kOpenFalconApiLevel) {
+        std::string guardTitle = precomputedGuardTitle;
+        std::string guardDetail = precomputedGuardDetail;
+        if (!guardTitle.empty()) {
+            // Precomputed by sub-engine probe (e.g., missing compat-flutter-v1 or ABI mismatch)
+        } else if (ofManifest.minApiLevel > openfalcon::kOpenFalconApiLevel) {
             guardTitle = "请升级 OpenFalcon";
             guardDetail = "「" + appNameForUi + "」需要 OpenFalcon API Level " +
                           std::to_string(ofManifest.minApiLevel) + "（当前为 Level " +
@@ -2738,6 +3003,12 @@ public:
                 now = monotonicNowMs();
                 if (!screenOff && mWindow.isDirty() && fgDom && mWindow.canPresentFrame(now)) {
                     renderOrCaptureScene(nullptr);
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+                    if (mSession && mSession->subEngine &&
+                        mSession->subEngine->kind() == SubEngineKind::FlutterV1) {
+                        mSession->subEngine->sendFrameAckIfPending(now);
+                    }
+#endif
                     fgDom->flushPostRenderEvents();
                     drainForegroundJobs();
                     checkPendingNavigation();
@@ -2936,26 +3207,59 @@ public:
             if (mBackend) mBackend->processPollEvents(pfds, evStartIdx);
 #if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
             if (mSession && mSession->subEngine) {
+                SubEngineHostController *activeSub = mSession->subEngine.get();
                 const bool hasSubEv = (subEngineFd >= 0 && subEngineIdx < pfds.size() &&
                                        (pfds[subEngineIdx].revents & (POLLIN | POLLHUP | POLLERR)) != 0);
-                if (hasSubEv || mSession->subEngine->hasExited()) {
+                if (hasSubEv || activeSub->hasExited()) {
                     bool dirty = false;
                     bool navReq = false;
                     bool navForce = false;
                     std::string toastMsg, navApp, navPage;
-                    mSession->subEngine->pollEvents(dirty, toastMsg, navReq, navApp, navPage, navForce);
+                    activeSub->pollEvents(dirty, toastMsg, navReq, navApp, navPage, navForce);
                     if (dirty) mWindow.markDirty();
                     if (!toastMsg.empty()) mWindow.showToast(toastMsg, 2400);
-                    if (navReq) {
-                        std::string nextApp = navApp.empty() ? popPreviousAppOrHome() : navApp;
-                        std::string nextPage = navPage.empty() ? "index" : navPage;
-                        const bool closeSub = navForce || navApp.empty();
-                        launchApp(nextApp, nextPage, /*forceCloseCurrent=*/closeSub, /*recordBackStack=*/!closeSub);
-                    } else if (mSession->subEngine->hasExited()) {
-                        fprintf(stderr, "[OpenFalcon] 32-bit sub-engine for '%s' exited unexpectedly (status=%d)\n",
-                                mSession->appId.c_str(), mSession->subEngine->lastExitStatus());
-                        mWindow.showToast("32位应用已退出", 2200);
-                        launchApp(popPreviousAppOrHome(), "index", /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
+
+                    auto imeOpens = activeSub->takePendingImeOpens();
+                    for (const auto &ireq : imeOpens) {
+                        if (!mSession || mSession->subEngine.get() != activeSub) break;
+                        mWindow.openIme(
+                            ireq.uuid, ireq.text, ireq.placeholder, ireq.maxLen,
+                            [this, activeSub](const std::string &id, const std::string &finalText, bool confirmed) {
+                                if (mSession && mSession->subEngine && mSession->subEngine.get() == activeSub) {
+                                    mSession->subEngine->sendImeResult(id, finalText, confirmed);
+                                }
+                            },
+                            ireq.initialPage);
+                    }
+                    if (mSession && mSession->subEngine.get() == activeSub) {
+                        auto imeCloses = activeSub->takePendingImeCloses();
+                        for (const auto &creq : imeCloses) {
+                            mWindow.closeIme(creq.uuid, creq.invokeCancel);
+                        }
+                    }
+
+                    if (mSession && mSession->subEngine.get() == activeSub) {
+                        auto rpcs = activeSub->takePendingRpcs();
+                        for (const auto &rpc : rpcs) {
+                            if (!mSession || mSession->subEngine.get() != activeSub) break;
+                            handleSubEngineRpc(activeSub, rpc);
+                        }
+                    }
+
+                    if (mSession && mSession->subEngine.get() == activeSub) {
+                        if (navReq) {
+                            std::string nextApp = navApp.empty() ? popPreviousAppOrHome() : navApp;
+                            std::string nextPage = navPage.empty() ? "index" : navPage;
+                            const bool closeSub = navForce || navApp.empty();
+                            launchApp(nextApp, nextPage, /*forceCloseCurrent=*/closeSub, /*recordBackStack=*/!closeSub);
+                        } else if (activeSub->hasExited()) {
+                            const bool isFlutter = (activeSub->kind() == SubEngineKind::FlutterV1);
+                            fprintf(stderr, "[OpenFalcon] %s sub-engine for '%s' exited unexpectedly (status=%d)\n",
+                                    isFlutter ? "flutter-v1" : "32-bit",
+                                    mSession->appId.c_str(), activeSub->lastExitStatus());
+                            mWindow.showToast(isFlutter ? "Flutter应用已退出" : "32位应用已退出", 2200);
+                            launchApp(popPreviousAppOrHome(), "index", /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
+                        }
                     }
                 }
             }
@@ -3974,6 +4278,133 @@ private:
         }
     }
 
+    void handleSubEngineRpc(SubEngineHostController *sub,
+                            const SubEngineHostController::ChannelRpcReqItem &rpc) {
+        if (!sub) return;
+        const std::string &m = rpc.method;
+        if (m == "device.getInfo") {
+            int batPct = 100;
+            bool batCharging = false;
+            for (const auto &bp : mProfile.hal.batteryPaths) {
+                if (bp.empty()) continue;
+                std::string capTxt = readSmallTextFile(bp + "/capacity");
+                if (!capTxt.empty()) {
+                    batPct = std::clamp(std::atoi(capTxt.c_str()), 0, 100);
+                    std::string stTxt = readSmallTextFile(bp + "/status");
+                    batCharging = (stTxt.find("Charging") != std::string::npos ||
+                                   stTxt.find("Full") != std::string::npos);
+                    break;
+                }
+            }
+            int brightness = mProfile.hal.backlightDefault;
+            if (!mProfile.hal.backlightPath.empty()) {
+                std::string blTxt = readSmallTextFile(mProfile.hal.backlightPath);
+                if (!blTxt.empty()) brightness = std::atoi(blTxt.c_str());
+            }
+            const openfalcon::PenGripHand grip = mWindow.gripHand();
+            const std::string dataDir =
+                mSession ? mSession->dataDir : openfalcon::resolveAppDataDirectory(mCurrentAppId, mCurrentWorkspace);
+            const std::string tmpDir = openfalcon::resolveAppTempDirectory(mCurrentAppId, mProfile);
+            const std::string sharedDir = openfalcon::resolveSharedStorageDirectory(mProfile);
+            const int designH = (mSession && mSession->ofManifest.designHeight >= 60.0f)
+                                    ? static_cast<int>(mSession->ofManifest.designHeight)
+                                    : 240;
+            char buf[1600];
+            std::snprintf(
+                buf, sizeof(buf),
+                "{\"boardId\":\"%s\",\"platformId\":\"%s\",\"deviceModel\":\"%s\","
+                "\"shortModel\":\"%s\",\"osName\":\"%s\",\"screenWidth\":%d,"
+                "\"screenHeight\":%d,\"designHeight\":%d,\"gripHand\":\"%s\","
+                "\"supportsLeftHandMode\":%s,\"screenRotation\":%d,"
+                "\"batteryPercent\":%d,\"charging\":%s,\"brightness\":%d,"
+                "\"backlightMax\":%d,\"memAvailableKB\":%ld,"
+                "\"dirs\":{\"app\":\"%s\",\"data\":\"%s\",\"tmp\":\"%s\",\"shared\":\"%s\"}}",
+                jsonEscapeStr(mProfile.boardId).c_str(),
+                jsonEscapeStr(mProfile.platformId).c_str(),
+                jsonEscapeStr(mProfile.deviceModel).c_str(),
+                jsonEscapeStr(mProfile.shortModel).c_str(),
+                jsonEscapeStr(mProfile.osName).c_str(),
+                mWindow.logicalWidth(),
+                mWindow.logicalHeight(),
+                designH,
+                openfalcon::gripHandToString(grip),
+                mProfile.supportsLeftHandMode ? "true" : "false",
+                mWindow.screenRotationDeg(),
+                batPct,
+                batCharging ? "true" : "false",
+                brightness,
+                std::max(1, mProfile.hal.backlightMax),
+                readMemAvailableKB(),
+                jsonEscapeStr(mCurrentWorkspace).c_str(),
+                jsonEscapeStr(dataDir).c_str(),
+                jsonEscapeStr(tmpDir).c_str(),
+                jsonEscapeStr(sharedDir).c_str());
+            sub->sendChannelRpcResp(rpc.reqId, true, buf);
+            return;
+        }
+        if (m == "device.setBrightness") {
+            int maxBl = std::max(1, mProfile.hal.backlightMax);
+            int val = std::clamp(jsonExtractFieldInt(rpc.argsJson, "value", mProfile.hal.backlightDefault), 0, maxBl);
+            bool wrote = false;
+            if (!mProfile.hal.backlightPath.empty()) {
+                if (FILE *fp = ::fopen(mProfile.hal.backlightPath.c_str(), "w")) {
+                    std::fprintf(fp, "%d\n", val);
+                    ::fclose(fp);
+                    wrote = true;
+                }
+            }
+            sub->sendChannelRpcResp(rpc.reqId, true,
+                                    std::string("{\"ok\":") + (wrote ? "true" : "false") +
+                                        ",\"brightness\":" + std::to_string(val) + "}");
+            return;
+        }
+        if (m == "device.setGripHand") {
+            std::string handStr = jsonExtractFieldStr(rpc.argsJson, "hand");
+            openfalcon::PenGripHand grip = mWindow.gripHand();
+            if (!handStr.empty()) {
+                grip = mProfile.supportsLeftHandMode
+                           ? openfalcon::parseGripHand(handStr, grip)
+                           : openfalcon::PenGripHand::Right;
+                openfalcon::saveGripHand(grip);
+                mWindow.setGripHand(grip);
+                openfalcon::setActiveWindowRotated180(mWindow.isRotated180());
+                sub->syncRotate180(mWindow.isRotated180());
+                mWindow.markDirty();
+            }
+            sub->sendChannelRpcResp(
+                rpc.reqId, true,
+                std::string("{\"gripHand\":\"") + openfalcon::gripHandToString(grip) +
+                    "\",\"screenRotation\":" + std::to_string(mWindow.screenRotationDeg()) + "}");
+            return;
+        }
+        if (m == "device.showToast") {
+            std::string text = jsonExtractFieldStr(rpc.argsJson, "text");
+            int dur = std::clamp(jsonExtractFieldInt(rpc.argsJson, "durationMs", 2200), 500, 10000);
+            if (!text.empty()) mWindow.showToast(text, dur);
+            sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":true}");
+            return;
+        }
+        if (m == "app.finish") {
+            sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":true}");
+            std::string target = popPreviousAppOrHome();
+            launchApp(target, "index", /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
+            return;
+        }
+        if (m == "app.launch") {
+            std::string target = jsonExtractFieldStr(rpc.argsJson, "appId");
+            std::string page = jsonExtractFieldStr(rpc.argsJson, "page");
+            if (page.empty()) page = "index";
+            if (target.empty()) {
+                sub->sendChannelRpcResp(rpc.reqId, false, "\"missing appId\"");
+                return;
+            }
+            sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":true}");
+            launchApp(target, page, /*forceCloseCurrent=*/false, /*recordBackStack=*/true);
+            return;
+        }
+        sub->sendChannelRpcResp(rpc.reqId, false, "\"unknown method: " + jsonEscapeStr(m) + "\"");
+    }
+
     void drainAidEvents() {
         std::vector<std::pair<std::string, std::string>> batch;
         {
@@ -3981,6 +4412,19 @@ private:
             if (mPendingAidEvents.empty()) return;
             batch.swap(mPendingAidEvents);
         }
+
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+        auto forwardAidToFlutter = [&](const std::string &ev, const std::string &raw) -> bool {
+            if (mSession && mSession->subEngine &&
+                mSession->subEngine->kind() == SubEngineKind::FlutterV1) {
+                mSession->subEngine->sendAidEvent(ev, raw);
+                return true;
+            }
+            return false;
+        };
+#else
+        auto forwardAidToFlutter = [&](const std::string &, const std::string &) -> bool { return false; };
+#endif
 
         for (const auto &item : batch) {
             const std::string &ev = item.first;
@@ -3997,8 +4441,10 @@ private:
                     mBackend->notifyUserActivity();
                 }
                 mWindow.setImeScanState(true);
-                if (!mWindow.isImeActive() && mCtx && mBackend) {
-                    mBackend->dispatchAidEvent(mCtx, ev, raw);
+                if (!mWindow.isImeActive()) {
+                    if (!forwardAidToFlutter(ev, raw) && mCtx && mBackend) {
+                        mBackend->dispatchAidEvent(mCtx, ev, raw);
+                    }
                 }
                 continue;
             }
@@ -4014,7 +4460,7 @@ private:
                     } else {
                         mWindow.showToast("未识别到扫描文字", 1400);
                     }
-                } else {
+                } else if (!forwardAidToFlutter(ev, raw)) {
                     int n = (mCtx && mBackend) ? mBackend->dispatchAidEvent(mCtx, ev, raw) : 0;
                     if (n == 0 && ok && !text.empty()) {
                         mWindow.showToast("扫描: " + text, 2600);
@@ -4024,7 +4470,9 @@ private:
             }
 
             if (ev == "ocr_result") {
-                if (mCtx && mBackend) mBackend->dispatchAidEvent(mCtx, ev, raw);
+                if (!forwardAidToFlutter(ev, raw) && mCtx && mBackend) {
+                    mBackend->dispatchAidEvent(mCtx, ev, raw);
+                }
                 continue;
             }
 
@@ -4034,7 +4482,7 @@ private:
                     mBackend->notifyUserActivity();
                 }
                 mWindow.setImeVoiceState(true, false);
-                if (!mWindow.isImeActive()) {
+                if (!mWindow.isImeActive() && !forwardAidToFlutter(ev, raw)) {
                     int n = (mCtx && mBackend) ? mBackend->dispatchAidEvent(mCtx, ev, raw) : 0;
                     if (n == 0) {
                         mWindow.showToast("● 正在聆听… 再按功能键结束", 15000);
@@ -4045,7 +4493,7 @@ private:
 
             if (ev == "asr_level") {
                 if (mBackend) mBackend->notifyUserActivity();
-                if (!mWindow.isImeActive() && mCtx && mBackend) {
+                if (!mWindow.isImeActive() && !forwardAidToFlutter(ev, raw) && mCtx && mBackend) {
                     mBackend->dispatchAidEvent(mCtx, ev, raw);
                 }
                 continue;
@@ -4053,7 +4501,7 @@ private:
 
             if (ev == "asr_stop") {
                 mWindow.setImeVoiceState(false, true);
-                if (!mWindow.isImeActive()) {
+                if (!mWindow.isImeActive() && !forwardAidToFlutter(ev, raw)) {
                     int n = (mCtx && mBackend) ? mBackend->dispatchAidEvent(mCtx, ev, raw) : 0;
                     if (n == 0) {
                         mWindow.showToast("正在识别语音…", 6000);
@@ -4064,7 +4512,7 @@ private:
 
             if (ev == "asr_cancel") {
                 mWindow.setImeVoiceState(false, false);
-                if (!mWindow.isImeActive() && mCtx && mBackend) {
+                if (!mWindow.isImeActive() && !forwardAidToFlutter(ev, raw) && mCtx && mBackend) {
                     mBackend->dispatchAidEvent(mCtx, ev, raw);
                 }
                 continue;
@@ -4082,7 +4530,7 @@ private:
                     } else {
                         mWindow.showToast(ok ? "未识别到语音" : ("语音错误: " + err), 1600);
                     }
-                } else {
+                } else if (!forwardAidToFlutter(ev, raw)) {
                     int n = (mCtx && mBackend) ? mBackend->dispatchAidEvent(mCtx, ev, raw) : 0;
                     if (n == 0) {
                         if (ok && !text.empty()) {
@@ -4325,6 +4773,7 @@ private:
         if (!mSession) return;
 #if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
         if (mSession->subEngine) {
+            const bool isFlutter = (mSession->subEngine->kind() == SubEngineKind::FlutterV1);
             if (mWindow.isImeActive()) mWindow.closeIme("", false);
             if (mBackend) mBackend->onSessionClosing(mSession->domBridge.get(), mSession->appId);
             if (mSession->domBridge) mSession->domBridge->setForeground(false);
@@ -4333,6 +4782,27 @@ private:
                 std::lock_guard<std::mutex> lk(mControlMutex);
                 mActiveSubEnginePid = 0;
                 mActiveSubEngineSockPath.clear();
+            }
+            if (isFlutter) {
+                const long memAvailKb = readMemAvailableKB();
+                const bool lowMem = (memAvailKb >= 0 && memAvailKb < 220 * 1024);
+                bool hasOtherFlutterBg = false;
+                for (const auto &bg : mBackgroundSessions) {
+                    if (bg && bg->subEngine && bg->subEngine->kind() == SubEngineKind::FlutterV1) {
+                        hasOtherFlutterBg = true;
+                        break;
+                    }
+                }
+                if (lowMem || hasOtherFlutterBg || mProfile.memory.maxIdleBackgroundApps <= 1) {
+                    fprintf(stderr,
+                            "[OpenFalcon] Evicting flutter-v1 session '%s' on suspend (MemAvailable=%ld KB)\n",
+                            mSession->appId.c_str(), memAvailKb);
+                    destroySession(std::move(mSession));
+                    mRt = nullptr;
+                    mCtx = nullptr;
+                    scheduleDeferredLaunchCleanup();
+                    return;
+                }
             }
             mSession->lastActiveMs = monotonicNowMs();
             mBackgroundSessions.push_back(std::move(mSession));

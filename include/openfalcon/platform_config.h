@@ -166,6 +166,7 @@ using DeviceProfile = RuntimePlatformProfile;
 
 struct AppOpenFalconManifest {
     bool present = false;
+    std::string runtime;         // "" | "quickjs" | "flutter-v1"
     std::string entry;           // Normalized relative path, e.g. "of_app/app.js" (empty => default "app.js")
     int minApiLevel = 0;
     float designWidth = 0.0f;
@@ -196,6 +197,8 @@ std::string resolveVirtualUriPath(const std::string &uriOrPath,
 AppOpenFalconManifest parseAppOpenFalconManifest(const std::string &workspaceDir,
                                                  std::string *outAppName = nullptr);
 std::string runtimeDeviceTier(const RuntimePlatformProfile &prof = activeDeviceProfile());
+std::string resolveFlutterV1AddonDir();
+bool isFlutterV1AddonInstalled();
 bool hasRuntimeCapability(const std::string &cap,
                           bool isGpuAccel = false,
                           const RuntimePlatformProfile &prof = activeDeviceProfile());

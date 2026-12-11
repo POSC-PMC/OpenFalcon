@@ -14,6 +14,7 @@
 #include <fstream>
 #include <mutex>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace openfalcon {
 
@@ -636,6 +637,9 @@ AppOpenFalconManifest parseAppOpenFalconManifest(const std::string &workspaceDir
     if (!of.is_object()) return out;
     out.present = true;
 
+    if (of["runtime"].is_string() && !of["runtime"].string_value().empty()) {
+        out.runtime = of["runtime"].string_value();
+    }
     if (of["entry"].is_string() && !of["entry"].string_value().empty()) {
         std::string rawEntry = of["entry"].string_value();
         if (rawEntry.rfind("./", 0) == 0) rawEntry.erase(0, 2);
@@ -671,6 +675,49 @@ std::string runtimeDeviceTier(const RuntimePlatformProfile &prof) {
     return "pro";
 }
 
+std::string resolveFlutterV1AddonDir() {
+    auto isValidBase = [](const std::string &dir) -> bool {
+        if (dir.empty()) return false;
+        const std::string bin = dir + "/bin/flutter_subengine";
+        const std::string eng = dir + "/lib/libflutter_engine.so";
+        const std::string icu = dir + "/share/icudtl.dat";
+        return ::access(bin.c_str(), X_OK) == 0 &&
+               ::access(eng.c_str(), R_OK) == 0 &&
+               ::access(icu.c_str(), R_OK) == 0;
+    };
+    if (const char *envDir = std::getenv("OPENFALCON_COMPAT_FLUTTER_V1_DIR")) {
+        if (envDir[0] && isValidBase(envDir)) return envDir;
+    }
+    std::vector<std::string> cands = {
+        "/userdisk/openfalcon/compat-flutter-v1",
+        "/userdata/openfalcon/compat-flutter-v1",
+    };
+#if defined(OF_PLATFORM_HOST)
+    cands.push_back("./build/host-flutter-v1-pack");
+    cands.push_back("./openfalcon/build/host-flutter-v1-pack");
+    char exeBuf[512] = {};
+    ssize_t exeLen = ::readlink("/proc/self/exe", exeBuf, sizeof(exeBuf) - 1);
+    if (exeLen > 0) {
+        exeBuf[exeLen] = '\0';
+        std::string exeStr(exeBuf);
+        size_t sl = exeStr.rfind('/');
+        if (sl != std::string::npos) {
+            std::string binDir = exeStr.substr(0, sl);
+            cands.push_back(binDir + "/../host-flutter-v1-pack");
+            cands.push_back(binDir + "/host-flutter-v1-pack");
+        }
+    }
+#endif
+    for (const auto &c : cands) {
+        if (isValidBase(c)) return c;
+    }
+    return {};
+}
+
+bool isFlutterV1AddonInstalled() {
+    return !resolveFlutterV1AddonDir().empty();
+}
+
 bool hasRuntimeCapability(const std::string &cap, bool isGpuAccel, const RuntimePlatformProfile &prof) {
     if (cap == "openfalcon" || cap == "spx" || cap == "virtual_fs" ||
         cap == "fs" || cap == "sqlite" || cap == "zip" || cap == "crypto" ||
@@ -692,6 +739,11 @@ bool hasRuntimeCapability(const std::string &cap, bool isGpuAccel, const Runtime
     if (cap == "display.32bpp") {
         return prof.display.drmBpp >= 24;
     }
+    if (cap == "runtime.flutter.v1") {
+        return (sizeof(void *) == 8) &&
+               (runtimeDeviceTier(prof) == "pro") &&
+               isFlutterV1AddonInstalled();
+    }
     return false;
 }
 
@@ -700,7 +752,7 @@ std::vector<std::string> listRuntimeCapabilities(bool isGpuAccel, const RuntimeP
         "openfalcon", "spx", "virtual_fs", "fs", "sqlite", "zip",
         "crypto", "http", "kv", "canvas.2d", "hand.left", "grip.flip180",
         "gpu.gles2", "canvas.glesBatch", "ai.aid", "background.multiTask",
-        "display.32bpp"
+        "display.32bpp", "runtime.flutter.v1"
     };
     std::vector<std::string> out;
     for (const char *c : kKnownCaps) {
