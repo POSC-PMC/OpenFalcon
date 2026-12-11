@@ -8,10 +8,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OF_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-ENGINE_REV="ef0cd00091"
-FRAMEWORK_REV="edada7c56e"
-FLUTTER_VER="3.32.8"
-ELINUX_BASE_URL="https://github.com/sony/flutter-embedded-linux/releases/download/${ENGINE_REV}"
+ENGINE_REV="af7e796e16"
+ENG_FULL_REV="af7e796e161ae0bb1ff0758c71a7105418bd9ded"
+FRAMEWORK_REV="6a19cca564"
+FLUTTER_VER="3.47.5"
+VM_SNAPSHOT_HASH="0451907c2eaa8467e848c0067bfe8ed4"
+DENIAL_BASE_URL="https://github.com/denialwm/denial/releases/download/v0.7.0"
+FLUTTER_INFRA_BASE="${FLUTTER_STORAGE_BASE_URL:-https://storage.flutter-io.cn}/flutter_infra_release/flutter/${ENG_FULL_REV}"
 
 MODE="${1:-all}"
 shift || true
@@ -38,7 +41,7 @@ else
 fi
 
 DL_DIR="${OF_DL_DIR:-${SDK_ROOT}/.dl}"
-ENG_CACHE="${DL_DIR}/flutter-${ENGINE_REV}"
+ENG_CACHE="${DL_DIR}/flutter-${FLUTTER_VER}-${ENGINE_REV}"
 BOOKWORM_SYSROOT="${BOOKWORM_SYSROOT:-${SDK_ROOT}/bookworm-sysroot}"
 
 dl_file() {
@@ -54,9 +57,9 @@ dl_file() {
 
 ensure_deps() {
     mkdir -p "${ENG_CACHE}"
-    dl_file "${ELINUX_BASE_URL}/elinux-common.zip" "${ENG_CACHE}/elinux-common.zip"
     if [[ "${ARCH}" == "aarch64" ]]; then
-        dl_file "${ELINUX_BASE_URL}/elinux-arm64-release.zip" "${ENG_CACHE}/elinux-arm64-release.zip"
+        dl_file "${DENIAL_BASE_URL}/denial-flutter-engine_0.7.0-1_arm64.deb" "${ENG_CACHE}/denial-flutter-engine_0.7.0-1_arm64.deb"
+        dl_file "${FLUTTER_INFRA_BASE}/linux-arm64-release/linux-arm64-flutter-gtk.zip" "${ENG_CACHE}/linux-arm64-flutter-gtk.zip"
         if [[ ! -f "${BOOKWORM_SYSROOT}/lib/aarch64-linux-gnu/libc.so.6" || \
               ! -f "${BOOKWORM_SYSROOT}/usr/lib/aarch64-linux-gnu/libfontconfig.so.1" ]]; then
             if [[ -x "${OF_DIR}/../scripts/setup-bookworm-sysroot.sh" ]]; then
@@ -67,7 +70,7 @@ ensure_deps() {
             fi
         fi
     elif [[ "${ARCH}" == "x86_64" ]]; then
-        dl_file "${ELINUX_BASE_URL}/elinux-x64-release.zip" "${ENG_CACHE}/elinux-x64-release.zip"
+        dl_file "${DENIAL_BASE_URL}/denial-flutter-engine_0.7.0-1_amd64.deb" "${ENG_CACHE}/denial-flutter-engine_0.7.0-1_amd64.deb"
     else
         echo "[compat-flutter-v1] Unsupported arch '${ARCH}' (expected aarch64 or x86_64)" >&2
         exit 1
@@ -136,17 +139,17 @@ PYEOF
 package_pack() {
     ensure_deps
 
-    local build_dir pack_dir strip_bin readelf_bin eng_zip
+    local build_dir pack_dir strip_bin readelf_bin eng_deb
     if [[ "${ARCH}" == "aarch64" ]]; then
         build_dir="${FLUTTER_V1_BUILD_DIR:-${OF_DIR}/build/compat-flutter-v1}"
         pack_dir="${FLUTTER_V1_PACK_DIR:-${OF_DIR}/build/compat-flutter-v1-pack}"
-        eng_zip="${ENG_CACHE}/elinux-arm64-release.zip"
+        eng_deb="${ENG_CACHE}/denial-flutter-engine_0.7.0-1_arm64.deb"
         strip_bin="aarch64-linux-gnu-strip"
         readelf_bin="aarch64-linux-gnu-readelf"
     else
         build_dir="${FLUTTER_V1_BUILD_DIR:-${OF_DIR}/build/host-flutter-v1}"
         pack_dir="${FLUTTER_V1_PACK_DIR:-${OF_DIR}/build/host-flutter-v1-pack}"
-        eng_zip="${ENG_CACHE}/elinux-x64-release.zip"
+        eng_deb="${ENG_CACHE}/denial-flutter-engine_0.7.0-1_amd64.deb"
         strip_bin="strip"
         readelf_bin="readelf"
     fi
@@ -157,28 +160,40 @@ package_pack() {
     fi
 
     local stage_dir="${pack_dir}.staging"
+    local deb_tmp
+    deb_tmp="$(mktemp -d)"
     rm -rf "${stage_dir}"
-    mkdir -p "${stage_dir}/bin" "${stage_dir}/lib" "${stage_dir}/share"
+    mkdir -p "${stage_dir}/bin" "${stage_dir}/lib" "${stage_dir}/share/licenses"
 
     cp -f "${build_dir}/flutter_subengine" "${stage_dir}/bin/flutter_subengine"
     chmod 0755 "${stage_dir}/bin/flutter_subengine"
 
-    python3 - "${ENG_CACHE}/elinux-common.zip" "${eng_zip}" "${stage_dir}" <<'PYEOF'
-import os, sys, zipfile
+    (
+        cd "${deb_tmp}"
+        ar x "${eng_deb}"
+        tar -xf data.tar.*
+    )
+    cp -f "${deb_tmp}/usr/lib/denial/flutter/data/icudtl.dat" "${stage_dir}/share/icudtl.dat"
+    cp -f "${deb_tmp}/usr/lib/denial/flutter/lib/libflutter_engine.so" "${stage_dir}/lib/libflutter_engine.so"
+    chmod 0755 "${stage_dir}/lib/libflutter_engine.so"
+    for lic in LICENSE.flutter LICENSE.third_party; do
+        if [[ -f "${deb_tmp}/usr/share/licenses/denial-flutter-engine/${lic}" ]]; then
+            cp -f "${deb_tmp}/usr/share/licenses/denial-flutter-engine/${lic}" "${stage_dir}/share/licenses/${lic}"
+        fi
+    done
+    rm -rf "${deb_tmp}"
 
-common_zip, eng_zip, stage_dir = sys.argv[1:4]
-with zipfile.ZipFile(common_zip, "r") as zc:
-    icu_data = zc.read("icu/icudtl.dat")
-    with open(os.path.join(stage_dir, "share", "icudtl.dat"), "wb") as wf:
-        wf.write(icu_data)
+    for ca_cand in /etc/ssl/certs/ca-certificates.crt /etc/ca-certificates/extracted/tls-ca-bundle.pem; do
+        if [[ -s "${ca_cand}" ]]; then
+            cp -f "${ca_cand}" "${stage_dir}/share/ca-certificates.crt"
+            break
+        fi
+    done
 
-with zipfile.ZipFile(eng_zip, "r") as ze:
-    so_name = [n for n in ze.namelist() if n.endswith("libflutter_engine.so")][0]
-    so_out = os.path.join(stage_dir, "lib", "libflutter_engine.so")
-    with open(so_out, "wb") as wf:
-        wf.write(ze.read(so_name))
-    os.chmod(so_out, 0o755)
-PYEOF
+    if ! python3 -c 'import sys; sys.exit(0 if sys.argv[1].encode() in open(sys.argv[2], "rb").read() else 1)' "${VM_SNAPSHOT_HASH}" "${stage_dir}/lib/libflutter_engine.so"; then
+        echo "[compat-flutter-v1] ERROR: libflutter_engine.so missing expected Dart VM hash ${VM_SNAPSHOT_HASH}" >&2
+        exit 1
+    fi
 
     if command -v "${strip_bin}" >/dev/null 2>&1; then
         "${strip_bin}" --strip-unneeded "${stage_dir}/bin/flutter_subengine" || true

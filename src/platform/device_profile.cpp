@@ -718,6 +718,52 @@ bool isFlutterV1AddonInstalled() {
     return !resolveFlutterV1AddonDir().empty();
 }
 
+std::string resolveAddonDir(const std::string &addonId) {
+    if (addonId.empty()) return {};
+    if (addonId == "compat-flutter-v1") return resolveFlutterV1AddonDir();
+
+    auto isValidAddon = [&](const std::string &dir) -> bool {
+        if (dir.empty()) return false;
+        if (addonId == "media-mpv-v1") {
+            return (::access((dir + "/lib/libmpv.so.2").c_str(), R_OK) == 0) ||
+                   (::access((dir + "/lib/libmpv.so").c_str(), R_OK) == 0);
+        }
+        return dirExists(dir);
+    };
+
+    std::vector<std::string> cands;
+    if (const char *envDir = std::getenv("OPENFALCON_ADDONS_DIR")) {
+        if (envDir[0]) cands.push_back(std::string(envDir) + "/" + addonId);
+    }
+    cands.push_back("/userdisk/openfalcon/addons/" + addonId);
+    cands.push_back("/userdata/openfalcon/addons/" + addonId);
+    cands.push_back("/usr/share/openfalcon/addons/" + addonId);
+#if defined(OF_PLATFORM_HOST)
+    cands.push_back("./build/addon-" + addonId + "-pack");
+    cands.push_back("./openfalcon/build/addon-" + addonId + "-pack");
+    char exeBuf[512] = {};
+    ssize_t exeLen = ::readlink("/proc/self/exe", exeBuf, sizeof(exeBuf) - 1);
+    if (exeLen > 0) {
+        exeBuf[exeLen] = '\0';
+        std::string exeStr(exeBuf);
+        size_t sl = exeStr.rfind('/');
+        if (sl != std::string::npos) {
+            std::string binDir = exeStr.substr(0, sl);
+            cands.push_back(binDir + "/../addon-" + addonId + "-pack");
+            cands.push_back(binDir + "/addon-" + addonId + "-pack");
+        }
+    }
+#endif
+    for (const auto &c : cands) {
+        if (isValidAddon(c)) return c;
+    }
+    return {};
+}
+
+bool isMediaMpvV1AddonInstalled() {
+    return !resolveAddonDir("media-mpv-v1").empty();
+}
+
 bool hasRuntimeCapability(const std::string &cap, bool isGpuAccel, const RuntimePlatformProfile &prof) {
     if (cap == "openfalcon" || cap == "spx" || cap == "virtual_fs" ||
         cap == "fs" || cap == "sqlite" || cap == "zip" || cap == "crypto" ||
@@ -744,6 +790,9 @@ bool hasRuntimeCapability(const std::string &cap, bool isGpuAccel, const Runtime
                (runtimeDeviceTier(prof) == "pro") &&
                isFlutterV1AddonInstalled();
     }
+    if (cap == "addon.media.mpv.v1") {
+        return (sizeof(void *) == 8) && isMediaMpvV1AddonInstalled();
+    }
     return false;
 }
 
@@ -752,7 +801,7 @@ std::vector<std::string> listRuntimeCapabilities(bool isGpuAccel, const RuntimeP
         "openfalcon", "spx", "virtual_fs", "fs", "sqlite", "zip",
         "crypto", "http", "kv", "canvas.2d", "hand.left", "grip.flip180",
         "gpu.gles2", "canvas.glesBatch", "ai.aid", "background.multiTask",
-        "display.32bpp", "runtime.flutter.v1"
+        "display.32bpp", "runtime.flutter.v1", "addon.media.mpv.v1"
     };
     std::vector<std::string> out;
     for (const char *c : kKnownCaps) {

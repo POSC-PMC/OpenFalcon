@@ -951,6 +951,16 @@ SubEngineCandidate detectSubEngineForApp(const std::string &workspaceDir,
             return cand;
         }
 
+        const bool needsMpv =
+            std::find(ofManifest.requiresCapabilities.begin(),
+                      ofManifest.requiresCapabilities.end(),
+                      "addon.media.mpv.v1") != ofManifest.requiresCapabilities.end();
+        if (needsMpv && !openfalcon::isMediaMpvV1AddonInstalled()) {
+            cand.guardTitle = "缺少媒体扩展包";
+            cand.guardDetail = "「" + appNameForUi + "」需要缺少媒体扩展包 (media-mpv-v1)，请先安装";
+            return cand;
+        }
+
         std::string appAbiPath = flutterDir + "/abi.json";
         std::string engAbiPath = baseDir + "/engine-abi.json";
         std::string appAbiTxt = readSmallTextFile(appAbiPath);
@@ -1189,10 +1199,38 @@ public:
         std::string shmFdEnv = std::to_string(mUiShmFd);
         std::string vfbFdEnv = (mVfbShmFd >= 0) ? std::to_string(mVfbShmFd) : std::string("-1");
         std::string ipcFdEnv = std::to_string(sv[1]);
-        std::string ldLibPath = (mKind == SubEngineKind::FlutterV1)
-                                    ? (cand.libDir + ":" + workspaceDir + "/of_flutter")
-                                    : (cand.libDir + ":" + workspaceDir + "/libs:" +
-                                       workspaceDir + "/libs/armeabi-v7a:" + workspaceDir + "/libs/arm");
+        std::string mediaMpvDir;
+        std::string mediaMpvAlsaDir;
+        std::string ldLibPath;
+        if (mKind == SubEngineKind::FlutterV1) {
+            std::vector<std::string> libDirs;
+            std::string appLibDir = workspaceDir + "/of_flutter/lib";
+            if (::access(appLibDir.c_str(), F_OK) == 0) libDirs.push_back(appLibDir);
+            mediaMpvDir = openfalcon::resolveAddonDir("media-mpv-v1");
+            if (!mediaMpvDir.empty()) {
+                std::string mpvLib = mediaMpvDir + "/lib";
+                if (::access(mpvLib.c_str(), F_OK) == 0) libDirs.push_back(mpvLib);
+                std::string alsaCand = mpvLib + "/alsa-lib";
+                if (::access(alsaCand.c_str(), F_OK) == 0) mediaMpvAlsaDir = alsaCand;
+            }
+            libDirs.push_back(cand.libDir);
+            libDirs.push_back(workspaceDir + "/of_flutter");
+            // Append host GPU driver dirs at tail so Bookworm sidecar libs take precedence
+            // while vendor libEGL/libGLESv2/libmali resolve for headless Impeller GLES.
+            if (::access("/usr/lib/aarch64-linux-gnu", F_OK) == 0) {
+                libDirs.push_back("/usr/lib/aarch64-linux-gnu");
+            }
+            if (::access("/usr/lib", F_OK) == 0) {
+                libDirs.push_back("/usr/lib");
+            }
+            for (size_t i = 0; i < libDirs.size(); ++i) {
+                if (i > 0) ldLibPath.push_back(':');
+                ldLibPath += libDirs[i];
+            }
+        } else {
+            ldLibPath = cand.libDir + ":" + workspaceDir + "/libs:" +
+                        workspaceDir + "/libs/armeabi-v7a:" + workspaceDir + "/libs/arm";
+        }
         std::string vuePath = cand.compatBaseDir + "/vue.runtime.common.prod.js";
         std::string effectivePage = entryPage.empty() ? std::string("index") : entryPage;
         std::string tmpDirEnv = openfalcon::resolveAppTempDirectory(appId, profile);
@@ -1249,6 +1287,7 @@ public:
                 ::setenv("OPENFALCON_COMPAT_DIR", cand.compatBaseDir.c_str(), 1);
                 ::setenv("OPENFALCON_DIR_APP", workspaceDir.c_str(), 1);
                 ::setenv("OPENFALCON_DIR_DATA", dataDir.c_str(), 1);
+                ::setenv("OF_SUBENGINE_DATA_DIR", dataDir.c_str(), 1);
                 ::setenv("OPENFALCON_DIR_TMP", tmpDirEnv.c_str(), 1);
                 ::setenv("OPENFALCON_DIR_SHARED", sharedDirEnv.c_str(), 1);
                 ::setenv("OPENFALCON_DESIGN_HEIGHT", designHeightStr.c_str(), 1);
@@ -1256,6 +1295,12 @@ public:
                 ::setenv("OPENFALCON_PLATFORM_ID", profile.platformId.c_str(), 1);
                 ::setenv("OPENFALCON_DEVICE_MODEL", profile.deviceModel.c_str(), 1);
                 ::setenv("OPENFALCON_SHORT_MODEL", profile.shortModel.c_str(), 1);
+                if (!mediaMpvDir.empty()) {
+                    ::setenv("OPENFALCON_ADDON_MPV_DIR", mediaMpvDir.c_str(), 1);
+                }
+                if (!mediaMpvAlsaDir.empty()) {
+                    ::setenv("ALSA_PLUGIN_DIR", mediaMpvAlsaDir.c_str(), 1);
+                }
             } else if (::access(vuePath.c_str(), R_OK) == 0) {
                 ::setenv("OPENFALCON_VUE_RUNTIME", vuePath.c_str(), 1);
             }
@@ -4278,6 +4323,7 @@ private:
         }
     }
 
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
     void handleSubEngineRpc(SubEngineHostController *sub,
                             const SubEngineHostController::ChannelRpcReqItem &rpc) {
         if (!sub) return;
@@ -4384,6 +4430,76 @@ private:
             sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":true}");
             return;
         }
+        if (m == "audio.getVolume" || m == "audio.setVolume") {
+            static int sCachedVolPct = 60;
+            auto runAmixer = [](const std::string &cmd) -> std::string {
+                std::string out;
+                if (FILE *fp = ::popen(cmd.c_str(), "r")) {
+                    char buf[256];
+                    while (std::fgets(buf, sizeof(buf), fp)) out += buf;
+                    ::pclose(fp);
+                }
+                return out;
+            };
+            auto parseAmixerPct = [](const std::string &out, int &outPct) -> bool {
+                size_t lb = out.find('[');
+                size_t pc = (lb != std::string::npos) ? out.find("%]", lb) : std::string::npos;
+                if (pc == std::string::npos) return false;
+                outPct = std::clamp(std::atoi(out.substr(lb + 1, pc - lb - 1).c_str()), 0, 100);
+                return true;
+            };
+            const int profCard = mProfile.hal.alsaCard;
+            std::vector<std::pair<int, std::string>> mixerCands = {
+                {1, "Master"},
+                {profCard, "Master"},
+            };
+            if (!mProfile.hal.alsaVolumeControl.empty()) {
+                mixerCands.emplace_back(profCard, mProfile.hal.alsaVolumeControl);
+            }
+            if (m == "audio.getVolume") {
+                int pct = sCachedVolPct;
+                for (const auto &mc : mixerCands) {
+                    char cmd[192];
+                    std::snprintf(cmd, sizeof(cmd), "amixer -c %d sget '%s' 2>/dev/null",
+                                  mc.first, mc.second.c_str());
+                    if (parseAmixerPct(runAmixer(cmd), pct)) {
+                        sCachedVolPct = pct;
+                        break;
+                    }
+                }
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "{\"percent\":%d,\"level\":%.4f}",
+                              pct, static_cast<double>(pct) / 100.0);
+                sub->sendChannelRpcResp(rpc.reqId, true, buf);
+                return;
+            }
+            int pct = jsonExtractFieldInt(rpc.argsJson, "percent", -1);
+            if (pct < 0) {
+                std::string err;
+                JQuick::Json parsed = JQuick::Json::parse(rpc.argsJson, err);
+                if (err.empty() && parsed.is_object() && parsed["level"].is_number()) {
+                    pct = static_cast<int>(std::lround(parsed["level"].number_value() * 100.0));
+                }
+            }
+            if (pct < 0) pct = sCachedVolPct;
+            pct = std::clamp(pct, 0, 100);
+            sCachedVolPct = pct;
+            bool okSet = false;
+            for (const auto &mc : mixerCands) {
+                char cmd[192];
+                std::snprintf(cmd, sizeof(cmd), "amixer -c %d -q sset '%s' %d%% 2>/dev/null",
+                              mc.first, mc.second.c_str(), pct);
+                if (::system(cmd) == 0) {
+                    okSet = true;
+                    break;
+                }
+            }
+            char buf[112];
+            std::snprintf(buf, sizeof(buf), "{\"ok\":%s,\"percent\":%d,\"level\":%.4f}",
+                          okSet ? "true" : "false", pct, static_cast<double>(pct) / 100.0);
+            sub->sendChannelRpcResp(rpc.reqId, true, buf);
+            return;
+        }
         if (m == "app.finish") {
             sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":true}");
             std::string target = popPreviousAppOrHome();
@@ -4404,6 +4520,7 @@ private:
         }
         sub->sendChannelRpcResp(rpc.reqId, false, "\"unknown method: " + jsonEscapeStr(m) + "\"");
     }
+#endif
 
     void drainAidEvents() {
         std::vector<std::pair<std::string, std::string>> batch;

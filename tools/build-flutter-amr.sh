@@ -9,19 +9,26 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OF_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-ENGINE_REV="ef0cd00091"
-FRAMEWORK_REV="edada7c56e"
-FLUTTER_VER="3.32.8"
+ENGINE_REV="af7e796e16"
+FRAMEWORK_REV="6a19cca564"
+FLUTTER_VER="3.47.5"
 FLUTTER_SDK_URL="https://storage.flutter-io.cn/flutter_infra_release/releases/stable/linux/flutter_linux_${FLUTTER_VER}-stable.tar.xz"
 
 PROJ_DIR="${OF_DIR}/../openfalcon-sdk/flutter/templates/starter_flutter_strip"
+FLUTTER_ROOT_OVERRIDE=""
 OUT_AMR=""
 WITH_HOST_X64=0
+DART_DEFINES=()
+NATIVE_LIBS=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --project)
             PROJ_DIR="$(cd "$2" && pwd)"
+            shift 2
+            ;;
+        --flutter-root)
+            FLUTTER_ROOT_OVERRIDE="$(cd "$2" && pwd)"
             shift 2
             ;;
         --out)
@@ -31,6 +38,14 @@ while [[ $# -gt 0 ]]; do
         --with-host-x64)
             WITH_HOST_X64=1
             shift
+            ;;
+        --dart-define)
+            DART_DEFINES+=("$2")
+            shift 2
+            ;;
+        --native-lib)
+            NATIVE_LIBS+=("$2")
+            shift 2
             ;;
         *)
             echo "Unknown option: $1" >&2
@@ -50,15 +65,20 @@ else
     SDK_ROOT="${OF_DIR}/build/sdk"
 fi
 DL_DIR="${OF_DL_DIR:-${SDK_ROOT}/.dl}"
-ENG_CACHE="${DL_DIR}/flutter-${ENGINE_REV}"
+ENG_CACHE="${DL_DIR}/flutter-${FLUTTER_VER}-${ENGINE_REV}"
+BOOKWORM_SYSROOT="${BOOKWORM_SYSROOT:-${SDK_ROOT}/bookworm-sysroot}"
 FLUTTER_SDK_PARENT="${DL_DIR}/flutter-sdk-${FLUTTER_VER}"
-FLUTTER_ROOT="${FLUTTER_SDK_PARENT}/flutter"
+if [[ -n "${FLUTTER_ROOT_OVERRIDE}" ]]; then
+    FLUTTER_ROOT="${FLUTTER_ROOT_OVERRIDE}"
+else
+    FLUTTER_ROOT="${FLUTTER_SDK_PARENT}/flutter"
+fi
 
 export PUB_HOSTED_URL="${PUB_HOSTED_URL:-https://pub.dev}"
 export FLUTTER_STORAGE_BASE_URL="${FLUTTER_STORAGE_BASE_URL:-https://storage.flutter-io.cn}"
 export PUB_CACHE="${PUB_CACHE:-${DL_DIR}/pub-cache}"
 
-if [[ ! -x "${FLUTTER_ROOT}/bin/flutter" ]]; then
+if [[ -z "${FLUTTER_ROOT_OVERRIDE}" && ! -x "${FLUTTER_ROOT}/bin/flutter" ]]; then
     mkdir -p "${FLUTTER_SDK_PARENT}"
     TAR_FILE="${DL_DIR}/flutter_linux_${FLUTTER_VER}-stable.tar.xz"
     if [[ ! -s "${TAR_FILE}" ]]; then
@@ -71,7 +91,7 @@ if [[ ! -x "${FLUTTER_ROOT}/bin/flutter" ]]; then
     tar -xf "${TAR_FILE}" -C "${FLUTTER_SDK_PARENT}"
 fi
 
-# Ensure arm64 (and optional x64) elinux gen_snapshot artifacts are cached
+# Ensure arm64 (and optional x64) engine/gen_snapshot artifacts are cached
 "${SCRIPT_DIR}/build-compat-flutter.sh" deps --arch aarch64
 if [[ "${WITH_HOST_X64}" -eq 1 ]]; then
     "${SCRIPT_DIR}/build-compat-flutter.sh" deps --arch x86_64
@@ -89,6 +109,21 @@ if [[ -n "${SSL_CERT_FILE:-}" && -f "${SSL_CERT_FILE}" ]]; then
     DART_CERT_ARGS+=(--root-certs-file="${SSL_CERT_FILE}")
 elif [[ -n "${CURL_CA_BUNDLE:-}" && -f "${CURL_CA_BUNDLE}" ]]; then
     DART_CERT_ARGS+=(--root-certs-file="${CURL_CA_BUNDLE}")
+fi
+
+DARTDEV_AOT="${FLUTTER_ROOT}/bin/cache/dart-sdk/bin/snapshots/dartdev_aot.dart.snapshot"
+run_dart_pub_get() {
+    local target_dir="$1"
+    if [[ -f "${DARTDEV_AOT}" && -x "${DART_AOT_BIN}" ]]; then
+        (cd "${target_dir}" && FLUTTER_ROOT="${FLUTTER_ROOT}" "${DART_AOT_BIN}" "${DART_CERT_ARGS[@]}" "${DARTDEV_AOT}" pub get --no-precompile)
+    else
+        (cd "${target_dir}" && FLUTTER_ROOT="${FLUTTER_ROOT}" "${DART_BIN}" "${DART_CERT_ARGS[@]}" pub get --no-precompile)
+    fi
+}
+
+# Bootstrap flutter_tools package config over proxy TLS if missing
+if [[ ! -f "${FLUTTER_ROOT}/packages/flutter_tools/.dart_tool/package_config.json" ]]; then
+    run_dart_pub_get "${FLUTTER_ROOT}/packages/flutter_tools" >/dev/null
 fi
 
 # Precache desktop artifacts so patched_sdk & frontend_server snapshot exist
@@ -112,11 +147,23 @@ if [[ -z "${OUT_AMR}" ]]; then
     OUT_AMR="${PROJ_DIR}/dist/${APP_ID}.amr"
 fi
 
+BUNDLE_DEFINE_ARGS=()
+FRONTEND_DEFINE_ARGS=()
+for d in "${DART_DEFINES[@]+"${DART_DEFINES[@]}"}"; do
+    BUNDLE_DEFINE_ARGS+=(--dart-define="${d}")
+    FRONTEND_DEFINE_ARGS+=(-D"${d}")
+done
+
 echo "[build-flutter-amr] Building '${APP_NAME}' (${APP_ID}, pkg=${PKG_NAME})..."
+DARTDEV_AOT="${FLUTTER_ROOT}/bin/cache/dart-sdk/bin/snapshots/dartdev_aot.dart.snapshot"
 (
     cd "${PROJ_DIR}"
-    FLUTTER_ROOT="${FLUTTER_ROOT}" "${DART_BIN}" "${DART_CERT_ARGS[@]}" pub get --no-precompile
-    "${FLUTTER_BIN}" --no-version-check --suppress-analytics build bundle --release --no-pub
+    if [[ -f "${DARTDEV_AOT}" && -x "${DART_AOT_BIN}" ]]; then
+        FLUTTER_ROOT="${FLUTTER_ROOT}" "${DART_AOT_BIN}" "${DART_CERT_ARGS[@]}" "${DARTDEV_AOT}" pub get --no-precompile
+    else
+        FLUTTER_ROOT="${FLUTTER_ROOT}" "${DART_BIN}" "${DART_CERT_ARGS[@]}" pub get --no-precompile
+    fi
+    OPENFALCON_SKIP_CNATIVEAPI=1 "${FLUTTER_BIN}" --no-version-check --suppress-analytics build bundle --release --no-pub "${BUNDLE_DEFINE_ARGS[@]+"${BUNDLE_DEFINE_ARGS[@]}"}"
 )
 
 STAGE="$(mktemp -d)"
@@ -166,8 +213,10 @@ fi
 "${FRONTEND_RUNNER}" "${FRONTEND_SNAP}" \
     --sdk-root "${PATCHED_SDK}" \
     --target=flutter \
+    --target-os=linux \
     --no-print-incremental-dependencies \
     -Ddart.vm.product=true \
+    "${FRONTEND_DEFINE_ARGS[@]+"${FRONTEND_DEFINE_ARGS[@]}"}" \
     --aot --tfa \
     --packages "${PROJ_DIR}/.dart_tool/package_config.json" \
     --output-dill "${STAGE}/tools/app.dill" \
@@ -187,9 +236,10 @@ os.chmod(out_bin, 0o755)
 PYEOF
 }
 
-echo "[build-flutter-amr] Generating ARM64 AOT ELF (libapp.so)..."
-extract_gen_snapshot "${ENG_CACHE}/elinux-arm64-release.zip" "${STAGE}/tools/gen_snapshot_arm64"
-"${STAGE}/tools/gen_snapshot_arm64" \
+echo "[build-flutter-amr] Generating ARM64 AOT ELF (libapp.so) via qemu-aarch64..."
+extract_gen_snapshot "${ENG_CACHE}/linux-arm64-flutter-gtk.zip" "${STAGE}/tools/gen_snapshot_arm64"
+/usr/bin/qemu-aarch64 -L "${BOOKWORM_SYSROOT}" \
+    "${STAGE}/tools/gen_snapshot_arm64" \
     --deterministic \
     --snapshot_kind=app-aot-elf \
     --elf="${STAGE}/of_flutter/libapp.so" \
@@ -198,13 +248,33 @@ extract_gen_snapshot "${ENG_CACHE}/elinux-arm64-release.zip" "${STAGE}/tools/gen
 
 if [[ "${WITH_HOST_X64}" -eq 1 ]]; then
     echo "[build-flutter-amr] Generating x86_64 host AOT ELF (libapp_x64.so)..."
-    extract_gen_snapshot "${ENG_CACHE}/elinux-x64-release.zip" "${STAGE}/tools/gen_snapshot_x64"
-    "${STAGE}/tools/gen_snapshot_x64" \
+    HOST_GEN_SNAP=""
+    for cand in \
+        "${FLUTTER_ROOT}/bin/cache/artifacts/engine/linux-x64-release/gen_snapshot" \
+        "${FLUTTER_ROOT}/bin/cache/artifacts/engine/linux-x64/gen_snapshot"; do
+        if [[ -x "${cand}" ]]; then
+            HOST_GEN_SNAP="${cand}"
+            break
+        fi
+    done
+    if [[ -z "${HOST_GEN_SNAP}" ]]; then
+        echo "[build-flutter-amr] ERROR: Missing linux-x64 release gen_snapshot under ${FLUTTER_ROOT}" >&2
+        exit 1
+    fi
+    "${HOST_GEN_SNAP}" \
         --deterministic \
         --snapshot_kind=app-aot-elf \
         --elf="${STAGE}/of_flutter/libapp_x64.so" \
         --strip \
         "${STAGE}/tools/app.dill"
+fi
+
+if [[ ${#NATIVE_LIBS[@]} -gt 0 ]]; then
+    mkdir -p "${STAGE}/of_flutter/lib"
+    for nl in "${NATIVE_LIBS[@]}"; do
+        cp -f "${nl}" "${STAGE}/of_flutter/lib/$(basename "${nl}")"
+        chmod 0755 "${STAGE}/of_flutter/lib/$(basename "${nl}")"
+    done
 fi
 
 rm -rf "${STAGE}/tools"

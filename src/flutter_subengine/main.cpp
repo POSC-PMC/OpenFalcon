@@ -22,6 +22,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <queue>
+#include <set>
 #include <string>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
@@ -31,6 +32,103 @@
 #include <vector>
 
 namespace {
+
+// Self-contained minimal EGL & GLES2/3 types/constants (zero external GL headers).
+using OfEglDisplay = void *;
+using OfEglConfig = void *;
+using OfEglContext = void *;
+using OfEglSurface = void *;
+using OfEglNativeDisplay = void *;
+using OfEglNativeWindow = void *;
+using OfEglBool = unsigned int;
+using OfEglInt = int;
+using OfEglEnum = unsigned int;
+using OfGlUint = unsigned int;
+using OfGlInt = int;
+using OfGlSizei = int;
+using OfGlEnum = unsigned int;
+using OfGlBoolean = unsigned char;
+
+constexpr OfEglDisplay kEglNoDisplay = nullptr;
+constexpr OfEglContext kEglNoContext = nullptr;
+constexpr OfEglSurface kEglNoSurface = nullptr;
+constexpr OfEglNativeDisplay kEglDefaultDisplay = nullptr;
+constexpr OfEglBool kEglFalse = 0;
+constexpr OfEglBool kEglTrue = 1;
+constexpr OfEglEnum kEglOpenGlEsApi = 0x30A0u;
+constexpr OfEglInt kEglSurfaceType = 0x3033;
+constexpr OfEglInt kEglPbufferBit = 0x0001;
+constexpr OfEglInt kEglRenderableType = 0x3040;
+constexpr OfEglInt kEglOpenGlEs2Bit = 0x0004;
+constexpr OfEglInt kEglOpenGlEs3BitKhr = 0x0040;
+constexpr OfEglInt kEglRedSize = 0x3024;
+constexpr OfEglInt kEglGreenSize = 0x3023;
+constexpr OfEglInt kEglBlueSize = 0x3022;
+constexpr OfEglInt kEglAlphaSize = 0x3021;
+constexpr OfEglInt kEglStencilSize = 0x3026;
+constexpr OfEglInt kEglDepthSize = 0x3025;
+constexpr OfEglInt kEglWidth = 0x3057;
+constexpr OfEglInt kEglHeight = 0x3056;
+constexpr OfEglInt kEglContextClientVersion = 0x3098;
+constexpr OfEglInt kEglNone = 0x3038;
+constexpr OfEglEnum kEglPlatformSurfacelessMesa = 0x31DDu;
+
+constexpr OfGlEnum kGlFramebuffer = 0x8D40u;
+constexpr OfGlEnum kGlRenderbuffer = 0x8D41u;
+constexpr OfGlEnum kGlColorAttachment0 = 0x8CE0u;
+constexpr OfGlEnum kGlDepthAttachment = 0x8D00u;
+constexpr OfGlEnum kGlStencilAttachment = 0x8D20u;
+constexpr OfGlEnum kGlFramebufferComplete = 0x8CD5u;
+constexpr OfGlEnum kGlTexture2d = 0x0DE1u;
+constexpr OfGlEnum kGlTextureMinFilter = 0x2801u;
+constexpr OfGlEnum kGlTextureMagFilter = 0x2800u;
+constexpr OfGlEnum kGlTextureWrapS = 0x2802u;
+constexpr OfGlEnum kGlTextureWrapT = 0x2803u;
+constexpr OfGlInt kGlLinear = 0x2601;
+constexpr OfGlInt kGlClampToEdge = 0x812F;
+constexpr OfGlEnum kGlRgba = 0x1908u;
+constexpr OfGlEnum kGlUnsignedByte = 0x1401u;
+constexpr OfGlEnum kGlStencilIndex8 = 0x8D48u;
+constexpr OfGlEnum kGlDepth24Stencil8 = 0x88F0u;
+constexpr OfGlEnum kGlPackAlignment = 0x0CF5u;
+
+struct EglProcs {
+    OfEglDisplay (*getDisplay)(OfEglNativeDisplay) = nullptr;
+    OfEglDisplay (*getPlatformDisplay)(OfEglEnum, void *, const intptr_t *) = nullptr;
+    OfEglDisplay (*getPlatformDisplayExt)(OfEglEnum, void *, const OfEglInt *) = nullptr;
+    OfEglBool (*initialize)(OfEglDisplay, OfEglInt *, OfEglInt *) = nullptr;
+    OfEglBool (*terminate)(OfEglDisplay) = nullptr;
+    OfEglBool (*bindApi)(OfEglEnum) = nullptr;
+    OfEglBool (*chooseConfig)(OfEglDisplay, const OfEglInt *, OfEglConfig *, OfEglInt, OfEglInt *) = nullptr;
+    OfEglSurface (*createPbufferSurface)(OfEglDisplay, OfEglConfig, const OfEglInt *) = nullptr;
+    OfEglBool (*destroySurface)(OfEglDisplay, OfEglSurface) = nullptr;
+    OfEglContext (*createContext)(OfEglDisplay, OfEglConfig, OfEglContext, const OfEglInt *) = nullptr;
+    OfEglBool (*destroyContext)(OfEglDisplay, OfEglContext) = nullptr;
+    OfEglBool (*makeCurrent)(OfEglDisplay, OfEglSurface, OfEglSurface, OfEglContext) = nullptr;
+    OfEglInt (*getError)() = nullptr;
+    void *(*getProcAddress)(const char *) = nullptr;
+};
+
+struct GlesProcs {
+    void (*genFramebuffers)(OfGlSizei, OfGlUint *) = nullptr;
+    void (*deleteFramebuffers)(OfGlSizei, const OfGlUint *) = nullptr;
+    void (*bindFramebuffer)(OfGlEnum, OfGlUint) = nullptr;
+    void (*framebufferTexture2d)(OfGlEnum, OfGlEnum, OfGlEnum, OfGlUint, OfGlInt) = nullptr;
+    void (*framebufferRenderbuffer)(OfGlEnum, OfGlEnum, OfGlEnum, OfGlUint) = nullptr;
+    OfGlEnum (*checkFramebufferStatus)(OfGlEnum) = nullptr;
+    void (*genTextures)(OfGlSizei, OfGlUint *) = nullptr;
+    void (*deleteTextures)(OfGlSizei, const OfGlUint *) = nullptr;
+    void (*bindTexture)(OfGlEnum, OfGlUint) = nullptr;
+    void (*texParameteri)(OfGlEnum, OfGlEnum, OfGlInt) = nullptr;
+    void (*texImage2d)(OfGlEnum, OfGlInt, OfGlInt, OfGlSizei, OfGlSizei, OfGlInt, OfGlEnum, OfGlEnum, const void *) = nullptr;
+    void (*genRenderbuffers)(OfGlSizei, OfGlUint *) = nullptr;
+    void (*deleteRenderbuffers)(OfGlSizei, const OfGlUint *) = nullptr;
+    void (*bindRenderbuffer)(OfGlEnum, OfGlUint) = nullptr;
+    void (*renderbufferStorage)(OfGlEnum, OfGlEnum, OfGlSizei, OfGlSizei) = nullptr;
+    void (*pixelStorei)(OfGlEnum, OfGlInt) = nullptr;
+    void (*readPixels)(OfGlInt, OfGlInt, OfGlSizei, OfGlSizei, OfGlEnum, OfGlEnum, void *) = nullptr;
+    void (*flush)() = nullptr;
+};
 
 int parseEnvFd(const char *name) {
     const char *v = std::getenv(name);
@@ -49,6 +147,54 @@ std::string getEnvStr(const char *name, const std::string &fallback = "") {
 bool dirExists(const char *path) {
     struct stat st{};
     return path && path[0] && ::stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+void mkdirsLocal(const std::string &path) {
+    if (path.empty()) return;
+    std::string cur;
+    for (size_t pos = 0; pos < path.size();) {
+        size_t sl = path.find('/', pos + 1);
+        if (sl == std::string::npos) {
+            (void)::mkdir(path.c_str(), 0755);
+            break;
+        }
+        cur = path.substr(0, sl);
+        if (!cur.empty()) (void)::mkdir(cur.c_str(), 0755);
+        pos = sl;
+    }
+}
+
+void bootstrapSandboxEnv(const std::string &appId, const std::string &compatDir) {
+    std::string safeId = appId.empty() ? std::string("flutter_app") : appId;
+    std::string dataDir = getEnvStr("OF_SUBENGINE_DATA_DIR");
+    if (dataDir.empty()) dataDir = getEnvStr("OPENFALCON_DIR_DATA");
+    if (dataDir.empty()) dataDir = "/tmp/of-flutter-data/" + safeId;
+    while (dataDir.size() > 1 && dataDir.back() == '/') dataDir.pop_back();
+
+    std::string xdgData = dataDir + "/xdg_data";
+    std::string xdgConfig = dataDir + "/xdg_config";
+    std::string xdgCache = "/tmp/of-flutter-cache/" + safeId;
+    mkdirsLocal(dataDir);
+    mkdirsLocal(xdgData);
+    mkdirsLocal(xdgConfig);
+    mkdirsLocal(xdgCache);
+
+    ::setenv("HOME", dataDir.c_str(), 1);
+    ::setenv("XDG_DATA_HOME", xdgData.c_str(), 1);
+    ::setenv("XDG_CONFIG_HOME", xdgConfig.c_str(), 1);
+    ::setenv("XDG_CACHE_HOME", xdgCache.c_str(), 1);
+
+    const char *curCert = std::getenv("SSL_CERT_FILE");
+    if (!curCert || !curCert[0] || ::access(curCert, R_OK) != 0) {
+        if (::access("/etc/ssl/certs/ca-certificates.crt", R_OK) == 0) {
+            ::setenv("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt", 1);
+        } else {
+            std::string addonCert = compatDir + "/share/ca-certificates.crt";
+            if (::access(addonCert.c_str(), R_OK) == 0) {
+                ::setenv("SSL_CERT_FILE", addonCert.c_str(), 1);
+            }
+        }
+    }
 }
 
 bool fileReadable(const std::string &path) {
@@ -284,6 +430,15 @@ void bootstrapFontconfig() {
                  "      <family>DejaVu Sans Mono</family>\n"
                  "    </prefer>\n"
                  "  </alias>\n"
+                 "  <alias>\n"
+                 "    <family>Roboto</family>\n"
+                 "    <prefer>\n"
+                 "      <family>HarmonyOS Sans SC</family>\n"
+                 "      <family>Noto Sans SC</family>\n"
+                 "      <family>Alibaba PuHuiTi</family>\n"
+                 "      <family>WenQuanYi Micro Hei</family>\n"
+                 "    </prefer>\n"
+                 "  </alias>\n"
                  "</fontconfig>\n");
     std::fclose(fp);
     ::setenv("FONTCONFIG_FILE", kConfPath, 1);
@@ -376,6 +531,7 @@ public:
             }
         }
 
+        bootstrapSandboxEnv(appId, compatDir);
         bootstrapFontconfig();
 
         std::string engineSo = compatDir + "/lib/libflutter_engine.so";
@@ -464,19 +620,50 @@ public:
         customRunners.struct_size = sizeof(FlutterCustomTaskRunners);
         customRunners.platform_task_runner = &platformRunner;
 
-        FlutterRendererConfig rendererCfg{};
-        rendererCfg.type = kSoftware;
-        rendererCfg.software.struct_size = sizeof(FlutterSoftwareRendererConfig);
-        rendererCfg.software.surface_present_callback =
-            [](void *ud, const void *allocation, size_t rowBytes, size_t height) -> bool {
-            return static_cast<FlutterSubEngineApp *>(ud)->onSoftwarePresent(allocation, rowBytes, height);
-        };
+        std::string useSwEnv = getEnvStr("OPENFALCON_FLUTTER_SOFTWARE");
+        if (useSwEnv != "1") {
+            mUseGl = initHeadlessEgl();
+        }
+        std::fprintf(stderr, "[OpenFalcon/Flutter] Renderer mode: %s\n",
+                     mUseGl ? "kOpenGL (headless EGL/GLES FBO)" : "kSoftware");
 
+        FlutterRendererConfig rendererCfg{};
         std::vector<const char *> engineArgv = {
             "flutter_subengine",
             "--disable-service-auth-codes",
-            "--enable-impeller=false",
         };
+        if (mUseGl) {
+            rendererCfg.type = kOpenGL;
+            rendererCfg.open_gl.struct_size = sizeof(FlutterOpenGLRendererConfig);
+            rendererCfg.open_gl.make_current = [](void *ud) -> bool {
+                return static_cast<FlutterSubEngineApp *>(ud)->onGlMakeCurrent();
+            };
+            rendererCfg.open_gl.clear_current = [](void *ud) -> bool {
+                return static_cast<FlutterSubEngineApp *>(ud)->onGlClearCurrent();
+            };
+            rendererCfg.open_gl.present = [](void *ud) -> bool {
+                return static_cast<FlutterSubEngineApp *>(ud)->onGlPresent();
+            };
+            rendererCfg.open_gl.make_resource_current = [](void *ud) -> bool {
+                return static_cast<FlutterSubEngineApp *>(ud)->onGlMakeResourceCurrent();
+            };
+            rendererCfg.open_gl.fbo_reset_after_present = true;
+            rendererCfg.open_gl.gl_proc_resolver = [](void *ud, const char *name) -> void * {
+                return static_cast<FlutterSubEngineApp *>(ud)->resolveGlProc(name);
+            };
+            rendererCfg.open_gl.fbo_with_frame_info_callback =
+                [](void *ud, const FlutterFrameInfo *info) -> uint32_t {
+                return static_cast<FlutterSubEngineApp *>(ud)->onGlRequestFbo(info);
+            };
+        } else {
+            rendererCfg.type = kSoftware;
+            rendererCfg.software.struct_size = sizeof(FlutterSoftwareRendererConfig);
+            rendererCfg.software.surface_present_callback =
+                [](void *ud, const void *allocation, size_t rowBytes, size_t height) -> bool {
+                return static_cast<FlutterSubEngineApp *>(ud)->onSoftwarePresent(allocation, rowBytes, height);
+            };
+            engineArgv.push_back("--enable-impeller=false");
+        }
         std::string routeArg;
         if (!entryPage.empty() && entryPage != "index" && entryPage != "/") {
             routeArg = "--route=" + entryPage;
@@ -592,6 +779,313 @@ private:
             mProcs.RunTask(mEngine, &t);
         }
         return waitMs;
+    }
+
+    void *openFirstLib(const char *const *cands, size_t count) {
+        for (size_t i = 0; i < count; ++i) {
+            if (!cands[i]) continue;
+            if (void *h = ::dlopen(cands[i], RTLD_NOW | RTLD_LOCAL)) {
+                return h;
+            }
+        }
+        return nullptr;
+    }
+
+    template <typename Fn>
+    bool loadSym(void *handle, const char *name, Fn &out, void *(*fallbackResolver)(const char *) = nullptr) {
+        void *p = handle ? ::dlsym(handle, name) : nullptr;
+        if (!p && fallbackResolver) p = fallbackResolver(name);
+        out = reinterpret_cast<Fn>(p);
+        return out != nullptr;
+    }
+
+    bool initHeadlessEgl() {
+        const char *eglCands[] = {"libEGL.so.1", "/usr/lib/libEGL.so.1", "/usr/lib/libmali.so.1", "libEGL.so"};
+        const char *glesCands[] = {"libGLESv2.so.2", "/usr/lib/libGLESv2.so.2", "/usr/lib/libmali.so.1", "libGLESv2.so"};
+        mEglHandle = openFirstLib(eglCands, sizeof(eglCands) / sizeof(eglCands[0]));
+        mGlesHandle = openFirstLib(glesCands, sizeof(glesCands) / sizeof(glesCands[0]));
+        if (!mEglHandle || !mGlesHandle) {
+            std::fprintf(stderr, "[OpenFalcon/Flutter] Headless EGL dlopen skipped (egl=%p gles=%p: %s)\n",
+                         mEglHandle, mGlesHandle, ::dlerror());
+            return false;
+        }
+
+        if (!loadSym(mEglHandle, "eglGetProcAddress", mEgl.getProcAddress)) {
+            std::fprintf(stderr, "[OpenFalcon/Flutter] Missing eglGetProcAddress\n");
+            return false;
+        }
+        auto eglSym = [&](auto &fn, const char *name) {
+            return loadSym(mEglHandle, name, fn, mEgl.getProcAddress);
+        };
+        if (!eglSym(mEgl.getDisplay, "eglGetDisplay") ||
+            !eglSym(mEgl.initialize, "eglInitialize") ||
+            !eglSym(mEgl.terminate, "eglTerminate") ||
+            !eglSym(mEgl.bindApi, "eglBindAPI") ||
+            !eglSym(mEgl.chooseConfig, "eglChooseConfig") ||
+            !eglSym(mEgl.createPbufferSurface, "eglCreatePbufferSurface") ||
+            !eglSym(mEgl.destroySurface, "eglDestroySurface") ||
+            !eglSym(mEgl.createContext, "eglCreateContext") ||
+            !eglSym(mEgl.destroyContext, "eglDestroyContext") ||
+            !eglSym(mEgl.makeCurrent, "eglMakeCurrent") ||
+            !eglSym(mEgl.getError, "eglGetError")) {
+            std::fprintf(stderr, "[OpenFalcon/Flutter] Missing required EGL entrypoints\n");
+            return false;
+        }
+        (void)eglSym(mEgl.getPlatformDisplay, "eglGetPlatformDisplay");
+        (void)eglSym(mEgl.getPlatformDisplayExt, "eglGetPlatformDisplayEXT");
+
+        auto glesSym = [&](auto &fn, const char *name) {
+            return loadSym(mGlesHandle, name, fn, mEgl.getProcAddress);
+        };
+        if (!glesSym(mGl.genFramebuffers, "glGenFramebuffers") ||
+            !glesSym(mGl.deleteFramebuffers, "glDeleteFramebuffers") ||
+            !glesSym(mGl.bindFramebuffer, "glBindFramebuffer") ||
+            !glesSym(mGl.framebufferTexture2d, "glFramebufferTexture2D") ||
+            !glesSym(mGl.framebufferRenderbuffer, "glFramebufferRenderbuffer") ||
+            !glesSym(mGl.checkFramebufferStatus, "glCheckFramebufferStatus") ||
+            !glesSym(mGl.genTextures, "glGenTextures") ||
+            !glesSym(mGl.deleteTextures, "glDeleteTextures") ||
+            !glesSym(mGl.bindTexture, "glBindTexture") ||
+            !glesSym(mGl.texParameteri, "glTexParameteri") ||
+            !glesSym(mGl.texImage2d, "glTexImage2D") ||
+            !glesSym(mGl.genRenderbuffers, "glGenRenderbuffers") ||
+            !glesSym(mGl.deleteRenderbuffers, "glDeleteRenderbuffers") ||
+            !glesSym(mGl.bindRenderbuffer, "glBindRenderbuffer") ||
+            !glesSym(mGl.renderbufferStorage, "glRenderbufferStorage") ||
+            !glesSym(mGl.pixelStorei, "glPixelStorei") ||
+            !glesSym(mGl.readPixels, "glReadPixels") ||
+            !glesSym(mGl.flush, "glFlush")) {
+            std::fprintf(stderr, "[OpenFalcon/Flutter] Missing required GLES2/3 entrypoints\n");
+            return false;
+        }
+
+        auto tryInitDisplay = [&](OfEglDisplay dpy) -> bool {
+            if (dpy == kEglNoDisplay) return false;
+            OfEglInt maj = 0, min = 0;
+            if (mEgl.initialize(dpy, &maj, &min) == kEglTrue) {
+                mEglDpy = dpy;
+                std::fprintf(stderr, "[OpenFalcon/Flutter] EGL initialized v%d.%d\n", maj, min);
+                return true;
+            }
+            return false;
+        };
+
+        if (!tryInitDisplay(mEgl.getDisplay(kEglDefaultDisplay))) {
+            if (mEgl.getPlatformDisplay) {
+                tryInitDisplay(mEgl.getPlatformDisplay(kEglPlatformSurfacelessMesa, nullptr, nullptr));
+            }
+            if (mEglDpy == kEglNoDisplay && mEgl.getPlatformDisplayExt) {
+                tryInitDisplay(mEgl.getPlatformDisplayExt(kEglPlatformSurfacelessMesa, nullptr, nullptr));
+            }
+        }
+        if (mEglDpy == kEglNoDisplay) {
+            std::fprintf(stderr, "[OpenFalcon/Flutter] eglInitialize failed (err=0x%x)\n", mEgl.getError());
+            return false;
+        }
+        if (mEgl.bindApi(kEglOpenGlEsApi) != kEglTrue) {
+            std::fprintf(stderr, "[OpenFalcon/Flutter] eglBindAPI(GL_ES) failed\n");
+            return false;
+        }
+
+        const OfEglInt cfgEs3Pbuf[] = {
+            kEglSurfaceType, kEglPbufferBit,
+            kEglRenderableType, kEglOpenGlEs3BitKhr,
+            kEglRedSize, 8, kEglGreenSize, 8, kEglBlueSize, 8, kEglAlphaSize, 8,
+            kEglStencilSize, 8,
+            kEglNone
+        };
+        const OfEglInt cfgEs2Pbuf[] = {
+            kEglSurfaceType, kEglPbufferBit,
+            kEglRenderableType, kEglOpenGlEs2Bit,
+            kEglRedSize, 8, kEglGreenSize, 8, kEglBlueSize, 8, kEglAlphaSize, 8,
+            kEglStencilSize, 8,
+            kEglNone
+        };
+        const OfEglInt cfgEs2Any[] = {
+            kEglRenderableType, kEglOpenGlEs2Bit,
+            kEglRedSize, 8, kEglGreenSize, 8, kEglBlueSize, 8, kEglAlphaSize, 8,
+            kEglNone
+        };
+        const OfEglInt *cfgAttempts[] = {cfgEs3Pbuf, cfgEs2Pbuf, cfgEs2Any};
+        OfEglConfig cfg = nullptr;
+        OfEglInt numCfg = 0;
+        for (const OfEglInt *attribs : cfgAttempts) {
+            if (mEgl.chooseConfig(mEglDpy, attribs, &cfg, 1, &numCfg) == kEglTrue && numCfg > 0 && cfg) {
+                break;
+            }
+            cfg = nullptr;
+        }
+        if (!cfg) {
+            std::fprintf(stderr, "[OpenFalcon/Flutter] eglChooseConfig failed (err=0x%x)\n", mEgl.getError());
+            return false;
+        }
+
+        const OfEglInt ctxAttribsEs3[] = {kEglContextClientVersion, 3, kEglNone};
+        const OfEglInt ctxAttribsEs2[] = {kEglContextClientVersion, 2, kEglNone};
+        mEglMainCtx = mEgl.createContext(mEglDpy, cfg, kEglNoContext, ctxAttribsEs3);
+        int glVer = 3;
+        if (mEglMainCtx == kEglNoContext) {
+            mEglMainCtx = mEgl.createContext(mEglDpy, cfg, kEglNoContext, ctxAttribsEs2);
+            glVer = 2;
+        }
+        if (mEglMainCtx == kEglNoContext) {
+            std::fprintf(stderr, "[OpenFalcon/Flutter] eglCreateContext(main) failed (err=0x%x)\n", mEgl.getError());
+            return false;
+        }
+        mEglResourceCtx = mEgl.createContext(
+            mEglDpy, cfg, mEglMainCtx, (glVer == 3) ? ctxAttribsEs3 : ctxAttribsEs2);
+
+        const OfEglInt pbufAttribs[] = {kEglWidth, 16, kEglHeight, 16, kEglNone};
+        mEglMainSurf = mEgl.createPbufferSurface(mEglDpy, cfg, pbufAttribs);
+        if (mEglResourceCtx != kEglNoContext) {
+            mEglResourceSurf = mEgl.createPbufferSurface(mEglDpy, cfg, pbufAttribs);
+        }
+
+        // Verify binding works once on main thread, then release before Flutter binds on raster thread.
+        if (mEgl.makeCurrent(mEglDpy, mEglMainSurf, mEglMainSurf, mEglMainCtx) != kEglTrue) {
+            std::fprintf(stderr, "[OpenFalcon/Flutter] Initial eglMakeCurrent failed (err=0x%x)\n", mEgl.getError());
+            return false;
+        }
+        (void)mEgl.makeCurrent(mEglDpy, kEglNoSurface, kEglNoSurface, kEglNoContext);
+        std::fprintf(stderr, "[OpenFalcon/Flutter] Headless EGL GLES%d ready (surf=%p resCtx=%p)\n",
+                     glVer, mEglMainSurf, mEglResourceCtx);
+        return true;
+    }
+
+    bool onGlMakeCurrent() {
+        if (mEglDpy == kEglNoDisplay || mEglMainCtx == kEglNoContext) return false;
+        return mEgl.makeCurrent(mEglDpy, mEglMainSurf, mEglMainSurf, mEglMainCtx) == kEglTrue;
+    }
+
+    bool onGlClearCurrent() {
+        if (mEglDpy == kEglNoDisplay) return true;
+        return mEgl.makeCurrent(mEglDpy, kEglNoSurface, kEglNoSurface, kEglNoContext) == kEglTrue;
+    }
+
+    bool onGlMakeResourceCurrent() {
+        if (mEglDpy == kEglNoDisplay || mEglResourceCtx == kEglNoContext) return false;
+        return mEgl.makeCurrent(mEglDpy, mEglResourceSurf, mEglResourceSurf, mEglResourceCtx) == kEglTrue;
+    }
+
+    void *resolveGlProc(const char *name) {
+        if (!name || !name[0]) return nullptr;
+        if (void *p = mGlesHandle ? ::dlsym(mGlesHandle, name) : nullptr) return p;
+        if (mEgl.getProcAddress) {
+            if (void *p = mEgl.getProcAddress(name)) return p;
+        }
+        return mEglHandle ? ::dlsym(mEglHandle, name) : nullptr;
+    }
+
+    uint32_t onGlRequestFbo(const FlutterFrameInfo *info) {
+        int w = (info && info->size.width > 0) ? static_cast<int>(info->size.width) : mWidth;
+        int h = (info && info->size.height > 0) ? static_cast<int>(info->size.height) : mHeight;
+        if (w <= 0) w = mWidth;
+        if (h <= 0) h = mHeight;
+
+        if (mFboId != 0 && mFboW == w && mFboH == h) {
+            mGl.bindFramebuffer(kGlFramebuffer, mFboId);
+            return mFboId;
+        }
+
+        destroyGlFbo();
+        mFboW = w;
+        mFboH = h;
+
+        mGl.genTextures(1, &mFboTexId);
+        mGl.bindTexture(kGlTexture2d, mFboTexId);
+        mGl.texParameteri(kGlTexture2d, kGlTextureMinFilter, kGlLinear);
+        mGl.texParameteri(kGlTexture2d, kGlTextureMagFilter, kGlLinear);
+        mGl.texParameteri(kGlTexture2d, kGlTextureWrapS, kGlClampToEdge);
+        mGl.texParameteri(kGlTexture2d, kGlTextureWrapT, kGlClampToEdge);
+        mGl.texImage2d(kGlTexture2d, 0, static_cast<OfGlInt>(kGlRgba), w, h, 0, kGlRgba, kGlUnsignedByte, nullptr);
+
+        mGl.genFramebuffers(1, &mFboId);
+        mGl.bindFramebuffer(kGlFramebuffer, mFboId);
+        mGl.framebufferTexture2d(kGlFramebuffer, kGlColorAttachment0, kGlTexture2d, mFboTexId, 0);
+
+        mGl.genRenderbuffers(1, &mFboDepthStencilRbo);
+        mGl.bindRenderbuffer(kGlRenderbuffer, mFboDepthStencilRbo);
+        mGl.renderbufferStorage(kGlRenderbuffer, kGlDepth24Stencil8, w, h);
+        mGl.framebufferRenderbuffer(kGlFramebuffer, kGlDepthAttachment, kGlRenderbuffer, mFboDepthStencilRbo);
+        mGl.framebufferRenderbuffer(kGlFramebuffer, kGlStencilAttachment, kGlRenderbuffer, mFboDepthStencilRbo);
+
+        if (mGl.checkFramebufferStatus(kGlFramebuffer) != kGlFramebufferComplete) {
+            mGl.framebufferRenderbuffer(kGlFramebuffer, kGlDepthAttachment, kGlRenderbuffer, 0);
+            mGl.renderbufferStorage(kGlRenderbuffer, kGlStencilIndex8, w, h);
+            mGl.framebufferRenderbuffer(kGlFramebuffer, kGlStencilAttachment, kGlRenderbuffer, mFboDepthStencilRbo);
+        }
+
+        OfGlEnum status = mGl.checkFramebufferStatus(kGlFramebuffer);
+        if (status != kGlFramebufferComplete) {
+            std::fprintf(stderr, "[OpenFalcon/Flutter] FBO incomplete (0x%x) for %dx%d\n", status, w, h);
+        }
+        mGl.bindTexture(kGlTexture2d, 0);
+        mGl.bindRenderbuffer(kGlRenderbuffer, 0);
+        return mFboId;
+    }
+
+    void destroyGlFbo() {
+        if (mFboId != 0 && mGl.deleteFramebuffers) {
+            mGl.deleteFramebuffers(1, &mFboId);
+            mFboId = 0;
+        }
+        if (mFboTexId != 0 && mGl.deleteTextures) {
+            mGl.deleteTextures(1, &mFboTexId);
+            mFboTexId = 0;
+        }
+        if (mFboDepthStencilRbo != 0 && mGl.deleteRenderbuffers) {
+            mGl.deleteRenderbuffers(1, &mFboDepthStencilRbo);
+            mFboDepthStencilRbo = 0;
+        }
+        mFboW = 0;
+        mFboH = 0;
+    }
+
+    bool onGlPresent() {
+        if (!mHdr || !mUiShmMap) return false;
+        if (!mVisible.load(std::memory_order_acquire)) return true;
+        if (mFboId == 0 || mFboW <= 0 || mFboH <= 0) return false;
+
+        mGl.bindFramebuffer(kGlFramebuffer, mFboId);
+        mGl.pixelStorei(kGlPackAlignment, 4);
+        mGl.flush();
+
+        const size_t rowBytes = static_cast<size_t>(mFboW) * 4u;
+        mGlReadBuf.resize(rowBytes * static_cast<size_t>(mFboH));
+        mGl.readPixels(0, 0, mFboW, mFboH, kGlRgba, kGlUnsignedByte, mGlReadBuf.data());
+
+        std::lock_guard<std::mutex> lk(mFrameMutex);
+        int nextSlot = 1 - (mCurSlot & 1);
+        uint8_t *dstBase = mUiShmMap + mHdr->uiOffset[nextSlot];
+        const size_t copyRows = std::min<size_t>(static_cast<size_t>(mFboH), static_cast<size_t>(mHeight));
+        const size_t copyPixels = std::min<size_t>(static_cast<size_t>(mFboW), static_cast<size_t>(mWidth));
+
+        // OpenGL FBO origin is bottom-left RGBA8; SHM Cairo ARGB32 (LE BGRA8) is top-down.
+        for (size_t y = 0; y < copyRows; ++y) {
+            const size_t srcY = static_cast<size_t>(mFboH) - 1u - y;
+            const uint32_t *src32 = reinterpret_cast<const uint32_t *>(mGlReadBuf.data() + srcY * rowBytes);
+            uint32_t *dst32 = reinterpret_cast<uint32_t *>(dstBase + y * static_cast<size_t>(mStride));
+            for (size_t x = 0; x < copyPixels; ++x) {
+                uint32_t px = src32[x];
+                dst32[x] = (px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) | ((px & 0x000000FFu) << 16);
+            }
+        }
+        if (copyRows < static_cast<size_t>(mHeight)) {
+            std::memset(dstBase + copyRows * static_cast<size_t>(mStride), 0,
+                        (static_cast<size_t>(mHeight) - copyRows) * static_cast<size_t>(mStride));
+        }
+
+        mCurSlot = nextSlot;
+        __atomic_store_n(&mHdr->uiReadySlot, static_cast<uint32_t>(nextSlot), __ATOMIC_RELEASE);
+        uint32_t seq = __atomic_add_fetch(&mHdr->uiFrameSeq, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&mHdr->bootDone, 1u, __ATOMIC_RELEASE);
+
+        openfalcon::OfSubEngineMsg msg{};
+        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::FramePresented);
+        msg.param0 = seq;
+        msg.param1 = static_cast<uint32_t>(nextSlot);
+        sendIpcMsg(msg);
+        return true;
     }
 
     bool onSoftwarePresent(const void *allocation, size_t rowBytes, size_t height) {
@@ -765,6 +1259,53 @@ private:
                         reinterpret_cast<const uint8_t *>("[\"ipc_err\",\"send failed\",null]"), 29);
                     mPendingRpcs.erase(it);
                 }
+            }
+            return;
+        }
+
+        if (ch.rfind("flutter/", 0) != 0 &&
+            ch.rfind("openfalcon/", 0) != 0 &&
+            ch.rfind("of_loopback/", 0) != 0 &&
+            mEngine && mProcs.SendPlatformMessage) {
+            std::string loopCh = "of_loopback/" + ch;
+            FlutterPlatformMessageResponseHandle *fwdResp = nullptr;
+            if (msg->response_handle && mProcs.PlatformMessageCreateResponseHandle) {
+                struct LoopbackCtx {
+                    FlutterSubEngineApp *self;
+                    const FlutterPlatformMessageResponseHandle *orig;
+                };
+                auto *ctx = new LoopbackCtx{this, msg->response_handle};
+                mPendingLoopbacks.insert(msg->response_handle);
+                FlutterEngineResult rc = mProcs.PlatformMessageCreateResponseHandle(
+                    mEngine,
+                    [](const uint8_t *data, size_t size, void *ud) {
+                        auto *c = static_cast<LoopbackCtx *>(ud);
+                        if (c->self && c->self->mEngine &&
+                            c->self->mPendingLoopbacks.erase(c->orig) > 0 &&
+                            c->self->mProcs.SendPlatformMessageResponse) {
+                            c->self->mProcs.SendPlatformMessageResponse(
+                                c->self->mEngine, c->orig, data, size);
+                        }
+                        delete c;
+                    },
+                    ctx,
+                    &fwdResp);
+                if (rc != kSuccess || !fwdResp) {
+                    mPendingLoopbacks.erase(msg->response_handle);
+                    delete ctx;
+                    mProcs.SendPlatformMessageResponse(mEngine, msg->response_handle, nullptr, 0);
+                    return;
+                }
+            }
+            FlutterPlatformMessage pm{};
+            pm.struct_size = sizeof(FlutterPlatformMessage);
+            pm.channel = loopCh.c_str();
+            pm.message = msg->message;
+            pm.message_size = msg->message_size;
+            pm.response_handle = fwdResp;
+            mProcs.SendPlatformMessage(mEngine, &pm);
+            if (fwdResp && mProcs.PlatformMessageReleaseResponseHandle) {
+                mProcs.PlatformMessageReleaseResponseHandle(mEngine, fwdResp);
             }
             return;
         }
@@ -984,6 +1525,12 @@ private:
             }
         }
         mPendingRpcs.clear();
+        for (const FlutterPlatformMessageResponseHandle *h : mPendingLoopbacks) {
+            if (h && mProcs.SendPlatformMessageResponse) {
+                mProcs.SendPlatformMessageResponse(mEngine, h, nullptr, 0);
+            }
+        }
+        mPendingLoopbacks.clear();
         if (mEngine && mProcs.Shutdown) {
             mProcs.Shutdown(mEngine);
             mEngine = nullptr;
@@ -1010,6 +1557,37 @@ private:
             ::close(mIpcFd);
             mIpcFd = -1;
         }
+        if (mEglDpy != kEglNoDisplay) {
+            if (mEgl.makeCurrent && mEglMainCtx != kEglNoContext && mFboId != 0) {
+                if (mEgl.makeCurrent(mEglDpy, mEglMainSurf, mEglMainSurf, mEglMainCtx) == kEglTrue) {
+                    destroyGlFbo();
+                }
+            }
+            if (mEgl.makeCurrent) {
+                (void)mEgl.makeCurrent(mEglDpy, kEglNoSurface, kEglNoSurface, kEglNoContext);
+            }
+            if (mEglResourceSurf != kEglNoSurface && mEgl.destroySurface) {
+                mEgl.destroySurface(mEglDpy, mEglResourceSurf);
+                mEglResourceSurf = kEglNoSurface;
+            }
+            if (mEglMainSurf != kEglNoSurface && mEgl.destroySurface) {
+                mEgl.destroySurface(mEglDpy, mEglMainSurf);
+                mEglMainSurf = kEglNoSurface;
+            }
+            if (mEglResourceCtx != kEglNoContext && mEgl.destroyContext) {
+                mEgl.destroyContext(mEglDpy, mEglResourceCtx);
+                mEglResourceCtx = kEglNoContext;
+            }
+            if (mEglMainCtx != kEglNoContext && mEgl.destroyContext) {
+                mEgl.destroyContext(mEglDpy, mEglMainCtx);
+                mEglMainCtx = kEglNoContext;
+            }
+            if (mEgl.terminate) {
+                mEgl.terminate(mEglDpy);
+            }
+            mEglDpy = kEglNoDisplay;
+        }
+        // Intentionally skip dlclose() on libmali/EGL handles to avoid driver TLS/atexit crashes.
         if (mEngineHandle) {
             ::dlclose(mEngineHandle);
             mEngineHandle = nullptr;
@@ -1029,6 +1607,23 @@ private:
     int mHeight = 0;
     int mStride = 0;
     int mCurSlot = 0;
+
+    bool mUseGl = false;
+    void *mEglHandle = nullptr;
+    void *mGlesHandle = nullptr;
+    EglProcs mEgl{};
+    GlesProcs mGl{};
+    OfEglDisplay mEglDpy = kEglNoDisplay;
+    OfEglContext mEglMainCtx = kEglNoContext;
+    OfEglContext mEglResourceCtx = kEglNoContext;
+    OfEglSurface mEglMainSurf = kEglNoSurface;
+    OfEglSurface mEglResourceSurf = kEglNoSurface;
+    OfGlUint mFboId = 0;
+    OfGlUint mFboTexId = 0;
+    OfGlUint mFboDepthStencilRbo = 0;
+    int mFboW = 0;
+    int mFboH = 0;
+    std::vector<uint8_t> mGlReadBuf;
 
     void *mEngineHandle = nullptr;
     FlutterEngineProcTable mProcs{};
@@ -1057,6 +1652,7 @@ private:
 
     uint32_t mRpcSeq = 0;
     std::map<uint32_t, const FlutterPlatformMessageResponseHandle *> mPendingRpcs;
+    std::set<const FlutterPlatformMessageResponseHandle *> mPendingLoopbacks;
 };
 
 } // namespace

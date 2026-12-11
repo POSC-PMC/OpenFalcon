@@ -199,6 +199,8 @@ AppOpenFalconManifest parseAppOpenFalconManifest(const std::string &workspaceDir
 std::string runtimeDeviceTier(const RuntimePlatformProfile &prof = activeDeviceProfile());
 std::string resolveFlutterV1AddonDir();
 bool isFlutterV1AddonInstalled();
+std::string resolveAddonDir(const std::string &addonId);
+bool isMediaMpvV1AddonInstalled();
 bool hasRuntimeCapability(const std::string &cap,
                           bool isGpuAccel = false,
                           const RuntimePlatformProfile &prof = activeDeviceProfile());

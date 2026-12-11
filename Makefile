@@ -73,7 +73,7 @@ X5_SYSROOT ?= $(abspath ../build/x5-sysroot)
 X5_DEPS_DIR ?= $(abspath ../build/x5-deps)
 X5_BUILD_DIR ?= build/x5-stock
 
-.PHONY: all p5-stock x3s-stock r3-stock compat32-uclibc-deps compat32-uclibc compat32-uclibc-pack compat-flutter-v1-deps compat-flutter-v1 compat-flutter-v1-pack host-flutter-v1-pack flutter-demo-amr addons-all x7p-stock x5-stock x6p-stock stock-all clean install
+.PHONY: all p5-stock x3s-stock r3-stock compat32-uclibc-deps compat32-uclibc compat32-uclibc-pack compat-flutter-v1-deps compat-flutter-v1 compat-flutter-v1-pack host-flutter-v1-pack addon-mpv-v1-pack flutter-demo-amr addons-all x7p-stock x5-stock x6p-stock stock-all clean install
 
 all:
 	@cmake -S . -B $(BUILD_DIR) $(CMAKE_GEN) \
@@ -187,7 +187,10 @@ host-flutter-v1-pack:
 flutter-demo-amr:
 	@./tools/build-flutter-amr.sh --with-host-x64
 
-addons-all: compat32-uclibc-pack compat-flutter-v1-pack
+addon-mpv-v1-pack: compat-flutter-v1-pack
+	@./tools/build-addon-mpv.sh
+
+addons-all: compat32-uclibc-pack compat-flutter-v1-pack addon-mpv-v1-pack
 
 x7p-stock:
 	@cmake -S . -B $(X7P_BUILD_DIR) $(CMAKE_GEN) \
