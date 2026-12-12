@@ -52,7 +52,8 @@ public:
                  const std::string &currentAppId,
                  const std::string &homeAppId,
                  DomBridge *dom,
-                 const PlatformHostCallbacks &hostCbs);
+                 const PlatformHostCallbacks &hostCbs,
+                 bool allowLeftSwipeBack = true);
 
 private:
     enum class Kind : uint8_t {
@@ -95,7 +96,8 @@ public:
                                   int64_t eventTimeMs,
                                   const std::string &currentAppId,
                                   const std::string &homeAppId,
-                                  DomBridge *dom) = 0;
+                                  DomBridge *dom,
+                                  bool allowLeftSwipeBack = true) = 0;
 
     virtual int64_t checkTimers(int64_t nowMs) = 0;
     virtual bool isScreenOff() const = 0;

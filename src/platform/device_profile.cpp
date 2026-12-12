@@ -324,6 +324,7 @@ bool applyDeviceProfileJsonText(const std::string &txt, RuntimePlatformProfile &
         qBool("filterSyntheticKeepAwakeTap", prof.quirks.filterSyntheticKeepAwakeTap);
         qBool("enableStockEdgeGestures", prof.quirks.enableStockEdgeGestures);
         qBool("westonHandlesSpinRotation", prof.quirks.westonHandlesSpinRotation);
+        qBool("useStockFalconSidecar", prof.quirks.useStockFalconSidecar);
     }
 
     const JQuick::Json &hal = j["hal"];
@@ -1104,7 +1105,9 @@ bool saveShellModePref(const std::string &mode, const RuntimePlatformProfile &pr
 void applyShellModeToProfile(RuntimePlatformProfile &prof, const std::string &mode) {
     if (mode == "stock" && !prof.stockHomeAppId.empty()) {
         prof.defaultHomeAppId = prof.stockHomeAppId;
-        if (!prof.stockTopPanelAppId.empty()) {
+        if (prof.quirks.useStockFalconSidecar) {
+            prof.topPanelAppId = "openfalcon-sysui";
+        } else if (!prof.stockTopPanelAppId.empty()) {
             prof.topPanelAppId = prof.stockTopPanelAppId;
         }
     } else {
@@ -1133,7 +1136,8 @@ bool EdgeGestureRecognizer::onTouch(const RuntimePlatformProfile &profile,
                                     const std::string &currentAppId,
                                     const std::string &homeAppId,
                                     DomBridge *dom,
-                                    const PlatformHostCallbacks &hostCbs) {
+                                    const PlatformHostCallbacks &hostCbs,
+                                    bool allowLeftSwipeBack) {
     if ((!profile.quirks.enableStockEdgeGestures && profile.topPanelAppId.empty()) || !window) return false;
     const std::string &panelId = profile.topPanelAppId;
 
@@ -1155,7 +1159,7 @@ bool EdgeGestureRecognizer::onTouch(const RuntimePlatformProfile &profile,
         } else if (!panelId.empty() && currentAppId != panelId && ly <= 26.0f &&
                    lx >= xCornerMargin && lx <= vw - xCornerMargin) {
             mKind = Kind::TopOpenPanel;
-        } else if (lx <= 22.0f && currentAppId != homeAppId &&
+        } else if (allowLeftSwipeBack && lx <= 22.0f && currentAppId != homeAppId &&
                    (panelId.empty() || currentAppId != panelId) &&
                    (!dom || !dom->canHorizontalScrollRightAt(lx, ly))) {
             mKind = Kind::LeftSwipeBack;

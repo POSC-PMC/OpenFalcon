@@ -159,9 +159,10 @@ public:
                           int64_t eventTimeMs,
                           const std::string &currentAppId,
                           const std::string &homeAppId,
-                          DomBridge *dom) override {
-        return mEdgeGestures.onTouch(mProfile, mWindow, phase, lx, ly, eventTimeMs,
-                                     currentAppId, homeAppId, dom, mHostCbs);
+                          DomBridge *dom,
+                          bool allowLeftSwipeBack = true) override {
+        return mEdgeGestures.onTouch(activeDeviceProfile(), mWindow, phase, lx, ly, eventTimeMs,
+                                     currentAppId, homeAppId, dom, mHostCbs, allowLeftSwipeBack);
     }
 
     int64_t checkTimers(int64_t nowMs) override {

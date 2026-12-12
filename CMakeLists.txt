@@ -482,6 +482,46 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
         ${OF_DISPLAY_LIBS} ${OF_PLATFORM_LIBS}
         dl pthread m
     )
+
+    add_executable(miniapp
+        src/runtime/host_main.cpp
+        ${OF_COMPAT_SRCS}
+    )
+    set_target_properties(miniapp PROPERTIES
+        BUILD_WITH_INSTALL_RPATH TRUE
+        INSTALL_RPATH "\$ORIGIN/../lib:\$ORIGIN"
+    )
+    target_link_options(miniapp PRIVATE
+        "-Wl,--disable-new-dtags"
+        "-Wl,--allow-shlib-undefined"
+        ${OF_EXTRA_TARGET_LINK_OPTS}
+    )
+    target_link_libraries(miniapp PRIVATE falcon dl pthread)
+
+    if(OF_PLATFORM STREQUAL "youdao_stock" AND OF_DISPLAY STREQUAL "wayland")
+        add_library(of_stock_sidecar SHARED
+            src/stock_sidecar/stock_sidecar_preload.cpp
+            ${OF_COMPAT_SRCS}
+        )
+        set_target_properties(of_stock_sidecar PROPERTIES
+            OUTPUT_NAME "of_stock_sidecar"
+            BUILD_WITH_INSTALL_RPATH TRUE
+            INSTALL_RPATH "\$ORIGIN"
+        )
+        target_link_options(of_stock_sidecar PRIVATE "-Wl,--disable-new-dtags")
+        target_link_libraries(of_stock_sidecar PRIVATE wayland-server dl pthread)
+    endif()
+
+    if(OF_PLATFORM STREQUAL "youdao_stock" AND OF_USE_ASOUND AND
+       (EXISTS "${OF_SYSROOT}/usr/include/alsa/pcm_ioplug.h" OR EXISTS "/usr/include/alsa/pcm_ioplug.h"))
+        add_library(asound_module_pcm_ofshm SHARED
+            src/hal/alsa_pcm_ofshm.c
+        )
+        set_target_properties(asound_module_pcm_ofshm PROPERTIES
+            OUTPUT_NAME "asound_module_pcm_ofshm"
+        )
+        target_link_libraries(asound_module_pcm_ofshm PRIVATE asound pthread rt)
+    endif()
 else()
     add_executable(miniapp ${OF_RUNTIME_SRCS})
     set(OF_BIN_RPATH "\$ORIGIN/../lib/${OF_MULTIARCH}:\$ORIGIN")

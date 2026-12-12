@@ -47,6 +47,8 @@ enum class OfSubMsgType : uint32_t {
     ImeResult       = 106, // param0=confirmed(0/1), appId=uuid, text=UTF-8
     ChannelRpcResp  = 107, // param0=reqId, param1=ok(0/1), text=JSON result/error
     AidEvent        = 108, // appId=evType, text=rawJson
+    LaunchStockApp  = 109, // param0=allowStockHome(0/1), appId=targetAppId, text=page
+    CloseStockApp   = 110, // param0=force(0/1), appId=targetAppId
 };
 
 struct alignas(8) OfSubEngineMsg {

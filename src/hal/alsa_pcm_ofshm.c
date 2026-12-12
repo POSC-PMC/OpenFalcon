@@ -2,7 +2,9 @@
 /* Minimal ALSA external I/O plugin forwarding 48kHz S16_LE PCM into OpenFalcon's
  * shared-memory audio ring (OPENFALCON_AUDIO_SHM_FD) for unified BlueALSA/speaker routing. */
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <alsa/asoundlib.h>
 #include <alsa/pcm_external.h>
 #include <errno.h>

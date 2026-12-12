@@ -104,11 +104,18 @@ export default {
       this.refresh();
     },
     switchShell() {
-      if (this.snap.stockShellAvailable) {
+      if (this.snap && this.snap.shellMode === "stock") {
+        ofMod.setShellMode("openfalcon");
+      } else if (this.snap && this.snap.stockShellAvailable) {
         ofMod.setShellMode("stock");
       } else {
         this.openSettings();
       }
+    },
+    goHome() {
+      try { ofMod.closeControlShade(); } catch (_) {}
+      const target = (this.snap && this.snap.shellMode === "stock") ? "8080222437664451" : "openpen-home";
+      pm.startApp(target, "index");
     },
     stepVolume(delta) {
       const cur = typeof this.snap.volume === "number" ? this.snap.volume : 60;
@@ -452,13 +459,13 @@ export default {
     },
     miniPill: {
       height: "24px",
-      paddingLeft: "8px",
-      paddingRight: "8px",
+      paddingLeft: "6px",
+      paddingRight: "6px",
       borderRadius: "12px",
       backgroundColor: "#242b38",
       alignItems: "center",
       justifyContent: "center",
-      marginLeft: "6px"
+      marginLeft: "4px"
     },
     miniPillTxt: {
       fontSize: "11px",
@@ -607,8 +614,12 @@ export default {
               staticClass: ["tileBase"],
               on: { click: () => this.switchShell() }
             }, [
-              h("text", { staticClass: ["tileTitle"] }, [s.stockShellAvailable ? "原厂桌面" : "系统设置"]),
-              h("text", { staticClass: ["tileSub"] }, [s.stockShellAvailable ? "切回原厂风格" : "完整硬件选项"])
+              h("text", { staticClass: ["tileTitle"] }, [
+                s.shellMode === "stock" ? "OF 桌面" : (s.stockShellAvailable ? "原厂桌面" : "系统设置")
+              ]),
+              h("text", { staticClass: ["tileSub"] }, [
+                s.shellMode === "stock" ? "切回 M3 桌面" : (s.stockShellAvailable ? "切回原厂风格" : "完整硬件选项")
+              ])
             ])
           ]),
           h("div", { staticClass: ["sliderCard"] }, [
@@ -704,6 +715,9 @@ export default {
           h("div", { staticClass: ["notifHdr"] }, [
             h("text", { staticClass: ["notifHdrTitle"] }, ["通知 (" + this.notifications.length + ")"]),
             h("div", { staticClass: ["hdrBtnRow"] }, [
+              h("div", { staticClass: ["miniPill"], on: { click: () => this.goHome() } }, [
+                h("text", { staticClass: ["miniPillTxt"] }, ["回桌面"])
+              ]),
               h("div", { staticClass: ["miniPill"], on: { click: () => this.openTasks() } }, [
                 h("text", { staticClass: ["miniPillTxt"] }, ["任务 " + this.runningCount])
               ]),

@@ -253,6 +253,13 @@ install: all
 	@if [ -f $(BUILD_DIR)/libfalcon.so ]; then \
 		install -m 0755 $(BUILD_DIR)/libfalcon.so $(DESTDIR)/usr/lib/$(MULTIARCH)/libfalcon.so; \
 	fi
+	@if [ -f $(BUILD_DIR)/libof_stock_sidecar.so ]; then \
+		install -m 0755 $(BUILD_DIR)/libof_stock_sidecar.so $(DESTDIR)/usr/lib/$(MULTIARCH)/libof_stock_sidecar.so; \
+	fi
+	@if [ -f $(BUILD_DIR)/libasound_module_pcm_ofshm.so ]; then \
+		install -d $(DESTDIR)/usr/lib/$(MULTIARCH)/alsa-lib; \
+		install -m 0755 $(BUILD_DIR)/libasound_module_pcm_ofshm.so $(DESTDIR)/usr/lib/$(MULTIARCH)/alsa-lib/libasound_module_pcm_ofshm.so; \
+	fi
 	install -m 0755 $(BUILD_DIR)/miniapp_cli $(DESTDIR)/usr/bin/miniapp_cli
 	install -m 0755 $(BUILD_DIR)/libquickjs.so $(DESTDIR)/usr/lib/$(MULTIARCH)/libquickjs.so
 	install -m 0755 $(BUILD_DIR)/libJQuickBase.so $(DESTDIR)/usr/lib/$(MULTIARCH)/libJQuickBase.so

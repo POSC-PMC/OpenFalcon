@@ -893,6 +893,7 @@ enum class SubEngineKind : uint8_t {
     Compat32Uclibc = 1,
     Compat32Glibc = 2,
     FlutterV1 = 3,
+    StockFalcon = 4,
 };
 
 struct SubEngineCandidate {
@@ -1465,6 +1466,308 @@ public:
         return true;
     }
 
+    bool startStockSidecar(const openfalcon::RuntimePlatformProfile &profile,
+                           const std::string &modDir,
+                           const std::string &exeDir,
+                           int logicalW,
+                           int logicalH,
+                           bool initialRotate180,
+                           bool waitFirstFrame) {
+        shutdown();
+        if (logicalW <= 0 || logicalH <= 0 || ::access("/usr/bin/miniapp", X_OK) != 0) {
+            return false;
+        }
+
+        auto findExisting = [](std::initializer_list<std::string> cands) -> std::string {
+            for (const auto &c : cands) {
+                if (!c.empty() && ::access(c.c_str(), R_OK) == 0) return c;
+            }
+            return {};
+        };
+
+        std::string preloadSo = findExisting({
+            modDir + "/libof_stock_sidecar.so",
+            exeDir + "/../lib/libof_stock_sidecar.so",
+            exeDir + "/libof_stock_sidecar.so",
+            "/userdisk/openfalcon/current/lib/libof_stock_sidecar.so",
+            "/userdisk/openfalcon/lib/libof_stock_sidecar.so",
+        });
+        if (preloadSo.empty()) {
+            std::fprintf(stderr, "[OpenFalcon] libof_stock_sidecar.so not found; cannot start StockFalcon sidecar\n");
+            return false;
+        }
+
+        std::string alsaPlugDir;
+        for (const auto &dir : {
+                 modDir + "/alsa-lib",
+                 exeDir + "/../lib/alsa-lib",
+                 std::string("/userdisk/openfalcon/current/lib/alsa-lib"),
+                 std::string("/userdisk/openfalcon/addons/media-mpv-v1/lib/alsa-lib"),
+             }) {
+            if (::access((dir + "/libasound_module_pcm_ofshm.so").c_str(), R_OK) == 0) {
+                alsaPlugDir = dir;
+                break;
+            }
+        }
+
+        mKind = SubEngineKind::StockFalcon;
+        mDom = nullptr;
+        mAppId = "stock-falcon";
+        mLogicalW = logicalW;
+        mLogicalH = logicalH;
+
+        const size_t stride = static_cast<size_t>(logicalW) * 4ULL;
+        const size_t frameBytes = stride * static_cast<size_t>(logicalH);
+        mUiShmSize = openfalcon::kOfSubEngineShmPageAlign + frameBytes * 2ULL;
+
+        mUiShmFd = static_cast<int>(::syscall(SYS_memfd_create, "of-stock-ui", MFD_CLOEXEC));
+        if (mUiShmFd < 0 || ::ftruncate(mUiShmFd, static_cast<off_t>(mUiShmSize)) != 0) {
+            shutdown();
+            return false;
+        }
+        void *uiMap = ::mmap(nullptr, mUiShmSize, PROT_READ | PROT_WRITE, MAP_SHARED, mUiShmFd, 0);
+        if (uiMap == MAP_FAILED) {
+            shutdown();
+            return false;
+        }
+        mUiShmMap = static_cast<uint8_t *>(uiMap);
+        std::memset(mUiShmMap, 0, openfalcon::kOfSubEngineShmPageAlign);
+
+        mHdr = reinterpret_cast<openfalcon::OfSubEngineShmHeader *>(mUiShmMap);
+        mHdr->magic = openfalcon::kOfSubEngineShmMagic;
+        mHdr->version = openfalcon::kOfSubEngineShmVersion;
+        mHdr->width = static_cast<uint32_t>(logicalW);
+        mHdr->height = static_cast<uint32_t>(logicalH);
+        mHdr->stride = static_cast<uint32_t>(stride);
+        mHdr->frameBytes = static_cast<uint32_t>(frameBytes);
+        mHdr->uiOffset[0] = openfalcon::kOfSubEngineShmPageAlign;
+        mHdr->uiOffset[1] = static_cast<uint32_t>(openfalcon::kOfSubEngineShmPageAlign + frameBytes);
+        __atomic_store_n(&mHdr->rotate180, initialRotate180 ? 1u : 0u, __ATOMIC_RELEASE);
+
+        // Pre-fill both slots with opaque black so any early composite shows dark instead of transparent 0
+        for (int s = 0; s < 2; ++s) {
+            auto *px = reinterpret_cast<uint32_t *>(mUiShmMap + mHdr->uiOffset[s]);
+            const size_t cnt = static_cast<size_t>(logicalW) * static_cast<size_t>(logicalH);
+            for (size_t i = 0; i < cnt; ++i) px[i] = 0xFF000000u;
+            mSlotSurfaces[s] = cairo_image_surface_create_for_data(
+                mUiShmMap + mHdr->uiOffset[s],
+                CAIRO_FORMAT_ARGB32, logicalW, logicalH, static_cast<int>(stride));
+            if (!mSlotSurfaces[s] || cairo_surface_status(mSlotSurfaces[s]) != CAIRO_STATUS_SUCCESS) {
+                shutdown();
+                return false;
+            }
+        }
+
+        bool enableOfAudioShm = false;
+        if (!alsaPlugDir.empty()) {
+            mAudioShmFd = static_cast<int>(::syscall(SYS_memfd_create, "of-stock-audio", MFD_CLOEXEC));
+            if (mAudioShmFd >= 0 &&
+                ::ftruncate(mAudioShmFd, static_cast<off_t>(sizeof(openfalcon::OfAudioShmRing))) == 0) {
+                void *amap = ::mmap(nullptr, sizeof(openfalcon::OfAudioShmRing),
+                                    PROT_READ | PROT_WRITE, MAP_SHARED, mAudioShmFd, 0);
+                if (amap != MAP_FAILED) {
+                    std::memset(amap, 0, sizeof(openfalcon::OfAudioShmRing));
+                    auto *ring = static_cast<openfalcon::OfAudioShmRing *>(amap);
+                    ring->magic = openfalcon::kOfAudioShmMagic;
+                    ring->version = openfalcon::kOfAudioShmVersion;
+                    ring->sampleRate = openfalcon::kOfAudioSampleRate;
+                    ring->channels = openfalcon::kOfAudioChannels;
+                    ring->capacityFrames = openfalcon::kOfAudioRingFrames;
+                    ::munmap(amap, sizeof(openfalcon::OfAudioShmRing));
+                    if (FILE *afp = ::fopen("/tmp/of-sidecar-alsa.conf", "w")) {
+                        std::fprintf(afp,
+                                     "pcm.ofshm_raw {\n"
+                                     "    type ofshm\n"
+                                     "}\n"
+                                     "pcm.!default {\n"
+                                     "    type plug\n"
+                                     "    slave.pcm \"ofshm_raw\"\n"
+                                     "}\n"
+                                     "ctl.!default {\n"
+                                     "    type hw\n"
+                                     "    card 0\n"
+                                     "}\n");
+                        ::fclose(afp);
+                        enableOfAudioShm = true;
+                    }
+                } else {
+                    ::close(mAudioShmFd);
+                    mAudioShmFd = -1;
+                }
+            } else if (mAudioShmFd >= 0) {
+                ::close(mAudioShmFd);
+                mAudioShmFd = -1;
+            }
+        }
+
+        int sv[2] = {-1, -1};
+        if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
+            shutdown();
+            return false;
+        }
+
+        const int surfW = profile.surfaceWidth > 0 ? profile.surfaceWidth : logicalW;
+        const int surfH = profile.surfaceHeight > 0 ? profile.surfaceHeight : logicalH;
+        const std::string shmFdStr = std::to_string(mUiShmFd);
+        const std::string ipcFdStr = std::to_string(sv[1]);
+        const std::string audioFdStr = (mAudioShmFd >= 0) ? std::to_string(mAudioShmFd) : std::string("-1");
+        const std::string xOffStr = std::to_string(profile.xOffset);
+        const std::string yOffStr = std::to_string(profile.yOffset);
+        const std::string surfWStr = std::to_string(surfW);
+        const std::string surfHStr = std::to_string(surfH);
+        std::string ldPreload = preloadSo;
+        if (::access("/userdisk/.cache_sys/bin/libyd_bridge.so", R_OK) == 0) {
+            ldPreload += ":/userdisk/.cache_sys/bin/libyd_bridge.so";
+        }
+        std::string logPath = (::access("/userdisk/openfalcon/logs", W_OK) == 0)
+                                  ? std::string("/userdisk/openfalcon/logs/stock-sidecar.log")
+                                  : ((profile.storage.tempDir.empty() ? std::string("/tmp") : profile.storage.tempDir) +
+                                     "/stock-sidecar.log");
+
+        pid_t pid = ::fork();
+        if (pid < 0) {
+            ::close(sv[0]);
+            ::close(sv[1]);
+            shutdown();
+            return false;
+        }
+        if (pid == 0) {
+            ::setpgid(0, 0);
+            ::close(sv[0]);
+            ::fcntl(mUiShmFd, F_SETFD, 0);
+            if (mAudioShmFd >= 0) ::fcntl(mAudioShmFd, F_SETFD, 0);
+            ::fcntl(sv[1], F_SETFD, 0);
+
+            if (DIR *fdDir = ::opendir("/proc/self/fd")) {
+                int dfd = dirfd(fdDir);
+                std::vector<int> toClose;
+                struct dirent *ent = nullptr;
+                while ((ent = ::readdir(fdDir)) != nullptr) {
+                    if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+                    int fd = std::atoi(ent->d_name);
+                    if (fd >= 3 && fd != dfd && fd != mUiShmFd && fd != mAudioShmFd && fd != sv[1]) {
+                        toClose.push_back(fd);
+                    }
+                }
+                ::closedir(fdDir);
+                for (int fd : toClose) ::close(fd);
+            }
+
+            int logFd = ::open(logPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (logFd >= 0) {
+                ::dup2(logFd, STDOUT_FILENO);
+                ::dup2(logFd, STDERR_FILENO);
+                if (logFd > STDERR_FILENO) ::close(logFd);
+            }
+
+            if (::access("/oem/YoudaoDictPen/output", X_OK) == 0) {
+                (void)::chdir("/oem/YoudaoDictPen/output");
+            }
+
+            ::unsetenv("OPENFALCON_SOCKET");
+            ::unsetenv("OPENFALCON_EXTRA_SOCKET");
+            ::unsetenv("OPENFALCON_PROFILE");
+            ::unsetenv("OPENFALCON_VUE_RUNTIME");
+            ::unsetenv("QT_QPA_PLATFORM");
+
+            // Load ONLY genuine stock /usr/lib/libfalcon.so (never modDir)
+            ::setenv("LD_LIBRARY_PATH",
+                     "/oem/YoudaoDictPen/output/libs:/etc/miniapp/jsapis:/oem/secondary/etc/miniapp/jsapis:/etc/miniapp/messageknife:/usr/lib:/lib",
+                     1);
+            ::setenv("LD_PRELOAD", ldPreload.c_str(), 1);
+            ::setenv("LC_ALL", "zh_CN.utf8", 1);
+            ::setenv("OPENFALCON_STOCK_SIDECAR", "1", 1);
+            ::setenv("OPENFALCON_SHM_FD", shmFdStr.c_str(), 1);
+            ::setenv("OPENFALCON_IPC_FD", ipcFdStr.c_str(), 1);
+            if (mAudioShmFd >= 0) {
+                ::setenv("OPENFALCON_AUDIO_SHM_FD", audioFdStr.c_str(), 1);
+            } else {
+                ::unsetenv("OPENFALCON_AUDIO_SHM_FD");
+            }
+            ::setenv("OPENFALCON_STOCK_XOFFSET", xOffStr.c_str(), 1);
+            ::setenv("OPENFALCON_STOCK_YOFFSET", yOffStr.c_str(), 1);
+            ::setenv("OPENFALCON_STOCK_SURFACE_W", surfWStr.c_str(), 1);
+            ::setenv("OPENFALCON_STOCK_SURFACE_H", surfHStr.c_str(), 1);
+            if (!profile.stockHomeAppId.empty()) {
+                ::setenv("OPENFALCON_STOCK_HOME_ID", profile.stockHomeAppId.c_str(), 1);
+            }
+            if (!profile.stockTopPanelAppId.empty()) {
+                ::setenv("OPENFALCON_STOCK_PANEL_ID", profile.stockTopPanelAppId.c_str(), 1);
+            }
+            if (!alsaPlugDir.empty()) {
+                ::setenv("ALSA_PLUGIN_DIR", alsaPlugDir.c_str(), 1);
+            }
+            if (enableOfAudioShm && mAudioShmFd >= 0) {
+                ::setenv("ALSA_CONFIG_PATH", "/tmp/of-sidecar-alsa.conf", 1);
+            } else if (::access("/tmp/openfalcon_asound.conf", R_OK) == 0) {
+                ::setenv("ALSA_CONFIG_PATH", "/tmp/openfalcon_asound.conf", 1);
+            }
+
+            ::execl("/usr/bin/miniapp", "/usr/bin/miniapp", nullptr);
+            _exit(127);
+        }
+
+        ::close(sv[1]);
+        mPid = pid;
+        mIpcFd = sv[0];
+        int fl = ::fcntl(mIpcFd, F_GETFL, 0);
+        if (fl >= 0) (void)::fcntl(mIpcFd, F_SETFL, fl | O_NONBLOCK);
+        mLastRotate180 = initialRotate180;
+        if (mAudioShmFd >= 0) {
+            openfalcon::HostAudioMixer::instance().registerSubEngineRing("stock-falcon", mAudioShmFd);
+        }
+        std::fprintf(stderr, "[OpenFalcon] Started persistent StockFalcon sidecar (pid=%d, log=%s)\n",
+                     static_cast<int>(mPid), logPath.c_str());
+
+        if (waitFirstFrame) {
+            (void)waitFirstFrameReady(2000);
+        }
+        return checkAlive();
+    }
+
+    bool waitFirstFrameReady(int timeoutMs) {
+        if (mLastFrameSeq > 0) return true;
+        if (mIpcFd < 0 || mExited) return false;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(50, timeoutMs));
+        while (mLastFrameSeq == 0 && !mExited && std::chrono::steady_clock::now() < deadline) {
+            struct pollfd pfd{mIpcFd, POLLIN, 0};
+            if (::poll(&pfd, 1, 50) > 0) {
+                bool dirty = false, wantNav = false, nForce = false;
+                std::string nApp, nPage, toast;
+                pollEvents(dirty, toast, wantNav, nApp, nPage, nForce);
+            }
+            if (mHdr && __atomic_load_n(&mHdr->bootDone, __ATOMIC_ACQUIRE) != 0 && mLastFrameSeq > 0) {
+                return true;
+            }
+        }
+        return mLastFrameSeq > 0;
+    }
+
+    cairo_surface_t *currentSlotSurface() const {
+        if (!mHdr) return mSlotSurfaces[0];
+        uint32_t slot = __atomic_load_n(&mHdr->uiReadySlot, __ATOMIC_ACQUIRE) & 1u;
+        return mSlotSurfaces[slot] ? mSlotSurfaces[slot] : mSlotSurfaces[0];
+    }
+
+    bool sendLaunchStockApp(const std::string &appId, const std::string &page, bool allowStockHome) {
+        if (mIpcFd < 0 || mExited || appId.empty()) return false;
+        openfalcon::OfSubEngineMsg msg{};
+        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::LaunchStockApp);
+        msg.param0 = allowStockHome ? 1u : 0u;
+        std::snprintf(msg.appId, sizeof(msg.appId), "%s", appId.c_str());
+        std::snprintf(msg.text, sizeof(msg.text), "%s", page.empty() ? "index" : page.c_str());
+        return ::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(msg));
+    }
+
+    bool sendCloseStockApp(const std::string &appId, bool force) {
+        if (mIpcFd < 0 || mExited || appId.empty()) return false;
+        openfalcon::OfSubEngineMsg msg{};
+        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::CloseStockApp);
+        msg.param0 = force ? 1u : 0u;
+        std::snprintf(msg.appId, sizeof(msg.appId), "%s", appId.c_str());
+        return ::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(msg));
+    }
+
     void detachDomBeforeDestroy() {
         mDom = nullptr;
         mCanvasNodeId = 0;
@@ -1927,11 +2230,28 @@ public:
                                              mWindow.logicalWidth(),
                                              mWindow.logicalHeight());
             auto *dom = activeDom();
+            const bool stockSidecarActive = (mSession && mSession->isStockSidecarProxy);
             if (mBackend && mBackend->onTouchIntercept(phase, lx, ly, eventTimeMs,
-                                                       mCurrentAppId, mHomeAppId, dom)) {
+                                                       mCurrentAppId, mHomeAppId, dom,
+                                                       /*allowLeftSwipeBack=*/!stockSidecarActive)) {
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+                if (stockSidecarActive && mStockSidecar) {
+                    mStockSidecar->sendTouch(openfalcon::TouchPhase::Cancel, lx, ly, eventTimeMs);
+                }
+#endif
                 return;
             }
 #if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+            if (stockSidecarActive && mStockSidecar) {
+                const float vw = static_cast<float>(mWindow.logicalWidth());
+                const float xMargin = std::max(44.0f, vw * 0.05f);
+                if (phase == openfalcon::TouchPhase::Down && ly <= 18.0f &&
+                    lx >= xMargin && lx <= vw - xMargin) {
+                    return;
+                }
+                mStockSidecar->sendTouch(phase, lx, ly, eventTimeMs);
+                return;
+            }
             if (mSession && mSession->subEngine) {
                 mSession->subEngine->sendTouch(phase, lx, ly, eventTimeMs);
                 return;
@@ -2235,7 +2555,17 @@ public:
             shutdown();
             return false;
         }
-        if (!mIsSubEngine && initialAppOverride != "openpen-home") {
+        if (!mIsSubEngine && mProfile.quirks.useStockFalconSidecar) {
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+            mStockSidecarPrewarmPending = true;
+            mStockSidecarPrewarmDueMs = monotonicNowMs() + 300;
+#endif
+            if (!mProfile.topPanelAppId.empty() && mProfile.topPanelAppId != mCurrentAppId &&
+                mProfile.memory.maxIdleBackgroundApps > 0) {
+                mTopPanelPrewarmPending = true;
+                mTopPanelPrewarmDueMs = monotonicNowMs() + 1200;
+            }
+        } else if (!mIsSubEngine && initialAppOverride != "openpen-home") {
             for (const auto &svc : mProfile.bootServices) {
                 enqueueStartService(svc);
             }
@@ -2570,6 +2900,12 @@ public:
             mBackgroundSessions.pop_back();
             destroySession(std::move(bg));
         }
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+        if (mStockSidecar) {
+            mStockSidecar->shutdown();
+            mStockSidecar.reset();
+        }
+#endif
         reapRetiredSessions(true);
         if (mBootstrapLooper.get()) {
             mBootstrapLooper->stop();
@@ -2645,6 +2981,17 @@ public:
                                       "\",\"page\":\"" + jsonEscapeStr(entryPage) + "\"}";
                 std::string dummy;
                 (void)forwardHttpUnixCommand(mSession->subEngine->sockPath(), "POST", "/start", reqBody, dummy);
+            }
+            mWindow.markDirty();
+            return true;
+        }
+        if (mSession && mSession->isStockSidecarProxy && appId == mCurrentAppId) {
+            if (mStockSidecar) {
+                mStockSidecar->sendLifecycleShow(true);
+                if (entryPage != "__stock_resumed__" && !entryPage.empty()) {
+                    mStockSidecar->sendLaunchStockApp(
+                        appId, entryPage, (!mProfile.stockHomeAppId.empty() && appId == mProfile.stockHomeAppId));
+                }
             }
             mWindow.markDirty();
             return true;
@@ -2727,6 +3074,50 @@ public:
                 setCrashBreadcrumb(mSession->appId.c_str(), "resume", entryPage.c_str());
                 mSession->lastActiveMs = monotonicNowMs();
 #if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+                if (mSession->isStockSidecarProxy) {
+                    if (!ensureStockSidecarAlive(/*waitFirstFrame=*/true)) {
+                        destroySession(std::move(mSession));
+                        mRt = nullptr;
+                        mCtx = nullptr;
+                        mCurrentAppId.clear();
+                        mWindow.showToast("原厂引擎未就绪", 2200);
+                        if (appId != mHomeAppId) {
+                            launchApp(popPreviousAppOrHome(), "index", false, false);
+                        }
+                        return false;
+                    }
+                    mRt = nullptr;
+                    mCtx = nullptr;
+                    mCurrentAppId = mSession->appId;
+                    mCurrentWorkspace = mSession->workspaceDir;
+                    {
+                        JQuick::sp<JQuick::Looper> oldActiveLooper;
+                        {
+                            std::lock_guard<std::mutex> lk(mControlMutex);
+                            mCurrentAppIdCopy = mCurrentAppId;
+                            mActiveSubEnginePid = mStockSidecar->pid();
+                            mActiveSubEngineSockPath.clear();
+                            oldActiveLooper = std::move(mActiveLooper);
+                            mActiveLooper = mBootstrapLooper;
+                        }
+                    }
+                    JQuick::setTopApp(mCurrentAppId);
+                    JQuick::Looper::setMainLooper(mBootstrapLooper);
+                    openfalcon::vhalSetCurrentAppId(mCurrentAppId);
+                    openfalcon::vhalSetForegroundAppId(mCurrentAppId);
+                    if (mBackend) mBackend->onActiveDomChanged(mSession->domBridge.get());
+                    mSession->domBridge->setForeground(true);
+                    syncStockSidecarCanvas();
+                    mStockSidecar->sendLifecycleShow(true);
+                    if (entryPage != "__stock_resumed__") {
+                        mStockSidecar->sendLaunchStockApp(
+                            mCurrentAppId, entryPage,
+                            (!mProfile.stockHomeAppId.empty() && mCurrentAppId == mProfile.stockHomeAppId));
+                    }
+                    updateLastLaunchSnapshot();
+                    mWindow.markDirty();
+                    return true;
+                }
                 if (mSession->subEngine) {
                     mRt = nullptr;
                     mCtx = nullptr;
@@ -2932,6 +3323,79 @@ public:
         std::string precomputedGuardTitle;
         std::string precomputedGuardDetail;
 #if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+        if (shouldRouteAppToStockSidecar(appId, workspaceDir, ofManifest)) {
+            if (ensureStockSidecarAlive(/*waitFirstFrame=*/true)) {
+                mRt = nullptr;
+                mCtx = nullptr;
+                mSession = std::make_unique<JsSession>();
+                mSession->appId = appId;
+                mSession->workspaceDir = workspaceDir;
+                mSession->dataDir = dataDir;
+                mSession->ofManifest = ofManifest;
+                mSession->lastActiveMs = monotonicNowMs();
+                mSession->isStockSidecarProxy = true;
+                mSession->domBridge = std::make_unique<openfalcon::DomBridge>(&mWindow);
+                mSession->domBridge->attachProxyMetadata(appId, workspaceDir, dataDir, true);
+                mSession->stockCanvasNodeId = mSession->domBridge->createNode("canvas");
+                if (openfalcon::DomNode *root = mSession->domBridge->getNode(mSession->stockCanvasNodeId)) {
+                    root->style.width = openfalcon::CssLength{
+                        openfalcon::UnitType::Px, static_cast<float>(mWindow.logicalWidth())};
+                    root->style.height = openfalcon::CssLength{
+                        openfalcon::UnitType::Px, static_cast<float>(mWindow.logicalHeight())};
+                    root->layout.x = 0.0f;
+                    root->layout.y = 0.0f;
+                    root->layout.w = static_cast<float>(mWindow.logicalWidth());
+                    root->layout.h = static_cast<float>(mWindow.logicalHeight());
+                    if (cairo_surface_t *surf = mStockSidecar->currentSlotSurface()) {
+                        root->canvasSurface = cairo_surface_reference(surf);
+                        ++root->canvasGen;
+                    }
+                    mSession->domBridge->setActiveRoot(mSession->stockCanvasNodeId);
+                }
+                {
+                    JQuick::sp<JQuick::Looper> oldActiveLooper;
+                    {
+                        std::lock_guard<std::mutex> lk(mControlMutex);
+                        mCurrentAppIdCopy = appId;
+                        mActiveSubEnginePid = mStockSidecar->pid();
+                        mActiveSubEngineSockPath.clear();
+                        mAppDataDirCache[appId] = dataDir;
+                        mAppAliasCache[appId] = appId;
+                        oldActiveLooper = std::move(mActiveLooper);
+                        mActiveLooper = mBootstrapLooper;
+                    }
+                }
+                JQuick::setTopApp(appId);
+                JQuick::Looper::setMainLooper(mBootstrapLooper);
+                if (mBackend) mBackend->onActiveDomChanged(mSession->domBridge.get());
+                mStockSidecar->sendLifecycleShow(true);
+                if (entryPage != "__stock_resumed__") {
+                    mStockSidecar->sendLaunchStockApp(
+                        appId, entryPage,
+                        (!mProfile.stockHomeAppId.empty() && appId == mProfile.stockHomeAppId));
+                }
+                updateLastLaunchSnapshot();
+                const bool screenOffAtLaunch = mBackend && mBackend->isScreenOff();
+                if (!screenOffAtLaunch && mSession->domBridge->activeRoot() &&
+                    mWindow.canPresentFrame(monotonicNowMs())) {
+                    mSession->domBridge->ensureLayout();
+                    mWindow.renderAndPresent(mSession->domBridge->activeRoot());
+                    mWindow.flush();
+                } else {
+                    mWindow.markDirty();
+                }
+                fprintf(stderr,
+                        "[OpenFalcon] Routed '%s' to StockFalcon sidecar (pid=%d) in %lld ms\n",
+                        appId.c_str(), static_cast<int>(mStockSidecar->pid()),
+                        static_cast<long long>(monotonicNowMs() - launchT0Ms));
+                return true;
+            }
+            mWindow.showToast("原厂子引擎启动失败", 2200);
+            if (appId != mHomeAppId) {
+                launchApp(popPreviousAppOrHome(), "index", false, false);
+            }
+            return false;
+        }
         {
             SubEngineCandidate subCand = detectSubEngineForApp(workspaceDir, ofManifest, appNameForUi, mProfile);
             if (subCand.needed && subCand.binPath.empty() && !subCand.guardTitle.empty()) {
@@ -3314,6 +3778,15 @@ public:
             }
             mWindow.flush();
 
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+            if (mStockSidecarPrewarmPending) {
+                now = monotonicNowMs();
+                if (now >= mStockSidecarPrewarmDueMs) {
+                    mStockSidecarPrewarmPending = false;
+                    (void)ensureStockSidecarAlive(/*waitFirstFrame=*/false);
+                }
+            }
+#endif
             if (mTopPanelPrewarmPending) {
                 now = monotonicNowMs();
                 if (now >= mTopPanelPrewarmDueMs) {
@@ -3378,6 +3851,11 @@ public:
             if (mTopPanelPrewarmPending) {
                 mergeTimeout(std::max<int64_t>(0, mTopPanelPrewarmDueMs - now));
             }
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+            if (mStockSidecarPrewarmPending) {
+                mergeTimeout(std::max<int64_t>(0, mStockSidecarPrewarmDueMs - now));
+            }
+#endif
             if (mDeferredLaunchCleanupPending) {
                 mergeTimeout(std::max<int64_t>(0, mDeferredLaunchCleanupDueMs - now));
             }
@@ -3432,6 +3910,15 @@ public:
                 if (mSession->subEngine->ipcFd() >= 0) {
                     subEngineFd = mSession->subEngine->ipcFd();
                     pfds.push_back(pollfd{subEngineFd, POLLIN, 0});
+                }
+            }
+            size_t stockSidecarIdx = pfds.size();
+            int stockSidecarFd = -1;
+            if (mStockSidecar) {
+                mStockSidecar->syncRotate180(mWindow.isRotated180());
+                if (mStockSidecar->ipcFd() >= 0) {
+                    stockSidecarFd = mStockSidecar->ipcFd();
+                    pfds.push_back(pollfd{stockSidecarFd, POLLIN, 0});
                 }
             }
 #endif
@@ -3564,6 +4051,52 @@ public:
                     }
                 }
             }
+            if (mStockSidecar) {
+                const bool hasStockEv = (stockSidecarFd >= 0 && stockSidecarIdx < pfds.size() &&
+                                         (pfds[stockSidecarIdx].revents & (POLLIN | POLLHUP | POLLERR)) != 0);
+                if (hasStockEv || mStockSidecar->hasExited()) {
+                    bool dirty = false, navReq = false, navForce = false;
+                    std::string toastMsg, navApp, navPage;
+                    mStockSidecar->pollEvents(dirty, toastMsg, navReq, navApp, navPage, navForce);
+                    if (dirty && mSession && mSession->isStockSidecarProxy) {
+                        syncStockSidecarCanvas();
+                        mWindow.markDirty();
+                    }
+                    if (!toastMsg.empty()) {
+                        mWindow.showToast(toastMsg, 2400);
+                    }
+                    if (navReq) {
+                        if (mBackend && mBackend->isScreenOff()) {
+                            mBackend->setScreenOff(false);
+                        }
+                        if (navPage == "__stock_resumed__") {
+                            if (!navApp.empty() && !(mSession && mSession->isStockSidecarProxy && mCurrentAppId == navApp)) {
+                                launchApp(navApp, "__stock_resumed__",
+                                          /*forceCloseCurrent=*/false,
+                                          /*recordBackStack=*/(mCurrentAppId == mHomeAppId));
+                            }
+                        } else {
+                            std::string target = navApp.empty() ? mHomeAppId : navApp;
+                            std::string pg = navPage.empty() ? std::string("index") : navPage;
+                            launchApp(target, pg, /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
+                        }
+                    } else if (mStockSidecar->hasExited()) {
+                        fprintf(stderr, "[OpenFalcon] StockFalcon sidecar exited unexpectedly (status=%d)\n",
+                                mStockSidecar->lastExitStatus());
+                        mStockSidecar->shutdown();
+                        mStockSidecar.reset();
+                        if (mSession && mSession->isStockSidecarProxy) {
+                            mWindow.showToast("原厂引擎已重启", 2000);
+                            launchApp(popPreviousAppOrHome(), "index",
+                                      /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
+                        }
+                        if (!mIsSubEngine && mProfile.quirks.useStockFalconSidecar) {
+                            mStockSidecarPrewarmPending = true;
+                            mStockSidecarPrewarmDueMs = monotonicNowMs() + 1500;
+                        }
+                    }
+                }
+            }
 #endif
         }
     }
@@ -3587,6 +4120,8 @@ private:
         bool shellCompacted = false;
         bool bootFailed = false;
         bool hasActiveServices = false;
+        bool isStockSidecarProxy = false;
+        int stockCanvasNodeId = 0;
         std::set<std::string> activeServices;
         std::vector<std::string> loadedPlugins;
         std::vector<std::string> failedPlugins;
@@ -4007,9 +4542,18 @@ private:
         std::string appId = resolveAppAlias(rawAppId);
         if (appId.empty() || hasLiveSession(appId)) return;
 
-        openfalcon::MiniAppInfo info;
-        if (!findAppFast(appId, info) || info.pkgDir.empty()) return;
-        appId = info.appid;
+        std::string pkgDir;
+        if (appId == "openpen-home" && !mHomeAppDir.empty()) {
+            pkgDir = mHomeAppDir;
+        } else {
+            pkgDir = resolveBuiltinAppDir(appId);
+        }
+        if (pkgDir.empty()) {
+            openfalcon::MiniAppInfo info;
+            if (!findAppFast(appId, info) || info.pkgDir.empty()) return;
+            appId = info.appid;
+            pkgDir = info.pkgDir;
+        }
         if (hasLiveSession(appId)) return;
 
         auto savedLoaders = JQuick::snapshotCModuleLoaders();
@@ -4018,8 +4562,8 @@ private:
 
         auto sess = std::make_unique<JsSession>();
         sess->appId = appId;
-        sess->workspaceDir = info.pkgDir;
-        sess->dataDir = openfalcon::resolveAppDataDirectory(appId, info.pkgDir);
+        sess->workspaceDir = pkgDir;
+        sess->dataDir = openfalcon::resolveAppDataDirectory(appId, pkgDir);
         sess->lastActiveMs = monotonicNowMs();
         sess->domBridge = std::make_unique<openfalcon::DomBridge>(&mWindow);
 
@@ -4035,7 +4579,7 @@ private:
 
         sess->ctx = JS_NewContext(sess->rt);
         sess->ctxOpaque.appid = appId;
-        sess->ctxOpaque.workspace = info.pkgDir;
+        sess->ctxOpaque.workspace = pkgDir;
         sess->ctxOpaque.dataDir = sess->dataDir;
         JS_SetContextOpaque(sess->ctx, &sess->ctxOpaque);
 
@@ -4049,7 +4593,7 @@ private:
             mBackend->registerSessionJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
         }
         sess->hasNativeJsapi = loadAppNativeLibraries(
-            info.pkgDir + "/libs", &sess->loadedPlugins, &sess->failedPlugins);
+            pkgDir + "/libs", &sess->loadedPlugins, &sess->failedPlugins);
         falcon::setJSModuleContext("");
         auto bgLoaders = JQuick::snapshotCModuleLoaders();
         for (const auto &lkv : bgLoaders) {
@@ -4060,7 +4604,7 @@ private:
         JQuick::notifyAppLifecycle(JQuick::LifecycleOnCreate, appId);
         JQuick::notifyAppLifecycle(JQuick::LifecycleOnLaunch, appId);
 
-        sess->domBridge->attachContext(sess->ctx, mVueRuntimeJs, appId, info.pkgDir, sess->dataDir,
+        sess->domBridge->attachContext(sess->ctx, mVueRuntimeJs, appId, pkgDir, sess->dataDir,
                                        /*foreground=*/false);
         openfalcon::registerServiceRuntimeGlobals(sess->ctx);
         registerRuntimeGlobalHooks(sess->ctx);
@@ -5143,6 +5687,14 @@ private:
                 return;
             }
 #if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+            if (mSession && mSession->isStockSidecarProxy) {
+                if (mStockSidecar) {
+                    (void)mStockSidecar->sendNavigateBack();
+                } else {
+                    launchApp(popPreviousAppOrHome(), "index", /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
+                }
+                return;
+            }
             if (mSession && mSession->subEngine) {
                 if (!mSession->subEngine->sendNavigateBack()) {
                     launchApp(popPreviousAppOrHome(), "index", /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
@@ -5287,6 +5839,24 @@ private:
     void suspendCurrentSession() {
         if (!mSession) return;
 #if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+        if (mSession->isStockSidecarProxy) {
+            if (mWindow.isImeActive()) mWindow.closeIme("", false);
+            if (mBackend) mBackend->onSessionClosing(mSession->domBridge.get(), mSession->appId);
+            if (mSession->domBridge) mSession->domBridge->setForeground(false);
+            if (mStockSidecar) mStockSidecar->sendLifecycleShow(false);
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                mActiveSubEnginePid = 0;
+                mActiveSubEngineSockPath.clear();
+            }
+            mSession->lastActiveMs = monotonicNowMs();
+            mBackgroundSessions.push_back(std::move(mSession));
+            mRt = nullptr;
+            mCtx = nullptr;
+            pruneBackgroundSessions();
+            scheduleDeferredLaunchCleanup();
+            return;
+        }
         if (mSession->subEngine) {
             const bool isFlutter = (mSession->subEngine->kind() == SubEngineKind::FlutterV1);
             if (mWindow.isImeActive()) mWindow.closeIme("", false);
@@ -5439,6 +6009,18 @@ private:
             s->domBridge.reset();
         }
 #if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+        if (s->isStockSidecarProxy) {
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                if (mStockSidecar && mActiveSubEnginePid == mStockSidecar->pid()) {
+                    mActiveSubEnginePid = 0;
+                    mActiveSubEngineSockPath.clear();
+                }
+            }
+            if (mStockSidecar && !s->appId.empty() && s->appId != mProfile.stockHomeAppId) {
+                mStockSidecar->sendCloseStockApp(s->appId, true);
+            }
+        }
         if (s->subEngine) {
             {
                 std::lock_guard<std::mutex> lk(mControlMutex);
@@ -8019,6 +8601,64 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     PanelSlideState mPanelSlide;
     bool mTopPanelPrewarmPending = false;
     int64_t mTopPanelPrewarmDueMs = 0;
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+    bool ensureStockSidecarAlive(bool waitFirstFrame) {
+        if (mStockSidecar && mStockSidecar->checkAlive()) {
+            if (waitFirstFrame) {
+                (void)mStockSidecar->waitFirstFrameReady(1800);
+            }
+            return true;
+        }
+        if (mStockSidecar) {
+            mStockSidecar->shutdown();
+            mStockSidecar.reset();
+        }
+        auto ctrl = std::make_unique<SubEngineHostController>();
+        if (!ctrl->startStockSidecar(mProfile, mModDir, mExeDir,
+                                     mWindow.logicalWidth(), mWindow.logicalHeight(),
+                                     mWindow.isRotated180(), waitFirstFrame)) {
+            return false;
+        }
+        mStockSidecar = std::move(ctrl);
+        return true;
+    }
+
+    bool shouldRouteAppToStockSidecar(const std::string &appId,
+                                      const std::string &workspaceDir,
+                                      const openfalcon::AppOpenFalconManifest &ofManifest) const {
+        if (!mProfile.quirks.useStockFalconSidecar || mIsSubEngine || appId.empty()) return false;
+        if (appId == "openpen-home" || appId == "openfalcon-sysui" || appId == "8080261207849201") {
+            return false;
+        }
+        if (workspaceDir.find("/openfalcon/") != std::string::npos) return false;
+        if (!ofManifest.runtime.empty() || openfalcon::isOpenFalconExclusiveManifest(appId, workspaceDir)) {
+            return false;
+        }
+        if (::access((workspaceDir + "/of_app/app.js").c_str(), R_OK) == 0 ||
+            ::access((workspaceDir + "/of_flutter").c_str(), F_OK) == 0) {
+            return false;
+        }
+        return true;
+    }
+
+    void syncStockSidecarCanvas() {
+        if (!mStockSidecar || !mSession || !mSession->isStockSidecarProxy ||
+            !mSession->domBridge || mSession->stockCanvasNodeId <= 0) {
+            return;
+        }
+        openfalcon::DomNode *node = mSession->domBridge->getNode(mSession->stockCanvasNodeId);
+        cairo_surface_t *surf = mStockSidecar->currentSlotSurface();
+        if (!node || !surf) return;
+        cairo_surface_t *old = node->canvasSurface;
+        node->canvasSurface = cairo_surface_reference(surf);
+        ++node->canvasGen;
+        if (old) cairo_surface_destroy(old);
+    }
+
+    std::unique_ptr<SubEngineHostController> mStockSidecar;
+    bool mStockSidecarPrewarmPending = false;
+    int64_t mStockSidecarPrewarmDueMs = 0;
+#endif
     bool mDeferredLaunchCleanupPending = false;
     int64_t mDeferredLaunchCleanupDueMs = 0;
     int64_t mLastIdleMemTrimMs = 0;
@@ -8136,9 +8776,6 @@ extern "C" __attribute__((visibility("default"))) int falcon_entry(int argc, cha
             setenv("PATH", pStr.c_str(), 1);
         }
     }
-#if defined(OF_PLATFORM_YOUDAO_STOCK)
-    openfalcon::ensureStockDbusSessionEnv();
-#endif
     g_quitWakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     struct sigaction sa{};
     sa.sa_handler = onSignal;

@@ -144,8 +144,13 @@ public:
         mWestonSpinMtimeNsec = -1;
         mWestonSpinSize = -1;
 
-        // Note: LC_ALL / LANG / DBUS_SESSION_BUS_ADDRESS are seeded early in falcon_entry()
-        // before worker/Wayland/EGL threads start, avoiding runtime setenv()/getenv() races.
+        // In Sidecar mode, keep stock DBus/zlog/yddal isolated inside stock-falcon child process.
+        if (!mProfile.quirks.useStockFalconSidecar) {
+            ensureStockDbusSessionEnv();
+        }
+
+        // Note: LC_ALL / LANG / DBUS_SESSION_BUS_ADDRESS are seeded before worker/Wayland/EGL threads start,
+        // avoiding runtime setenv()/getenv() races.
 
         g_stockWin = window;
         g_stockGripRightRotates180 = mProfile.gripRightRotates180;
@@ -184,7 +189,7 @@ public:
 
         mSystemLoaders.clear();
         void *exportHandle = nullptr;
-        if (mProfile.quirks.useStockJsapiExport) {
+        if (mProfile.quirks.useStockJsapiExport && !mProfile.quirks.useStockFalconSidecar) {
 #if defined(__UCLIBC__)
             // uClibc ld.so does not expose main binary DT_NEEDED libs into RTLD_GLOBAL for plugin dlopen().
             // Do NOT promote libyddal_*.so to RTLD_GLOBAL on glibc (e.g. X5), or their older weak C++
@@ -230,7 +235,16 @@ public:
             fprintf(stderr, "[OpenFalcon/Stock] Waiting for /tmp/SecondaryStartupFlag or /userdisk/secondary mount...\n");
         }
 
-        syncInitialHandedness(exportHandle);
+        if (mProfile.quirks.useStockFalconSidecar) {
+            if (fileExists("/usr/bin/hal-screen")) {
+                (void)system("/usr/bin/hal-screen on >/dev/null 2>&1");
+            }
+            if (mProfile.supportsLeftHandMode && mWindow) {
+                pollWestonSpinConfig();
+            }
+        } else {
+            syncInitialHandedness(exportHandle);
+        }
         return true;
     }
 
@@ -266,9 +280,10 @@ public:
                           int64_t eventTimeMs,
                           const std::string &currentAppId,
                           const std::string &homeAppId,
-                          DomBridge *dom) override {
-        return mEdgeGestures.onTouch(mProfile, mWindow, phase, lx, ly, eventTimeMs,
-                                     currentAppId, homeAppId, dom, mHostCbs);
+                          DomBridge *dom,
+                          bool allowLeftSwipeBack = true) override {
+        return mEdgeGestures.onTouch(activeDeviceProfile(), mWindow, phase, lx, ly, eventTimeMs,
+                                     currentAppId, homeAppId, dom, mHostCbs, allowLeftSwipeBack);
     }
 
     int64_t checkTimers(int64_t nowMs) override {
