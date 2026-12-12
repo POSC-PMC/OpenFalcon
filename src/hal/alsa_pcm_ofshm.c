@@ -50,6 +50,7 @@ typedef struct OfShmPlug {
     uint64_t baseReadFrame;
     uint64_t writtenTotal;
     uint64_t lastHwFrames;
+    snd_pcm_uframes_t boundary;
 } OfShmPlug;
 
 static int ofshm_start(snd_pcm_ioplug_t *io) {
@@ -60,8 +61,8 @@ static int ofshm_start(snd_pcm_ioplug_t *io) {
     if (p->timerFd >= 0) {
         struct itimerspec its;
         memset(&its, 0, sizeof(its));
-        its.it_value.tv_nsec = 10000000L;    /* 10ms */
-        its.it_interval.tv_nsec = 10000000L; /* 10ms */
+        its.it_value.tv_nsec = 5000000L;    /* 5ms */
+        its.it_interval.tv_nsec = 5000000L; /* 5ms */
         timerfd_settime(p->timerFd, 0, &its, NULL);
     }
     return 0;
@@ -98,6 +99,30 @@ static int ofshm_pause(snd_pcm_ioplug_t *io, int enable) {
     return 0;
 }
 
+static int ofshm_sw_params(snd_pcm_ioplug_t *io, snd_pcm_sw_params_t *params) {
+    OfShmPlug *p = (OfShmPlug *)io->private_data;
+    if (!p) return -ENODEV;
+    snd_pcm_uframes_t b = 0;
+    if (params && snd_pcm_sw_params_get_boundary(params, &b) >= 0 && b > 0) {
+        p->boundary = b;
+    } else {
+        p->boundary = 0;
+    }
+    return 0;
+}
+
+static int ofshm_delay(snd_pcm_ioplug_t *io, snd_pcm_sframes_t *delayp) {
+    OfShmPlug *p = (OfShmPlug *)io->private_data;
+    if (!p || !p->ring || !delayp) return -ENODEV;
+    uint64_t w = __atomic_load_n(&p->ring->writeFrame, __ATOMIC_ACQUIRE);
+    uint64_t r = __atomic_load_n(&p->ring->readFrame, __ATOMIC_ACQUIRE);
+    uint64_t ringUsed = (w > r) ? (w - r) : 0;
+    snd_pcm_uframes_t hwAvail = snd_pcm_ioplug_hw_avail(io, io->hw_ptr, io->appl_ptr);
+    uint64_t total = (ringUsed > (uint64_t)hwAvail) ? ringUsed : (uint64_t)hwAvail;
+    *delayp = (snd_pcm_sframes_t)total;
+    return 0;
+}
+
 static snd_pcm_sframes_t ofshm_pointer(snd_pcm_ioplug_t *io) {
     OfShmPlug *p = (OfShmPlug *)io->private_data;
     if (!p || !p->ring) return -ENODEV;
@@ -110,8 +135,9 @@ static snd_pcm_sframes_t ofshm_pointer(snd_pcm_ioplug_t *io) {
         consumed = p->lastHwFrames;
     }
     p->lastHwFrames = consumed;
-    if (io->buffer_size == 0) return 0;
-    return (snd_pcm_sframes_t)(consumed % io->buffer_size);
+    snd_pcm_uframes_t wrap = (p->boundary > 0) ? p->boundary : io->buffer_size;
+    if (wrap == 0) return 0;
+    return (snd_pcm_sframes_t)(consumed % wrap);
 }
 
 static snd_pcm_sframes_t ofshm_transfer(snd_pcm_ioplug_t *io,
@@ -152,6 +178,9 @@ static snd_pcm_sframes_t ofshm_transfer(snd_pcm_ioplug_t *io,
     }
 
     __atomic_store_n(&p->ring->writeFrame, w + take, __ATOMIC_RELEASE);
+    if (io->state == SND_PCM_STATE_RUNNING) {
+        __atomic_store_n(&p->ring->active, 1u, __ATOMIC_RELEASE);
+    }
     p->writtenTotal += take;
     return (snd_pcm_sframes_t)take;
 }
@@ -174,7 +203,10 @@ static int ofshm_poll_revents(snd_pcm_ioplug_t *io,
     uint64_t w = __atomic_load_n(&p->ring->writeFrame, __ATOMIC_RELAXED);
     uint64_t r = __atomic_load_n(&p->ring->readFrame, __ATOMIC_ACQUIRE);
     uint64_t freeFrames = (w > r) ? (OF_AUDIO_RING_FRAMES - (w - r)) : OF_AUDIO_RING_FRAMES;
-    if (freeFrames >= io->period_size) {
+    snd_pcm_uframes_t need = (io->period_size > 0 && io->period_size <= OF_AUDIO_RING_FRAMES / 2)
+                                 ? io->period_size
+                                 : 256;
+    if (freeFrames >= need) {
         *revents = POLLOUT;
     }
     return 0;
@@ -202,9 +234,11 @@ static const snd_pcm_ioplug_callback_t g_ofshm_callbacks = {
     .pointer = ofshm_pointer,
     .transfer = ofshm_transfer,
     .close = ofshm_close,
+    .sw_params = ofshm_sw_params,
     .prepare = ofshm_prepare,
     .pause = ofshm_pause,
     .poll_revents = ofshm_poll_revents,
+    .delay = ofshm_delay,
 };
 
 SND_PCM_PLUGIN_DEFINE_FUNC(ofshm) {
@@ -241,7 +275,7 @@ SND_PCM_PLUGIN_DEFINE_FUNC(ofshm) {
 
     p->io.version = SND_PCM_IOPLUG_VERSION;
     p->io.name = "OpenFalcon Shared Audio Mixer";
-    p->io.flags = SND_PCM_IOPLUG_FLAG_MONOTONIC;
+    p->io.flags = SND_PCM_IOPLUG_FLAG_MONOTONIC | SND_PCM_IOPLUG_FLAG_BOUNDARY_WA;
     p->io.poll_fd = p->timerFd;
     p->io.poll_events = POLLIN;
     p->io.callback = &g_ofshm_callbacks;
@@ -259,9 +293,9 @@ SND_PCM_PLUGIN_DEFINE_FUNC(ofshm) {
     snd_pcm_ioplug_set_param_list(&p->io, SND_PCM_IOPLUG_HW_FORMAT, 1, kFmtList);
     snd_pcm_ioplug_set_param_minmax(&p->io, SND_PCM_IOPLUG_HW_CHANNELS, OF_AUDIO_CHANNELS, OF_AUDIO_CHANNELS);
     snd_pcm_ioplug_set_param_minmax(&p->io, SND_PCM_IOPLUG_HW_RATE, OF_AUDIO_SAMPLE_RATE, OF_AUDIO_SAMPLE_RATE);
-    snd_pcm_ioplug_set_param_minmax(&p->io, SND_PCM_IOPLUG_HW_PERIOD_BYTES, 4096, 16384);
-    snd_pcm_ioplug_set_param_minmax(&p->io, SND_PCM_IOPLUG_HW_BUFFER_BYTES, 16384, 32768);
-    snd_pcm_ioplug_set_param_minmax(&p->io, SND_PCM_IOPLUG_HW_PERIODS, 2, 8);
+    snd_pcm_ioplug_set_param_minmax(&p->io, SND_PCM_IOPLUG_HW_PERIOD_BYTES, 256, 16384);
+    snd_pcm_ioplug_set_param_minmax(&p->io, SND_PCM_IOPLUG_HW_BUFFER_BYTES, 1024, 32768);
+    snd_pcm_ioplug_set_param_minmax(&p->io, SND_PCM_IOPLUG_HW_PERIODS, 2, 64);
 
     *pcmp = p->io.pcm;
     return 0;

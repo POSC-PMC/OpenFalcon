@@ -62,6 +62,9 @@ public:
                               unsigned int rate,
                               int soft_resample,
                               unsigned int latency) = nullptr;
+    int (*snd_pcm_get_params)(snd_pcm_t *pcm,
+                              snd_pcm_uframes_t *buffer_size,
+                              snd_pcm_uframes_t *period_size) = nullptr;
     snd_pcm_sframes_t (*snd_pcm_writei)(snd_pcm_t *pcm, const void *buffer, snd_pcm_uframes_t size) = nullptr;
     int (*snd_pcm_recover)(snd_pcm_t *pcm, int err, int silent) = nullptr;
     int (*snd_pcm_prepare)(snd_pcm_t *pcm) = nullptr;
@@ -107,6 +110,7 @@ private:
         load(snd_pcm_open, "snd_pcm_open");
         load(snd_pcm_close, "snd_pcm_close");
         load(snd_pcm_set_params, "snd_pcm_set_params");
+        load(snd_pcm_get_params, "snd_pcm_get_params");
         load(snd_pcm_writei, "snd_pcm_writei");
         load(snd_pcm_recover, "snd_pcm_recover");
         load(snd_pcm_prepare, "snd_pcm_prepare");

@@ -1220,12 +1220,19 @@ public:
                         ::munmap(amap, sizeof(openfalcon::OfAudioShmRing));
                         if (FILE *afp = ::fopen("/tmp/of-flutter-alsa.conf", "w")) {
                             std::fprintf(afp,
+                                         "defaults.namehint.showall on\n"
+                                         "defaults.namehint.basic on\n"
+                                         "defaults.pcm.minperiodtime 2500\n"
                                          "pcm.ofshm_raw {\n"
                                          "    type ofshm\n"
                                          "}\n"
                                          "pcm.!default {\n"
                                          "    type plug\n"
                                          "    slave.pcm \"ofshm_raw\"\n"
+                                         "    hint {\n"
+                                         "        show on\n"
+                                         "        description \"OpenFalcon Shared Audio Output\"\n"
+                                         "    }\n"
                                          "}\n"
                                          "ctl.!default {\n"
                                          "    type hw\n"
