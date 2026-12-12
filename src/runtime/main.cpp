@@ -1223,6 +1223,12 @@ public:
             if (::access("/usr/lib", F_OK) == 0) {
                 libDirs.push_back("/usr/lib");
             }
+            if (!mediaMpvDir.empty()) {
+                std::string mpvFallback = mediaMpvDir + "/lib/fallback";
+                if (::access(mpvFallback.c_str(), F_OK) == 0) {
+                    libDirs.push_back(mpvFallback);
+                }
+            }
             for (size_t i = 0; i < libDirs.size(); ++i) {
                 if (i > 0) ldLibPath.push_back(':');
                 ldLibPath += libDirs[i];

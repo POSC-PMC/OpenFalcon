@@ -26,6 +26,7 @@ struct PlatformQuirks {
     bool interceptStockTextEdit = false;
     bool filterSyntheticKeepAwakeTap = false;
     bool enableStockEdgeGestures = false;
+    bool westonHandlesSpinRotation = false;
 };
 
 struct HardwareHalConfig {

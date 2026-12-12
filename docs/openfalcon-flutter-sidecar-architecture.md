@@ -11,10 +11,11 @@
 | 机型 / 目标 | SoC / 架构 | 内存 / 显示栈 | 系统 C 库 | Flutter Sidecar 支持策略 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Youdao X7 Pro** (`popcorn_platform`) | RK3562 (4×A53 `aarch64`) | 1 GB+ / 自托管 Weston 10 + Mali-G52 | `glibc 2.36` / `GLIBCXX 3.4.29` | **首发主力**：内存充裕，已就绪 Mali GPU Runtime，Phase 1 SHM 与 Phase 2 DMA-BUF 均可直通 |
+| **Youdao X6 Pro (RK3562 / `X62`)** (`melon_platform`) | RK3562 (4×A53 `aarch64`) | 1 GB / 原厂 Weston 11 + Mali-G52 | `glibc 2.36` / `GLIBCXX 3.4.29` | **主力支持**：与 X7 Pro 同 ABI，`compat-flutter-v1` 与 `media-mpv-v1` 原生运行 |
 | **Youdao P5** (`almond_platform`) | RK3566 (4×A55 `aarch64`) | 1 GB / Wayland + Mali-G52 (`r25p0`) | 原厂 **`glibc 2.29`**（或 OpenPenOS `2.36`） | **主力支持**：通过 Sidecar 自带 `glibc 2.36` 闭包直接隔离运行，免去老 sysroot 重编引擎 |
 | **Youdao X3S** (`x3s_platform`) | RK3566 (4×A55 `aarch64`) | 512 MB–1 GB / Wayland + Mali-G52 | 原厂 `glibc 2.29`（或 OpenPenOS `2.36`） | **有条件支持**：1 GB 版正常使用；512 MB 版强制启用后台即毁回收策略防 OOM |
 | **Host Simulator** (`x86_64`) | `x86_64` Linux 桌面 | Wayland 窗口（多机型视口模拟） | 宿主机 `glibc` | **开发调试必备**：配套 `host-flutter-v1` 运行时，支持 `falcon flutter dev` 热重载 |
-| **Youdao R3 / X5 / X6 Pro**（低配） | RV1106 / CV1826 (`armv7l`) | 128 MB–256 MB / KMS 或 FBDEV 无 3D GPU | `uClibc-ng` / `glibc 2.23` | **明确不支持**：通过 `requires: ["runtime.flutter.v1"]` 触发宿主纯黑 Guard Page 拦截 |
+| **Youdao R3 / X5 / X6 Pro (CV1826 / `X61`)**（低配） | RV1106 / CV1826 (`armv7l`) | 128 MB–256 MB / KMS 或 FBDEV 无 3D GPU | `uClibc-ng` / `glibc 2.23` | **明确不支持**：通过 `requires: ["runtime.flutter.v1"]` 触发宿主纯黑 Guard Page 拦截 |
 
 > [!IMPORTANT]
 > **未安装 OpenFalcon 原厂固件的兜底策略**：与所有 OpenFalcon SDK 应用一致，Flutter `.amr` 包根目录仍由打包器自动注入 ~1.5 KB 的 `BC_VERSION=1` 原厂兜底提示桩（`app.js.bin` + `index.js.bin`）。在未安装 OpenFalcon 的原厂固件上点开会展示「请先安装 OpenFalcon + 返回桌面」，绝不白屏或闪退；在低配机或未安装 `compat-flutter-v1` Addon 的高配 OpenFalcon 上，则会触发 C++ 宿主的系统级 Guard Page 指引前往 OpenFalcon Hub 安装扩展。

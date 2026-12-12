@@ -444,14 +444,12 @@ private:
         if (!ifs) return false;
         std::string line;
         std::getline(ifs, line);
-        if (line.find("rotate180") != std::string::npos) {
-            mWindow->setGripHand(PenGripHand::Right);
-            JQuick::setCustomEnvBool("IsRightHandMode", true);
-            return true;
-        }
-        if (line.find("rotate0") != std::string::npos) {
-            mWindow->setGripHand(PenGripHand::Left);
-            JQuick::setCustomEnvBool("IsRightHandMode", false);
+        const bool has180 = (line.find("rotate180") != std::string::npos);
+        const bool has0 = (line.find("rotate0") != std::string::npos);
+        if (has180 || has0) {
+            const bool isRightHand = mProfile.gripRightRotates180 ? has180 : !has180;
+            mWindow->setGripHand(isRightHand ? PenGripHand::Right : PenGripHand::Left);
+            JQuick::setCustomEnvBool("IsRightHandMode", isRightHand);
             return true;
         }
         return false;

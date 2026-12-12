@@ -1985,7 +1985,8 @@ bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stri
         ensureSysConfigFile(prof.fallbackSn, prof.fallbackSku, prof.hal.backlightDefault);
     }
     mGripHand = prof.supportsLeftHandMode ? queryGripHand() : PenGripHand::Right;
-    mRotate180 = (gripHandScreenRotationDeg(mGripHand, prof.gripRightRotates180, prof.supportsLeftHandMode) == 180);
+    mRotate180 = !prof.quirks.westonHandlesSpinRotation &&
+                 (gripHandScreenRotationDeg(mGripHand, prof.gripRightRotates180, prof.supportsLeftHandMode) == 180);
     fprintf(stderr, "[OpenFalcon] Grip hand: %s (screen rotation=%d deg, OCR stitch=%s)\n",
             gripHandToString(mGripHand),
             screenRotationDeg(),
@@ -3939,7 +3940,8 @@ void WlCairoWindow::setGripHand(PenGripHand hand) {
     if (!prof.supportsLeftHandMode) {
         hand = PenGripHand::Right;
     }
-    bool rot180 = (gripHandScreenRotationDeg(hand, prof.gripRightRotates180, prof.supportsLeftHandMode) == 180);
+    bool rot180 = !prof.quirks.westonHandlesSpinRotation &&
+                  (gripHandScreenRotationDeg(hand, prof.gripRightRotates180, prof.supportsLeftHandMode) == 180);
     if (mGripHand == hand && mRotate180 == rot180) return;
     mGripHand = hand;
     mRotate180 = rot180;

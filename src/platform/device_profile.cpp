@@ -80,7 +80,7 @@ constexpr StockModelPreset kKnownYoudaoModels[] = {
     {"POPCORN", 936,  "youdao-x7pro", "popcorn_platform", "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
     {"X7",      936,  "youdao-x7pro", "popcorn_platform", "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
     {"X61",     0,    "youdao-x6pro", "melon_platform",   "Youdao Dictionary Pen X6 Pro", "Youdao X6 Pro", true,  false},
-    {"X62",     0,    "youdao-x6pro", "melon_platform",   "Youdao Dictionary Pen X6 Pro", "Youdao X6 Pro", true,  true},
+    {"X62",     0,    "youdao-x6pro", "melon_platform",   "Youdao Dictionary Pen X6 Pro", "Youdao X6 Pro", true,  false},
     {"X6",      0,    "youdao-x6pro", "melon_platform",   "Youdao Dictionary Pen X6 Pro", "Youdao X6 Pro", true,  false},
     {"S6",      0,    "youdao-s6",    "plum_platform",    "Youdao Dictionary Pen S6",     "Youdao S6",     true,  false},
     {"X5",      0,    "youdao-x5",    "coco_platform",    "Youdao Dictionary Pen X5",     "Youdao X5",     true,  false},
@@ -164,18 +164,21 @@ void inferModelFromSkuAndScreen(const std::string &sku, RuntimePlatformProfile &
     }
     {
         std::string dtModel = readWholeFile("/proc/device-tree/model");
+        std::string dtLower = dtModel;
+        for (char &c : dtLower) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
         const char *dtToken = nullptr;
-        if (dtModel.find("Youdao Melon") != std::string::npos) {
+        if (dtLower.find("melon") != std::string::npos) {
 #if defined(__aarch64__)
             dtToken = "X62";
 #else
-            dtToken = "X61";
+            dtToken = (dtLower.find("rk3562") != std::string::npos) ? "X62" : "X61";
 #endif
-        } else if (dtModel.find("Youdao Plum") != std::string::npos) {
+        } else if (dtLower.find("plum") != std::string::npos) {
             dtToken = "S6";
-        } else if (dtModel.find("Cv1826") != std::string::npos ||
-                   dtModel.find("cv182") != std::string::npos ||
-                   dtModel.find("Youdao Cherry") != std::string::npos) {
+        } else if (dtLower.find("cv182") != std::string::npos ||
+                   dtLower.find("youdao cherry") != std::string::npos) {
             dtToken = "X5";
         }
         if (dtToken) {
@@ -303,6 +306,7 @@ bool applyDeviceProfileJsonText(const std::string &txt, RuntimePlatformProfile &
         qBool("interceptStockTextEdit", prof.quirks.interceptStockTextEdit);
         qBool("filterSyntheticKeepAwakeTap", prof.quirks.filterSyntheticKeepAwakeTap);
         qBool("enableStockEdgeGestures", prof.quirks.enableStockEdgeGestures);
+        qBool("westonHandlesSpinRotation", prof.quirks.westonHandlesSpinRotation);
     }
 
     const JQuick::Json &hal = j["hal"];
@@ -928,13 +932,28 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
             prof.surfaceWidth = 800;
             prof.surfaceHeight = 480;
         }
-    } else if (prof.platformId == "melon_platform") {
+    } else if (prof.platformId == "melon_platform" || prof.platformId == "melon_pro_platform") {
+#if defined(__aarch64__)
+        prof.defaultFontFamily = "HarmonyOS Sans SC";
+        prof.hal.alsaCard = 1;
+        prof.hal.alsaVolumeControl = "Master";
+        prof.hal.alsaFallbackControl = "Master";
+        prof.hal.volumeCurve = VolumeCurveKind::LinearPercent;
+        prof.quirks.westonHandlesSpinRotation = true;
+#if defined(OF_DISPLAY_WAYLAND)
+        if (prof.screenWidth == 960 && prof.screenHeight == 266 && prof.surfaceHeight == 0) {
+            if (prof.yOffset == 0) prof.yOffset = 107;
+            prof.surfaceWidth = 960;
+            prof.surfaceHeight = 480;
+        }
+#endif
+#endif
         prof.desktopFallbackPlatforms = {
-            "melon_platform", "coco_platform", "almond_platform", "x3s_platform", "apollo_platform"
+            "melon_pro_platform", "melon_platform", "popcorn_platform", "coco_platform", "almond_platform", "x3s_platform", "apollo_platform"
         };
         prof.iconFallbackKeys = {
-            "melon_platform", "theme-melon", "coco_platform", "theme-coco",
-            "almond_platform", "theme-almond", "x3s_platform", "theme-x3s", "default"
+            "melon_pro_platform", "theme-melon-pro", "melon_platform", "theme-melon", "popcorn_platform", "theme-popcorn",
+            "coco_platform", "theme-coco", "almond_platform", "theme-almond", "x3s_platform", "theme-x3s", "default"
         };
     } else if (prof.platformId == "popcorn_platform" || prof.platformId == "y02_1_platform") {
         prof.defaultFontFamily = "HarmonyOS Sans SC";

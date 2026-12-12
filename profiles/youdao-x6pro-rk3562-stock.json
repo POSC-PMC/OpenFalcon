@@ -1,0 +1,128 @@
+{
+  "boardId": "youdao-x6pro",
+  "platformId": "melon_platform",
+  "theme": "theme-melon",
+  "deviceModel": "Youdao Dictionary Pen X6 Pro",
+  "shortModel": "Youdao X6 Pro",
+  "osName": "YoudaoOS",
+  "osVersion": "YoudaoOS",
+  "fallbackSn": "YOUDAO-X6PRO",
+  "fallbackSku": "OVERHEAD_X62_SKU_CHN_PLUS",
+  "defaultFontFamily": "HarmonyOS Sans SC",
+  "defaultHomeAppId": "8080222437664451",
+  "topPanelAppId": "8080222501178405",
+  "protectedResidentAppIds": ["8080222501178405"],
+  "bootServices": ["falcon://8080252464522508/lookup", "falcon://8080282263329158/userCenter"],
+  "desktopFallbackPlatforms": [
+    "melon_pro_platform",
+    "melon_platform",
+    "popcorn_platform",
+    "coco_platform",
+    "almond_platform",
+    "x3s_platform"
+  ],
+  "iconFallbackKeys": [
+    "melon_pro_platform",
+    "theme-melon-pro",
+    "melon_platform",
+    "theme-melon",
+    "popcorn_platform",
+    "theme-popcorn",
+    "coco_platform",
+    "theme-coco",
+    "almond_platform",
+    "theme-almond",
+    "x3s_platform",
+    "default"
+  ],
+  "screen": {
+    "width": 960,
+    "height": 266,
+    "xOffset": 0,
+    "yOffset": 107,
+    "surfaceWidth": 960,
+    "surfaceHeight": 480,
+    "stripMode": true,
+    "supportsLeftHandMode": true,
+    "gripRightRotates180": false
+  },
+  "display": {
+    "drmDevice": "/dev/dri/card0",
+    "fbDevice": "/dev/fb0",
+    "drmConnectorId": -1,
+    "bpp": 32,
+    "rotation": 270,
+    "useTslib": false,
+    "touchDevice": "/dev/input/by-path/platform-ffa00000.i2c-event",
+    "tpDirection": 270,
+    "tpXOffset": 113,
+    "tpYOffset": 0
+  },
+  "memory": {
+    "jsHeapLimitMB": 48,
+    "maxIdleBackgroundApps": 3,
+    "imageCacheMaxBytes": 16777216,
+    "maxImageDecodeWidth": 1280,
+    "maxImageDecodeHeight": 720
+  },
+  "hal": {
+    "backlightPath": "/sys/class/backlight/backlight/brightness",
+    "backlightMax": 255,
+    "backlightDefault": 127,
+    "backlightDim": 12,
+    "batteryPaths": [
+      "/sys/class/power_supply/battery",
+      "/sys/class/power_supply/rk817-battery"
+    ],
+    "wifiIface": "wlan0",
+    "alsaCard": 1,
+    "alsaVolumeControl": "Master",
+    "alsaFallbackControl": "Master",
+    "volumeCurve": "linear_percent"
+  },
+  "storage": {
+    "tempDir": "/tmp",
+    "fontsXmlPath": "/etc/miniapp/resources/fonts/fonts.xml",
+    "extraFontsXmlPaths": [
+      "/oem/secondary/etc/miniapp/resources/fonts/fonts.xml"
+    ],
+    "packageRegistryFiles": [
+      "/etc/miniapp/resources/local_packages.json",
+      "/oem/secondary/etc/miniapp/resources/local_packages.json",
+      "/etc/miniapp/resources/local_packages_thirdparty.json",
+      "/userdata/miniapp/data/mini_app/pkg/packages.json",
+      "/userdisk/secondary/miniapp/data/mini_app/pkg/packages.json",
+      "/userdisk/miniapp/data/mini_app/pkg/packages.json"
+    ],
+    "packageSearchRoots": [
+      "/userdata/miniapp/data/mini_app/pkg",
+      "/userdisk/secondary/miniapp/data/mini_app/pkg",
+      "/userdisk/miniapp/data/mini_app/pkg"
+    ],
+    "presetPackageDirs": [
+      "/etc/miniapp/resources/presetpkgs",
+      "/oem/secondary/etc/miniapp/resources/presetpkgs"
+    ],
+    "appDataRoot": "/userdata/miniapp/data/mini_app/data",
+    "extraAppDataRoots": [
+      "/userdisk/secondary/miniapp/data/mini_app/data",
+      "/userdisk/miniapp/data/mini_app/data"
+    ],
+    "stockJsapiLibs": [
+      "/etc/miniapp/jsapis/libjsapi_export_core.so",
+      "/oem/secondary/etc/miniapp/jsapis/libjsapi_export.so",
+      "/etc/miniapp/jsapis/libjsapi_export.so"
+    ]
+  },
+  "quirks": {
+    "readOnlyStockFs": true,
+    "useStockJsapiExport": true,
+    "useStockPackageBridge": true,
+    "resolveHomeAliasFromRegistry": true,
+    "suppressSliderEcho": true,
+    "interceptStockTextEdit": true,
+    "filterSyntheticKeepAwakeTap": true,
+    "enableStockEdgeGestures": true,
+    "westonHandlesSpinRotation": true
+  }
+}

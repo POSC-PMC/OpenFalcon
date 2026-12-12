@@ -660,12 +660,13 @@ package_pack() {
     cp -f "${bridge_work}/libopenfalcon_mpv_bridge.so" "${stage_dir}/lib/"
     chmod 0755 "${stage_dir}/lib/"*.so
 
-    # Copy speexrate ALSA plugin modules needed by P5 /etc/asound.conf
+    # Copy speexrate ALSA plugin modules needed by P5 / X6P /etc/asound.conf
     for mod in "${ADDON_SYSROOT}/usr/lib/aarch64-linux-gnu/alsa-lib/"libasound_module_rate_speexrate*.so; do
         if [[ -e "${mod}" ]]; then
             cp -a "${mod}" "${stage_dir}/lib/alsa-lib/"
         fi
     done
+    chmod 0755 "${stage_dir}/lib/alsa-lib/"*.so 2>/dev/null || true
 
     python3 - "${stage_dir}" "${ADDON_SYSROOT}" "${FLUTTER_PACK_DIR}/lib" <<'PYEOF'
 import os, shutil, subprocess, sys
@@ -753,8 +754,16 @@ for root, _, files in os.walk(lib_dst):
             if rf.read(4) == b"\x7fELF":
                 subprocess.run(["aarch64-linux-gnu-strip", "--strip-unneeded", fp], check=False)
 
-# Verify 100% DT_NEEDED closure across (addon lib_dst | base_flutter_lib)
-avail = set(os.listdir(lib_dst)) | base_libs
+# Place bundled librockchip_mpp in lib/fallback/ so vendor /usr/lib/librockchip_mpp.so.1
+# (matching the running kernel's /dev/mpp_service VPU client table) wins when present.
+fallback_dir = os.path.join(lib_dst, "fallback")
+os.makedirs(fallback_dir, exist_ok=True)
+for f in list(os.listdir(lib_dst)):
+    if f.startswith("librockchip_mpp.so"):
+        shutil.move(os.path.join(lib_dst, f), os.path.join(fallback_dir, f))
+
+# Verify 100% DT_NEEDED closure across (addon lib_dst | fallback_dir | base_flutter_lib)
+avail = set(os.listdir(lib_dst)) | set(os.listdir(fallback_dir)) | base_libs
 missing = []
 for root, _, files in os.walk(lib_dst):
     for f in sorted(files):
