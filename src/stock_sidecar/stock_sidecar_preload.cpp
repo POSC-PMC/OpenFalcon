@@ -203,6 +203,26 @@ bool onStockStartAppIntercept(const std::string &appId,
                               const std::string &page,
                               const std::map<std::string, std::string> & /*params*/) {
     if (!g_sidecarEnabled) return false;
+    if (appId == g_stockPanelId) {
+        std::fprintf(stderr, "[StockSidecar] Intercepted stock SettingPanel '%s'; opening OpenFalcon Control Shade\n",
+                     appId.c_str());
+        sendHostMsg(openfalcon::OfSubMsgType::NavRequest, 0u, 0u, "openfalcon-sysui", "index");
+        return true;
+    }
+    if (appId == g_stockHomeId &&
+        __atomic_load_n(&g_bootCompleted, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&g_allowStockHome, __ATOMIC_ACQUIRE)) {
+        std::fprintf(stderr, "[StockSidecar] Intercepted return to stock home '%s'; bouncing to openpen-home\n",
+                     appId.c_str());
+        __atomic_store_n(&g_visible, false, __ATOMIC_RELEASE);
+        {
+            auto &rs = runtimeState();
+            std::lock_guard<std::mutex> lk(rs.mutex);
+            rs.hostTrackedApp.clear();
+        }
+        sendHostMsg(openfalcon::OfSubMsgType::NavRequest, 1u, 0u, "openpen-home", "index");
+        return true;
+    }
     if (!isOpenFalconOwnedApp(appId)) {
         return false;
     }
@@ -744,7 +764,10 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
                 std::string targetApp(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
                 std::string targetPage(msg.text, strnlen(msg.text, sizeof(msg.text)));
                 if (targetPage.empty()) targetPage = "index";
-                __atomic_store_n(&g_allowStockHome, msg.param0 != 0, __ATOMIC_RELEASE);
+                if (targetApp == g_stockHomeId && msg.param0 == 0 &&
+                    !__atomic_load_n(&g_allowStockHome, __ATOMIC_ACQUIRE)) {
+                    break;
+                }
                 __atomic_store_n(&g_visible, true, __ATOMIC_RELEASE);
 
                 bool needLaunchNow = false;
@@ -765,6 +788,10 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
                 }
                 break;
             }
+
+            case openfalcon::OfSubMsgType::SetShellMode:
+                __atomic_store_n(&g_allowStockHome, msg.param0 != 0, __ATOMIC_RELEASE);
+                break;
 
             case openfalcon::OfSubMsgType::CloseStockApp: {
                 std::string targetApp(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
@@ -904,7 +931,7 @@ __attribute__((constructor)) void initStockSidecar() {
 
     g_shmFd = parseEnvInt("OPENFALCON_SHM_FD", -1);
     g_ipcFd = parseEnvInt("OPENFALCON_IPC_FD", -1);
-    int audioShmFd = parseEnvInt("OPENFALCON_AUDIO_SHM_FD", -1);
+    __atomic_store_n(&g_allowStockHome, parseEnvInt("OPENFALCON_STOCK_ALLOW_HOME", 0) != 0, __ATOMIC_RELEASE);
     g_xOffset = parseEnvInt("OPENFALCON_STOCK_XOFFSET", 0);
     g_yOffset = parseEnvInt("OPENFALCON_STOCK_YOFFSET", 107);
     g_surfaceW = parseEnvInt("OPENFALCON_STOCK_SURFACE_W", 960);
@@ -912,7 +939,6 @@ __attribute__((constructor)) void initStockSidecar() {
 
     if (g_shmFd >= 0) (void)::fcntl(g_shmFd, F_SETFD, FD_CLOEXEC);
     if (g_ipcFd >= 0) (void)::fcntl(g_ipcFd, F_SETFD, FD_CLOEXEC);
-    if (audioShmFd >= 0) (void)::fcntl(audioShmFd, F_SETFD, FD_CLOEXEC);
     ::unsetenv("OPENFALCON_SHM_FD");
     ::unsetenv("OPENFALCON_IPC_FD");
 
@@ -1074,6 +1100,76 @@ extern "C" int __xstat64(int ver, const char *path, struct stat64 *statbuf) {
         return -1;
     }
     return orig(ver, maybeRedirectDbgPath(path), statbuf);
+}
+
+extern "C" void _ZN6falcon16initSettingPanelEv() {
+    if (isSidecarOwner()) {
+        static bool sLogged = false;
+        if (!sLogged) {
+            sLogged = true;
+            std::fprintf(stderr, "[StockSidecar] Suppressed stock falcon::initSettingPanel()\n");
+        }
+        return;
+    }
+    using Fn = void (*)();
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "_ZN6falcon16initSettingPanelEv"));
+    if (orig) orig();
+}
+
+extern "C" void _ZN7YDALAPI8Internal25YButtonEventModulePrivate17onHomeButtonClickEv(void *self) {
+    if (isSidecarOwner()) return;
+    using Fn = void (*)(void *);
+    static auto orig = reinterpret_cast<Fn>(
+        ::dlsym(RTLD_NEXT, "_ZN7YDALAPI8Internal25YButtonEventModulePrivate17onHomeButtonClickEv"));
+    if (orig) orig(self);
+}
+
+extern "C" void _ZN7YDALAPI8Internal25YButtonEventModulePrivate17onHomeDoubleClickEv(void *self) {
+    if (isSidecarOwner()) return;
+    using Fn = void (*)(void *);
+    static auto orig = reinterpret_cast<Fn>(
+        ::dlsym(RTLD_NEXT, "_ZN7YDALAPI8Internal25YButtonEventModulePrivate17onHomeDoubleClickEv"));
+    if (orig) orig(self);
+}
+
+extern "C" void _ZN7YDALAPI8Internal25YButtonEventModulePrivate22onPowerButtonLongPressEv(void *self) {
+    if (isSidecarOwner()) return;
+    using Fn = void (*)(void *);
+    static auto orig = reinterpret_cast<Fn>(
+        ::dlsym(RTLD_NEXT, "_ZN7YDALAPI8Internal25YButtonEventModulePrivate22onPowerButtonLongPressEv"));
+    if (orig) orig(self);
+}
+
+static std::atomic<int64_t> g_lastPowerPressMs{0};
+
+static int64_t powerHoldMonotonicMs() {
+    struct timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
+}
+
+extern "C" void _ZN7YDALAPI8Internal25YButtonEventModulePrivate18onPowerButtonPressEv(void *self) {
+    if (isSidecarOwner()) {
+        g_lastPowerPressMs.store(powerHoldMonotonicMs(), std::memory_order_release);
+    }
+    using Fn = void (*)(void *);
+    static auto orig = reinterpret_cast<Fn>(
+        ::dlsym(RTLD_NEXT, "_ZN7YDALAPI8Internal25YButtonEventModulePrivate18onPowerButtonPressEv"));
+    if (orig) orig(self);
+}
+
+extern "C" void _ZN7YDALAPI8Internal25YButtonEventModulePrivate18onPowerButtonClickEv(void *self) {
+    if (isSidecarOwner()) {
+        const int64_t downMs = g_lastPowerPressMs.load(std::memory_order_acquire);
+        const int64_t elapsed = (downMs > 0) ? (powerHoldMonotonicMs() - downMs) : 0;
+        if (downMs > 0 && elapsed >= 700) {
+            return;
+        }
+    }
+    using Fn = void (*)(void *);
+    static auto orig = reinterpret_cast<Fn>(
+        ::dlsym(RTLD_NEXT, "_ZN7YDALAPI8Internal25YButtonEventModulePrivate18onPowerButtonClickEv"));
+    if (orig) orig(self);
 }
 
 extern "C" void _ZN7greenui12NativeWindow12bootCompleteEv(void *self) {

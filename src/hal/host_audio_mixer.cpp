@@ -343,13 +343,25 @@ void HostAudioMixer::mixerThreadLoop() {
                 }
                 continue;
             }
+            const bool isBt = (cand.find("bluealsa") != std::string::npos);
+            unsigned int latencyUs = isBt ? 250000u : 100000u;
             rc = alsa.snd_pcm_set_params(h,
                                          OF_SND_PCM_FORMAT_S16_LE,
                                          OF_SND_PCM_ACCESS_RW_INTERLEAVED,
                                          kOfAudioChannels,
                                          kOfAudioSampleRate,
                                          1,
-                                         100000);
+                                         latencyUs);
+            if (rc < 0 && isBt) {
+                latencyUs = 500000u;
+                rc = alsa.snd_pcm_set_params(h,
+                                             OF_SND_PCM_FORMAT_S16_LE,
+                                             OF_SND_PCM_ACCESS_RW_INTERLEAVED,
+                                             kOfAudioChannels,
+                                             kOfAudioSampleRate,
+                                             1,
+                                             latencyUs);
+            }
             if (rc < 0) {
                 std::fprintf(stderr, "[OpenFalcon/Audio] snd_pcm_set_params('%s') failed: %s\n",
                              cand.c_str(), alsa.errStr(rc));

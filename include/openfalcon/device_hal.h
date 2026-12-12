@@ -63,12 +63,13 @@ public:
 
     static DeviceHalHub &instance();
 
-    void init(const RuntimePlatformProfile &profile, WlCairoWindow *window);
+    void init(const RuntimePlatformProfile &profile, WlCairoWindow *window, bool enableKeyMonitor = false);
     void shutdown();
 
-    // Event-loop integration for inotify (/tmp/headSetStatus)
+    // Event-loop integration for inotify (/tmp/headSetStatus, /dev/input) + evdev hardware keys
     void appendPollFds(std::vector<struct pollfd> &pfds) const;
     void processPollEvents(const std::vector<struct pollfd> &pfds, size_t startIdx);
+    int64_t checkTimers(int64_t nowMs);
     void refreshAudioRoute(bool triggerCallbacks = true);
 
     AudioRouteState currentAudioRoute() const;
@@ -100,8 +101,15 @@ public:
     void setBluetoothToggleHook(ConnectivityToggleHook hook);
     void setPowerMenuHandler(std::function<void()> cb);
     void triggerPowerMenu();
+    void setHomeKeyHandler(std::function<void()> cb);
+    void setMediaKeyHandler(std::function<void(const char *action)> cb);
 
 private:
+    struct KeyEvdevDev {
+        int fd = -1;
+        std::string path;
+    };
+
     DeviceHalHub() = default;
     ~DeviceHalHub() = default;
     DeviceHalHub(const DeviceHalHub &) = delete;
@@ -111,13 +119,25 @@ private:
     void writeDynamicAsoundConf(const std::string &alsaPcm) const;
     bool hasPcmSpeakerInAsoundConf() const;
     std::string probeBluealsaDeviceName(const std::string &mac) const;
+    void rescanInputKeyDevicesLocked();
+    void closeInputKeyDevicesLocked();
 
     mutable std::mutex mMutex;
     RuntimePlatformProfile mProfile;
     WlCairoWindow *mWindow = nullptr;
     bool mInitialized = false;
+    bool mEnableKeyMonitor = false;
     int mInotifyFd = -1;
     int mInotifyWd = -1;
+    int mInputInotifyWd = -1;
+    std::vector<KeyEvdevDev> mKeyEvdevDevs;
+
+    int mHeldHomeCode = 0;
+    int64_t mHomeDownMs = 0;
+    bool mHomeHoldConsumed = false;
+    bool mPowerKeyHeld = false;
+    int64_t mPowerDownMs = 0;
+    bool mPowerHoldConsumed = false;
 
     AudioRouteState mRoute;
     bool mManualSpeakerOverride = false;
@@ -134,6 +154,8 @@ private:
     ConnectivityToggleHook mWifiToggleHook;
     ConnectivityToggleHook mBtToggleHook;
     std::function<void()> mPowerMenuHandler;
+    std::function<void()> mHomeKeyHandler;
+    std::function<void(const char *)> mMediaKeyHandler;
 };
 
 } // namespace openfalcon

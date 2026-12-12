@@ -286,6 +286,10 @@ public:
                                      currentAppId, homeAppId, dom, mHostCbs, allowLeftSwipeBack);
     }
 
+    bool isTrackingPanelGesture() const override {
+        return mEdgeGestures.isTrackingPanelGesture();
+    }
+
     int64_t checkTimers(int64_t nowMs) override {
 #if defined(OF_DISPLAY_WAYLAND)
         const int64_t spinIntervalMs = 1000;

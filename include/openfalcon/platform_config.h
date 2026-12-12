@@ -47,9 +47,13 @@ struct HardwareHalConfig {
     int volumeRawMin = 148;
     int volumeRawMax = 252;
     int powerKeyCode = 116; // KEY_POWER
+    std::vector<int> homeKeyCodes = {102, 115}; // KEY_HOME, P5 adc-keys Home/Voice
     std::vector<int> penTipKeyCodes = {183, 184}; // KEY_F13, KEY_F14
     std::vector<int> funcKeyCodes = {115, 1, 158}; // KEY_VOLUMEUP, KEY_ESC, KEY_BACK
 
+    bool isHomeKey(int code) const {
+        return std::find(homeKeyCodes.begin(), homeKeyCodes.end(), code) != homeKeyCodes.end();
+    }
     bool isPenTipKey(int code) const {
         return std::find(penTipKeyCodes.begin(), penTipKeyCodes.end(), code) != penTipKeyCodes.end();
     }

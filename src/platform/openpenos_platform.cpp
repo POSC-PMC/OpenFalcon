@@ -165,6 +165,10 @@ public:
                                      currentAppId, homeAppId, dom, mHostCbs, allowLeftSwipeBack);
     }
 
+    bool isTrackingPanelGesture() const override {
+        return mEdgeGestures.isTrackingPanelGesture();
+    }
+
     int64_t checkTimers(int64_t nowMs) override {
         return mPowerMgr ? mPowerMgr->checkIdleAndHoldTimers(nowMs) : -1;
     }

@@ -49,6 +49,7 @@ enum class OfSubMsgType : uint32_t {
     AidEvent        = 108, // appId=evType, text=rawJson
     LaunchStockApp  = 109, // param0=allowStockHome(0/1), appId=targetAppId, text=page
     CloseStockApp   = 110, // param0=force(0/1), appId=targetAppId
+    SetShellMode    = 111, // param0=1 for stock home mode, 0 for openfalcon MD3 home mode
 };
 
 struct alignas(8) OfSubEngineMsg {

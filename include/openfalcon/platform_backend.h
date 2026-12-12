@@ -55,6 +55,10 @@ public:
                  const PlatformHostCallbacks &hostCbs,
                  bool allowLeftSwipeBack = true);
 
+    bool isTrackingPanelGesture() const {
+        return mKind == Kind::TopOpenPanel || mKind == Kind::BottomClosePanel;
+    }
+
 private:
     enum class Kind : uint8_t {
         None = 0,
@@ -98,6 +102,7 @@ public:
                                   const std::string &homeAppId,
                                   DomBridge *dom,
                                   bool allowLeftSwipeBack = true) = 0;
+    virtual bool isTrackingPanelGesture() const = 0;
 
     virtual int64_t checkTimers(int64_t nowMs) = 0;
     virtual bool isScreenOff() const = 0;

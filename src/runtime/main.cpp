@@ -1218,7 +1218,7 @@ public:
                         ring->channels = openfalcon::kOfAudioChannels;
                         ring->capacityFrames = openfalcon::kOfAudioRingFrames;
                         ::munmap(amap, sizeof(openfalcon::OfAudioShmRing));
-                        if (FILE *afp = ::fopen("/tmp/of-sidecar-alsa.conf", "w")) {
+                        if (FILE *afp = ::fopen("/tmp/of-flutter-alsa.conf", "w")) {
                             std::fprintf(afp,
                                          "pcm.ofshm_raw {\n"
                                          "    type ofshm\n"
@@ -1375,7 +1375,7 @@ public:
                     ::setenv("ALSA_PLUGIN_DIR", mediaMpvAlsaDir.c_str(), 1);
                 }
                 if (enableOfAudioShm && mAudioShmFd >= 0) {
-                    ::setenv("ALSA_CONFIG_PATH", "/tmp/of-sidecar-alsa.conf", 1);
+                    ::setenv("ALSA_CONFIG_PATH", "/tmp/of-flutter-alsa.conf", 1);
                 } else if (::access("/tmp/openfalcon_asound.conf", R_OK) == 0) {
                     ::setenv("ALSA_CONFIG_PATH", "/tmp/openfalcon_asound.conf", 1);
                 }
@@ -1574,18 +1574,50 @@ public:
                     ring->channels = openfalcon::kOfAudioChannels;
                     ring->capacityFrames = openfalcon::kOfAudioRingFrames;
                     ::munmap(amap, sizeof(openfalcon::OfAudioShmRing));
-                    if (FILE *afp = ::fopen("/tmp/of-sidecar-alsa.conf", "w")) {
+                    std::string mergedPlugDir = "/tmp/of-stock-alsa-plugins";
+                    (void)::mkdir(mergedPlugDir.c_str(), 0755);
+                    if (DIR *ad = ::opendir("/usr/lib/alsa-lib")) {
+                        struct dirent *ent = nullptr;
+                        while ((ent = ::readdir(ad)) != nullptr) {
+                            const char *nm = ent->d_name;
+                            if (!nm || nm[0] == '.') continue;
+                            size_t nlen = std::strlen(nm);
+                            if (nlen < 3 || std::strcmp(nm + nlen - 3, ".so") != 0) continue;
+                            std::string src = std::string("/usr/lib/alsa-lib/") + nm;
+                            std::string dst = mergedPlugDir + "/" + nm;
+                            (void)::unlink(dst.c_str());
+                            (void)::symlink(src.c_str(), dst.c_str());
+                        }
+                        ::closedir(ad);
+                    }
+                    {
+                        std::string ofshmSrc = alsaPlugDir + "/libasound_module_pcm_ofshm.so";
+                        std::string ofshmDst = mergedPlugDir + "/libasound_module_pcm_ofshm.so";
+                        (void)::unlink(ofshmDst.c_str());
+                        (void)::symlink(ofshmSrc.c_str(), ofshmDst.c_str());
+                    }
+                    alsaPlugDir = mergedPlugDir;
+                    if (FILE *afp = ::fopen("/tmp/of-stock-sidecar-alsa.conf", "w")) {
+                        if (::access("/usr/share/alsa/alsa.conf", R_OK) == 0) {
+                            std::fprintf(afp, "</usr/share/alsa/alsa.conf>\n");
+                        }
+                        if (::access("/etc/asound.conf", R_OK) == 0) {
+                            std::fprintf(afp, "</etc/asound.conf>\n");
+                        }
+                        if (::access("/etc/alsa/conf.d/20-bluealsa.conf", R_OK) == 0) {
+                            std::fprintf(afp, "</etc/alsa/conf.d/20-bluealsa.conf>\n");
+                        }
                         std::fprintf(afp,
                                      "pcm.ofshm_raw {\n"
                                      "    type ofshm\n"
                                      "}\n"
                                      "pcm.!default {\n"
-                                     "    type plug\n"
-                                     "    slave.pcm \"ofshm_raw\"\n"
-                                     "}\n"
-                                     "ctl.!default {\n"
-                                     "    type hw\n"
-                                     "    card 0\n"
+                                     "    type asym\n"
+                                     "    playback.pcm {\n"
+                                     "        type plug\n"
+                                     "        slave.pcm \"ofshm_raw\"\n"
+                                     "    }\n"
+                                     "    capture.pcm \"hw:0,1\"\n"
                                      "}\n");
                         ::fclose(afp);
                         enableOfAudioShm = true;
@@ -1684,6 +1716,9 @@ public:
             } else {
                 ::unsetenv("OPENFALCON_AUDIO_SHM_FD");
             }
+            const std::string allowHomeStr =
+                (openfalcon::loadShellModePref(profile) == "stock") ? "1" : "0";
+            ::setenv("OPENFALCON_STOCK_ALLOW_HOME", allowHomeStr.c_str(), 1);
             ::setenv("OPENFALCON_STOCK_XOFFSET", xOffStr.c_str(), 1);
             ::setenv("OPENFALCON_STOCK_YOFFSET", yOffStr.c_str(), 1);
             ::setenv("OPENFALCON_STOCK_SURFACE_W", surfWStr.c_str(), 1);
@@ -1698,7 +1733,7 @@ public:
                 ::setenv("ALSA_PLUGIN_DIR", alsaPlugDir.c_str(), 1);
             }
             if (enableOfAudioShm && mAudioShmFd >= 0) {
-                ::setenv("ALSA_CONFIG_PATH", "/tmp/of-sidecar-alsa.conf", 1);
+                ::setenv("ALSA_CONFIG_PATH", "/tmp/of-stock-sidecar-alsa.conf", 1);
             } else if (::access("/tmp/openfalcon_asound.conf", R_OK) == 0) {
                 ::setenv("ALSA_CONFIG_PATH", "/tmp/openfalcon_asound.conf", 1);
             }
@@ -1765,6 +1800,14 @@ public:
         msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::CloseStockApp);
         msg.param0 = force ? 1u : 0u;
         std::snprintf(msg.appId, sizeof(msg.appId), "%s", appId.c_str());
+        return ::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(msg));
+    }
+
+    bool sendSetShellMode(bool allowStockHome) {
+        if (mIpcFd < 0 || mExited) return false;
+        openfalcon::OfSubEngineMsg msg{};
+        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::SetShellMode);
+        msg.param0 = allowStockHome ? 1u : 0u;
         return ::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(msg));
     }
 
@@ -2235,23 +2278,67 @@ public:
                                                        mCurrentAppId, mHomeAppId, dom,
                                                        /*allowLeftSwipeBack=*/!stockSidecarActive)) {
 #if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
-                if (stockSidecarActive && mStockSidecar) {
+                if (stockSidecarActive && mStockSidecar && mStockSidecarForwardedDown) {
                     mStockSidecar->sendTouch(openfalcon::TouchPhase::Cancel, lx, ly, eventTimeMs);
                 }
+                mStockSidecarTouchHold = false;
+                mStockSidecarForwardedDown = false;
 #endif
                 return;
             }
 #if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
             if (stockSidecarActive && mStockSidecar) {
-                const float vw = static_cast<float>(mWindow.logicalWidth());
-                const float xMargin = std::max(44.0f, vw * 0.05f);
-                if (phase == openfalcon::TouchPhase::Down && ly <= 18.0f &&
-                    lx >= xMargin && lx <= vw - xMargin) {
+                const bool trackingPanel = (mBackend && mBackend->isTrackingPanelGesture());
+                if (phase == openfalcon::TouchPhase::Down) {
+                    if (trackingPanel) {
+                        mStockSidecarTouchHold = true;
+                        mStockSidecarHoldDownLx = lx;
+                        mStockSidecarHoldDownLy = ly;
+                        mStockSidecarHoldDownMs = eventTimeMs;
+                        mStockSidecarForwardedDown = false;
+                        return;
+                    }
+                    mStockSidecarTouchHold = false;
+                    mStockSidecarForwardedDown = true;
+                    mStockSidecar->sendTouch(phase, lx, ly, eventTimeMs);
                     return;
+                }
+                if (mStockSidecarTouchHold) {
+                    if (phase == openfalcon::TouchPhase::Move) {
+                        if (trackingPanel) {
+                            return;
+                        }
+                        mStockSidecarTouchHold = false;
+                        mStockSidecarForwardedDown = true;
+                        mStockSidecar->sendTouch(openfalcon::TouchPhase::Down,
+                                                 mStockSidecarHoldDownLx,
+                                                 mStockSidecarHoldDownLy,
+                                                 mStockSidecarHoldDownMs);
+                        mStockSidecar->sendTouch(phase, lx, ly, eventTimeMs);
+                        return;
+                    }
+                    if (phase == openfalcon::TouchPhase::Up) {
+                        mStockSidecarTouchHold = false;
+                        mStockSidecarForwardedDown = false;
+                        mStockSidecar->sendTouch(openfalcon::TouchPhase::Down,
+                                                 mStockSidecarHoldDownLx,
+                                                 mStockSidecarHoldDownLy,
+                                                 mStockSidecarHoldDownMs);
+                        mStockSidecar->sendTouch(openfalcon::TouchPhase::Up, lx, ly, eventTimeMs);
+                        return;
+                    }
+                    mStockSidecarTouchHold = false;
+                    mStockSidecarForwardedDown = false;
+                    return;
+                }
+                if (phase == openfalcon::TouchPhase::Up || phase == openfalcon::TouchPhase::Cancel) {
+                    mStockSidecarForwardedDown = false;
                 }
                 mStockSidecar->sendTouch(phase, lx, ly, eventTimeMs);
                 return;
             }
+            mStockSidecarTouchHold = false;
+            mStockSidecarForwardedDown = false;
             if (mSession && mSession->subEngine) {
                 mSession->subEngine->sendTouch(phase, lx, ly, eventTimeMs);
                 return;
@@ -2442,7 +2529,89 @@ public:
         }
         if (!mIsSubEngine) {
             auto &hal = openfalcon::DeviceHalHub::instance();
-            hal.init(mProfile, &mWindow);
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+            constexpr bool kEnableHalKeyMonitor = true;
+#else
+            constexpr bool kEnableHalKeyMonitor = false;
+#endif
+            hal.init(mProfile, &mWindow, kEnableHalKeyMonitor);
+            if (kEnableHalKeyMonitor) {
+                hal.setHomeKeyHandler([this]() {
+                    postMainCallback([this]() {
+                        if (mWindow.isPowerMenuActive()) {
+                            mWindow.closePowerMenu();
+                            return;
+                        }
+                        if (mWindow.isImeActive()) {
+                            mWindow.closeIme("", false);
+                        }
+                        if (mPanelSlide.active) {
+                            cancelPanelSlide(true);
+                        }
+                        const std::string mode = openfalcon::loadShellModePref(mProfile);
+                        const std::string homeTarget =
+                            (mode == "stock" && !mProfile.stockHomeAppId.empty())
+                                ? mProfile.stockHomeAppId
+                                : std::string("openpen-home");
+                        {
+                            std::lock_guard<std::mutex> lk(mControlMutex);
+                            mHomeAppId = homeTarget;
+                        }
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+                        if (mStockSidecar && homeTarget == "openpen-home") {
+                            mStockSidecar->sendLifecycleShow(false);
+                        }
+#endif
+                        launchApp(homeTarget, "index", /*forceCloseCurrent=*/false, /*recordBackStack=*/false);
+                    });
+                });
+                hal.setPowerMenuHandler([this]() {
+                    postMainCallback([this]() {
+                        if (mWindow.isPowerMenuActive()) return;
+                        mWindow.openPowerMenu([this](openfalcon::PowerAction act) {
+                            switch (act) {
+                                case openfalcon::PowerAction::ScreenOff:
+                                    if (::access("/usr/bin/hal-screen", X_OK) == 0) {
+                                        (void)::system("/usr/bin/hal-screen off >/dev/null 2>&1");
+                                    }
+                                    break;
+                                case openfalcon::PowerAction::SwitchStock:
+                                    if (::access("/userdisk/openfalcon/bin/of-agent", X_OK) == 0) {
+                                        (void)::system("/userdisk/openfalcon/bin/of-agent restore >/dev/null 2>&1 &");
+                                    }
+                                    break;
+                                case openfalcon::PowerAction::Reboot:
+                                    ::sync();
+                                    (void)::system("reboot");
+                                    break;
+                                case openfalcon::PowerAction::PowerOff:
+                                    ::sync();
+                                    (void)::system("poweroff");
+                                    break;
+                                case openfalcon::PowerAction::Cancel:
+                                default:
+                                    break;
+                            }
+                        });
+                    });
+                });
+                hal.setMediaKeyHandler([this](const char *action) {
+                    if (!action) return;
+                    openfalcon::MediaControlAction act = openfalcon::MediaControlAction::Toggle;
+                    if (std::strcmp(action, "play") == 0) {
+                        act = openfalcon::MediaControlAction::Play;
+                    } else if (std::strcmp(action, "pause") == 0) {
+                        act = openfalcon::MediaControlAction::Pause;
+                    } else if (std::strcmp(action, "stop") == 0) {
+                        act = openfalcon::MediaControlAction::Stop;
+                    } else if (std::strcmp(action, "next") == 0) {
+                        act = openfalcon::MediaControlAction::Next;
+                    } else if (std::strcmp(action, "prev") == 0) {
+                        act = openfalcon::MediaControlAction::Previous;
+                    }
+                    openfalcon::MediaSessionManager::instance().dispatchControl(act);
+                });
+            }
             hal.setRouteChangedCallback([this](const openfalcon::AudioRouteState &prev,
                                                const openfalcon::AudioRouteState &curr,
                                                bool hardwareDisconnect) {
@@ -2762,6 +2931,11 @@ public:
         }
         mAppBackStack.clear();
         syncPackagesAndNotifyHome();
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+        if (mStockSidecar) {
+            mStockSidecar->sendSetShellMode(norm == "stock");
+        }
+#endif
         if (!mProfile.topPanelAppId.empty() && mProfile.memory.maxIdleBackgroundApps > 0) {
             mTopPanelPrewarmPending = true;
             mTopPanelPrewarmDueMs = monotonicNowMs() + 500;
@@ -3848,6 +4022,9 @@ public:
             mergeTimeout(nextPowerMs);
             mergeTimeout(nextReapMs);
             mergeTimeout(nextIdleSvcMs);
+            if (!mIsSubEngine) {
+                mergeTimeout(openfalcon::DeviceHalHub::instance().checkTimers(now));
+            }
             if (mTopPanelPrewarmPending) {
                 mergeTimeout(std::max<int64_t>(0, mTopPanelPrewarmDueMs - now));
             }
@@ -8658,6 +8835,11 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     std::unique_ptr<SubEngineHostController> mStockSidecar;
     bool mStockSidecarPrewarmPending = false;
     int64_t mStockSidecarPrewarmDueMs = 0;
+    bool mStockSidecarTouchHold = false;
+    bool mStockSidecarForwardedDown = false;
+    float mStockSidecarHoldDownLx = 0.0f;
+    float mStockSidecarHoldDownLy = 0.0f;
+    int64_t mStockSidecarHoldDownMs = 0;
 #endif
     bool mDeferredLaunchCleanupPending = false;
     int64_t mDeferredLaunchCleanupDueMs = 0;

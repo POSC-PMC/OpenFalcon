@@ -95,9 +95,9 @@ public:
 
 private:
     AlsaDyn() {
-        mHandle = ::dlopen("libasound.so.2", RTLD_LAZY | RTLD_LOCAL);
+        mHandle = ::dlopen("libasound.so.2", RTLD_LAZY | RTLD_GLOBAL);
         if (!mHandle) {
-            mHandle = ::dlopen("libasound.so", RTLD_LAZY | RTLD_LOCAL);
+            mHandle = ::dlopen("libasound.so", RTLD_LAZY | RTLD_GLOBAL);
         }
         if (!mHandle) return;
 

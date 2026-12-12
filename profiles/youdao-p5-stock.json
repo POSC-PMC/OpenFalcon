@@ -53,6 +53,15 @@
       "/etc/miniapp/jsapis/libjsapi_export.so"
     ]
   },
+  "hal": {
+    "alsaCard": 1,
+    "alsaVolumeControl": "Master Playback Volume",
+    "alsaFallbackControl": "Master",
+    "volumeCurve": "linear",
+    "powerKeyCode": 116,
+    "homeKeyCodes": [102, 115],
+    "penTipKeyCodes": [134, 183, 184]
+  },
   "quirks": {
     "readOnlyStockFs": true,
     "useStockJsapiExport": true,

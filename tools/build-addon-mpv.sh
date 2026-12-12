@@ -625,7 +625,7 @@ EOF
         "-isystem" "${ADDON_SYSROOT}/usr/include/aarch64-linux-gnu"
         "-isystem" "${ADDON_SYSROOT}/usr/include"
         "-I${dart_inc}"
-        "-O2" "-fPIC" "-shared"
+        "-O2" "-fPIC" "-DPIC=1" "-shared"
         "-fzero-init-padding-bits=all" "-ftrivial-auto-var-init=zero"
     )
     aarch64-linux-gnu-gcc "${common_flags[@]}" \
@@ -648,7 +648,7 @@ EOF
         "-isystem" "${GCC_INC_DIR}" \
         "-isystem" "${ADDON_SYSROOT}/usr/include/aarch64-linux-gnu" \
         "-isystem" "${ADDON_SYSROOT}/usr/include" \
-        "-O2" "-fPIC" "-shared" \
+        "-O2" "-fPIC" "-DPIC=1" "-shared" \
         "-fzero-init-padding-bits=all" "-ftrivial-auto-var-init=zero" \
         "${OF_DIR}/src/hal/alsa_pcm_ofshm.c" \
         -Wl,-soname,libasound_module_pcm_ofshm.so \

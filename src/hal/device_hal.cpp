@@ -15,7 +15,9 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
+#include <linux/input.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -49,6 +51,19 @@ std::string runFastCmdCapture(const std::string &cmd) {
     }
     ::pclose(fp);
     return out;
+}
+
+bool hasEvBit(const unsigned long *bits, size_t words, int bit) {
+    if (bit < 0) return false;
+    constexpr size_t bitsPerWord = sizeof(unsigned long) * 8;
+    size_t idx = static_cast<size_t>(bit) / bitsPerWord;
+    if (idx >= words) return false;
+    return (bits[idx] & (1UL << (static_cast<size_t>(bit) % bitsPerWord))) != 0;
+}
+
+bool isStockCompositorOff() {
+    std::string state = readSmallText("/tmp/.weston_drm.conf");
+    return state.rfind("compositor:state:off", 0) == 0;
 }
 
 bool isValidMacAddress(const std::string &s) {
@@ -224,11 +239,12 @@ DeviceHalHub &DeviceHalHub::instance() {
     return sInst;
 }
 
-void DeviceHalHub::init(const RuntimePlatformProfile &profile, WlCairoWindow *window) {
+void DeviceHalHub::init(const RuntimePlatformProfile &profile, WlCairoWindow *window, bool enableKeyMonitor) {
     {
         std::lock_guard<std::mutex> lk(mMutex);
         mProfile = profile;
         mWindow = window;
+        mEnableKeyMonitor = enableKeyMonitor;
         mManualSpeakerOverride = false;
         mCachedBrightnessRaw = std::clamp(profile.hal.backlightDefault, 1, std::max(1, profile.hal.backlightMax));
 
@@ -238,23 +254,39 @@ void DeviceHalHub::init(const RuntimePlatformProfile &profile, WlCairoWindow *wi
                 mInotifyWd = ::inotify_add_watch(
                     mInotifyFd, "/tmp",
                     IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE);
+                if (mEnableKeyMonitor) {
+                    mInputInotifyWd = ::inotify_add_watch(
+                        mInotifyFd, "/dev/input",
+                        IN_CREATE | IN_DELETE | IN_ATTRIB);
+                }
             }
+        }
+        if (mEnableKeyMonitor) {
+            rescanInputKeyDevicesLocked();
+        } else {
+            closeInputKeyDevicesLocked();
         }
         mInitialized = true;
     }
     refreshAudioRoute(/*triggerCallbacks=*/false);
-    std::fprintf(stderr, "[OpenFalcon/HAL] Initialized audio route: kind=%s pcm='%s' dev='%s'\n",
+    std::fprintf(stderr, "[OpenFalcon/HAL] Initialized audio route: kind=%s pcm='%s' dev='%s' keyMon=%d\n",
                  audioOutputKindToString(mRoute.kind),
                  mRoute.alsaPcm.c_str(),
-                 mRoute.deviceName.c_str());
+                 mRoute.deviceName.c_str(),
+                 mEnableKeyMonitor ? 1 : 0);
 }
 
 void DeviceHalHub::shutdown() {
     std::lock_guard<std::mutex> lk(mMutex);
+    closeInputKeyDevicesLocked();
     if (mInotifyFd >= 0) {
         if (mInotifyWd >= 0) {
             ::inotify_rm_watch(mInotifyFd, mInotifyWd);
             mInotifyWd = -1;
+        }
+        if (mInputInotifyWd >= 0) {
+            ::inotify_rm_watch(mInotifyFd, mInputInotifyWd);
+            mInputInotifyWd = -1;
         }
         ::close(mInotifyFd);
         mInotifyFd = -1;
@@ -263,43 +295,256 @@ void DeviceHalHub::shutdown() {
     mInitialized = false;
 }
 
-void DeviceHalHub::appendPollFds(std::vector<struct pollfd> &pfds) const {
-    int fd = -1;
-    {
-        std::lock_guard<std::mutex> lk(mMutex);
-        fd = mInotifyFd;
+void DeviceHalHub::closeInputKeyDevicesLocked() {
+    for (auto &d : mKeyEvdevDevs) {
+        if (d.fd >= 0) ::close(d.fd);
     }
-    if (fd >= 0) {
-        pfds.push_back(pollfd{fd, POLLIN, 0});
+    mKeyEvdevDevs.clear();
+    mHeldHomeCode = 0;
+    mHomeHoldConsumed = false;
+    mPowerKeyHeld = false;
+    mPowerHoldConsumed = false;
+}
+
+void DeviceHalHub::rescanInputKeyDevicesLocked() {
+    if (!mEnableKeyMonitor) return;
+    DIR *dir = ::opendir("/dev/input");
+    if (!dir) return;
+    struct dirent *ent = nullptr;
+    while ((ent = ::readdir(dir)) != nullptr) {
+        if (std::strncmp(ent->d_name, "event", 5) != 0) continue;
+        std::string devPath = std::string("/dev/input/") + ent->d_name;
+        bool alreadyOpen = false;
+        for (const auto &d : mKeyEvdevDevs) {
+            if (d.path == devPath) {
+                alreadyOpen = true;
+                break;
+            }
+        }
+        if (alreadyOpen) continue;
+
+        int fd = ::open(devPath.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+
+        unsigned long evbits[(EV_MAX + sizeof(unsigned long) * 8) / (sizeof(unsigned long) * 8)] = {};
+        if (::ioctl(fd, EVIOCGBIT(0, sizeof(evbits)), evbits) < 0) {
+            ::close(fd);
+            continue;
+        }
+        const size_t nEvWords = sizeof(evbits) / sizeof(evbits[0]);
+        if (!hasEvBit(evbits, nEvWords, EV_KEY) || hasEvBit(evbits, nEvWords, EV_ABS)) {
+            ::close(fd);
+            continue;
+        }
+        mKeyEvdevDevs.push_back(KeyEvdevDev{fd, devPath});
+    }
+    ::closedir(dir);
+}
+
+void DeviceHalHub::appendPollFds(std::vector<struct pollfd> &pfds) const {
+    std::lock_guard<std::mutex> lk(mMutex);
+    if (mInotifyFd >= 0) {
+        pfds.push_back(pollfd{mInotifyFd, POLLIN, 0});
+    }
+    if (mEnableKeyMonitor) {
+        for (const auto &d : mKeyEvdevDevs) {
+            if (d.fd >= 0) {
+                pfds.push_back(pollfd{d.fd, POLLIN, 0});
+            }
+        }
     }
 }
 
 void DeviceHalHub::processPollEvents(const std::vector<struct pollfd> &pfds, size_t startIdx) {
-    int fd = -1;
+    int inotifyFd = -1;
+    int tmpWd = -1;
+    int inputWd = -1;
+    bool keyMon = false;
+    std::vector<int> keyFds;
     {
         std::lock_guard<std::mutex> lk(mMutex);
-        fd = mInotifyFd;
-    }
-    if (fd < 0 || startIdx >= pfds.size() || pfds[startIdx].fd != fd) return;
-    if ((pfds[startIdx].revents & POLLIN) == 0) return;
-
-    alignas(struct inotify_event) char buf[2048];
-    bool headSetChanged = false;
-    for (;;) {
-        ssize_t n = ::read(fd, buf, sizeof(buf));
-        if (n <= 0) break;
-        ssize_t off = 0;
-        while (off < n) {
-            const auto *ev = reinterpret_cast<const struct inotify_event *>(buf + off);
-            if (ev->len > 0 && std::strcmp(ev->name, "headSetStatus") == 0) {
-                headSetChanged = true;
-            }
-            off += static_cast<ssize_t>(sizeof(struct inotify_event)) + static_cast<ssize_t>(ev->len);
+        inotifyFd = mInotifyFd;
+        tmpWd = mInotifyWd;
+        inputWd = mInputInotifyWd;
+        keyMon = mEnableKeyMonitor;
+        for (const auto &d : mKeyEvdevDevs) {
+            keyFds.push_back(d.fd);
         }
     }
+
+    size_t idx = startIdx;
+    bool headSetChanged = false;
+    bool inputChanged = false;
+    if (inotifyFd >= 0) {
+        if (idx < pfds.size() && pfds[idx].fd == inotifyFd && (pfds[idx].revents & POLLIN) != 0) {
+            alignas(struct inotify_event) char buf[2048];
+            for (;;) {
+                ssize_t n = ::read(inotifyFd, buf, sizeof(buf));
+                if (n <= 0) break;
+                ssize_t off = 0;
+                while (off < n) {
+                    const auto *ev = reinterpret_cast<const struct inotify_event *>(buf + off);
+                    if (ev->len > 0) {
+                        if (ev->wd == tmpWd && std::strcmp(ev->name, "headSetStatus") == 0) {
+                            headSetChanged = true;
+                        } else if (ev->wd == inputWd && std::strncmp(ev->name, "event", 5) == 0) {
+                            inputChanged = true;
+                        }
+                    }
+                    off += static_cast<ssize_t>(sizeof(struct inotify_event)) + static_cast<ssize_t>(ev->len);
+                }
+            }
+        }
+        ++idx;
+    }
+
     if (headSetChanged) {
         refreshAudioRoute(/*triggerCallbacks=*/true);
     }
+
+    bool fireHome = false;
+    std::vector<const char *> mediaActions;
+    std::vector<int> deadFds;
+
+    if (keyMon) {
+        HardwareHalConfig hal;
+        {
+            std::lock_guard<std::mutex> lk(mMutex);
+            hal = mProfile.hal;
+        }
+        const int64_t now = halNowMs();
+        for (size_t k = 0; k < keyFds.size() && (idx + k) < pfds.size(); ++k) {
+            int fd = keyFds[k];
+            if (pfds[idx + k].fd != fd) continue;
+            if (pfds[idx + k].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                deadFds.push_back(fd);
+                continue;
+            }
+            if (!(pfds[idx + k].revents & POLLIN)) continue;
+
+            struct input_event ev{};
+            for (;;) {
+                ssize_t rn = ::read(fd, &ev, sizeof(ev));
+                if (rn < 0) {
+                    if (errno == ENODEV) deadFds.push_back(fd);
+                    break;
+                }
+                if (rn != sizeof(ev)) break;
+                if (ev.type != EV_KEY || ev.value == 2) continue;
+
+                const int code = ev.code;
+                const bool down = (ev.value == 1);
+                if (hal.isPenTipKey(code)) continue;
+
+                if (hal.isHomeKey(code)) {
+                    std::lock_guard<std::mutex> lk(mMutex);
+                    if (down) {
+                        mHeldHomeCode = code;
+                        mHomeDownMs = now;
+                        mHomeHoldConsumed = isStockCompositorOff();
+                    } else if (mHeldHomeCode == code) {
+                        mHeldHomeCode = 0;
+                        if (!mHomeHoldConsumed) {
+                            fireHome = true;
+                        }
+                        mHomeHoldConsumed = false;
+                    }
+                } else if (code == hal.powerKeyCode) {
+                    std::lock_guard<std::mutex> lk(mMutex);
+                    if (down) {
+                        mPowerKeyHeld = true;
+                        mPowerDownMs = now;
+                        mPowerHoldConsumed = isStockCompositorOff();
+                    } else {
+                        mPowerKeyHeld = false;
+                        mPowerHoldConsumed = false;
+                    }
+                } else if (down) {
+                    switch (code) {
+                        case 164: mediaActions.push_back("toggle"); break; // KEY_PLAYPAUSE
+                        case 200:
+                        case 207: mediaActions.push_back("play"); break;   // KEY_PLAYCD / KEY_PLAY
+                        case 201:
+                        case 119: mediaActions.push_back("pause"); break;  // KEY_PAUSECD / KEY_PAUSE
+                        case 166:
+                        case 128: mediaActions.push_back("stop"); break;   // KEY_STOPCD / KEY_STOP
+                        case 163: mediaActions.push_back("next"); break;   // KEY_NEXTSONG
+                        case 165: mediaActions.push_back("prev"); break;   // KEY_PREVIOUSSONG
+                        default: break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!deadFds.empty() || inputChanged) {
+        std::lock_guard<std::mutex> lk(mMutex);
+        for (int dfd : deadFds) {
+            for (auto it = mKeyEvdevDevs.begin(); it != mKeyEvdevDevs.end(); ) {
+                if (it->fd == dfd) {
+                    ::close(it->fd);
+                    it = mKeyEvdevDevs.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (inputChanged) {
+            rescanInputKeyDevicesLocked();
+        }
+    }
+
+    std::function<void()> homeCb;
+    std::function<void(const char *)> mediaCb;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        homeCb = mHomeKeyHandler;
+        mediaCb = mMediaKeyHandler;
+    }
+    if (fireHome && homeCb) {
+        homeCb();
+    }
+    if (mediaCb) {
+        for (const char *act : mediaActions) {
+            mediaCb(act);
+        }
+    }
+}
+
+int64_t DeviceHalHub::checkTimers(int64_t nowMs) {
+    bool triggerPwr = false;
+    int64_t nextMs = -1;
+    const int64_t now = (nowMs > 0) ? nowMs : halNowMs();
+    auto mergeMs = [&](int64_t t) {
+        if (t < 0) return;
+        if (nextMs < 0 || t < nextMs) nextMs = t;
+    };
+
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        if (!mEnableKeyMonitor) return -1;
+        if (mHeldHomeCode != 0 && !mHomeHoldConsumed) {
+            int64_t elapsed = std::max<int64_t>(0, now - mHomeDownMs);
+            if (elapsed >= 480) {
+                mHomeHoldConsumed = true;
+            } else {
+                mergeMs(480 - elapsed);
+            }
+        }
+        if (mPowerKeyHeld && !mPowerHoldConsumed) {
+            int64_t elapsed = std::max<int64_t>(0, now - mPowerDownMs);
+            if (elapsed >= 750) {
+                mPowerHoldConsumed = true;
+                triggerPwr = true;
+            } else {
+                mergeMs(750 - elapsed);
+            }
+        }
+    }
+    if (triggerPwr) {
+        triggerPowerMenu();
+    }
+    return nextMs;
 }
 
 bool DeviceHalHub::hasPcmSpeakerInAsoundConf() const {
@@ -370,6 +615,30 @@ AudioRouteState DeviceHalHub::probeAudioRouteLocked() const {
             st.alsaPcm = "tc_analog";
             st.deviceName = "有线耳机";
             return st;
+        }
+    } else if (::access("/usr/bin/bluealsa-aplay", X_OK) == 0) {
+        std::string btOut = runFastCmdCapture("bluealsa-aplay -L 2>/dev/null");
+        size_t pos = 0;
+        while ((pos = btOut.find("DEV=", pos)) != std::string::npos) {
+            pos += 4;
+            if (pos + 17 <= btOut.size()) {
+                std::string mac = btOut.substr(pos, 17);
+                size_t lineEnd = btOut.find('\n', pos);
+                std::string lineRest = (lineEnd == std::string::npos)
+                                           ? btOut.substr(pos)
+                                           : btOut.substr(pos, lineEnd - pos);
+                if (isValidMacAddress(mac) && lineRest.find("PROFILE=a2dp") != std::string::npos) {
+                    st.btConnected = true;
+                    st.btMac = mac;
+                    st.deviceName = probeBluealsaDeviceName(mac);
+                    if (!mManualSpeakerOverride) {
+                        st.kind = AudioOutputKind::BluetoothA2dp;
+                        st.alsaPcm = "bluealsa:PROFILE=a2dp,DEV=" + mac;
+                        return st;
+                    }
+                    break;
+                }
+            }
         }
     }
 
@@ -823,6 +1092,16 @@ void DeviceHalHub::triggerPowerMenu() {
         cb = mPowerMenuHandler;
     }
     if (cb) cb();
+}
+
+void DeviceHalHub::setHomeKeyHandler(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(mMutex);
+    mHomeKeyHandler = std::move(cb);
+}
+
+void DeviceHalHub::setMediaKeyHandler(std::function<void(const char *action)> cb) {
+    std::lock_guard<std::mutex> lk(mMutex);
+    mMediaKeyHandler = std::move(cb);
 }
 
 } // namespace openfalcon

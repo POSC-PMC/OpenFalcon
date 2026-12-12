@@ -520,6 +520,7 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
         set_target_properties(asound_module_pcm_ofshm PROPERTIES
             OUTPUT_NAME "asound_module_pcm_ofshm"
         )
+        target_compile_definitions(asound_module_pcm_ofshm PRIVATE PIC=1)
         target_link_libraries(asound_module_pcm_ofshm PRIVATE asound pthread rt)
     endif()
 else()

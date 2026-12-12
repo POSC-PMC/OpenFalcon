@@ -347,6 +347,7 @@ bool applyDeviceProfileJsonText(const std::string &txt, RuntimePlatformProfile &
         if (hal["volumeRawMin"].is_number()) prof.hal.volumeRawMin = hal["volumeRawMin"].int_value();
         if (hal["volumeRawMax"].is_number()) prof.hal.volumeRawMax = hal["volumeRawMax"].int_value();
         if (hal["powerKeyCode"].is_number()) prof.hal.powerKeyCode = hal["powerKeyCode"].int_value();
+        readJsonIntArray(hal["homeKeyCodes"], prof.hal.homeKeyCodes);
         readJsonIntArray(hal["penTipKeyCodes"], prof.hal.penTipKeyCodes);
         readJsonIntArray(hal["funcKeyCodes"], prof.hal.funcKeyCodes);
     }
@@ -941,6 +942,13 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
         prof.display.useTslib = true;
     } else if (prof.platformId == "almond_platform") {
         // P5 Stock runs a 960x266 strip centered inside a 960x480 Weston fullscreen surface
+        prof.hal.alsaCard = 1;
+        prof.hal.alsaVolumeControl = "Master Playback Volume";
+        prof.hal.alsaFallbackControl = "Master";
+        prof.hal.volumeCurve = VolumeCurveKind::LinearPercent;
+        prof.hal.powerKeyCode = 116;
+        prof.hal.homeKeyCodes = {102, 115};
+        prof.hal.penTipKeyCodes = {134, 183, 184};
         if (prof.screenWidth == 960 && prof.screenHeight == 266 && prof.yOffset == 0) {
             prof.yOffset = 107;
             prof.surfaceHeight = 480;
