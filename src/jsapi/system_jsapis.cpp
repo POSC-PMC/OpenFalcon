@@ -3,10 +3,14 @@
 #include "jquick/jquick_abi.h"
 #include "jquick/jquick_pkg_bridge.h"
 #include "openfalcon/compat_audit.h"
+#include "openfalcon/device_hal.h"
 #include "openfalcon/device_identity.h"
 #include "openfalcon/dom_bridge.h"
 #include "openfalcon/guardrail.h"
+#include "openfalcon/media_session.h"
+#include "openfalcon/notification_center.h"
 #include "openfalcon/platform_config.h"
+#include "openfalcon/vhal.h"
 #if defined(OF_WITH_BUILTIN_HW_JSAPIS)
 #include "openfalcon/aid_client.h"
 #include "openfalcon/audio_player.h"
@@ -29,8 +33,10 @@
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/un.h>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -1044,28 +1050,7 @@ std::string sanitizeAlsaToken(const std::string &in) {
 }
 
 JSValue js_volume_get(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    const auto &hal = activeDeviceProfile().hal;
-    int pct = 65;
-    std::string ctrl = sanitizeAlsaToken(hal.alsaVolumeControl);
-    std::string dacOut;
-    if (!ctrl.empty()) {
-        char qcmd[256];
-        snprintf(qcmd, sizeof(qcmd), "amixer -c %d cget name='%s' 2>/dev/null",
-                 hal.alsaCard, ctrl.c_str());
-        dacOut = runCmdCapture(qcmd);
-    }
-    size_t valPos = dacOut.find("values=");
-    if (valPos != std::string::npos) {
-        int raw = std::atoi(dacOut.c_str() + valPos + 7);
-        pct = codecRawToPercent(raw, hal);
-    } else {
-        std::string out = runCmdCapture("amixer sget Master 2>/dev/null");
-        size_t lb = out.find('[');
-        size_t pc = (lb != std::string::npos) ? out.find("%]", lb) : std::string::npos;
-        if (pc != std::string::npos) {
-            pct = std::clamp(std::atoi(out.substr(lb + 1, pc - lb - 1).c_str()), 0, 100);
-        }
-    }
+    int pct = openfalcon::DeviceHalHub::instance().getVolumePercent();
     JSValue obj = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, obj, "volume", JS_NewInt32(ctx, pct));
     JS_SetPropertyStr(ctx, obj, "value", JS_NewInt32(ctx, pct));
@@ -1074,18 +1059,17 @@ JSValue js_volume_get(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv
 }
 
 JSValue js_volume_set(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    const auto &hal = activeDeviceProfile().hal;
-    int32_t pct = 65;
+    int32_t pct = openfalcon::DeviceHalHub::instance().getVolumePercent();
     if (argc > 0) {
         if (JS_IsNumber(argv[0])) {
-            double d = 65.0;
+            double d = static_cast<double>(pct);
             JS_ToFloat64(ctx, &d, argv[0]);
             pct = static_cast<int32_t>(std::lround(d));
         } else if (JS_IsObject(argv[0])) {
             for (const char *k : {"volume", "value", "level"}) {
                 JSValue v = JS_GetPropertyStr(ctx, argv[0], k);
                 if (JS_IsNumber(v)) {
-                    double d = 65.0;
+                    double d = static_cast<double>(pct);
                     JS_ToFloat64(ctx, &d, v);
                     pct = static_cast<int32_t>(std::lround(d));
                     JS_FreeValue(ctx, v);
@@ -1096,18 +1080,8 @@ JSValue js_volume_set(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv
         }
     }
     pct = std::clamp<int32_t>(pct, 0, 100);
-    int raw = percentToCodecRaw(pct, hal);
-    std::string ctrl = sanitizeAlsaToken(hal.alsaVolumeControl);
-    std::string fbCtrl = sanitizeAlsaToken(hal.alsaFallbackControl);
-    char cmd[320];
-    if (!ctrl.empty() && !fbCtrl.empty()) {
-        snprintf(cmd, sizeof(cmd),
-                 "(amixer -c %d cset name='%s' %d,%d || amixer -c %d -q sset '%s' %d || amixer -q sset Master %d%%) >/dev/null 2>&1",
-                 hal.alsaCard, ctrl.c_str(), raw, raw, hal.alsaCard, fbCtrl.c_str(), raw, static_cast<int>(pct));
-    } else {
-        snprintf(cmd, sizeof(cmd), "amixer -q sset Master %d%% >/dev/null 2>&1", static_cast<int>(pct));
-    }
-    (void)system(cmd);
+    (void)openfalcon::DeviceHalHub::instance().setVolumePercent(pct);
+    pct = openfalcon::DeviceHalHub::instance().getVolumePercent();
 
     JSValue obj = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, obj, "volume", JS_NewInt32(ctx, pct));
@@ -2628,6 +2602,15 @@ JSValue js_pm_getRunningApps(JSContext *ctx, JSValueConst, int argc, JSValueCons
 JSValue js_pm_getAudioStatus(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     const std::string &homeId = activeDeviceProfile().defaultHomeAppId;
     SessionAudioSnapshot st = g_hooks.queryAudioStatus ? g_hooks.queryAudioStatus() : SessionAudioSnapshot{};
+    const auto ms = openfalcon::MediaSessionManager::instance().currentSession();
+    if (!st.active && ms.active) {
+        st.active = true;
+        st.playing = ms.playing;
+        st.paused = ms.paused;
+        st.appId = ms.appId;
+        st.positionMs = ms.estimatedPositionMs();
+        st.rate = ms.rate;
+    }
     JSValue obj = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, obj, "active", JS_NewBool(ctx, st.active));
     JS_SetPropertyStr(ctx, obj, "playing", JS_NewBool(ctx, st.playing));
@@ -2636,14 +2619,23 @@ JSValue js_pm_getAudioStatus(JSContext *ctx, JSValueConst, int argc, JSValueCons
     JS_SetPropertyStr(ctx, obj, "uuid", JS_NewString(ctx, st.uuid.c_str()));
     JS_SetPropertyStr(ctx, obj, "positionMs", JS_NewInt64(ctx, st.positionMs));
     JS_SetPropertyStr(ctx, obj, "rate", JS_NewFloat64(ctx, st.rate));
-    std::string appName;
-    if (g_pkg && !st.appId.empty() && st.appId != homeId) {
+    std::string appName = ms.active ? ms.appName : std::string();
+    std::string iconPath = ms.active ? ms.iconPath : std::string();
+    if (appName.empty() && g_pkg && !st.appId.empty() && st.appId != homeId) {
         MiniAppInfo info;
         if (g_pkg->findApp(ctx, st.appId, info)) {
             appName = info.appName;
+            if (iconPath.empty()) iconPath = info.iconPath;
         }
     }
     JS_SetPropertyStr(ctx, obj, "appName", JS_NewString(ctx, appName.c_str()));
+    JS_SetPropertyStr(ctx, obj, "iconPath", JS_NewString(ctx, iconPath.c_str()));
+    JS_SetPropertyStr(ctx, obj, "title", JS_NewString(ctx, ms.title.c_str()));
+    JS_SetPropertyStr(ctx, obj, "artist", JS_NewString(ctx, ms.artist.c_str()));
+    JS_SetPropertyStr(ctx, obj, "coverUri", JS_NewString(ctx, ms.coverUri.c_str()));
+    JS_SetPropertyStr(ctx, obj, "durationMs", JS_NewInt64(ctx, ms.durationMs));
+    JS_SetPropertyStr(ctx, obj, "explicitSdk", JS_NewBool(ctx, ms.explicitSdk));
+    JS_SetPropertyStr(ctx, obj, "capabilitiesMask", JS_NewUint32(ctx, ms.capabilitiesMask));
     invokeSuccessIfPresent(ctx, argc, argv, obj);
     return obj;
 }
@@ -5720,12 +5712,474 @@ JSValue js_openfalcon_resolvePath(JSContext *ctx, JSValueConst, int argc, JSValu
     return JS_NewString(ctx, resolved.c_str());
 }
 
+JSValue buildMediaSessionJsObj(JSContext *ctx, const MediaSessionRecord &ms) {
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "active", JS_NewBool(ctx, ms.active));
+    JS_SetPropertyStr(ctx, obj, "playing", JS_NewBool(ctx, ms.playing));
+    JS_SetPropertyStr(ctx, obj, "paused", JS_NewBool(ctx, ms.paused));
+    JS_SetPropertyStr(ctx, obj, "appId", JS_NewString(ctx, ms.appId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "appName", JS_NewString(ctx, ms.appName.c_str()));
+    JS_SetPropertyStr(ctx, obj, "iconPath", JS_NewString(ctx, ms.iconPath.c_str()));
+    JS_SetPropertyStr(ctx, obj, "title", JS_NewString(ctx, ms.title.c_str()));
+    JS_SetPropertyStr(ctx, obj, "artist", JS_NewString(ctx, ms.artist.c_str()));
+    JS_SetPropertyStr(ctx, obj, "coverUri", JS_NewString(ctx, ms.coverUri.c_str()));
+    JS_SetPropertyStr(ctx, obj, "positionMs", JS_NewInt64(ctx, ms.estimatedPositionMs()));
+    JS_SetPropertyStr(ctx, obj, "durationMs", JS_NewInt64(ctx, ms.durationMs));
+    JS_SetPropertyStr(ctx, obj, "rate", JS_NewFloat64(ctx, ms.rate));
+    JS_SetPropertyStr(ctx, obj, "explicitSdk", JS_NewBool(ctx, ms.explicitSdk));
+    JS_SetPropertyStr(ctx, obj, "capabilitiesMask", JS_NewUint32(ctx, ms.capabilitiesMask));
+    return obj;
+}
+
+JSValue buildNotificationJsObj(JSContext *ctx, const NotificationItem &n) {
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "id", JS_NewFloat64(ctx, static_cast<double>(n.id)));
+    JS_SetPropertyStr(ctx, obj, "appId", JS_NewString(ctx, n.appId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "appName", JS_NewString(ctx, n.appName.c_str()));
+    JS_SetPropertyStr(ctx, obj, "tag", JS_NewString(ctx, n.tag.c_str()));
+    JS_SetPropertyStr(ctx, obj, "title", JS_NewString(ctx, n.title.c_str()));
+    JS_SetPropertyStr(ctx, obj, "body", JS_NewString(ctx, n.body.c_str()));
+    JS_SetPropertyStr(ctx, obj, "actionUrl", JS_NewString(ctx, n.actionUrl.c_str()));
+    JS_SetPropertyStr(ctx, obj, "priority", JS_NewInt32(ctx, static_cast<int32_t>(n.priority)));
+    JS_SetPropertyStr(ctx, obj, "ongoing", JS_NewBool(ctx, n.ongoing));
+    JS_SetPropertyStr(ctx, obj, "read", JS_NewBool(ctx, n.read));
+    JS_SetPropertyStr(ctx, obj, "timestampMs", JS_NewInt64(ctx, n.timestampMs));
+    return obj;
+}
+
+JSValue js_openfalcon_getSystemSnapshot(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    auto &hal = DeviceHalHub::instance();
+    const auto &prof = activeDeviceProfile();
+    const HalBatteryStatus bat = hal.getBatteryStatus();
+    const HalWifiSummary wifiSum = hal.getWifiSummary(false);
+    const HalBluetoothSummary btSum = hal.getBluetoothSummary(false);
+    const AudioRouteState route = hal.currentAudioRoute();
+    const MediaSessionRecord ms = MediaSessionManager::instance().currentSession();
+
+    std::time_t tt = std::time(nullptr);
+    std::tm tmBuf{};
+    localtime_r(&tt, &tmBuf);
+    char timeBuf[16];
+    char dateBuf[16];
+    snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", tmBuf.tm_hour, tmBuf.tm_min);
+    snprintf(dateBuf, sizeof(dateBuf), "%02d-%02d", tmBuf.tm_mon + 1, tmBuf.tm_mday);
+
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "timeStr", JS_NewString(ctx, timeBuf));
+    JS_SetPropertyStr(ctx, obj, "dateStr", JS_NewString(ctx, dateBuf));
+
+    JSValue batObj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, batObj, "level", JS_NewInt32(ctx, bat.level));
+    JS_SetPropertyStr(ctx, batObj, "charging", JS_NewBool(ctx, bat.charging));
+    JS_SetPropertyStr(ctx, obj, "battery", batObj);
+
+    JSValue wifiObj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, wifiObj, "enabled", JS_NewBool(ctx, wifiSum.enabled));
+    JS_SetPropertyStr(ctx, wifiObj, "connected", JS_NewBool(ctx, wifiSum.connected));
+    JS_SetPropertyStr(ctx, wifiObj, "ssid", JS_NewString(ctx, wifiSum.ssid.c_str()));
+    JS_SetPropertyStr(ctx, wifiObj, "ip", JS_NewString(ctx, wifiSum.ip.c_str()));
+    JS_SetPropertyStr(ctx, obj, "wifi", wifiObj);
+
+    JSValue btObj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, btObj, "supported", JS_NewBool(ctx, btSum.supported));
+    JS_SetPropertyStr(ctx, btObj, "enabled", JS_NewBool(ctx, btSum.enabled));
+    JS_SetPropertyStr(ctx, btObj, "connected", JS_NewBool(ctx, btSum.connected));
+    JS_SetPropertyStr(ctx, btObj, "deviceName", JS_NewString(ctx, btSum.deviceName.c_str()));
+    JS_SetPropertyStr(ctx, btObj, "deviceMac", JS_NewString(ctx, btSum.deviceMac.c_str()));
+    JS_SetPropertyStr(ctx, obj, "bluetooth", btObj);
+
+    JSValue rtObj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, rtObj, "kind", JS_NewString(ctx, audioOutputKindToString(route.kind)));
+    JS_SetPropertyStr(ctx, rtObj, "deviceName", JS_NewString(ctx, route.deviceName.c_str()));
+    JS_SetPropertyStr(ctx, rtObj, "btMac", JS_NewString(ctx, route.btMac.c_str()));
+    JS_SetPropertyStr(ctx, rtObj, "btConnected", JS_NewBool(ctx, route.btConnected));
+    JS_SetPropertyStr(ctx, rtObj, "manualSpeakerOverride", JS_NewBool(ctx, route.manualSpeakerOverride));
+    JS_SetPropertyStr(ctx, obj, "audioRoute", rtObj);
+
+    JS_SetPropertyStr(ctx, obj, "volume", JS_NewInt32(ctx, hal.getVolumePercent()));
+    JS_SetPropertyStr(ctx, obj, "brightness", JS_NewInt32(ctx, hal.getBrightnessPercent()));
+    JS_SetPropertyStr(ctx, obj, "gripHand", JS_NewString(ctx, gripHandToString(hal.getGripHand())));
+    JS_SetPropertyStr(ctx, obj, "supportsLeftHandMode", JS_NewBool(ctx, prof.supportsLeftHandMode));
+
+    const std::string mode = g_hooks.getShellMode ? g_hooks.getShellMode() : loadShellModePref(prof);
+    JS_SetPropertyStr(ctx, obj, "shellMode", JS_NewString(ctx, mode.c_str()));
+    JS_SetPropertyStr(ctx, obj, "stockShellAvailable", JS_NewBool(ctx, !prof.stockHomeAppId.empty()));
+    JS_SetPropertyStr(ctx, obj, "unreadNotifications",
+                      JS_NewInt32(ctx, static_cast<int32_t>(NotificationCenter::instance().unreadCount())));
+    JS_SetPropertyStr(ctx, obj, "mediaSession", buildMediaSessionJsObj(ctx, ms));
+    invokeSuccessIfPresent(ctx, argc, argv, obj);
+    return obj;
+}
+
+JSValue js_openfalcon_setVolume(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    int pct = DeviceHalHub::instance().getVolumePercent();
+    if (argc >= 1 && JS_IsNumber(argv[0])) {
+        double d = static_cast<double>(pct);
+        JS_ToFloat64(ctx, &d, argv[0]);
+        pct = std::clamp(static_cast<int>(std::lround(d)), 0, 100);
+        (void)DeviceHalHub::instance().setVolumePercent(pct);
+    }
+    return JS_NewInt32(ctx, DeviceHalHub::instance().getVolumePercent());
+}
+
+JSValue js_openfalcon_setBrightness(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    int pct = DeviceHalHub::instance().getBrightnessPercent();
+    if (argc >= 1 && JS_IsNumber(argv[0])) {
+        double d = static_cast<double>(pct);
+        JS_ToFloat64(ctx, &d, argv[0]);
+        pct = std::clamp(static_cast<int>(std::lround(d)), 1, 100);
+        (void)DeviceHalHub::instance().setBrightnessPercent(pct);
+    }
+    return JS_NewInt32(ctx, DeviceHalHub::instance().getBrightnessPercent());
+}
+
+JSValue js_openfalcon_setGripHand(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    PenGripHand grip = DeviceHalHub::instance().getGripHand();
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        const char *cs = JS_ToCString(ctx, argv[0]);
+        if (cs) {
+            grip = parseGripHand(cs, grip);
+            JS_FreeCString(ctx, cs);
+            DeviceHalHub::instance().setGripHand(grip);
+            if (g_win) {
+                setActiveWindowRotated180(g_win->isRotated180());
+                g_win->markDirty();
+            }
+        }
+    }
+    return JS_NewString(ctx, gripHandToString(DeviceHalHub::instance().getGripHand()));
+}
+
+JSValue js_openfalcon_setWifiEnabled(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    bool en = true;
+    if (argc >= 1) en = (JS_ToBool(ctx, argv[0]) > 0);
+    return JS_NewBool(ctx, DeviceHalHub::instance().setWifiEnabled(en));
+}
+
+JSValue js_openfalcon_setBluetoothEnabled(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    bool en = true;
+    if (argc >= 1) en = (JS_ToBool(ctx, argv[0]) > 0);
+    return JS_NewBool(ctx, DeviceHalHub::instance().setBluetoothEnabled(en));
+}
+
+JSValue js_openfalcon_setManualSpeakerOverride(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    bool force = false;
+    if (argc >= 1) force = (JS_ToBool(ctx, argv[0]) > 0);
+    return JS_NewBool(ctx, DeviceHalHub::instance().setManualSpeakerOverride(force));
+}
+
+JSValue js_openfalcon_getMediaSession(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    return buildMediaSessionJsObj(ctx, MediaSessionManager::instance().currentSession());
+}
+
+JSValue js_openfalcon_dispatchMediaControl(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_FALSE;
+    std::string actStr;
+    if (JS_IsString(argv[0])) {
+        const char *cs = JS_ToCString(ctx, argv[0]);
+        if (cs) { actStr = cs; JS_FreeCString(ctx, cs); }
+    }
+    int64_t seekMs = 0;
+    if (argc >= 2 && JS_IsNumber(argv[1])) {
+        JS_ToInt64(ctx, &seekMs, argv[1]);
+    }
+    bool ok = MediaSessionManager::instance().dispatchControl(parseMediaControlAction(actStr), seekMs);
+    return JS_NewBool(ctx, ok);
+}
+
+JSValue js_openfalcon_updateMediaSession(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string appId = JQuick::getAppid(ctx);
+    if (appId.empty() || argc < 1 || !JS_IsObject(argv[0])) return JS_FALSE;
+    MediaSessionUpdate upd;
+    auto optStr = [&](const char *k, bool &hasFlag, std::string &dst) {
+        JSValue v = JS_GetPropertyStr(ctx, argv[0], k);
+        if (JS_IsString(v)) {
+            const char *cs = JS_ToCString(ctx, v);
+            if (cs) { dst = cs; JS_FreeCString(ctx, cs); hasFlag = true; }
+        }
+        JS_FreeValue(ctx, v);
+    };
+    optStr("title", upd.hasTitle, upd.title);
+    optStr("artist", upd.hasArtist, upd.artist);
+    optStr("coverUri", upd.hasCoverUri, upd.coverUri);
+    JSValue dv = JS_GetPropertyStr(ctx, argv[0], "durationMs");
+    if (JS_IsNumber(dv)) { JS_ToInt64(ctx, &upd.durationMs, dv); upd.hasDurationMs = true; }
+    JS_FreeValue(ctx, dv);
+    JSValue pv = JS_GetPropertyStr(ctx, argv[0], "positionMs");
+    if (JS_IsNumber(pv)) { JS_ToInt64(ctx, &upd.positionMs, pv); upd.hasPositionMs = true; }
+    JS_FreeValue(ctx, pv);
+    JSValue rv = JS_GetPropertyStr(ctx, argv[0], "rate");
+    if (JS_IsNumber(rv)) { JS_ToFloat64(ctx, &upd.rate, rv); upd.hasRate = true; }
+    JS_FreeValue(ctx, rv);
+    JSValue plv = JS_GetPropertyStr(ctx, argv[0], "playing");
+    if (JS_IsBool(plv)) { upd.playing = (JS_ToBool(ctx, plv) > 0); upd.hasPlaying = true; }
+    JS_FreeValue(ctx, plv);
+    JSValue pav = JS_GetPropertyStr(ctx, argv[0], "paused");
+    if (JS_IsBool(pav)) { upd.paused = (JS_ToBool(ctx, pav) > 0); upd.hasPaused = true; }
+    JS_FreeValue(ctx, pav);
+    JSValue cmv = JS_GetPropertyStr(ctx, argv[0], "capabilitiesMask");
+    if (JS_IsNumber(cmv)) {
+        uint32_t m = 0;
+        JS_ToUint32(ctx, &m, cmv);
+        upd.capabilitiesMask = m;
+        upd.hasCapabilitiesMask = true;
+    }
+    JS_FreeValue(ctx, cmv);
+    MediaSessionManager::instance().updateExplicitSession(appId, upd);
+    return JS_TRUE;
+}
+
+JSValue js_openfalcon_clearMediaSession(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    std::string appId = JQuick::getAppid(ctx);
+    if (!appId.empty()) MediaSessionManager::instance().clearSession(appId);
+    return JS_TRUE;
+}
+
+JSValue js_openfalcon_onMediaAction(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue g = JS_GetGlobalObject(ctx);
+    if (argc >= 1 && JS_IsFunction(ctx, argv[0])) {
+        JS_SetPropertyStr(ctx, g, "__of_dispatch_media_action", JS_DupValue(ctx, argv[0]));
+    } else {
+        JS_SetPropertyStr(ctx, g, "__of_dispatch_media_action", JS_UNDEFINED);
+    }
+    JS_FreeValue(ctx, g);
+    return JS_UNDEFINED;
+}
+
+JSValue js_openfalcon_listNotifications(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    const auto items = NotificationCenter::instance().list();
+    JSValue arr = JS_NewArray(ctx);
+    for (uint32_t i = 0; i < items.size(); ++i) {
+        JS_SetPropertyUint32(ctx, arr, i, buildNotificationJsObj(ctx, items[i]));
+    }
+    return arr;
+}
+
+JSValue js_openfalcon_postNotification(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1 || !JS_IsObject(argv[0])) return JS_NewFloat64(ctx, 0.0);
+    NotificationPostOptions opts;
+    opts.appId = extractOptStrProp(ctx, argv[0], "appId", JQuick::getAppid(ctx));
+    opts.appName = extractOptStrProp(ctx, argv[0], "appName", "");
+    opts.tag = extractOptStrProp(ctx, argv[0], "tag", "");
+    opts.title = extractOptStrProp(ctx, argv[0], "title", "");
+    opts.body = extractOptStrProp(ctx, argv[0], "body", "");
+    opts.actionUrl = extractOptStrProp(ctx, argv[0], "actionUrl", "");
+    JSValue ongoingV = JS_GetPropertyStr(ctx, argv[0], "ongoing");
+    if (JS_IsBool(ongoingV)) opts.ongoing = (JS_ToBool(ctx, ongoingV) > 0);
+    JS_FreeValue(ctx, ongoingV);
+    JSValue headsUpV = JS_GetPropertyStr(ctx, argv[0], "headsUp");
+    if (JS_IsBool(headsUpV)) opts.headsUp = (JS_ToBool(ctx, headsUpV) > 0);
+    JS_FreeValue(ctx, headsUpV);
+    JSValue prioV = JS_GetPropertyStr(ctx, argv[0], "priority");
+    if (JS_IsNumber(prioV)) {
+        int32_t pv = 1;
+        JS_ToInt32(ctx, &pv, prioV);
+        opts.priority = (pv <= 0) ? NotificationPriority::Low
+                      : (pv >= 2) ? NotificationPriority::High
+                                  : NotificationPriority::Default;
+    } else if (JS_IsString(prioV)) {
+        const char *cs = JS_ToCString(ctx, prioV);
+        if (cs) {
+            std::string s(cs);
+            JS_FreeCString(ctx, cs);
+            if (s == "low") opts.priority = NotificationPriority::Low;
+            else if (s == "high") opts.priority = NotificationPriority::High;
+        }
+    }
+    JS_FreeValue(ctx, prioV);
+    uint64_t id = NotificationCenter::instance().post(opts);
+    return JS_NewFloat64(ctx, static_cast<double>(id));
+}
+
+JSValue js_openfalcon_dismissNotification(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_FALSE;
+    double d = 0.0;
+    if (JS_ToFloat64(ctx, &d, argv[0]) != 0 || d <= 0.0) return JS_FALSE;
+    return JS_NewBool(ctx, NotificationCenter::instance().dismiss(static_cast<uint64_t>(d)));
+}
+
+JSValue js_openfalcon_clearNotifications(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    bool incOngoing = false;
+    if (argc >= 1) incOngoing = (JS_ToBool(ctx, argv[0]) > 0);
+    NotificationCenter::instance().clearAll(incOngoing);
+    return JS_TRUE;
+}
+
+JSValue js_openfalcon_markNotificationsRead(JSContext *, JSValueConst, int, JSValueConst *) {
+    NotificationCenter::instance().markAllRead();
+    return JS_TRUE;
+}
+
+JSValue js_openfalcon_openControlShade(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    return JS_NewBool(ctx, g_hooks.openControlShade && g_hooks.openControlShade());
+}
+
+JSValue js_openfalcon_closeControlShade(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    return JS_NewBool(ctx, g_hooks.closeControlShade && g_hooks.closeControlShade());
+}
+
+JSValue js_openfalcon_getShellMode(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    std::string mode = g_hooks.getShellMode ? g_hooks.getShellMode() : loadShellModePref();
+    return JS_NewString(ctx, mode.c_str());
+}
+
+JSValue js_openfalcon_setShellMode(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_FALSE;
+    std::string mode;
+    if (JS_IsString(argv[0])) {
+        const char *cs = JS_ToCString(ctx, argv[0]);
+        if (cs) { mode = cs; JS_FreeCString(ctx, cs); }
+    }
+    if (mode != "stock" && mode != "openfalcon") return JS_FALSE;
+    bool ok = g_hooks.setShellMode ? g_hooks.setShellMode(mode) : saveShellModePref(mode);
+    return JS_NewBool(ctx, ok);
+}
+
+JSValue js_openfalcon_listAppsWithVisibility(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    JSValue arr = JS_NewArray(ctx);
+    if (!g_pkg) return arr;
+    const auto list = g_pkg->listAppsWithVisibility(ctx);
+    for (uint32_t i = 0; i < list.size(); ++i) {
+        const auto &a = list[i];
+        JSValue item = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, item, "appid", JS_NewString(ctx, a.appid.c_str()));
+        JS_SetPropertyStr(ctx, item, "appName", JS_NewString(ctx, a.appName.c_str()));
+        JS_SetPropertyStr(ctx, item, "version", JS_NewString(ctx, a.version.c_str()));
+        JS_SetPropertyStr(ctx, item, "icon", JS_NewString(ctx, a.iconPath.c_str()));
+        JS_SetPropertyStr(ctx, item, "runtime", JS_NewString(ctx, a.runtime.c_str()));
+        JS_SetPropertyStr(ctx, item, "isOpenFalconExclusive", JS_NewBool(ctx, a.isOpenFalconExclusive));
+        JS_SetPropertyStr(ctx, item, "canToggleOpenFalcon", JS_NewBool(ctx, a.canToggleOpenFalcon));
+        JS_SetPropertyStr(ctx, item, "canToggleStock", JS_NewBool(ctx, a.canToggleStock));
+        JS_SetPropertyStr(ctx, item, "lockedOnStock", JS_NewBool(ctx, a.lockedOnStock));
+        JS_SetPropertyStr(ctx, item, "showOnOpenFalcon", JS_NewBool(ctx, a.showOnOpenFalcon));
+        JS_SetPropertyStr(ctx, item, "showOnStock", JS_NewBool(ctx, a.showOnStock));
+        JS_SetPropertyUint32(ctx, arr, i, item);
+    }
+    return arr;
+}
+
+JSValue js_openfalcon_setAppVisibility(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!g_pkg || argc < 2 || !JS_IsObject(argv[1])) return JS_FALSE;
+    std::string appId;
+    if (JS_IsString(argv[0])) {
+        const char *cs = JS_ToCString(ctx, argv[0]);
+        if (cs) { appId = cs; JS_FreeCString(ctx, cs); }
+    }
+    if (appId.empty()) return JS_FALSE;
+    bool hasOf = false, showOf = true;
+    bool hasStock = false, showStock = true;
+    JSValue ofv = JS_GetPropertyStr(ctx, argv[1], "showOnOpenFalcon");
+    if (JS_IsBool(ofv)) { hasOf = true; showOf = (JS_ToBool(ctx, ofv) > 0); }
+    JS_FreeValue(ctx, ofv);
+    JSValue stv = JS_GetPropertyStr(ctx, argv[1], "showOnStock");
+    if (JS_IsBool(stv)) { hasStock = true; showStock = (JS_ToBool(ctx, stv) > 0); }
+    JS_FreeValue(ctx, stv);
+    bool ok = g_pkg->setAppVisibility(ctx, appId, hasOf, showOf, hasStock, showStock);
+    if (ok) {
+        JSValue g = JS_GetGlobalObject(ctx);
+        JSValue notifyFn = JS_GetPropertyStr(ctx, g, "__of_notify_pkg_registry_changed");
+        if (JS_IsFunction(ctx, notifyFn)) {
+            JSValue args[2] = { JS_NewString(ctx, appId.c_str()), JS_FALSE };
+            JSValue ret = JS_Call(ctx, notifyFn, g, 2, args);
+            JS_FreeValue(ctx, ret);
+            JS_FreeValue(ctx, args[0]);
+        }
+        JS_FreeValue(ctx, notifyFn);
+        JS_FreeValue(ctx, g);
+    }
+    return JS_NewBool(ctx, ok);
+}
+
+JSValue js_openfalcon_hideOpenFalconOnlyOnStock(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    if (!g_pkg) return JS_FALSE;
+    bool ok = g_pkg->hideOpenFalconExclusiveOnStock(ctx);
+    JSValue g = JS_GetGlobalObject(ctx);
+    JSValue notifyFn = JS_GetPropertyStr(ctx, g, "__of_notify_pkg_registry_changed");
+    if (JS_IsFunction(ctx, notifyFn)) {
+        JSValue args[2] = { JS_NewString(ctx, ""), JS_FALSE };
+        JSValue ret = JS_Call(ctx, notifyFn, g, 2, args);
+        JS_FreeValue(ctx, ret);
+        JS_FreeValue(ctx, args[0]);
+    }
+    JS_FreeValue(ctx, notifyFn);
+    JS_FreeValue(ctx, g);
+    return JS_NewBool(ctx, ok);
+}
+
+JSValue js_openfalcon_hasNativeModule(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1 || !JS_IsString(argv[0])) return JS_FALSE;
+    const char *cs = JS_ToCString(ctx, argv[0]);
+    if (!cs) return JS_FALSE;
+    std::string mod(cs);
+    JS_FreeCString(ctx, cs);
+    if (mod == "openfalcon" || mod == "@openfalcon/runtime" || mod == "pm" || mod == "fs" ||
+        mod == "storage" || mod == "kv" || mod == "system_kv" || mod == "http" || mod == "fetch" ||
+        mod == "crypto" || mod == "zip" || mod == "sqlite3" || mod == "service") {
+        return JS_TRUE;
+    }
+#if defined(OF_WITH_BUILTIN_HW_JSAPIS)
+    if (mod == "wifi" || mod == "volume" || mod == "sound" || mod == "batteryInfo" ||
+        mod == "systemInfo" || mod == "global" || mod == "ai" || mod == "brightness") {
+        return JS_TRUE;
+    }
+#endif
+    return JS_FALSE;
+}
+
+JSValue js_openfalcon_switchToStockRuntime(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    const char *sockEnv = std::getenv("OPENFALCON_AGENT_SOCKET");
+    const char *sockPath = (sockEnv && sockEnv[0]) ? sockEnv : "/tmp/of-agent.sock";
+    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    bool sent = false;
+    if (fd >= 0) {
+        struct sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sockPath);
+        if (::connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0) {
+            const char *cmd = "{\"cmd\":\"restore_stock\"}\n";
+            if (::write(fd, cmd, std::strlen(cmd)) > 0) {
+                sent = true;
+            }
+        }
+        ::close(fd);
+    }
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "ok", JS_NewBool(ctx, sent));
+    return obj;
+}
+
 JSModuleDef *loadOpenFalconModule(JSContext *ctx, const char *name) {
     static const ExportEntry kEntries[] = {
         {"getRuntimeInfo", js_openfalcon_getRuntimeInfo, 1},
         {"hasCapability", js_openfalcon_hasCapability, 1},
         {"getCapabilities", js_openfalcon_getCapabilities, 1},
         {"resolvePath", js_openfalcon_resolvePath, 1},
+        {"getSystemSnapshot", js_openfalcon_getSystemSnapshot, 1},
+        {"setVolume", js_openfalcon_setVolume, 1},
+        {"setBrightness", js_openfalcon_setBrightness, 1},
+        {"setGripHand", js_openfalcon_setGripHand, 1},
+        {"setWifiEnabled", js_openfalcon_setWifiEnabled, 1},
+        {"setBluetoothEnabled", js_openfalcon_setBluetoothEnabled, 1},
+        {"setManualSpeakerOverride", js_openfalcon_setManualSpeakerOverride, 1},
+        {"getMediaSession", js_openfalcon_getMediaSession, 0},
+        {"dispatchMediaControl", js_openfalcon_dispatchMediaControl, 2},
+        {"updateMediaSession", js_openfalcon_updateMediaSession, 1},
+        {"clearMediaSession", js_openfalcon_clearMediaSession, 0},
+        {"onMediaAction", js_openfalcon_onMediaAction, 1},
+        {"listNotifications", js_openfalcon_listNotifications, 0},
+        {"postNotification", js_openfalcon_postNotification, 1},
+        {"dismissNotification", js_openfalcon_dismissNotification, 1},
+        {"clearNotifications", js_openfalcon_clearNotifications, 1},
+        {"markNotificationsRead", js_openfalcon_markNotificationsRead, 0},
+        {"openControlShade", js_openfalcon_openControlShade, 0},
+        {"closeControlShade", js_openfalcon_closeControlShade, 0},
+        {"getShellMode", js_openfalcon_getShellMode, 0},
+        {"setShellMode", js_openfalcon_setShellMode, 1},
+        {"listAppsWithVisibility", js_openfalcon_listAppsWithVisibility, 0},
+        {"setAppVisibility", js_openfalcon_setAppVisibility, 2},
+        {"hideOpenFalconOnlyOnStock", js_openfalcon_hideOpenFalconOnlyOnStock, 0},
+        {"hasNativeModule", js_openfalcon_hasNativeModule, 1},
+        {"switchToStockRuntime", js_openfalcon_switchToStockRuntime, 0},
         {"on", js_global_on, 2},
         {"off", js_global_off, 2},
     };

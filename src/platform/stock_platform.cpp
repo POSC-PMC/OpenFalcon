@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/platform_backend.h"
+#include "openfalcon/audio_player.h"
+#include "openfalcon/device_hal.h"
 #include "openfalcon/dom_node.h"
 #include "openfalcon/font_manager.h"
+#include "openfalcon/media_session.h"
 #include "jquick/jquick_pkg_bridge.h"
 
 #include <cstdio>
@@ -311,8 +314,35 @@ public:
     void appendPollFds(std::vector<struct pollfd> & /*pfds*/) const override {}
     void processPollEvents(const std::vector<struct pollfd> & /*pfds*/, size_t /*startIdx*/) override {}
 
-    void stopAudioForApp(const std::string & /*appId*/) override {}
-    BackendAudioStatus queryAudioStatus() const override { return {}; }
+    void stopAudioForApp(const std::string &appId) override {
+        if (!appId.empty()) {
+            AudioPlayerEngine::instance().stopForApp(appId);
+            MediaSessionManager::instance().clearSession(appId);
+        }
+    }
+    BackendAudioStatus queryAudioStatus() const override {
+        auto ms = MediaSessionManager::instance().currentSession();
+        if (ms.active) {
+            BackendAudioStatus out;
+            out.active = true;
+            out.playing = ms.playing;
+            out.paused = ms.paused;
+            out.appId = ms.appId;
+            out.positionMs = ms.estimatedPositionMs();
+            out.rate = ms.rate;
+            return out;
+        }
+        auto st = AudioPlayerEngine::instance().status();
+        BackendAudioStatus out;
+        out.active = st.active;
+        out.playing = st.playing;
+        out.paused = st.paused;
+        out.appId = st.appId;
+        out.uuid = st.uuid;
+        out.positionMs = st.positionMs;
+        out.rate = st.rate;
+        return out;
+    }
     int dispatchAidEvent(JSContext * /*ctx*/,
                          const std::string & /*evType*/,
                          const std::string & /*rawJson*/) override {

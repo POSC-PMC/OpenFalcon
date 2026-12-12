@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include "openfalcon/device_identity.h"
+#include "openfalcon/platform_config.h"
+
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <poll.h>
+#include <string>
+#include <vector>
+
+namespace openfalcon {
+
+class WlCairoWindow;
+
+enum class AudioOutputKind : uint8_t {
+    Speaker = 0,
+    BluetoothA2dp = 1,
+    UsbDigitalHeadset = 2,
+    AnalogHeadset = 3,
+};
+
+const char *audioOutputKindToString(AudioOutputKind kind);
+
+struct AudioRouteState {
+    AudioOutputKind kind = AudioOutputKind::Speaker;
+    std::string alsaPcm = "default";
+    std::string deviceName = "扬声器";
+    std::string btMac;
+    bool btConnected = false;
+    bool manualSpeakerOverride = false;
+};
+
+struct HalBatteryStatus {
+    int level = 100;
+    bool charging = false;
+};
+
+struct HalWifiSummary {
+    bool enabled = true;
+    bool connected = false;
+    std::string ssid;
+    std::string ip;
+};
+
+struct HalBluetoothSummary {
+    bool supported = false;
+    bool enabled = false;
+    bool connected = false;
+    std::string deviceName;
+    std::string deviceMac;
+};
+
+class DeviceHalHub {
+public:
+    using RouteChangedCallback = std::function<void(const AudioRouteState &prev,
+                                                    const AudioRouteState &curr,
+                                                    bool hardwareDisconnect)>;
+    using ConnectivityToggleHook = std::function<bool(bool enable)>;
+    using PowerActionCallback = std::function<void(int actionCode)>;
+
+    static DeviceHalHub &instance();
+
+    void init(const RuntimePlatformProfile &profile, WlCairoWindow *window);
+    void shutdown();
+
+    // Event-loop integration for inotify (/tmp/headSetStatus)
+    void appendPollFds(std::vector<struct pollfd> &pfds) const;
+    void processPollEvents(const std::vector<struct pollfd> &pfds, size_t startIdx);
+    void refreshAudioRoute(bool triggerCallbacks = true);
+
+    AudioRouteState currentAudioRoute() const;
+    bool setManualSpeakerOverride(bool forceSpeaker);
+
+    // Normalized 0..100 route-aware volume (Bluetooth A2DP mixer when BT active, else codec mixer)
+    int getVolumePercent() const;
+    bool setVolumePercent(int pct);
+
+    // Normalized 1..100 display brightness
+    int getBrightnessPercent() const;
+    bool setBrightnessPercent(int pct);
+    int getBacklightRaw() const;
+    bool setBacklightRaw(int raw);
+
+    // Left/Right-hand grip
+    PenGripHand getGripHand() const;
+    bool setGripHand(PenGripHand hand);
+
+    // Battery / Wi-Fi / Bluetooth status & toggles
+    HalBatteryStatus getBatteryStatus() const;
+    HalWifiSummary getWifiSummary(bool forceRefresh = false) const;
+    bool setWifiEnabled(bool enable);
+    HalBluetoothSummary getBluetoothSummary(bool forceRefresh = false) const;
+    bool setBluetoothEnabled(bool enable);
+
+    void setRouteChangedCallback(RouteChangedCallback cb);
+    void setWifiToggleHook(ConnectivityToggleHook hook);
+    void setBluetoothToggleHook(ConnectivityToggleHook hook);
+    void setPowerMenuHandler(std::function<void()> cb);
+    void triggerPowerMenu();
+
+private:
+    DeviceHalHub() = default;
+    ~DeviceHalHub() = default;
+    DeviceHalHub(const DeviceHalHub &) = delete;
+    DeviceHalHub &operator=(const DeviceHalHub &) = delete;
+
+    AudioRouteState probeAudioRouteLocked() const;
+    void writeDynamicAsoundConf(const std::string &alsaPcm) const;
+    bool hasPcmSpeakerInAsoundConf() const;
+    std::string probeBluealsaDeviceName(const std::string &mac) const;
+
+    mutable std::mutex mMutex;
+    RuntimePlatformProfile mProfile;
+    WlCairoWindow *mWindow = nullptr;
+    bool mInitialized = false;
+    int mInotifyFd = -1;
+    int mInotifyWd = -1;
+
+    AudioRouteState mRoute;
+    bool mManualSpeakerOverride = false;
+    mutable int mCachedVolumePct = 65;
+    mutable int mCachedBtVolumePct = 70;
+    mutable int mCachedBrightnessRaw = 80;
+
+    mutable int64_t mLastWifiProbeMs = 0;
+    mutable HalWifiSummary mCachedWifi;
+    mutable int64_t mLastBtProbeMs = 0;
+    mutable HalBluetoothSummary mCachedBt;
+
+    RouteChangedCallback mRouteChangedCb;
+    ConnectivityToggleHook mWifiToggleHook;
+    ConnectivityToggleHook mBtToggleHook;
+    std::function<void()> mPowerMenuHandler;
+};
+
+} // namespace openfalcon

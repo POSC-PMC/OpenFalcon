@@ -1,0 +1,828 @@
+// SPDX-License-Identifier: MIT
+#include "openfalcon/device_hal.h"
+#include "alsa_dyn.h"
+#include "jquick/jquick_abi.h"
+#include "openfalcon/guardrail.h"
+#include "openfalcon/renderer.h"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <fstream>
+#include <sys/inotify.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace openfalcon {
+
+namespace {
+
+int64_t halNowMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+std::string readSmallText(const std::string &path) {
+    if (path.empty()) return {};
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) return {};
+    std::string out((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ' || out.back() == '\0')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+std::string runFastCmdCapture(const std::string &cmd) {
+    FILE *fp = ::popen(cmd.c_str(), "r");
+    if (!fp) return {};
+    std::string out;
+    char buf[512];
+    while (std::fgets(buf, sizeof(buf), fp)) {
+        out += buf;
+    }
+    ::pclose(fp);
+    return out;
+}
+
+bool isValidMacAddress(const std::string &s) {
+    if (s.size() != 17) return false;
+    for (size_t i = 0; i < 17; ++i) {
+        if ((i % 3) == 2) {
+            if (s[i] != ':') return false;
+        } else {
+            if (!std::isxdigit(static_cast<unsigned char>(s[i]))) return false;
+        }
+    }
+    return true;
+}
+
+int codecRawToPercentHal(int raw, const HardwareHalConfig &hal) {
+    if (raw <= 0) return 0;
+    if (hal.volumeCurve == VolumeCurveKind::LinearPercent) {
+        int hi = std::max(1, hal.volumeRawMax);
+        return std::clamp((raw * 100 + hi / 2) / hi, 1, 100);
+    }
+    int rMin = std::max(1, hal.volumeRawMin);
+    int rMax = std::max(rMin + 1, hal.volumeRawMax);
+    int span = rMax - rMin;
+    if (raw < rMin) return std::clamp((raw * 10 + rMin / 2) / rMin, 1, 10);
+    int clamped = std::min(raw, rMax);
+    return std::clamp(1 + ((clamped - rMin) * 99 + span / 2) / span, 1, 100);
+}
+
+int percentToCodecRawHal(int pct, const HardwareHalConfig &hal) {
+    pct = std::clamp(pct, 0, 100);
+    if (pct == 0) return 0;
+    if (hal.volumeCurve == VolumeCurveKind::LinearPercent) {
+        return (pct * std::max(1, hal.volumeRawMax) + 50) / 100;
+    }
+    int rMin = std::max(1, hal.volumeRawMin);
+    int span = std::max(1, hal.volumeRawMax - rMin);
+    return rMin + ((pct - 1) * span + 49) / 99;
+}
+
+bool readMixerElementRangeAndVal(const char *mixerDev,
+                                 const std::vector<std::string> &preferredNames,
+                                 const char *substrMatch,
+                                 long &outMin,
+                                 long &outMax,
+                                 long &outVal,
+                                 std::string *outElemName = nullptr) {
+    auto &alsa = AlsaDyn::instance();
+    if (!alsa.mixerAvailable() || !mixerDev || !mixerDev[0]) return false;
+
+    snd_mixer_t *mixer = nullptr;
+    if (alsa.snd_mixer_open(&mixer, 0) < 0 || !mixer) return false;
+    if (alsa.snd_mixer_attach(mixer, mixerDev) < 0 ||
+        alsa.snd_mixer_selem_register(mixer, nullptr, nullptr) < 0 ||
+        alsa.snd_mixer_load(mixer) < 0) {
+        alsa.snd_mixer_close(mixer);
+        return false;
+    }
+
+    auto tryElem = [&](snd_mixer_elem_t *elem) -> bool {
+        if (!elem || !alsa.snd_mixer_selem_has_playback_volume(elem)) return false;
+        long lo = 0, hi = 100, val = 0;
+        if (alsa.snd_mixer_selem_get_playback_volume_range(elem, &lo, &hi) < 0 || hi <= lo) return false;
+        if (alsa.snd_mixer_selem_get_playback_volume(elem, 0, &val) < 0) return false;
+        outMin = lo;
+        outMax = hi;
+        outVal = val;
+        if (outElemName) {
+            const char *nm = alsa.snd_mixer_selem_get_name(elem);
+            *outElemName = nm ? nm : "";
+        }
+        return true;
+    };
+
+    for (const auto &pref : preferredNames) {
+        if (pref.empty()) continue;
+        for (snd_mixer_elem_t *e = alsa.snd_mixer_first_elem(mixer); e; e = alsa.snd_mixer_elem_next(e)) {
+            const char *nm = alsa.snd_mixer_selem_get_name(e);
+            if (nm && pref == nm && tryElem(e)) {
+                alsa.snd_mixer_close(mixer);
+                return true;
+            }
+        }
+    }
+
+    if (substrMatch && substrMatch[0]) {
+        for (snd_mixer_elem_t *e = alsa.snd_mixer_first_elem(mixer); e; e = alsa.snd_mixer_elem_next(e)) {
+            const char *nm = alsa.snd_mixer_selem_get_name(e);
+            if (nm && std::strstr(nm, substrMatch) != nullptr && tryElem(e)) {
+                alsa.snd_mixer_close(mixer);
+                return true;
+            }
+        }
+    }
+
+    alsa.snd_mixer_close(mixer);
+    return false;
+}
+
+bool writeMixerElementVal(const char *mixerDev,
+                          const std::vector<std::string> &preferredNames,
+                          const char *substrMatch,
+                          int targetPct,
+                          bool useRawCurve,
+                          const HardwareHalConfig &hal) {
+    auto &alsa = AlsaDyn::instance();
+    if (!alsa.mixerAvailable() || !mixerDev || !mixerDev[0]) return false;
+
+    snd_mixer_t *mixer = nullptr;
+    if (alsa.snd_mixer_open(&mixer, 0) < 0 || !mixer) return false;
+    if (alsa.snd_mixer_attach(mixer, mixerDev) < 0 ||
+        alsa.snd_mixer_selem_register(mixer, nullptr, nullptr) < 0 ||
+        alsa.snd_mixer_load(mixer) < 0) {
+        alsa.snd_mixer_close(mixer);
+        return false;
+    }
+
+    auto applyElem = [&](snd_mixer_elem_t *elem) -> bool {
+        if (!elem || !alsa.snd_mixer_selem_has_playback_volume(elem)) return false;
+        long lo = 0, hi = 100;
+        if (alsa.snd_mixer_selem_get_playback_volume_range(elem, &lo, &hi) < 0 || hi <= lo) return false;
+        long targetVal = lo;
+        if (useRawCurve && hal.volumeCurve == VolumeCurveKind::Rk817Db && hi >= hal.volumeRawMax) {
+            targetVal = std::clamp<long>(percentToCodecRawHal(targetPct, hal), lo, hi);
+        } else {
+            targetVal = lo + static_cast<long>(std::llround((static_cast<double>(hi - lo) * targetPct) / 100.0));
+        }
+        int rc = alsa.snd_mixer_selem_set_playback_volume_all(elem, targetVal);
+        if (alsa.snd_mixer_selem_has_playback_switch && alsa.snd_mixer_selem_has_playback_switch(elem)) {
+            (void)alsa.snd_mixer_selem_set_playback_switch_all(elem, targetPct > 0 ? 1 : 0);
+        }
+        return rc >= 0;
+    };
+
+    for (const auto &pref : preferredNames) {
+        if (pref.empty()) continue;
+        for (snd_mixer_elem_t *e = alsa.snd_mixer_first_elem(mixer); e; e = alsa.snd_mixer_elem_next(e)) {
+            const char *nm = alsa.snd_mixer_selem_get_name(e);
+            if (nm && pref == nm && applyElem(e)) {
+                alsa.snd_mixer_close(mixer);
+                return true;
+            }
+        }
+    }
+
+    if (substrMatch && substrMatch[0]) {
+        for (snd_mixer_elem_t *e = alsa.snd_mixer_first_elem(mixer); e; e = alsa.snd_mixer_elem_next(e)) {
+            const char *nm = alsa.snd_mixer_selem_get_name(e);
+            if (nm && std::strstr(nm, substrMatch) != nullptr && applyElem(e)) {
+                alsa.snd_mixer_close(mixer);
+                return true;
+            }
+        }
+    }
+
+    alsa.snd_mixer_close(mixer);
+    return false;
+}
+
+} // namespace
+
+const char *audioOutputKindToString(AudioOutputKind kind) {
+    switch (kind) {
+        case AudioOutputKind::BluetoothA2dp:     return "bluetooth";
+        case AudioOutputKind::UsbDigitalHeadset: return "usb_headset";
+        case AudioOutputKind::AnalogHeadset:     return "analog_headset";
+        case AudioOutputKind::Speaker:
+        default:                                 return "speaker";
+    }
+}
+
+DeviceHalHub &DeviceHalHub::instance() {
+    static DeviceHalHub sInst;
+    return sInst;
+}
+
+void DeviceHalHub::init(const RuntimePlatformProfile &profile, WlCairoWindow *window) {
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        mProfile = profile;
+        mWindow = window;
+        mManualSpeakerOverride = false;
+        mCachedBrightnessRaw = std::clamp(profile.hal.backlightDefault, 1, std::max(1, profile.hal.backlightMax));
+
+        if (mInotifyFd < 0) {
+            mInotifyFd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+            if (mInotifyFd >= 0) {
+                mInotifyWd = ::inotify_add_watch(
+                    mInotifyFd, "/tmp",
+                    IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE);
+            }
+        }
+        mInitialized = true;
+    }
+    refreshAudioRoute(/*triggerCallbacks=*/false);
+    std::fprintf(stderr, "[OpenFalcon/HAL] Initialized audio route: kind=%s pcm='%s' dev='%s'\n",
+                 audioOutputKindToString(mRoute.kind),
+                 mRoute.alsaPcm.c_str(),
+                 mRoute.deviceName.c_str());
+}
+
+void DeviceHalHub::shutdown() {
+    std::lock_guard<std::mutex> lk(mMutex);
+    if (mInotifyFd >= 0) {
+        if (mInotifyWd >= 0) {
+            ::inotify_rm_watch(mInotifyFd, mInotifyWd);
+            mInotifyWd = -1;
+        }
+        ::close(mInotifyFd);
+        mInotifyFd = -1;
+    }
+    mWindow = nullptr;
+    mInitialized = false;
+}
+
+void DeviceHalHub::appendPollFds(std::vector<struct pollfd> &pfds) const {
+    int fd = -1;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        fd = mInotifyFd;
+    }
+    if (fd >= 0) {
+        pfds.push_back(pollfd{fd, POLLIN, 0});
+    }
+}
+
+void DeviceHalHub::processPollEvents(const std::vector<struct pollfd> &pfds, size_t startIdx) {
+    int fd = -1;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        fd = mInotifyFd;
+    }
+    if (fd < 0 || startIdx >= pfds.size() || pfds[startIdx].fd != fd) return;
+    if ((pfds[startIdx].revents & POLLIN) == 0) return;
+
+    alignas(struct inotify_event) char buf[2048];
+    bool headSetChanged = false;
+    for (;;) {
+        ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        ssize_t off = 0;
+        while (off < n) {
+            const auto *ev = reinterpret_cast<const struct inotify_event *>(buf + off);
+            if (ev->len > 0 && std::strcmp(ev->name, "headSetStatus") == 0) {
+                headSetChanged = true;
+            }
+            off += static_cast<ssize_t>(sizeof(struct inotify_event)) + static_cast<ssize_t>(ev->len);
+        }
+    }
+    if (headSetChanged) {
+        refreshAudioRoute(/*triggerCallbacks=*/true);
+    }
+}
+
+bool DeviceHalHub::hasPcmSpeakerInAsoundConf() const {
+    std::string conf = readSmallText("/etc/asound.conf");
+    return conf.find("pcm.speaker") != std::string::npos;
+}
+
+std::string DeviceHalHub::probeBluealsaDeviceName(const std::string &mac) const {
+    long lo = 0, hi = 0, val = 0;
+    std::string elemName;
+    if (readMixerElementRangeAndVal("bluealsa", {}, "A2DP Playback Volume", lo, hi, val, &elemName) &&
+        !elemName.empty()) {
+        size_t pos = elemName.find(" - A2DP");
+        if (pos != std::string::npos && pos > 0) {
+            return elemName.substr(0, pos);
+        }
+        return elemName;
+    }
+    if (mac.size() >= 17) {
+        return std::string("蓝牙耳机 (") + mac.substr(12) + ")";
+    }
+    return "蓝牙耳机";
+}
+
+AudioRouteState DeviceHalHub::probeAudioRouteLocked() const {
+    AudioRouteState st;
+    st.manualSpeakerOverride = mManualSpeakerOverride;
+    const std::string speakerPcm = hasPcmSpeakerInAsoundConf() ? "speaker" : "default";
+
+    // Parse stock /tmp/headSetStatus (format: "4@0B:4B:EA:29:16:96@" or "1@@" / "2@@")
+    std::string raw = readSmallText("/tmp/headSetStatus");
+    int code = 0;
+    std::string payload;
+    if (!raw.empty()) {
+        size_t at1 = raw.find('@');
+        if (at1 != std::string::npos) {
+            code = std::atoi(raw.substr(0, at1).c_str());
+            size_t at2 = raw.find('@', at1 + 1);
+            if (at2 != std::string::npos) {
+                payload = raw.substr(at1 + 1, at2 - at1 - 1);
+            } else {
+                payload = raw.substr(at1 + 1);
+            }
+        } else {
+            code = std::atoi(raw.c_str());
+        }
+    }
+
+    if (code == 4 && isValidMacAddress(payload)) {
+        st.btConnected = true;
+        st.btMac = payload;
+        st.deviceName = probeBluealsaDeviceName(payload);
+        if (!mManualSpeakerOverride) {
+            st.kind = AudioOutputKind::BluetoothA2dp;
+            st.alsaPcm = "bluealsa:PROFILE=a2dp,DEV=" + payload;
+            return st;
+        }
+    } else if (code == 2 || (code > 0 && ::access("/proc/asound/card2", F_OK) == 0)) {
+        if (!mManualSpeakerOverride) {
+            st.kind = AudioOutputKind::UsbDigitalHeadset;
+            st.alsaPcm = "tc_digital";
+            st.deviceName = "Type-C 数字耳机";
+            return st;
+        }
+    } else if (code == 1 || code == 3) {
+        if (!mManualSpeakerOverride) {
+            st.kind = AudioOutputKind::AnalogHeadset;
+            st.alsaPcm = "tc_analog";
+            st.deviceName = "有线耳机";
+            return st;
+        }
+    }
+
+    st.kind = AudioOutputKind::Speaker;
+    st.alsaPcm = speakerPcm;
+    if (!st.btConnected) {
+        st.deviceName = "扬声器";
+    }
+    return st;
+}
+
+void DeviceHalHub::writeDynamicAsoundConf(const std::string &alsaPcm) const {
+    if (alsaPcm.empty()) return;
+    std::string body = "# Auto-generated by OpenFalcon DeviceHalHub\n";
+    if (::access("/usr/share/alsa/alsa.conf", R_OK) == 0) {
+        body += "</usr/share/alsa/alsa.conf>\n";
+    }
+    if (::access("/etc/asound.conf", R_OK) == 0) {
+        body += "</etc/asound.conf>\n";
+    }
+    if (::access("/etc/alsa/conf.d/20-bluealsa.conf", R_OK) == 0) {
+        body += "</etc/alsa/conf.d/20-bluealsa.conf>\n";
+    }
+    body += "pcm.!default {\n"
+            "    type asym\n"
+            "    playback.pcm \"" + alsaPcm + "\"\n"
+            "    capture.pcm \"hw:0,1\"\n"
+            "}\n";
+
+    const char *tmpPath = "/tmp/openfalcon_asound.conf.tmp";
+    const char *dstPath = "/tmp/openfalcon_asound.conf";
+    FILE *fp = ::fopen(tmpPath, "wb");
+    if (!fp) return;
+    std::fwrite(body.data(), 1, body.size(), fp);
+    std::fclose(fp);
+    (void)::rename(tmpPath, dstPath);
+}
+
+void DeviceHalHub::refreshAudioRoute(bool triggerCallbacks) {
+    AudioRouteState prev;
+    AudioRouteState curr;
+    RouteChangedCallback cb;
+    bool changed = false;
+    bool hwDisconnect = false;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        prev = mRoute;
+        curr = probeAudioRouteLocked();
+        if (curr.kind != prev.kind ||
+            curr.alsaPcm != prev.alsaPcm ||
+            curr.btMac != prev.btMac ||
+            curr.btConnected != prev.btConnected ||
+            curr.manualSpeakerOverride != prev.manualSpeakerOverride) {
+            changed = true;
+            hwDisconnect = (prev.kind != AudioOutputKind::Speaker &&
+                            curr.kind == AudioOutputKind::Speaker &&
+                            !curr.manualSpeakerOverride);
+        }
+        mRoute = curr;
+        cb = mRouteChangedCb;
+        mLastBtProbeMs = 0; // invalidate cached BT summary
+    }
+    if (changed) {
+        writeDynamicAsoundConf(curr.alsaPcm);
+        std::fprintf(stderr, "[OpenFalcon/HAL] Audio route changed: %s -> %s (pcm='%s', dev='%s', hwDisconnect=%d)\n",
+                     audioOutputKindToString(prev.kind),
+                     audioOutputKindToString(curr.kind),
+                     curr.alsaPcm.c_str(),
+                     curr.deviceName.c_str(),
+                     hwDisconnect ? 1 : 0);
+        if (triggerCallbacks && cb) {
+            cb(prev, curr, hwDisconnect);
+        }
+    }
+}
+
+AudioRouteState DeviceHalHub::currentAudioRoute() const {
+    std::lock_guard<std::mutex> lk(mMutex);
+    return mRoute;
+}
+
+bool DeviceHalHub::setManualSpeakerOverride(bool forceSpeaker) {
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        mManualSpeakerOverride = forceSpeaker;
+    }
+    refreshAudioRoute(/*triggerCallbacks=*/true);
+    return true;
+}
+
+int DeviceHalHub::getVolumePercent() const {
+    AudioRouteState route;
+    HardwareHalConfig hal;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        route = mRoute;
+        hal = mProfile.hal;
+    }
+
+    if (route.kind == AudioOutputKind::BluetoothA2dp) {
+        long lo = 0, hi = 127, val = 0;
+        if (readMixerElementRangeAndVal("bluealsa", {}, "A2DP Playback Volume", lo, hi, val) && hi > lo) {
+            int pct = std::clamp(static_cast<int>(std::llround((static_cast<double>(val - lo) * 100.0) / static_cast<double>(hi - lo))), 0, 100);
+            mCachedBtVolumePct = pct;
+            return pct;
+        }
+        return mCachedBtVolumePct;
+    }
+
+    std::vector<std::string> ctrls;
+    if (!hal.alsaVolumeControl.empty()) ctrls.push_back(hal.alsaVolumeControl);
+    if (!hal.alsaFallbackControl.empty()) ctrls.push_back(hal.alsaFallbackControl);
+    ctrls.emplace_back("Master Playback Volume");
+    ctrls.emplace_back("Master");
+    ctrls.emplace_back("DAC Playback Volume");
+    ctrls.emplace_back("DAC");
+    ctrls.emplace_back("Speaker");
+
+    int cards[3] = {hal.alsaCard, 1, 0};
+    for (int i = 0; i < 3; ++i) {
+        if (i > 0 && cards[i] == hal.alsaCard) continue;
+        std::string dev = "hw:" + std::to_string(cards[i]);
+        long lo = 0, hi = 100, val = 0;
+        std::string matchedName;
+        if (readMixerElementRangeAndVal(dev.c_str(), ctrls, nullptr, lo, hi, val, &matchedName) && hi > lo) {
+            int pct = 65;
+            if (hal.volumeCurve == VolumeCurveKind::Rk817Db && hi >= hal.volumeRawMax) {
+                pct = codecRawToPercentHal(static_cast<int>(val), hal);
+            } else {
+                pct = std::clamp(static_cast<int>(std::llround((static_cast<double>(val - lo) * 100.0) / static_cast<double>(hi - lo))), 0, 100);
+            }
+            mCachedVolumePct = pct;
+            return pct;
+        }
+    }
+
+    // Also try default mixer (softvol on P5)
+    long lo = 0, hi = 255, val = 0;
+    if (readMixerElementRangeAndVal("default", ctrls, nullptr, lo, hi, val) && hi > lo) {
+        int pct = std::clamp(static_cast<int>(std::llround((static_cast<double>(val - lo) * 100.0) / static_cast<double>(hi - lo))), 0, 100);
+        mCachedVolumePct = pct;
+        return pct;
+    }
+    return mCachedVolumePct;
+}
+
+bool DeviceHalHub::setVolumePercent(int pct) {
+    pct = std::clamp(pct, 0, 100);
+    AudioRouteState route;
+    HardwareHalConfig hal;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        route = mRoute;
+        hal = mProfile.hal;
+    }
+
+    if (route.kind == AudioOutputKind::BluetoothA2dp) {
+        mCachedBtVolumePct = pct;
+        if (writeMixerElementVal("bluealsa", {}, "A2DP Playback Volume", pct, false, hal)) {
+            return true;
+        }
+        // Fallback to amixer -D bluealsa if AlsaDyn failed
+        char cmd[192];
+        std::snprintf(cmd, sizeof(cmd),
+                      "amixer -D bluealsa -q sset 'A2DP' %d%% >/dev/null 2>&1", pct);
+        return ::system(cmd) == 0;
+    }
+
+    mCachedVolumePct = pct;
+    std::vector<std::string> ctrls;
+    if (!hal.alsaVolumeControl.empty()) ctrls.push_back(hal.alsaVolumeControl);
+    if (!hal.alsaFallbackControl.empty()) ctrls.push_back(hal.alsaFallbackControl);
+    ctrls.emplace_back("Master Playback Volume");
+    ctrls.emplace_back("Master");
+    ctrls.emplace_back("DAC Playback Volume");
+    ctrls.emplace_back("DAC");
+    ctrls.emplace_back("Speaker");
+
+    int cards[3] = {hal.alsaCard, 1, 0};
+    for (int i = 0; i < 3; ++i) {
+        if (i > 0 && cards[i] == hal.alsaCard) continue;
+        std::string dev = "hw:" + std::to_string(cards[i]);
+        if (writeMixerElementVal(dev.c_str(), ctrls, nullptr, pct, true, hal)) {
+            return true;
+        }
+    }
+    if (writeMixerElementVal("default", ctrls, nullptr, pct, false, hal)) {
+        return true;
+    }
+    return false;
+}
+
+int DeviceHalHub::getBacklightRaw() const {
+    HardwareHalConfig hal;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        hal = mProfile.hal;
+    }
+    int maxBl = std::max(1, hal.backlightMax);
+    if (!hal.backlightPath.empty()) {
+        std::string txt = readSmallText(hal.backlightPath);
+        if (!txt.empty()) {
+            int v = std::clamp(std::atoi(txt.c_str()), 0, maxBl);
+            mCachedBrightnessRaw = v;
+            return v;
+        }
+    }
+    return std::clamp(mCachedBrightnessRaw, 0, maxBl);
+}
+
+bool DeviceHalHub::setBacklightRaw(int raw) {
+    HardwareHalConfig hal;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        hal = mProfile.hal;
+    }
+    int maxBl = std::max(1, hal.backlightMax);
+    int clamped = std::clamp(raw, 0, maxBl);
+    mCachedBrightnessRaw = clamped;
+
+    bool wrote = false;
+    if (!hal.backlightPath.empty()) {
+        if (FILE *fp = ::fopen(hal.backlightPath.c_str(), "w")) {
+            std::fprintf(fp, "%d\n", clamped);
+            ::fclose(fp);
+            wrote = true;
+        }
+    }
+    if (clamped > 0 && ::access("/usr/bin/hal-screen", X_OK) == 0) {
+        static bool sCheckedScreen = false;
+        if (!sCheckedScreen) {
+            sCheckedScreen = true;
+            (void)::system("/usr/bin/hal-screen on >/dev/null 2>&1");
+        }
+    }
+    return wrote;
+}
+
+int DeviceHalHub::getBrightnessPercent() const {
+    int maxBl = 255;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        maxBl = std::max(1, mProfile.hal.backlightMax);
+    }
+    int raw = getBacklightRaw();
+    return std::clamp(static_cast<int>(std::lround((static_cast<double>(raw) * 100.0) / static_cast<double>(maxBl))), 1, 100);
+}
+
+bool DeviceHalHub::setBrightnessPercent(int pct) {
+    int maxBl = 255;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        maxBl = std::max(1, mProfile.hal.backlightMax);
+    }
+    pct = std::clamp(pct, 1, 100);
+    int raw = std::clamp(static_cast<int>(std::lround((static_cast<double>(pct) * static_cast<double>(maxBl)) / 100.0)), 1, maxBl);
+    return setBacklightRaw(raw);
+}
+
+PenGripHand DeviceHalHub::getGripHand() const {
+    std::lock_guard<std::mutex> lk(mMutex);
+    if (mWindow) return mWindow->gripHand();
+    return queryGripHand();
+}
+
+bool DeviceHalHub::setGripHand(PenGripHand hand) {
+    WlCairoWindow *win = nullptr;
+    bool supportsLeft = true;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        win = mWindow;
+        supportsLeft = mProfile.supportsLeftHandMode;
+    }
+    if (!supportsLeft) hand = PenGripHand::Right;
+    saveGripHand(hand);
+    if (win) {
+        win->setGripHand(hand);
+        setActiveWindowRotated180(win->isRotated180());
+        win->markDirty();
+    }
+    JQuick::setCustomEnvBool("IsRightHandMode", hand == PenGripHand::Right);
+    return true;
+}
+
+HalBatteryStatus DeviceHalHub::getBatteryStatus() const {
+    HalBatteryStatus st;
+    std::vector<std::string> paths;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        paths = mProfile.hal.batteryPaths;
+    }
+    for (const auto &bp : paths) {
+        if (bp.empty()) continue;
+        std::string capTxt = readSmallText(bp + "/capacity");
+        if (!capTxt.empty()) {
+            st.level = std::clamp(std::atoi(capTxt.c_str()), 0, 100);
+            std::string statusTxt = readSmallText(bp + "/status");
+            st.charging = (statusTxt.find("Charging") != std::string::npos ||
+                           statusTxt.find("Full") != std::string::npos);
+            return st;
+        }
+    }
+    return st;
+}
+
+HalWifiSummary DeviceHalHub::getWifiSummary(bool forceRefresh) const {
+    int64_t now = halNowMs();
+    std::string iface;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        if (!forceRefresh && mLastWifiProbeMs > 0 && (now - mLastWifiProbeMs) < 1500) {
+            return mCachedWifi;
+        }
+        iface = mProfile.hal.wifiIface.empty() ? std::string("wlan0") : mProfile.hal.wifiIface;
+    }
+
+    HalWifiSummary res;
+    std::string ifaceDir = "/sys/class/net/" + iface;
+    if (::access(ifaceDir.c_str(), F_OK) != 0) {
+        res.enabled = false;
+        res.connected = false;
+    } else {
+        std::string oper = readSmallText(ifaceDir + "/operstate");
+        res.enabled = (oper != "down");
+        std::string out = runFastCmdCapture("wpa_cli -i " + iface + " status 2>/dev/null");
+        if (!out.empty()) {
+            res.enabled = true;
+            auto extractField = [&](const char *key) -> std::string {
+                std::string k = std::string(key) + "=";
+                size_t searchFrom = 0;
+                size_t pos = std::string::npos;
+                while ((pos = out.find(k, searchFrom)) != std::string::npos) {
+                    if (pos == 0 || out[pos - 1] == '\n') break;
+                    searchFrom = pos + 1;
+                }
+                if (pos == std::string::npos) return {};
+                size_t start = pos + k.size();
+                size_t end = out.find('\n', start);
+                std::string val = (end == std::string::npos) ? out.substr(start) : out.substr(start, end - start);
+                while (!val.empty() && (val.back() == '\r' || val.back() == ' ')) val.pop_back();
+                return val;
+            };
+            std::string state = extractField("wpa_state");
+            res.ssid = extractField("ssid");
+            res.ip = extractField("ip_address");
+            res.connected = (state == "COMPLETED");
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(mMutex);
+    mCachedWifi = res;
+    mLastWifiProbeMs = now;
+    return res;
+}
+
+bool DeviceHalHub::setWifiEnabled(bool enable) {
+    ConnectivityToggleHook hook;
+    std::string iface;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        hook = mWifiToggleHook;
+        iface = mProfile.hal.wifiIface.empty() ? std::string("wlan0") : mProfile.hal.wifiIface;
+        mLastWifiProbeMs = 0;
+    }
+    if (hook && hook(enable)) {
+        return true;
+    }
+    std::string cmd = "ifconfig " + iface + (enable ? " up" : " down") + " >/dev/null 2>&1";
+    bool ok = (::system(cmd.c_str()) == 0);
+    if (enable) {
+        (void)::system(("wpa_cli -i " + iface + " reconnect >/dev/null 2>&1").c_str());
+    }
+    return ok;
+}
+
+HalBluetoothSummary DeviceHalHub::getBluetoothSummary(bool forceRefresh) const {
+    int64_t now = halNowMs();
+    AudioRouteState route;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        if (!forceRefresh && mLastBtProbeMs > 0 && (now - mLastBtProbeMs) < 1500) {
+            return mCachedBt;
+        }
+        route = mRoute;
+    }
+
+    HalBluetoothSummary res;
+    res.supported = (::access("/sys/class/bluetooth/hci0", F_OK) == 0);
+    if (res.supported) {
+        if (route.btConnected) {
+            res.enabled = true;
+            res.connected = true;
+            res.deviceName = route.deviceName;
+            res.deviceMac = route.btMac;
+        } else {
+            std::string hci = runFastCmdCapture("hciconfig hci0 2>/dev/null");
+            res.enabled = (hci.find("UP RUNNING") != std::string::npos);
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(mMutex);
+    mCachedBt = res;
+    mLastBtProbeMs = now;
+    return res;
+}
+
+bool DeviceHalHub::setBluetoothEnabled(bool enable) {
+    ConnectivityToggleHook hook;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        hook = mBtToggleHook;
+        mLastBtProbeMs = 0;
+    }
+    if (hook && hook(enable)) {
+        return true;
+    }
+    if (::access("/usr/bin/bluetoothctl", X_OK) == 0) {
+        if (::system(enable ? "bluetoothctl power on >/dev/null 2>&1"
+                            : "bluetoothctl power off >/dev/null 2>&1") == 0) {
+            return true;
+        }
+    }
+    return ::system(enable ? "hciconfig hci0 up >/dev/null 2>&1"
+                           : "hciconfig hci0 down >/dev/null 2>&1") == 0;
+}
+
+void DeviceHalHub::setRouteChangedCallback(RouteChangedCallback cb) {
+    std::lock_guard<std::mutex> lk(mMutex);
+    mRouteChangedCb = std::move(cb);
+}
+
+void DeviceHalHub::setWifiToggleHook(ConnectivityToggleHook hook) {
+    std::lock_guard<std::mutex> lk(mMutex);
+    mWifiToggleHook = std::move(hook);
+}
+
+void DeviceHalHub::setBluetoothToggleHook(ConnectivityToggleHook hook) {
+    std::lock_guard<std::mutex> lk(mMutex);
+    mBtToggleHook = std::move(hook);
+}
+
+void DeviceHalHub::setPowerMenuHandler(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(mMutex);
+    mPowerMenuHandler = std::move(cb);
+}
+
+void DeviceHalHub::triggerPowerMenu() {
+    std::function<void()> cb;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        cb = mPowerMenuHandler;
+    }
+    if (cb) cb();
+}
+
+} // namespace openfalcon

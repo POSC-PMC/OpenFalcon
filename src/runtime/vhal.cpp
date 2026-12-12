@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/vhal.h"
+#include "../hal/alsa_dyn.h"
+#include "openfalcon/device_hal.h"
 #include "openfalcon/guardrail.h"
 #include "openfalcon/platform_config.h"
 
@@ -10,6 +12,7 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +28,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -152,6 +156,7 @@ struct VhalAuditEntry {
 std::mutex g_vhalMutex;
 std::atomic<bool> g_vhalSubEngineMode{false};
 std::string g_vhalAppId;
+std::string g_vhalForegroundAppId;
 std::deque<VhalAuditEntry> g_vhalAuditRing;
 uint64_t g_nextVhalAuditSeq = 1;
 uint64_t g_vhalVirtualizedCount = 0;
@@ -179,6 +184,31 @@ std::unordered_map<FILE *, SyntheticPipeInfo> g_syntheticPipes;
 
 // Hooked module tracking
 std::unordered_set<std::string> g_vhalHookedMods;
+
+// VHAL 2.0 virtual touchscreen evdev + semantic sysfs (backlight & leds)
+struct VirtualEvdevEntry {
+    int readFd = -1;
+    int writeFd = -1;
+    std::string ownerAppId;
+};
+std::unordered_map<int, VirtualEvdevEntry> g_vhalEvdevFds;
+std::atomic<bool> g_hasOpenVhalEvdev{false};
+
+enum class TrackedSysfsKind : uint8_t {
+    Backlight = 0,
+    Led = 1,
+};
+
+struct TrackedSysfsEntry {
+    TrackedSysfsKind kind = TrackedSysfsKind::Backlight;
+    std::string sourcePath;
+    std::string realPath;
+    std::string ownerAppId;
+    int maxVal = 255;
+};
+std::unordered_map<int, TrackedSysfsEntry> g_vhalSysfsFds;
+std::unordered_map<FILE *, TrackedSysfsEntry> g_vhalSysfsFiles;
+std::vector<std::pair<std::string, std::string>> g_vhalDirtyLeds; // (appId, realPath)
 
 // Re-entrancy guard per thread so VHAL audit/sysfs checks never recurse
 thread_local bool g_inVhalHook = false;
@@ -215,6 +245,9 @@ struct RealLibcFns {
     int (*lxstat64)(int, const char *, void *) = nullptr;
     int (*access)(const char *, int) = nullptr;
     int (*ioctl)(int, unsigned long, ...) = nullptr;
+    ssize_t (*write)(int, const void *, size_t) = nullptr;
+    size_t (*fwrite)(const void *, size_t, size_t, FILE *) = nullptr;
+    int (*fclose)(FILE *) = nullptr;
     int (*close)(int) = nullptr;
 };
 
@@ -247,6 +280,9 @@ RealLibcFns &realLibc() {
         sFns.lxstat64 = reinterpret_cast<decltype(sFns.lxstat64)>(res("__lxstat64"));
         sFns.access   = reinterpret_cast<decltype(sFns.access)>(res("access"));
         sFns.ioctl    = reinterpret_cast<decltype(sFns.ioctl)>(res("ioctl"));
+        sFns.write    = reinterpret_cast<decltype(sFns.write)>(res("write"));
+        sFns.fwrite   = reinterpret_cast<decltype(sFns.fwrite)>(res("fwrite"));
+        sFns.fclose   = reinterpret_cast<decltype(sFns.fclose)>(res("fclose"));
         sFns.close    = reinterpret_cast<decltype(sFns.close)>(res("close"));
     });
     return sFns;
@@ -600,6 +636,48 @@ ShellRewriteResult evaluateAndAdaptShellCommand(const std::string &rawCmd, const
         return res;
     }
 
+    // Semantic amixer interception: route volume queries/updates to DeviceHalHub when BT A2DP is active
+    if (work.find("amixer") != std::string::npos) {
+        auto &hal = DeviceHalHub::instance();
+        const AudioRouteState route = hal.currentAudioRoute();
+        if (route.kind == AudioOutputKind::BluetoothA2dp) {
+            if (work.find("sset") != std::string::npos || work.find("cset") != std::string::npos) {
+                int pct = -1;
+                for (size_t i = 0; i < work.size(); ++i) {
+                    if (work[i] == '%' && i > 0 && std::isdigit(static_cast<unsigned char>(work[i - 1]))) {
+                        size_t j = i;
+                        while (j > 0 && std::isdigit(static_cast<unsigned char>(work[j - 1]))) --j;
+                        pct = std::clamp(std::atoi(work.substr(j, i - j).c_str()), 0, 100);
+                        break;
+                    }
+                }
+                if (pct >= 0) {
+                    hal.setVolumePercent(pct);
+                    res.synthesized = true;
+                    res.synthStdout = "Simple mixer control 'Master',0\n  Front Left: Playback [" +
+                                      std::to_string(pct) + "%]\n";
+                    {
+                        std::lock_guard<std::mutex> lk(g_vhalMutex);
+                        ++g_vhalSynthesizedCount;
+                    }
+                    recordVhalAudit(opName, vhalTruncate(rawCmd, 96), "bluealsa:" + std::to_string(pct) + "%", "synthesized", 0);
+                    return res;
+                }
+            } else if (work.find("sget") != std::string::npos || work.find("cget") != std::string::npos) {
+                int pct = hal.getVolumePercent();
+                res.synthesized = true;
+                res.synthStdout = "Simple mixer control 'Master',0\n  Front Left: Playback [" +
+                                  std::to_string(pct) + "%]\n";
+                {
+                    std::lock_guard<std::mutex> lk(g_vhalMutex);
+                    ++g_vhalSynthesizedCount;
+                }
+                recordVhalAudit(opName, vhalTruncate(rawCmd, 96), "bluealsa:" + std::to_string(pct) + "%", "synthesized", 0);
+                return res;
+            }
+        }
+    }
+
     // Translate standalone `amixer ... 'Speaker'` / 'Headphone' when no `||` fallback exists
     if (work.find("amixer") != std::string::npos && work.find("||") == std::string::npos &&
         work.find("'Master'") == std::string::npos) {
@@ -809,6 +887,91 @@ int vhal_execl(const char *path, const char *arg, ...) {
     return runExecvCommon(false, path, args.data());
 }
 
+bool endsWith(const std::string &s, const char *suf) {
+    if (!suf) return false;
+    size_t n = std::strlen(suf);
+    return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+}
+
+bool isEvdevTouchPath(const std::string &p) {
+    return startsWith(p, "/dev/input/event") || startsWith(p, "/dev/input/by-path/");
+}
+
+bool isBacklightBrightnessPath(const std::string &p) {
+    return startsWith(p, "/sys/class/backlight/") && endsWith(p, "/brightness");
+}
+
+bool isLedBrightnessPath(const std::string &p) {
+    return startsWith(p, "/sys/class/leds/") && endsWith(p, "/brightness");
+}
+
+int readSiblingMaxBrightness(const std::string &brightnessPath) {
+    size_t sl = brightnessPath.rfind('/');
+    if (sl == std::string::npos) return 255;
+    std::string maxPath = brightnessPath.substr(0, sl + 1) + "max_brightness";
+    FILE *fp = realLibc().fopen ? realLibc().fopen(maxPath.c_str(), "r") : ::fopen(maxPath.c_str(), "r");
+    int maxV = 255;
+    if (fp) {
+        char buf[32]{};
+        if (std::fgets(buf, sizeof(buf), fp)) {
+            int parsed = std::atoi(buf);
+            if (parsed > 0) maxV = parsed;
+        }
+        if (realLibc().fclose) realLibc().fclose(fp);
+        else ::fclose(fp);
+    }
+    return std::max(1, maxV);
+}
+
+int openVirtualEvdevFd(const std::string &rawPath) {
+    int pfd[2] = {-1, -1};
+#ifdef O_NONBLOCK
+    if (::pipe2(pfd, O_NONBLOCK | O_CLOEXEC) != 0) return -1;
+#else
+    if (::pipe(pfd) != 0) return -1;
+    (void)::fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+    (void)::fcntl(pfd[1], F_SETFL, O_NONBLOCK);
+#endif
+    VirtualEvdevEntry ent;
+    ent.readFd = pfd[0];
+    ent.writeFd = pfd[1];
+    ent.ownerAppId = vhalCurrentAppId();
+    {
+        std::lock_guard<std::mutex> lk(g_vhalMutex);
+        g_vhalEvdevFds[pfd[0]] = std::move(ent);
+        g_hasOpenVhalEvdev.store(true, std::memory_order_release);
+        ++g_vhalVirtualizedCount;
+    }
+    recordVhalAudit("open", rawPath, "virtual:evdev", "virtualized", 0);
+    return pfd[0];
+}
+
+bool handleSysfsSemanticWrite(const TrackedSysfsEntry &ent, const void *buf, size_t count) {
+    if (!buf || count == 0) return false;
+    std::string valStr(static_cast<const char *>(buf), std::min<size_t>(count, 64));
+    int rawVal = std::atoi(valStr.c_str());
+    if (ent.kind == TrackedSysfsKind::Backlight) {
+        int maxV = std::max(1, ent.maxVal);
+        int pct = std::clamp(static_cast<int>(std::lround((static_cast<double>(rawVal) * 100.0) / static_cast<double>(maxV))),
+                             1, 100);
+        DeviceHalHub::instance().setBrightnessPercent(pct);
+        {
+            std::lock_guard<std::mutex> lk(g_vhalMutex);
+            ++g_vhalVirtualizedCount;
+        }
+        recordVhalAudit("write", ent.sourcePath, "DeviceHalHub:brightness=" + std::to_string(pct) + "%", "virtualized", 0);
+        return true;
+    }
+    if (ent.kind == TrackedSysfsKind::Led && rawVal > 0 && !ent.realPath.empty() && !ent.ownerAppId.empty()) {
+        std::lock_guard<std::mutex> lk(g_vhalMutex);
+        auto key = std::make_pair(ent.ownerAppId, ent.realPath);
+        if (std::find(g_vhalDirtyLeds.begin(), g_vhalDirtyLeds.end(), key) == g_vhalDirtyLeds.end()) {
+            g_vhalDirtyLeds.push_back(std::move(key));
+        }
+    }
+    return false;
+}
+
 int handleOpenPathCommon(const char *path, int oflag, mode_t mode, bool hasMode, bool isOpen64, int dirfd = -1, bool isOpenAt = false) {
     const auto &rf = realLibc();
     auto forwardReal = [&](const char *target) -> int {
@@ -829,19 +992,40 @@ int handleOpenPathCommon(const char *path, int oflag, mode_t mode, bool hasMode,
         return forwardReal(path);
     }
 
+    const std::string lexPath = canonicalizeVhalPath(path);
     const bool writeIntent = isWriteIntentOflag(oflag);
+    const bool evdevProbe = !g_vhalSubEngineMode.load(std::memory_order_acquire) && isEvdevTouchPath(lexPath);
+    const bool blWrite = writeIntent && isBacklightBrightnessPath(lexPath);
+    const bool ledWrite = writeIntent && isLedBrightnessPath(lexPath);
     const bool hwProbe = isHardwareProbePath(path);
-    if (!writeIntent && !hwProbe) {
+    if (!writeIntent && !hwProbe && !evdevProbe) {
         return forwardReal(path);
     }
 
     ScopedVhalGuard guard;
+    if (evdevProbe) {
+        int efd = openVirtualEvdevFd(path);
+        if (efd >= 0) return efd;
+    }
     if (isFbDevicePath(path) && shouldVirtualizeFb0()) {
         int fd = openVirtualFbFd(path);
         if (fd >= 0) return fd;
     }
+    if (blWrite) {
+        int fd = forwardReal("/dev/null");
+        if (fd >= 0) {
+            TrackedSysfsEntry ent;
+            ent.kind = TrackedSysfsKind::Backlight;
+            ent.sourcePath = lexPath;
+            ent.maxVal = readSiblingMaxBrightness(lexPath);
+            ent.ownerAppId = vhalCurrentAppId();
+            std::lock_guard<std::mutex> lk(g_vhalMutex);
+            g_vhalSysfsFds[fd] = std::move(ent);
+        }
+        return fd;
+    }
 
-    if (writeIntent && (!isOpenAt || path[0] == '/')) {
+    if (writeIntent && (!isOpenAt || path[0] == '/') && !ledWrite) {
         if (!checkFsWriteGuard(path, "open")) {
             errno = EACCES;
             return -1;
@@ -853,6 +1037,15 @@ int handleOpenPathCommon(const char *path, int oflag, mode_t mode, bool hasMode,
     int ret = forwardReal(eff);
     int savedErr = errno;
 
+    if (ret >= 0 && ledWrite) {
+        TrackedSysfsEntry ent;
+        ent.kind = TrackedSysfsKind::Led;
+        ent.sourcePath = lexPath;
+        ent.realPath = eff;
+        ent.ownerAppId = vhalCurrentAppId();
+        std::lock_guard<std::mutex> lk(g_vhalMutex);
+        g_vhalSysfsFds[ret] = std::move(ent);
+    }
     if (!remapped.empty()) {
         if (ret >= 0) {
             std::lock_guard<std::mutex> lk(g_vhalMutex);
@@ -914,7 +1107,10 @@ FILE *handleFopenCommon(const char *path, const char *mode, bool is64) {
     if (g_inVhalHook || !path || !path[0]) {
         return forwardReal(path);
     }
+    const std::string lexPath = canonicalizeVhalPath(path);
     const bool writeIntent = isWriteIntentMode(mode);
+    const bool blWrite = writeIntent && isBacklightBrightnessPath(lexPath);
+    const bool ledWrite = writeIntent && isLedBrightnessPath(lexPath);
     const bool hwProbe = isHardwareProbePath(path);
     if (!writeIntent && !hwProbe) {
         return forwardReal(path);
@@ -929,8 +1125,21 @@ FILE *handleFopenCommon(const char *path, const char *mode, bool is64) {
             ::close(fd);
         }
     }
+    if (blWrite) {
+        FILE *fp = forwardReal("/dev/null");
+        if (fp) {
+            TrackedSysfsEntry ent;
+            ent.kind = TrackedSysfsKind::Backlight;
+            ent.sourcePath = lexPath;
+            ent.maxVal = readSiblingMaxBrightness(lexPath);
+            ent.ownerAppId = vhalCurrentAppId();
+            std::lock_guard<std::mutex> lk(g_vhalMutex);
+            g_vhalSysfsFiles[fp] = std::move(ent);
+        }
+        return fp;
+    }
 
-    if (writeIntent && !checkFsWriteGuard(path, "fopen")) {
+    if (writeIntent && !ledWrite && !checkFsWriteGuard(path, "fopen")) {
         errno = EACCES;
         return nullptr;
     }
@@ -939,6 +1148,15 @@ FILE *handleFopenCommon(const char *path, const char *mode, bool is64) {
     const char *eff = remapped.empty() ? path : remapped.c_str();
     FILE *ret = forwardReal(eff);
     int savedErr = errno;
+    if (ret && ledWrite) {
+        TrackedSysfsEntry ent;
+        ent.kind = TrackedSysfsKind::Led;
+        ent.sourcePath = lexPath;
+        ent.realPath = eff;
+        ent.ownerAppId = vhalCurrentAppId();
+        std::lock_guard<std::mutex> lk(g_vhalMutex);
+        g_vhalSysfsFiles[ret] = std::move(ent);
+    }
     if (!remapped.empty()) {
         if (ret != nullptr) {
             std::lock_guard<std::mutex> lk(g_vhalMutex);
@@ -1118,17 +1336,82 @@ int vhal_ioctl(int fd, unsigned long request, ...) {
     ScopedVhalGuard guard;
 
     bool isVfbFd = false;
+    bool isEvdevFd = false;
     int w = 0, h = 0;
     uint32_t curY = 0;
     {
         std::lock_guard<std::mutex> lk(g_vhalMutex);
         isVfbFd = g_vfbOpenFds.count(fd) > 0;
-        if (isVfbFd) {
+        isEvdevFd = g_vhalEvdevFds.count(fd) > 0;
+        if (isVfbFd || isEvdevFd) {
             const auto &prof = activeDeviceProfile();
             w = (g_vfbWidth > 0) ? g_vfbWidth : ((prof.screenWidth > 0) ? prof.screenWidth : 800);
             h = (g_vfbHeight > 0) ? g_vfbHeight : ((prof.screenHeight > 0) ? prof.screenHeight : 254);
             curY = g_vfbYOffset;
         }
+    }
+
+    if (isEvdevFd && _IOC_TYPE(request) == 'E') {
+        const unsigned int nr = _IOC_NR(request);
+        const size_t sz = _IOC_SIZE(request);
+        if (request == EVIOCGVERSION && argPtr) {
+            *static_cast<int *>(argPtr) = EV_VERSION;
+            return 0;
+        }
+        if (request == EVIOCGID && argPtr) {
+            auto *id = static_cast<struct input_id *>(argPtr);
+            std::memset(id, 0, sizeof(*id));
+            id->bustype = BUS_VIRTUAL;
+            return 0;
+        }
+        if (nr == 0x06 && argPtr && sz > 0) { // EVIOCGNAME(len)
+            const char *vname = "openfalcon-vtouch";
+            size_t cp = std::min(sz - 1, std::strlen(vname));
+            std::memcpy(argPtr, vname, cp);
+            static_cast<char *>(argPtr)[cp] = '\0';
+            return static_cast<int>(cp);
+        }
+        if (nr >= 0x20 && nr < 0x40 && argPtr && sz > 0) { // EVIOCGBIT(ev, len)
+            std::memset(argPtr, 0, sz);
+            auto setBit = [&](unsigned int bit) {
+                size_t byteIdx = bit / 8;
+                if (byteIdx < sz) {
+                    static_cast<uint8_t *>(argPtr)[byteIdx] |= static_cast<uint8_t>(1u << (bit % 8));
+                }
+            };
+            unsigned int ev = nr - 0x20;
+            if (ev == 0) {
+                setBit(EV_SYN);
+                setBit(EV_KEY);
+                setBit(EV_ABS);
+            } else if (ev == EV_KEY) {
+                setBit(BTN_TOUCH);
+            } else if (ev == EV_ABS) {
+                setBit(ABS_X);
+                setBit(ABS_Y);
+                setBit(ABS_MT_SLOT);
+                setBit(ABS_MT_POSITION_X);
+                setBit(ABS_MT_POSITION_Y);
+                setBit(ABS_MT_TRACKING_ID);
+            }
+            return static_cast<int>(sz);
+        }
+        if (nr >= 0x40 && nr < 0x80 && argPtr && sz >= sizeof(struct input_absinfo)) { // EVIOCGABS(abs)
+            auto *absInfo = static_cast<struct input_absinfo *>(argPtr);
+            std::memset(absInfo, 0, sizeof(*absInfo));
+            unsigned int absCode = nr - 0x40;
+            if (absCode == ABS_X || absCode == ABS_MT_POSITION_X) {
+                absInfo->maximum = std::max(1, w - 1);
+                absInfo->resolution = 1;
+            } else if (absCode == ABS_Y || absCode == ABS_MT_POSITION_Y) {
+                absInfo->maximum = std::max(1, h - 1);
+                absInfo->resolution = 1;
+            } else if (absCode == ABS_MT_TRACKING_ID) {
+                absInfo->maximum = 65535;
+            }
+            return 0;
+        }
+        return 0;
     }
 
     if (isVfbFd) {
@@ -1199,12 +1482,100 @@ int vhal_ioctl(int fd, unsigned long request, ...) {
     return rf.ioctl ? rf.ioctl(fd, request, argPtr) : -1;
 }
 
+ssize_t vhal_write(int fd, const void *buf, size_t count) {
+    const auto &rf = realLibc();
+    if (!g_inVhalHook && fd >= 0 && buf && count > 0) {
+        TrackedSysfsEntry ent;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lk(g_vhalMutex);
+            auto it = g_vhalSysfsFds.find(fd);
+            if (it != g_vhalSysfsFds.end()) {
+                ent = it->second;
+                found = true;
+            }
+        }
+        if (found) {
+            ScopedVhalGuard guard;
+            if (handleSysfsSemanticWrite(ent, buf, count)) {
+                return static_cast<ssize_t>(count);
+            }
+        }
+    }
+    return rf.write ? rf.write(fd, buf, count) : ::write(fd, buf, count);
+}
+
+size_t vhal_fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
+    const auto &rf = realLibc();
+    if (!g_inVhalHook && stream && ptr && size > 0 && nmemb > 0) {
+        TrackedSysfsEntry ent;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lk(g_vhalMutex);
+            auto it = g_vhalSysfsFiles.find(stream);
+            if (it != g_vhalSysfsFiles.end()) {
+                ent = it->second;
+                found = true;
+            }
+        }
+        if (found) {
+            ScopedVhalGuard guard;
+            if (handleSysfsSemanticWrite(ent, ptr, size * nmemb)) {
+                return nmemb;
+            }
+        }
+    }
+    return rf.fwrite ? rf.fwrite(ptr, size, nmemb, stream) : std::fwrite(ptr, size, nmemb, stream);
+}
+
+int vhal_fclose(FILE *stream) {
+    const auto &rf = realLibc();
+    if (stream) {
+        std::lock_guard<std::mutex> lk(g_vhalMutex);
+        g_vhalSysfsFiles.erase(stream);
+    }
+    return rf.fclose ? rf.fclose(stream) : std::fclose(stream);
+}
+
+int vhal_snd_pcm_open(snd_pcm_t **pcm, const char *name, int stream, int mode) {
+    auto &alsa = AlsaDyn::instance();
+    const char *effName = name;
+    std::string btRoutePcm;
+    if (stream == OF_SND_PCM_STREAM_PLAYBACK) {
+        const AudioRouteState route = DeviceHalHub::instance().currentAudioRoute();
+        if (route.kind == AudioOutputKind::BluetoothA2dp && !route.alsaPcm.empty()) {
+            const std::string orig = name ? std::string(name) : std::string("default");
+            if (orig.empty() || orig == "default" || orig == "sysdefault" || orig == "speaker" ||
+                orig == "hw:0,0" || orig == "plughw:0,0" || orig == "hw:1,0" || orig == "plughw:1,0") {
+                btRoutePcm = route.alsaPcm;
+                effName = btRoutePcm.c_str();
+                recordVhalAudit("snd_pcm_open", orig, btRoutePcm, "rewritten", 0);
+            }
+        }
+    }
+    if (alsa.snd_pcm_open) {
+        return alsa.snd_pcm_open(pcm, effName, stream, mode);
+    }
+    using Fn = int (*)(snd_pcm_t **, const char *, int, int);
+    static Fn sReal = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "snd_pcm_open"));
+    if (sReal) return sReal(pcm, effName, stream, mode);
+    return -ENOSYS;
+}
+
 int vhal_close(int fd) {
     const auto &rf = realLibc();
     bool closedLastVfb = false;
+    int evdevWriteToClose = -1;
     VhalFbActiveCallback activeCb;
     if (fd >= 0) {
         std::lock_guard<std::mutex> lk(g_vhalMutex);
+        g_vhalSysfsFds.erase(fd);
+        auto evIt = g_vhalEvdevFds.find(fd);
+        if (evIt != g_vhalEvdevFds.end()) {
+            evdevWriteToClose = evIt->second.writeFd;
+            g_vhalEvdevFds.erase(evIt);
+            g_hasOpenVhalEvdev.store(!g_vhalEvdevFds.empty(), std::memory_order_release);
+        }
         auto it = g_vfbOpenFds.find(fd);
         if (it != g_vfbOpenFds.end()) {
             g_vfbOpenFds.erase(it);
@@ -1216,6 +1587,10 @@ int vhal_close(int fd) {
         }
     }
     int ret = rf.close ? rf.close(fd) : ::close(fd);
+    if (evdevWriteToClose >= 0) {
+        if (rf.close) rf.close(evdevWriteToClose);
+        else ::close(evdevWriteToClose);
+    }
     if (closedLastVfb && activeCb) {
         activeCb(false);
     }
@@ -1272,9 +1647,13 @@ const std::vector<VhalHookSlotSpec> &vhalHookTable(bool fsAndOpenOnly) {
         {"__lxstat",   reinterpret_cast<void *>(&vhal___lxstat)},
         {"lstat64",    reinterpret_cast<void *>(&vhal_lstat64)},
         {"__lxstat64", reinterpret_cast<void *>(&vhal___lxstat64)},
-        {"access",     reinterpret_cast<void *>(&vhal_access)},
-        {"ioctl",      reinterpret_cast<void *>(&vhal_ioctl)},
-        {"close",      reinterpret_cast<void *>(&vhal_close)},
+        {"access",       reinterpret_cast<void *>(&vhal_access)},
+        {"ioctl",        reinterpret_cast<void *>(&vhal_ioctl)},
+        {"write",        reinterpret_cast<void *>(&vhal_write)},
+        {"fwrite",       reinterpret_cast<void *>(&vhal_fwrite)},
+        {"fclose",       reinterpret_cast<void *>(&vhal_fclose)},
+        {"close",        reinterpret_cast<void *>(&vhal_close)},
+        {"snd_pcm_open", reinterpret_cast<void *>(&vhal_snd_pcm_open)},
     };
     static const std::vector<VhalHookSlotSpec> kFsOnly = {
         {"open",       reinterpret_cast<void *>(&vhal_open)},
@@ -1455,6 +1834,109 @@ void vhalSetCurrentAppId(const std::string &appId) {
 std::string vhalCurrentAppId() {
     std::lock_guard<std::mutex> lk(g_vhalMutex);
     return g_vhalAppId;
+}
+
+void vhalSetForegroundAppId(const std::string &appId) {
+    std::lock_guard<std::mutex> lk(g_vhalMutex);
+    g_vhalForegroundAppId = appId;
+}
+
+void vhalNotifyLogicalTouch(int phase, int lx, int ly, int screenW, int screenH) {
+    if (!g_hasOpenVhalEvdev.load(std::memory_order_acquire)) return;
+    std::vector<int> writeFds;
+    {
+        std::lock_guard<std::mutex> lk(g_vhalMutex);
+        for (const auto &kv : g_vhalEvdevFds) {
+            if (!kv.second.ownerAppId.empty() && kv.second.ownerAppId == g_vhalForegroundAppId &&
+                kv.second.writeFd >= 0) {
+                writeFds.push_back(kv.second.writeFd);
+            }
+        }
+    }
+    if (writeFds.empty()) return;
+
+    struct timeval tv{};
+    ::gettimeofday(&tv, nullptr);
+    const int x = std::clamp(lx, 0, std::max(0, screenW - 1));
+    const int y = std::clamp(ly, 0, std::max(0, screenH - 1));
+    struct input_event evs[8]{};
+    int cnt = 0;
+    auto pushEv = [&](uint16_t type, uint16_t code, int32_t value) {
+        if (cnt >= 8) return;
+        evs[cnt].time = tv;
+        evs[cnt].type = type;
+        evs[cnt].code = code;
+        evs[cnt].value = value;
+        ++cnt;
+    };
+    if (phase == 0) { // Down
+        pushEv(EV_ABS, ABS_MT_TRACKING_ID, 1);
+        pushEv(EV_ABS, ABS_MT_POSITION_X, x);
+        pushEv(EV_ABS, ABS_MT_POSITION_Y, y);
+        pushEv(EV_KEY, BTN_TOUCH, 1);
+        pushEv(EV_ABS, ABS_X, x);
+        pushEv(EV_ABS, ABS_Y, y);
+        pushEv(EV_SYN, SYN_REPORT, 0);
+    } else if (phase == 1) { // Move
+        pushEv(EV_ABS, ABS_MT_POSITION_X, x);
+        pushEv(EV_ABS, ABS_MT_POSITION_Y, y);
+        pushEv(EV_ABS, ABS_X, x);
+        pushEv(EV_ABS, ABS_Y, y);
+        pushEv(EV_SYN, SYN_REPORT, 0);
+    } else { // Up or Cancel
+        pushEv(EV_ABS, ABS_MT_TRACKING_ID, -1);
+        pushEv(EV_KEY, BTN_TOUCH, 0);
+        pushEv(EV_SYN, SYN_REPORT, 0);
+    }
+
+    const size_t bytes = static_cast<size_t>(cnt) * sizeof(struct input_event);
+    for (int wfd : writeFds) {
+        (void)::write(wfd, evs, bytes);
+    }
+}
+
+void vhalCleanupForSessionClosing(const std::string &appId) {
+    if (appId.empty()) return;
+    std::vector<std::string> ledsToReset;
+    std::vector<int> evdevWritesToClose;
+    {
+        std::lock_guard<std::mutex> lk(g_vhalMutex);
+        if (g_vhalForegroundAppId == appId) {
+            g_vhalForegroundAppId.clear();
+        }
+        for (auto it = g_vhalDirtyLeds.begin(); it != g_vhalDirtyLeds.end(); ) {
+            if (it->first == appId) {
+                ledsToReset.push_back(it->second);
+                it = g_vhalDirtyLeds.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = g_vhalEvdevFds.begin(); it != g_vhalEvdevFds.end(); ) {
+            if (it->second.ownerAppId == appId) {
+                if (it->second.writeFd >= 0) evdevWritesToClose.push_back(it->second.writeFd);
+                it = g_vhalEvdevFds.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        g_hasOpenVhalEvdev.store(!g_vhalEvdevFds.empty(), std::memory_order_release);
+    }
+    const auto &rf = realLibc();
+    for (int wfd : evdevWritesToClose) {
+        if (rf.close) rf.close(wfd);
+        else ::close(wfd);
+    }
+    for (const auto &ledPath : ledsToReset) {
+        ScopedVhalGuard guard;
+        FILE *fp = rf.fopen ? rf.fopen(ledPath.c_str(), "w") : ::fopen(ledPath.c_str(), "w");
+        if (fp) {
+            std::fputs("0\n", fp);
+            if (rf.fclose) rf.fclose(fp);
+            else ::fclose(fp);
+            recordVhalAudit("led_cleanup", ledPath, "0", "virtualized", 0);
+        }
+    }
 }
 
 void installPluginVhalHooks(const std::string &pluginSoPath) {

@@ -1,0 +1,534 @@
+// SPDX-License-Identifier: MIT
+#include "openfalcon/host_audio_mixer.h"
+#include "alsa_dyn.h"
+#include "openfalcon/device_hal.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+namespace openfalcon {
+
+namespace {
+
+constexpr size_t kMixChunkFrames = 1024; // ~21.33ms @ 48kHz
+constexpr int64_t kPcmIdleCloseMs = 500;
+constexpr int64_t kActivityHoldMs = 800;
+
+int64_t mixerNowMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+std::condition_variable g_mixerCv;
+
+} // namespace
+
+struct HostAudioMixer::InternalStream::Impl {
+    std::string appId;
+    std::mutex mtx;
+    std::condition_variable spaceCv;
+    std::vector<int16_t> ring; // kOfAudioRingFrames * 2
+    uint64_t writeFrame = 0;
+    uint64_t readFrame = 0;
+    double gain = 1.0;
+    bool paused = false;
+    bool closed = false;
+    int64_t lastActiveMs = 0;
+    bool wasOutputting = false;
+
+    Impl(std::string id) : appId(std::move(id)), ring(kOfAudioRingFrames * kOfAudioChannels, 0) {}
+};
+
+HostAudioMixer::InternalStream::InternalStream(std::shared_ptr<Impl> impl)
+    : mImpl(std::move(impl)) {}
+
+HostAudioMixer::InternalStream::~InternalStream() {
+    close();
+}
+
+void HostAudioMixer::InternalStream::writePcm(const int16_t *interleavedS16, size_t frameCount) {
+    if (!mImpl || !interleavedS16 || frameCount == 0) return;
+    size_t offsetFrames = 0;
+    while (offsetFrames < frameCount) {
+        size_t chunk = 0;
+        {
+            std::unique_lock<std::mutex> lk(mImpl->mtx);
+            mImpl->spaceCv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
+                return mImpl->closed || (mImpl->writeFrame - mImpl->readFrame) < kOfAudioRingFrames;
+            });
+            if (mImpl->closed) return;
+            uint64_t used = mImpl->writeFrame - mImpl->readFrame;
+            if (used >= kOfAudioRingFrames) continue;
+            size_t avail = static_cast<size_t>(kOfAudioRingFrames - used);
+            chunk = std::min(avail, frameCount - offsetFrames);
+            for (size_t i = 0; i < chunk; ++i) {
+                uint64_t idx = (mImpl->writeFrame + i) % kOfAudioRingFrames;
+                mImpl->ring[idx * 2] = interleavedS16[(offsetFrames + i) * 2];
+                mImpl->ring[idx * 2 + 1] = interleavedS16[(offsetFrames + i) * 2 + 1];
+            }
+            mImpl->writeFrame += chunk;
+            mImpl->lastActiveMs = mixerNowMs();
+        }
+        offsetFrames += chunk;
+        HostAudioMixer::instance().wakeMixer();
+    }
+}
+
+void HostAudioMixer::InternalStream::setGain(double gain) {
+    if (!mImpl) return;
+    std::lock_guard<std::mutex> lk(mImpl->mtx);
+    mImpl->gain = std::isfinite(gain) ? std::clamp(gain, 0.0, 2.0) : 1.0;
+}
+
+void HostAudioMixer::InternalStream::setPaused(bool paused) {
+    if (!mImpl) return;
+    {
+        std::lock_guard<std::mutex> lk(mImpl->mtx);
+        mImpl->paused = paused;
+        if (paused) {
+            mImpl->readFrame = mImpl->writeFrame;
+        }
+    }
+    mImpl->spaceCv.notify_all();
+    HostAudioMixer::instance().wakeMixer();
+}
+
+void HostAudioMixer::InternalStream::close() {
+    if (!mImpl) return;
+    {
+        std::lock_guard<std::mutex> lk(mImpl->mtx);
+        mImpl->closed = true;
+    }
+    mImpl->spaceCv.notify_all();
+    HostAudioMixer::instance().wakeMixer();
+}
+
+HostAudioMixer &HostAudioMixer::instance() {
+    static HostAudioMixer sInst;
+    return sInst;
+}
+
+HostAudioMixer::~HostAudioMixer() {
+    shutdown();
+}
+
+void HostAudioMixer::start() {
+    std::lock_guard<std::mutex> lk(mMutex);
+    if (mRunning.load(std::memory_order_acquire)) return;
+    mStopRequested.store(false, std::memory_order_release);
+    mRunning.store(true, std::memory_order_release);
+    mThread = std::thread([this]() {
+        pthread_setname_np(pthread_self(), "of_audio_mix");
+        mixerThreadLoop();
+    });
+}
+
+void HostAudioMixer::shutdown() {
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        if (!mRunning.load(std::memory_order_acquire)) return;
+        mStopRequested.store(true, std::memory_order_release);
+        for (auto &s : mInternalStreams) {
+            if (s) {
+                std::lock_guard<std::mutex> slk(s->mtx);
+                s->closed = true;
+                s->spaceCv.notify_all();
+            }
+        }
+    }
+    g_mixerCv.notify_all();
+    if (mThread.joinable() && mThread.get_id() != std::this_thread::get_id()) {
+        mThread.join();
+    }
+    std::lock_guard<std::mutex> lk(mMutex);
+    for (auto &sr : mSubRings) {
+        if (sr.ring && sr.ring != MAP_FAILED) {
+            ::munmap(sr.ring, sr.mapSize);
+        }
+    }
+    mSubRings.clear();
+    mInternalStreams.clear();
+    mRunning.store(false, std::memory_order_release);
+}
+
+void HostAudioMixer::wakeMixer() {
+    g_mixerCv.notify_all();
+}
+
+std::shared_ptr<HostAudioMixer::InternalStream> HostAudioMixer::createInternalStream(const std::string &appId) {
+    start();
+    auto impl = std::make_shared<InternalStream::Impl>(appId);
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        mInternalStreams.push_back(impl);
+    }
+    g_mixerCv.notify_all();
+    return std::shared_ptr<InternalStream>(new InternalStream(impl));
+}
+
+bool HostAudioMixer::registerSubEngineRing(const std::string &appId, int shmFd) {
+    if (shmFd < 0) return false;
+    start();
+    constexpr size_t mapSz = sizeof(OfAudioShmRing);
+    void *mapped = ::mmap(nullptr, mapSz, PROT_READ | PROT_WRITE, MAP_SHARED, shmFd, 0);
+    if (mapped == MAP_FAILED) {
+        return false;
+    }
+    auto *ring = static_cast<OfAudioShmRing *>(mapped);
+    if (ring->magic != kOfAudioShmMagic || ring->version != kOfAudioShmVersion) {
+        ::munmap(mapped, mapSz);
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lk(mMutex);
+    for (auto &sr : mSubRings) {
+        if (sr.appId == appId && sr.shmFd == shmFd) {
+            ::munmap(mapped, mapSz);
+            return true;
+        }
+    }
+    SubRingEntry ent;
+    ent.appId = appId;
+    ent.shmFd = shmFd;
+    ent.ring = ring;
+    ent.mapSize = mapSz;
+    mSubRings.push_back(std::move(ent));
+    g_mixerCv.notify_all();
+    return true;
+}
+
+void HostAudioMixer::unregisterSubEngineRing(const std::string &appId) {
+    ActivityCallback cb;
+    std::vector<std::string> stoppedApps;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        cb = mActivityCb;
+        for (auto it = mSubRings.begin(); it != mSubRings.end(); ) {
+            if (it->appId == appId) {
+                if (it->wasOutputting) {
+                    stoppedApps.push_back(it->appId);
+                }
+                if (it->ring && it->ring != MAP_FAILED) {
+                    ::munmap(it->ring, it->mapSize);
+                }
+                it = mSubRings.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (cb) {
+        for (const auto &a : stoppedApps) {
+            cb(a, false);
+        }
+    }
+    g_mixerCv.notify_all();
+}
+
+void HostAudioMixer::setMasterGain(double gain) {
+    mMasterGain.store(std::isfinite(gain) ? std::clamp(gain, 0.0, 2.0) : 1.0, std::memory_order_release);
+}
+
+double HostAudioMixer::masterGain() const {
+    return mMasterGain.load(std::memory_order_acquire);
+}
+
+void HostAudioMixer::notifyRouteChanged() {
+    mRouteEpoch.fetch_add(1, std::memory_order_acq_rel);
+    g_mixerCv.notify_all();
+}
+
+bool HostAudioMixer::isAppOutputtingAudio(const std::string &appId) const {
+    if (appId.empty()) return false;
+    const int64_t now = mixerNowMs();
+    std::lock_guard<std::mutex> lk(mMutex);
+    for (const auto &s : mInternalStreams) {
+        if (s && s->appId == appId && !s->closed && !s->paused &&
+            (now - s->lastActiveMs) <= kActivityHoldMs) {
+            return true;
+        }
+    }
+    for (const auto &sr : mSubRings) {
+        if (sr.appId == appId && sr.ring &&
+            (__atomic_load_n(&sr.ring->active, __ATOMIC_ACQUIRE) != 0 ||
+             (now - sr.lastActiveMs) <= kActivityHoldMs)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string HostAudioMixer::activeAudioAppId() const {
+    const int64_t now = mixerNowMs();
+    std::lock_guard<std::mutex> lk(mMutex);
+    for (const auto &s : mInternalStreams) {
+        if (s && !s->closed && !s->paused && (now - s->lastActiveMs) <= kActivityHoldMs) {
+            return s->appId;
+        }
+    }
+    for (const auto &sr : mSubRings) {
+        if (sr.ring && (__atomic_load_n(&sr.ring->active, __ATOMIC_ACQUIRE) != 0 ||
+                        (now - sr.lastActiveMs) <= kActivityHoldMs)) {
+            return sr.appId;
+        }
+    }
+    return {};
+}
+
+void HostAudioMixer::setActivityCallback(ActivityCallback cb) {
+    std::lock_guard<std::mutex> lk(mMutex);
+    mActivityCb = std::move(cb);
+}
+
+void HostAudioMixer::mixerThreadLoop() {
+    auto &alsa = AlsaDyn::instance();
+    snd_pcm_t *pcm = nullptr;
+    uint64_t openedRouteEpoch = 0;
+    std::string openedPcmName;
+    int64_t lastAudioWriteMs = 0;
+    int64_t btRetryAfterMs = 0;
+
+    std::vector<int32_t> mixAccum(kMixChunkFrames * kOfAudioChannels, 0);
+    std::vector<int16_t> outBuf(kMixChunkFrames * kOfAudioChannels, 0);
+
+    auto closePcm = [&](bool drain) {
+        if (pcm && alsa.available()) {
+            if (drain && alsa.snd_pcm_drain) alsa.snd_pcm_drain(pcm);
+            else if (alsa.snd_pcm_drop) alsa.snd_pcm_drop(pcm);
+            alsa.snd_pcm_close(pcm);
+            pcm = nullptr;
+            openedPcmName.clear();
+        }
+    };
+
+    auto ensurePcmOpen = [&]() -> bool {
+        uint64_t curEpoch = mRouteEpoch.load(std::memory_order_acquire);
+        AudioRouteState route = DeviceHalHub::instance().currentAudioRoute();
+        std::string desired = route.alsaPcm.empty() ? std::string("default") : route.alsaPcm;
+        if (pcm && openedRouteEpoch == curEpoch && openedPcmName == desired) {
+            return true;
+        }
+        closePcm(false);
+        if (!alsa.available()) return false;
+
+        std::vector<std::string> candidates;
+        const int64_t now = mixerNowMs();
+        if (route.kind != AudioOutputKind::BluetoothA2dp || now >= btRetryAfterMs) {
+            candidates.push_back(desired);
+            if (desired.rfind("bluealsa:", 0) == 0) {
+                candidates.push_back("plug:" + desired);
+            }
+        }
+        candidates.emplace_back("speaker");
+        candidates.emplace_back("default");
+        candidates.emplace_back("plughw:1,0");
+        candidates.emplace_back("plughw:0,0");
+
+        for (const auto &cand : candidates) {
+            if (cand.empty()) continue;
+            snd_pcm_t *h = nullptr;
+            int rc = alsa.snd_pcm_open(&h, cand.c_str(), OF_SND_PCM_STREAM_PLAYBACK, 0);
+            if (rc < 0 || !h) {
+                if (cand.rfind("bluealsa", 0) == 0 || cand.rfind("plug:bluealsa", 0) == 0) {
+                    std::fprintf(stderr, "[OpenFalcon/Audio] snd_pcm_open('%s') failed: %s\n",
+                                 cand.c_str(), alsa.errStr(rc));
+                    btRetryAfterMs = now + 2000;
+                }
+                continue;
+            }
+            rc = alsa.snd_pcm_set_params(h,
+                                         OF_SND_PCM_FORMAT_S16_LE,
+                                         OF_SND_PCM_ACCESS_RW_INTERLEAVED,
+                                         kOfAudioChannels,
+                                         kOfAudioSampleRate,
+                                         1,
+                                         100000);
+            if (rc < 0) {
+                std::fprintf(stderr, "[OpenFalcon/Audio] snd_pcm_set_params('%s') failed: %s\n",
+                             cand.c_str(), alsa.errStr(rc));
+                alsa.snd_pcm_close(h);
+                continue;
+            }
+            pcm = h;
+            openedRouteEpoch = curEpoch;
+            openedPcmName = desired;
+            std::fprintf(stderr, "[OpenFalcon/Audio] Opened output PCM '%s' (route='%s')\n",
+                         cand.c_str(), desired.c_str());
+            return true;
+        }
+        return false;
+    };
+
+    for (;;) {
+        if (mStopRequested.load(std::memory_order_acquire)) break;
+
+        size_t maxFramesMixed = 0;
+        std::fill(mixAccum.begin(), mixAccum.end(), 0);
+        std::vector<std::pair<std::string, bool>> activityEvents;
+        const int64_t now = mixerNowMs();
+
+        {
+            std::unique_lock<std::mutex> lk(mMutex);
+
+            // Reap closed internal streams
+            for (auto it = mInternalStreams.begin(); it != mInternalStreams.end(); ) {
+                auto &s = *it;
+                bool closedEmpty = false;
+                if (!s) {
+                    closedEmpty = true;
+                } else {
+                    std::lock_guard<std::mutex> slk(s->mtx);
+                    if (s->closed) {
+                        if (s->wasOutputting) {
+                            activityEvents.emplace_back(s->appId, false);
+                            s->wasOutputting = false;
+                        }
+                        closedEmpty = true;
+                    }
+                }
+                if (closedEmpty) it = mInternalStreams.erase(it);
+                else ++it;
+            }
+
+            // Mix internal streams
+            for (const auto &s : mInternalStreams) {
+                std::lock_guard<std::mutex> slk(s->mtx);
+                uint64_t avail = s->writeFrame - s->readFrame;
+                if (avail > 0 && !s->paused) {
+                    size_t take = std::min<size_t>(avail, kMixChunkFrames);
+                    int32_t gQ15 = static_cast<int32_t>(std::llround(s->gain * 32768.0));
+                    for (size_t i = 0; i < take; ++i) {
+                        uint64_t idx = (s->readFrame + i) % kOfAudioRingFrames;
+                        mixAccum[i * 2] += (static_cast<int32_t>(s->ring[idx * 2]) * gQ15) >> 15;
+                        mixAccum[i * 2 + 1] += (static_cast<int32_t>(s->ring[idx * 2 + 1]) * gQ15) >> 15;
+                    }
+                    s->readFrame += take;
+                    s->spaceCv.notify_all();
+                    s->lastActiveMs = now;
+                    maxFramesMixed = std::max(maxFramesMixed, take);
+                    if (!s->wasOutputting) {
+                        s->wasOutputting = true;
+                        activityEvents.emplace_back(s->appId, true);
+                    }
+                } else if (s->wasOutputting && (now - s->lastActiveMs) > kActivityHoldMs) {
+                    s->wasOutputting = false;
+                    activityEvents.emplace_back(s->appId, false);
+                }
+            }
+
+            // Mix SubEngine shared-memory rings (Flutter/compat32)
+            for (auto &sr : mSubRings) {
+                if (!sr.ring) continue;
+                uint64_t w = __atomic_load_n(&sr.ring->writeFrame, __ATOMIC_ACQUIRE);
+                uint64_t r = __atomic_load_n(&sr.ring->readFrame, __ATOMIC_RELAXED);
+                bool paused = (__atomic_load_n(&sr.ring->paused, __ATOMIC_ACQUIRE) != 0);
+                uint64_t avail = (w > r) ? (w - r) : 0;
+                if (avail > kOfAudioRingFrames) {
+                    r = w - kOfAudioRingFrames;
+                    avail = kOfAudioRingFrames;
+                }
+                if (avail > 0) {
+                    size_t take = std::min<size_t>(avail, kMixChunkFrames);
+                    if (!paused) {
+                        for (size_t i = 0; i < take; ++i) {
+                            uint64_t idx = (r + i) % kOfAudioRingFrames;
+                            mixAccum[i * 2] += static_cast<int32_t>(sr.ring->pcm[idx * 2]);
+                            mixAccum[i * 2 + 1] += static_cast<int32_t>(sr.ring->pcm[idx * 2 + 1]);
+                        }
+                        maxFramesMixed = std::max(maxFramesMixed, take);
+                        sr.lastActiveMs = now;
+                        if (!sr.wasOutputting) {
+                            sr.wasOutputting = true;
+                            activityEvents.emplace_back(sr.appId, true);
+                        }
+                    }
+                    __atomic_store_n(&sr.ring->readFrame, r + take, __ATOMIC_RELEASE);
+                } else {
+                    bool activeFlag = (__atomic_load_n(&sr.ring->active, __ATOMIC_ACQUIRE) != 0);
+                    if (!activeFlag && sr.wasOutputting && (now - sr.lastActiveMs) > kActivityHoldMs) {
+                        sr.wasOutputting = false;
+                        activityEvents.emplace_back(sr.appId, false);
+                    }
+                }
+            }
+
+            if (maxFramesMixed == 0) {
+                if (pcm && lastAudioWriteMs > 0 && (now - lastAudioWriteMs) >= kPcmIdleCloseMs) {
+                    closePcm(true);
+                }
+                bool hasSub = !mSubRings.empty();
+                bool hasOpenInternal = !mInternalStreams.empty();
+                if (!hasSub && !hasOpenInternal) {
+                    g_mixerCv.wait(lk);
+                } else if (hasSub) {
+                    g_mixerCv.wait_for(lk, std::chrono::milliseconds(10));
+                } else {
+                    g_mixerCv.wait_for(lk, std::chrono::milliseconds(40));
+                }
+            }
+        }
+
+        if (!activityEvents.empty()) {
+            ActivityCallback cb;
+            {
+                std::lock_guard<std::mutex> lk(mMutex);
+                cb = mActivityCb;
+            }
+            if (cb) {
+                for (const auto &ev : activityEvents) {
+                    cb(ev.first, ev.second);
+                }
+            }
+        }
+
+        if (maxFramesMixed == 0) {
+            continue;
+        }
+
+        double master = mMasterGain.load(std::memory_order_acquire);
+        int32_t mQ15 = static_cast<int32_t>(std::llround(master * 32768.0));
+        size_t totalSamples = maxFramesMixed * kOfAudioChannels;
+        for (size_t i = 0; i < totalSamples; ++i) {
+            int32_t v = (mixAccum[i] * mQ15) >> 15;
+            outBuf[i] = static_cast<int16_t>(std::clamp(v, -32768, 32767));
+        }
+
+        if (ensurePcmOpen()) {
+            const int16_t *ptr = outBuf.data();
+            size_t rem = maxFramesMixed;
+            while (rem > 0 && !mStopRequested.load(std::memory_order_acquire)) {
+                if (mRouteEpoch.load(std::memory_order_acquire) != openedRouteEpoch) {
+                    break; // Route changed mid-chunk -> switch immediately
+                }
+                snd_pcm_sframes_t wr = alsa.snd_pcm_writei(pcm, ptr, rem);
+                if (wr < 0) {
+                    wr = alsa.snd_pcm_recover(pcm, static_cast<int>(wr), 1);
+                    if (wr < 0) {
+                        closePcm(false);
+                        break;
+                    }
+                    continue;
+                }
+                ptr += static_cast<size_t>(wr) * kOfAudioChannels;
+                rem -= static_cast<size_t>(wr);
+            }
+            lastAudioWriteMs = mixerNowMs();
+        } else {
+            // Pace at real-time 48kHz so Sidecar/AudioPlayerEngine timing stays steady even on headless hosts
+            int64_t sleepUs = static_cast<int64_t>((maxFramesMixed * 1000000ULL) / kOfAudioSampleRate);
+            if (sleepUs > 0) ::usleep(static_cast<useconds_t>(sleepUs));
+            lastAudioWriteMs = mixerNowMs();
+        }
+    }
+
+    closePcm(false);
+}
+
+} // namespace openfalcon

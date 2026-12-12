@@ -245,6 +245,7 @@ install: all
 	install -d $(DESTDIR)/usr/bin
 	install -d $(DESTDIR)/usr/lib/$(MULTIARCH)
 	install -d $(DESTDIR)/usr/share/openfalcon/apps/openpen-home
+	install -d $(DESTDIR)/usr/share/openfalcon/apps/openfalcon-sysui
 	install -d $(DESTDIR)/usr/share/openfalcon/profiles
 	@if [ -f $(BUILD_DIR)/miniapp ]; then \
 		install -m 0755 $(BUILD_DIR)/miniapp $(DESTDIR)/usr/bin/miniapp; \
@@ -258,6 +259,7 @@ install: all
 	install -m 0755 $(BUILD_DIR)/libjsapi_proxy.so $(DESTDIR)/usr/lib/$(MULTIARCH)/libjsapi_proxy.so
 	install -m 0644 third_party/vue2/vue.runtime.common.prod.js $(DESTDIR)/usr/share/openfalcon/vue.runtime.common.prod.js
 	install -m 0644 apps/openpen-home/* $(DESTDIR)/usr/share/openfalcon/apps/openpen-home/
+	install -m 0644 apps/openfalcon-sysui/* $(DESTDIR)/usr/share/openfalcon/apps/openfalcon-sysui/
 	@if ls profiles/*.json >/dev/null 2>&1; then \
 		install -m 0644 profiles/*.json $(DESTDIR)/usr/share/openfalcon/profiles/; \
 	fi

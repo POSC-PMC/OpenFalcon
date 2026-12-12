@@ -1,0 +1,10 @@
+{
+  "appName": "控制与通知中心",
+  "appid": "openfalcon-sysui",
+  "version": "1.0.0",
+  "icon": "",
+  "props": {
+    "addDesktop": false,
+    "supportUnInstall": false
+  }
+}

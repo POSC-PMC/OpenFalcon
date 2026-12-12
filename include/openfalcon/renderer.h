@@ -129,6 +129,16 @@ public:
     bool isDirty() const { return mDirty.load(std::memory_order_acquire); }
 
     void showToast(const std::string &msg, int64_t durationMs = 2200);
+    void showHeadsUpBanner(uint64_t id,
+                           const std::string &appName,
+                           const std::string &title,
+                           const std::string &body,
+                           const std::string &actionUrl,
+                           int64_t durationMs = 3200);
+    void dismissHeadsUpBanner();
+    void setHeadsUpActionCallback(std::function<void(const std::string &actionUrl)> cb) {
+        mHeadsUpActionCb = std::move(cb);
+    }
     int64_t checkTimers(int64_t nowMs);
 
     // Pure-black On-Screen Keyboard (IME) for global.startTextEdit & <textarea>/<input>
@@ -228,10 +238,15 @@ private:
     void paintImeOverlay(cairo_t *cr);
     void paintPowerMenuOverlay(cairo_t *cr);
     void paintToastOverlay(cairo_t *cr);
+    void paintHeadsUpOverlay(cairo_t *cr);
+    void paintHudOverlays(cairo_t *cr);
+    std::string hudOverlaySignature() const;
+    void headsUpBounds(double &outX, double &outY, double &outW, double &outH) const;
     void rebuildPowerMenuButtons();
 
     bool handleImeTouch(TouchPhase phase, float lx, float ly);
     bool handlePowerMenuTouch(TouchPhase phase, float lx, float ly);
+    bool handleHeadsUpTouch(TouchPhase phase, float lx, float ly);
 
     cairo_surface_t *resolveImageSurface(const std::string &src, DomNode *ownerNode);
     cairo_surface_t *resolveScaledSprite(const std::string &src,
@@ -380,6 +395,21 @@ private:
         std::string text;
         int64_t expireMs = 0;
     } mToast;
+
+    struct HeadsUpBannerState {
+        bool active = false;
+        uint64_t id = 0;
+        std::string appName;
+        std::string title;
+        std::string body;
+        std::string actionUrl;
+        int64_t expireMs = 0;
+        bool dragging = false;
+        float downX = 0.0f;
+        float downY = 0.0f;
+        float dragOffsetY = 0.0f;
+    } mHeadsUp;
+    std::function<void(const std::string &actionUrl)> mHeadsUpActionCb;
 
     struct KeyRect {
         float x, y, w, h;

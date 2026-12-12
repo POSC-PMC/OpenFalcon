@@ -2,6 +2,7 @@
 #include "openfalcon/platform_backend.h"
 #include "openfalcon/aid_client.h"
 #include "openfalcon/audio_player.h"
+#include "openfalcon/media_session.h"
 #include "openfalcon/power_manager.h"
 
 #include <memory>
@@ -190,10 +191,22 @@ public:
     void stopAudioForApp(const std::string &appId) override {
         if (!appId.empty()) {
             AudioPlayerEngine::instance().stopForApp(appId);
+            MediaSessionManager::instance().clearSession(appId);
         }
     }
 
     BackendAudioStatus queryAudioStatus() const override {
+        auto ms = MediaSessionManager::instance().currentSession();
+        if (ms.active) {
+            BackendAudioStatus out;
+            out.active = true;
+            out.playing = ms.playing;
+            out.paused = ms.paused;
+            out.appId = ms.appId;
+            out.positionMs = ms.estimatedPositionMs();
+            out.rate = ms.rate;
+            return out;
+        }
         auto st = AudioPlayerEngine::instance().status();
         BackendAudioStatus out;
         out.active = st.active;

@@ -1289,6 +1289,9 @@ void WlCairoWindow::injectLogicalTouch(TouchPhase phase, float lx, float ly, int
         handleImeTouch(phase, lx, ly);
         return;
     }
+    if (handleHeadsUpTouch(phase, lx, ly)) {
+        return;
+    }
     if (mTouchCb) {
         mTouchCb(phase, lx, ly, resolvedMs);
     }
@@ -2308,6 +2311,33 @@ void WlCairoWindow::showToast(const std::string &msg, int64_t durationMs) {
     mDirty = true;
 }
 
+void WlCairoWindow::showHeadsUpBanner(uint64_t id,
+                                      const std::string &appName,
+                                      const std::string &title,
+                                      const std::string &body,
+                                      const std::string &actionUrl,
+                                      int64_t durationMs) {
+    mHeadsUp.active = true;
+    mHeadsUp.id = id;
+    mHeadsUp.appName = appName;
+    mHeadsUp.title = title;
+    mHeadsUp.body = body;
+    mHeadsUp.actionUrl = actionUrl;
+    mHeadsUp.expireMs = monotonicMs() + std::clamp<int64_t>(durationMs, 1500, 10000);
+    mHeadsUp.dragging = false;
+    mHeadsUp.dragOffsetY = 0.0f;
+    mDirty = true;
+}
+
+void WlCairoWindow::dismissHeadsUpBanner() {
+    if (!mHeadsUp.active) return;
+    mHeadsUp.active = false;
+    mHeadsUp.dragging = false;
+    mHeadsUp.dragOffsetY = 0.0f;
+    mHeadsUp.expireMs = 0;
+    mDirty = true;
+}
+
 int64_t WlCairoWindow::checkTimers(int64_t nowMs) {
     int64_t nextWait = -1;
     auto mergeWait = [&](int64_t t) {
@@ -2322,6 +2352,13 @@ int64_t WlCairoWindow::checkTimers(int64_t nowMs) {
             mDirty = true;
         } else {
             mergeWait(mToast.expireMs - nowMs);
+        }
+    }
+    if (mHeadsUp.active && !mHeadsUp.dragging) {
+        if (nowMs >= mHeadsUp.expireMs) {
+            dismissHeadsUpBanner();
+        } else {
+            mergeWait(mHeadsUp.expireMs - nowMs);
         }
     }
     if (mIme && mIme->isActive()) {
@@ -3935,6 +3972,121 @@ void WlCairoWindow::paintToastOverlay(cairo_t *cr) {
     cairo_restore(cr);
 }
 
+void WlCairoWindow::headsUpBounds(double &outX, double &outY, double &outW, double &outH) const {
+    outW = std::clamp(static_cast<double>(mLogicalW) * 0.56, 280.0, 480.0);
+    outH = 44.0;
+    outX = (static_cast<double>(mLogicalW) - outW) * 0.5;
+    outY = 6.0 + static_cast<double>(mHeadsUp.dragOffsetY);
+}
+
+std::string WlCairoWindow::hudOverlaySignature() const {
+    std::string sig = mToast.text;
+    if (mHeadsUp.active) {
+        sig += "|HU:" + std::to_string(mHeadsUp.id) + ":" + mHeadsUp.title + ":" +
+               mHeadsUp.body + ":" + std::to_string(static_cast<int>(std::lround(mHeadsUp.dragOffsetY)));
+    }
+    return sig;
+}
+
+void WlCairoWindow::paintHeadsUpOverlay(cairo_t *cr) {
+    if (!mHeadsUp.active) return;
+    double bx = 0.0, by = 0.0, bw = 0.0, bh = 0.0;
+    headsUpBounds(bx, by, bw, bh);
+    if (by + bh <= 0.0) return;
+
+    cairo_save(cr);
+    roundedRectPath(cr, bx, by, bw, bh, bh * 0.5);
+    cairo_set_source_rgba(cr, 0.118, 0.122, 0.145, 0.96); // #1E1F25
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 0.267, 0.278, 0.310, 1.0); // #44474F
+    cairo_set_line_width(cr, 1.2);
+    cairo_stroke(cr);
+
+    // M3 primary accent indicator dot
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, bx + 20.0, by + bh * 0.5, 5.0, 0.0, 2.0 * M_PI);
+    cairo_set_source_rgba(cr, 0.659, 0.780, 0.980, 1.0); // #A8C7FA
+    cairo_fill(cr);
+
+    const double textX = bx + 34.0;
+    const double textMaxW = std::max(40.0, bw - 50.0);
+    cairo_rectangle(cr, textX, by + 2.0, textMaxW, bh - 4.0);
+    cairo_clip(cr);
+
+    const std::string header = mHeadsUp.appName.empty()
+                                   ? mHeadsUp.title
+                                   : (mHeadsUp.title.empty() ? mHeadsUp.appName : (mHeadsUp.appName + " · " + mHeadsUp.title));
+    if (!mHeadsUp.body.empty()) {
+        selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+        cairo_set_font_size(cr, 14.0);
+        cairo_set_source_rgba(cr, 0.886, 0.886, 0.914, 1.0); // #E2E2E9
+        cairo_move_to(cr, textX, by + 18.0);
+        cairo_show_text(cr, header.c_str());
+
+        selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        cairo_set_font_size(cr, 12.5);
+        cairo_set_source_rgba(cr, 0.769, 0.776, 0.816, 1.0); // #C4C6D0
+        cairo_move_to(cr, textX, by + 35.0);
+        cairo_show_text(cr, mHeadsUp.body.c_str());
+    } else {
+        selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+        cairo_set_font_size(cr, 15.0);
+        cairo_set_source_rgba(cr, 0.886, 0.886, 0.914, 1.0);
+        cairo_move_to(cr, textX, by + 27.0);
+        cairo_show_text(cr, header.c_str());
+    }
+    cairo_restore(cr);
+}
+
+void WlCairoWindow::paintHudOverlays(cairo_t *cr) {
+    paintHeadsUpOverlay(cr);
+    paintToastOverlay(cr);
+}
+
+bool WlCairoWindow::handleHeadsUpTouch(TouchPhase phase, float lx, float ly) {
+    if (!mHeadsUp.active) return false;
+    double bx = 0.0, by = 0.0, bw = 0.0, bh = 0.0;
+    headsUpBounds(bx, by, bw, bh);
+
+    if (phase == TouchPhase::Down) {
+        if (lx >= bx - 6.0 && lx <= bx + bw + 6.0 && ly >= 0.0 && ly <= by + bh + 8.0) {
+            mHeadsUp.dragging = true;
+            mHeadsUp.downX = lx;
+            mHeadsUp.downY = ly;
+            mHeadsUp.dragOffsetY = 0.0f;
+            mDirty = true;
+            return true;
+        }
+        return false;
+    }
+    if (!mHeadsUp.dragging) return false;
+
+    if (phase == TouchPhase::Move) {
+        float dy = ly - mHeadsUp.downY;
+        mHeadsUp.dragOffsetY = (dy < 0.0f) ? std::max(-48.0f, dy) : 0.0f;
+        mDirty = true;
+        return true;
+    }
+
+    mHeadsUp.dragging = false;
+    float dx = lx - mHeadsUp.downX;
+    float dy = ly - mHeadsUp.downY;
+    if (phase == TouchPhase::Cancel || dy <= -12.0f) {
+        dismissHeadsUpBanner();
+        return true;
+    }
+    if (std::fabs(dx) < 16.0f && std::fabs(dy) < 16.0f) {
+        std::string url = mHeadsUp.actionUrl;
+        auto cb = mHeadsUpActionCb;
+        dismissHeadsUpBanner();
+        if (cb && !url.empty()) cb(url);
+        return true;
+    }
+    mHeadsUp.dragOffsetY = 0.0f;
+    mDirty = true;
+    return true;
+}
+
 void WlCairoWindow::setGripHand(PenGripHand hand) {
     const auto &prof = activeDeviceProfile();
     if (!prof.supportsLeftHandMode) {
@@ -4038,7 +4190,7 @@ void WlCairoWindow::paintScene(cairo_t *cr, DomNode *root, bool flip180) {
             mAppId = std::move(savedApp);
         }
     }
-    paintToastOverlay(cr);
+    paintHudOverlays(cr);
     if (mTouchDiagOverlay && mHasLastTouch) {
         cairo_save(cr);
         const double cx = mLastTouchLx;
@@ -4240,8 +4392,8 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
                 if (mPowerMenu.active) paintPowerMenuOverlay(cr);
                 else if (isImeActive()) paintImeOverlay(cr);
             },
-            mToast.text,
-            [this](cairo_t *cr) { paintToastOverlay(cr); },
+            hudOverlaySignature(),
+            [this](cairo_t *cr) { paintHudOverlays(cr); },
             mRotate180,
             mSlideOverlay.root,
             mSlideOverlay.offsetY,
@@ -4340,8 +4492,8 @@ bool WlCairoWindow::captureViewportPng(const std::string &outPath, DomNode *root
                     if (mPowerMenu.active) paintPowerMenuOverlay(cr);
                     else if (isImeActive()) paintImeOverlay(cr);
                 },
-                mToast.text,
-                [this](cairo_t *cr) { paintToastOverlay(cr); },
+                hudOverlaySignature(),
+                [this](cairo_t *cr) { paintHudOverlays(cr); },
                 mSlideOverlay.root,
                 mSlideOverlay.offsetY,
                 mSlideOverlay.workspaceDir,

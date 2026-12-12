@@ -637,6 +637,22 @@ EOF
         "${work}/openfalcon_mpv_bridge.c" \
         -Wl,-soname,libopenfalcon_mpv_bridge.so \
         -lmpv -o "${work}/libopenfalcon_mpv_bridge.so"
+
+    aarch64-linux-gnu-gcc \
+        "--sysroot=${ADDON_SYSROOT}" \
+        "-B${ADDON_SYSROOT}/usr/lib/aarch64-linux-gnu" \
+        "-L${ADDON_SYSROOT}/usr/lib/aarch64-linux-gnu" \
+        "-L${ADDON_SYSROOT}/lib/aarch64-linux-gnu" \
+        "-Wl,-rpath-link,${ADDON_SYSROOT}/usr/lib/aarch64-linux-gnu:${ADDON_SYSROOT}/lib/aarch64-linux-gnu" \
+        "-nostdinc" \
+        "-isystem" "${GCC_INC_DIR}" \
+        "-isystem" "${ADDON_SYSROOT}/usr/include/aarch64-linux-gnu" \
+        "-isystem" "${ADDON_SYSROOT}/usr/include" \
+        "-O2" "-fPIC" "-shared" \
+        "-fzero-init-padding-bits=all" "-ftrivial-auto-var-init=zero" \
+        "${OF_DIR}/src/hal/alsa_pcm_ofshm.c" \
+        -Wl,-soname,libasound_module_pcm_ofshm.so \
+        -lasound -o "${work}/libasound_module_pcm_ofshm.so"
 }
 
 package_pack() {
@@ -659,6 +675,8 @@ package_pack() {
     cp -f "${bridge_work}/libmedia_kit_native_event_loop.so" "${stage_dir}/lib/"
     cp -f "${bridge_work}/libopenfalcon_mpv_bridge.so" "${stage_dir}/lib/"
     chmod 0755 "${stage_dir}/lib/"*.so
+    cp -f "${bridge_work}/libasound_module_pcm_ofshm.so" "${stage_dir}/lib/alsa-lib/"
+    chmod 0755 "${stage_dir}/lib/alsa-lib/libasound_module_pcm_ofshm.so"
 
     # Copy speexrate ALSA plugin modules needed by P5 / X6P /etc/asound.conf
     for mod in "${ADDON_SYSROOT}/usr/lib/aarch64-linux-gnu/alsa-lib/"libasound_module_rate_speexrate*.so; do

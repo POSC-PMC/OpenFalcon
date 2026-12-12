@@ -1,53 +1,57 @@
 // SPDX-License-Identifier: MIT
+import * as ofMod from "openfalcon";
 import * as pm from "pm";
-import * as batteryInfo from "batteryInfo";
-import * as wifi from "wifi";
-import * as globalMod from "global";
-
-function pad2(n) {
-  return n < 10 ? "0" + n : String(n);
-}
-
-function nowClock() {
-  const d = new Date();
-  return pad2(d.getHours()) + ":" + pad2(d.getMinutes());
-}
 
 export default {
   name: "OpenPenHome",
   data() {
     return {
-      clock: nowClock(),
-      batteryPct: 100,
-      charging: false,
-      wifiText: "Wi-Fi",
+      snap: {
+        timeStr: "--:--",
+        dateStr: "",
+        battery: { level: 100, charging: false },
+        wifi: { enabled: true, connected: false, ssid: "" },
+        bluetooth: { supported: false, enabled: false, connected: false, deviceName: "" },
+        audioRoute: { kind: "speaker", deviceName: "扬声器", btConnected: false, manualSpeakerOverride: false },
+        volume: 65,
+        brightness: 80,
+        gripHand: "right",
+        shellMode: "openfalcon",
+        stockShellAvailable: true,
+        unreadNotifications: 0,
+        mediaSession: { active: false, playing: false, paused: false, appId: "", appName: "", title: "" }
+      },
       apps: [],
+      visMap: {},
       runningMap: {},
       runningCount: 0,
-      audioPlaying: false,
-      audioPaused: false,
-      audioAppId: "",
-      audioAppName: "",
-      denialInstalled: false,
-      denialVersion: "",
+      imgErrorMap: {},
+      menuApp: null,
       tickTimer: 0
     };
   },
   mounted() {
-    this.refreshStatus();
-    this.refreshApps();
+    this.refreshAll();
+    try {
+      if (pm.on) {
+        this._pkgListener = () => this.refreshApps();
+        pm.on("packageChanged", this._pkgListener);
+      }
+    } catch (_) {}
     this.startTick();
   },
   beforeDestroy() {
     this.stopTick();
+    try {
+      if (pm.off && this._pkgListener) pm.off("packageChanged", this._pkgListener);
+    } catch (_) {}
   },
   methods: {
     startTick() {
       if (this.tickTimer) return;
       this.tickTimer = setInterval(() => {
-        this.clock = nowClock();
         this.refreshStatus();
-      }, 8000);
+      }, 2500);
     },
     stopTick() {
       if (this.tickTimer) {
@@ -56,53 +60,33 @@ export default {
       }
     },
     onShow() {
-      this.clock = nowClock();
-      this.refreshStatus();
-      this.refreshApps();
+      this.menuApp = null;
+      this.refreshAll();
       this.startTick();
     },
     onHide() {
       this.stopTick();
     },
+    refreshAll() {
+      this.refreshStatus();
+      this.refreshApps();
+    },
     refreshStatus() {
       try {
-        const b = batteryInfo.getBatteryInfo();
-        if (b && typeof b.level === "number") {
-          this.batteryPct = b.level;
-          this.charging = !!b.charging;
-        }
+        const s = ofMod.getSystemSnapshot();
+        if (s) this.snap = s;
       } catch (_) {}
-      try {
-        const w = wifi.getStatus();
-        if (w && w.connected && w.ssid) {
-          this.wifiText = w.ssid;
-        } else {
-          this.wifiText = "未连接";
-        }
-      } catch (_) {}
-      try {
-        if (globalMod.getDesktopInfo) {
-          const d = globalMod.getDesktopInfo();
-          if (d) {
-            this.denialInstalled = !!d.denialInstalled;
-            this.denialVersion = d.denialVersion || "";
-          }
-        }
-      } catch (_) {}
-      this.refreshRunningState();
-    },
-    refreshRunningState() {
       try {
         const rlist = (pm.getRunningApps && pm.getRunningApps()) || [];
         const map = {};
         let count = 0;
         if (Array.isArray(rlist)) {
           for (let i = 0; i < rlist.length; i++) {
-            const item = rlist[i];
-            if (item && item.appid && item.appid !== "openpen-home") {
-              map[item.appid] = {
-                playingAudio: !!item.playingAudio,
-                foreground: !!item.foreground
+            const it = rlist[i];
+            if (it && it.appid && it.appid !== "openpen-home" && it.appid !== "openfalcon-sysui") {
+              map[it.appid] = {
+                playingAudio: !!it.playingAudio,
+                foreground: !!it.foreground
               };
               count++;
             }
@@ -114,446 +98,693 @@ export default {
         this.runningMap = {};
         this.runningCount = 0;
       }
-      try {
-        const ast = pm.getAudioStatus ? pm.getAudioStatus() : null;
-        if (ast && ast.active && ast.appid && ast.appid !== "openpen-home") {
-          this.audioPlaying = !!ast.playing;
-          this.audioPaused = !!ast.paused;
-          this.audioAppId = ast.appid;
-          this.audioAppName = ast.appName || "音频应用";
-        } else {
-          this.audioPlaying = false;
-          this.audioPaused = false;
-          this.audioAppId = "";
-          this.audioAppName = "";
-        }
-      } catch (_) {
-        this.audioPlaying = false;
-        this.audioPaused = false;
-        this.audioAppId = "";
-        this.audioAppName = "";
-      }
     },
     refreshApps() {
+      const visById = {};
+      const out = [];
+      const seen = {};
+      const normalizeIconUri = (rawIcon, installPath) => {
+        if (!rawIcon) return "";
+        if (rawIcon.indexOf("file://") === 0 || rawIcon.indexOf("http") === 0) return rawIcon;
+        if (rawIcon.charAt(0) === "/") return "file://" + rawIcon;
+        if (installPath) {
+          const base = installPath.charAt(installPath.length - 1) === "/" ? installPath.slice(0, -1) : installPath;
+          return "file://" + base + "/" + rawIcon;
+        }
+        return rawIcon;
+      };
       try {
-        const list = pm.getInstalledPackages() || [];
-        this.apps = Array.isArray(list) ? list : [];
-      } catch (_) {
-        this.apps = [];
-      }
-      try {
-        if (globalMod.getDesktopInfo) {
-          const d = globalMod.getDesktopInfo();
-          if (d) {
-            this.denialInstalled = !!d.denialInstalled;
-            this.denialVersion = d.denialVersion || "";
+        const visList = ofMod.listAppsWithVisibility ? ofMod.listAppsWithVisibility() : [];
+        if (Array.isArray(visList) && visList.length > 0) {
+          for (let i = 0; i < visList.length; i++) {
+            const vr = visList[i];
+            if (!vr || !vr.appid) continue;
+            visById[vr.appid] = vr;
+            if (vr.appid === "openpen-home" || vr.appid === "openfalcon-sysui") continue;
+            if (!vr.showOnOpenFalcon) continue;
+            seen[vr.appid] = true;
+            out.push({
+              appid: vr.appid,
+              appName: vr.appName || vr.appid,
+              version: vr.version || "1.0",
+              icon: normalizeIconUri(vr.icon || "", "")
+            });
           }
         }
       } catch (_) {}
-      this.refreshRunningState();
+      this.visMap = visById;
+
+      try {
+        const list = (pm.getInstalledPackages && pm.getInstalledPackages()) || [];
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i];
+          if (!item || !item.appid) continue;
+          if (item.appid === "openpen-home" || item.appid === "openfalcon-sysui") continue;
+          if (seen[item.appid]) {
+            const existing = out.find((x) => x.appid === item.appid);
+            if (existing && !existing.icon && item.icon) {
+              existing.icon = normalizeIconUri(item.icon, item.installPath || item.path || "");
+            }
+            continue;
+          }
+          if (Object.keys(visById).length > 0) {
+            const vr = visById[item.appid];
+            if (vr && !vr.showOnOpenFalcon) continue;
+          }
+          out.push({
+            appid: item.appid,
+            appName: item.appName || item.name || item.appid,
+            version: item.version || "1.0",
+            icon: normalizeIconUri(item.icon || "", item.installPath || item.path || "")
+          });
+        }
+      } catch (_) {}
+      this.apps = out;
+    },
+    onIconError(appid) {
+      if (!appid) return;
+      const next = Object.assign({}, this.imgErrorMap);
+      next[appid] = true;
+      this.imgErrorMap = next;
     },
     launchApp(app) {
       if (!app || !app.appid) return;
-      pm.startApp(app.appid, "index");
+      try {
+        pm.startApp(app.appid, "index");
+      } catch (_) {
+        $falcon.toast("启动失败: " + (app.appName || app.appid));
+      }
     },
-    resumeAudioApp() {
-      if (!this.audioAppId) return;
-      pm.startApp(this.audioAppId, "index");
+    toggleMedia(e) {
+      if (e && e.stopPropagation) e.stopPropagation();
+      try { ofMod.dispatchMediaControl("toggle", 0); } catch (_) {}
+      setTimeout(() => this.refreshStatus(), 80);
     },
-    closeBgApp(app) {
+    openMediaApp() {
+      const ms = this.snap.mediaSession || {};
+      if (!ms.active || !ms.appId) return;
+      pm.startApp(ms.appId, "index");
+    },
+    openShade() {
+      try { ofMod.openControlShade(); } catch (_) {}
+    },
+    openSettings(tab) {
+      $falcon.navigateTo(tab ? ("settings?tab=" + tab) : "settings");
+    },
+    openTasks() {
+      $falcon.navigateTo("tasks");
+    },
+    switchToStockShell() {
+      try { ofMod.setShellMode("stock"); } catch (_) {}
+    },
+    openCardMenu(app, e) {
+      if (e && e.stopPropagation) e.stopPropagation();
+      this.menuApp = app;
+    },
+    closeCardMenu() {
+      this.menuApp = null;
+    },
+    toggleMenuAppVisibility(side) {
+      const app = this.menuApp;
+      if (!app) return;
+      const vr = this.visMap[app.appid] || {
+        showOnOpenFalcon: true,
+        showOnStock: true,
+        canToggleStock: true,
+        lockedOnStock: false
+      };
+      if (side === "stock") {
+        if (vr.lockedOnStock) {
+          $falcon.toast("OpenFalcon Hub 在原厂桌面保持显示");
+          return;
+        }
+        if (vr.canToggleStock === false) {
+          $falcon.toast("系统预设应用暂不支持在原厂隐藏");
+          return;
+        }
+        ofMod.setAppVisibility(app.appid, { showOnStock: !vr.showOnStock });
+        $falcon.toast(!vr.showOnStock ? "已在原厂桌面设为显示" : "已在原厂桌面隐藏");
+      } else {
+        ofMod.setAppVisibility(app.appid, { showOnOpenFalcon: !vr.showOnOpenFalcon });
+        $falcon.toast(!vr.showOnOpenFalcon ? "已在 OpenFalcon 恢复显示" : "已在 OpenFalcon 桌面隐藏");
+        this.menuApp = null;
+      }
+      this.refreshApps();
+    },
+    stopBgApp(app) {
       if (!app || !app.appid) return;
       try {
         if (pm.stopApp) pm.stopApp(app.appid);
-        $falcon.toast("已关闭 " + (app.appName || app.appid));
+        $falcon.toast("已结束 " + (app.appName || app.appid));
       } catch (_) {}
-      try {
-        if (globalMod.getDesktopInfo) {
-          const d = globalMod.getDesktopInfo();
-          if (d) {
-            this.denialInstalled = !!d.denialInstalled;
-            this.denialVersion = d.denialVersion || "";
-          }
-        }
-      } catch (_) {}
-      this.refreshRunningState();
-    },
-    openTasks() {
-      $falcon.navTo("tasks");
-    },
-    openSettings() {
-      $falcon.navTo("settings");
-    },
-    enterDenialDesktop() {
-      if (!globalMod.switchDesktop) {
-        $falcon.toast("当前运行时未启用桌面切换接口");
-        return;
-      }
-      $falcon.toast("正在切换至 Denial 桌面...");
-      const r = globalMod.switchDesktop("denial");
-      if (r && r.ok === false) {
-        $falcon.toast(r.error || "无法切换至 Denial 桌面");
-      }
-    },
-    openPower() {
-      globalMod.openPowerMenu();
+      this.menuApp = null;
+      this.refreshStatus();
     }
   },
   style: {
     root: {
       width: "100vw",
       height: "100vh",
-      backgroundColor: "#000000",
-      flexDirection: "column"
+      backgroundColor: "#0c0f16",
+      flexDirection: "column",
+      paddingTop: "6px",
+      paddingBottom: "8px",
+      paddingLeft: "10px",
+      paddingRight: "10px"
     },
     topbar: {
-      width: "100vw",
-      height: "40px",
+      width: "100%",
+      height: "36px",
       flexShrink: "0",
-      backgroundColor: "#000000",
-      borderBottomWidth: "1px",
-      borderColor: "#18181c",
       flexDirection: "row",
       alignItems: "center",
       justifyContent: "space-between",
-      paddingLeft: "18px",
-      paddingRight: "14px"
+      marginBottom: "8px"
     },
-    brandRow: {
+    leftCluster: {
       flexDirection: "row",
       alignItems: "center"
     },
-    brandTitle: {
-      fontSize: "19px",
-      fontWeight: "bold",
-      color: "#f5f5f7",
-      marginRight: "12px"
-    },
     clockText: {
-      fontSize: "17px",
-      color: "#98989f"
+      fontSize: "20px",
+      fontWeight: "bold",
+      color: "#eff2fb",
+      marginRight: "8px"
     },
-    audioPill: {
-      height: "26px",
+    dateText: {
+      fontSize: "12px",
+      color: "#8f98ad",
+      marginRight: "10px"
+    },
+    mediaPill: {
+      height: "28px",
       paddingLeft: "10px",
-      paddingRight: "10px",
-      backgroundColor: "#0c2216",
+      paddingRight: "6px",
+      borderRadius: "14px",
+      backgroundColor: "#1f2e47",
       borderWidth: "1px",
-      borderColor: "#24633e",
-      borderRadius: "13px",
-      justifyContent: "center",
+      borderColor: "#4b72b0",
+      flexDirection: "row",
       alignItems: "center",
-      marginLeft: "12px"
+      maxWidth: "240px"
     },
-    audioPillText: {
-      fontSize: "13px",
-      color: "#30d158",
-      maxLines: "1"
+    mediaPillText: {
+      fontSize: "12px",
+      fontWeight: "bold",
+      color: "#c8deff",
+      maxLines: "1",
+      marginRight: "6px"
     },
-    statusRow: {
+    mediaMiniBtn: {
+      width: "22px",
+      height: "20px",
+      borderRadius: "10px",
+      backgroundColor: "#a8c7fa",
+      alignItems: "center",
+      justifyContent: "center"
+    },
+    mediaMiniBtnTxt: {
+      fontSize: "11px",
+      fontWeight: "bold",
+      color: "#092140"
+    },
+    rightCluster: {
       flexDirection: "row",
       alignItems: "center"
     },
     pill: {
       height: "28px",
-      paddingLeft: "10px",
-      paddingRight: "10px",
-      backgroundColor: "#0d0d10",
-      borderWidth: "1px",
-      borderColor: "#242429",
+      paddingLeft: "9px",
+      paddingRight: "9px",
       borderRadius: "14px",
+      backgroundColor: "#1a202c",
+      borderWidth: "1px",
+      borderColor: "#2a3242",
       justifyContent: "center",
       alignItems: "center",
-      marginLeft: "8px"
+      marginLeft: "6px"
     },
-    pillWifi: {
-      height: "28px",
-      maxWidth: "155px",
-      paddingLeft: "10px",
-      paddingRight: "10px",
-      backgroundColor: "#0d0d10",
-      borderWidth: "1px",
-      borderColor: "#242429",
-      borderRadius: "14px",
-      justifyContent: "center",
-      alignItems: "center",
-      marginLeft: "8px",
-      overflow: "hidden"
-    },
-    pillTasks: {
+    pillAccent: {
       height: "28px",
       paddingLeft: "10px",
       paddingRight: "10px",
-      backgroundColor: "#0c1b2a",
-      borderWidth: "1px",
-      borderColor: "#254b73",
       borderRadius: "14px",
+      backgroundColor: "#253552",
+      borderWidth: "1px",
+      borderColor: "#4f74b3",
       justifyContent: "center",
       alignItems: "center",
-      marginLeft: "8px"
-    },
-    pillTasksText: {
-      fontSize: "14px",
-      color: "#64d2ff",
-      maxLines: "1"
+      marginLeft: "6px"
     },
     pillText: {
-      fontSize: "14px",
-      color: "#d1d1d6",
+      fontSize: "12px",
+      color: "#d9e0f2",
       maxLines: "1"
     },
-    pillBattCharging: {
-      fontSize: "14px",
-      color: "#30d158"
+    pillAccentText: {
+      fontSize: "12px",
+      fontWeight: "bold",
+      color: "#b8d4ff",
+      maxLines: "1"
     },
-    bodyScroller: {
-      width: "100vw",
-      flex: "1",
-      backgroundColor: "#000000",
-      paddingTop: "14px",
-      paddingBottom: "18px",
-      paddingLeft: "18px",
-      paddingRight: "18px",
-      alignItems: "center"
+    pillBattChg: {
+      fontSize: "12px",
+      fontWeight: "bold",
+      color: "#7ee89d",
+      maxLines: "1"
     },
-    card: {
-      width: "170px",
-      height: "180px",
+    gridScroller: {
+      width: "100%",
+      flex: "1"
+    },
+    colPair: {
+      width: "168px",
+      height: "198px",
       flexShrink: "0",
-      backgroundColor: "#0b0b0e",
-      borderWidth: "1px",
-      borderColor: "#222227",
-      borderRadius: "16px",
-      marginRight: "10px",
-      paddingTop: "16px",
-      paddingBottom: "13px",
-      paddingLeft: "10px",
-      paddingRight: "10px",
       flexDirection: "column",
-      alignItems: "center",
-      justifyContent: "space-between"
+      justifyContent: "space-between",
+      marginRight: "8px"
     },
-    cardPlaying: {
-      width: "170px",
-      height: "180px",
-      flexShrink: "0",
-      backgroundColor: "#09160f",
+    tile: {
+      width: "168px",
+      height: "95px",
+      borderRadius: "18px",
+      backgroundColor: "#171c26",
       borderWidth: "1px",
-      borderColor: "#266841",
-      borderRadius: "16px",
-      marginRight: "10px",
-      paddingTop: "16px",
-      paddingBottom: "13px",
+      borderColor: "#252d3d",
       paddingLeft: "10px",
-      paddingRight: "10px",
-      flexDirection: "column",
+      paddingRight: "8px",
+      paddingTop: "10px",
+      paddingBottom: "10px",
+      flexDirection: "row",
       alignItems: "center",
-      justifyContent: "space-between"
+      position: "relative"
     },
-    cardResident: {
-      width: "170px",
-      height: "180px",
-      flexShrink: "0",
-      backgroundColor: "#0b0e14",
+    tileRunning: {
+      width: "168px",
+      height: "95px",
+      borderRadius: "18px",
+      backgroundColor: "#1a2538",
       borderWidth: "1px",
-      borderColor: "#26384f",
-      borderRadius: "16px",
-      marginRight: "10px",
-      paddingTop: "16px",
-      paddingBottom: "13px",
+      borderColor: "#4c78bd",
       paddingLeft: "10px",
-      paddingRight: "10px",
-      flexDirection: "column",
+      paddingRight: "8px",
+      paddingTop: "10px",
+      paddingBottom: "10px",
+      flexDirection: "row",
       alignItems: "center",
-      justifyContent: "space-between"
+      position: "relative"
+    },
+    tilePlaying: {
+      width: "168px",
+      height: "95px",
+      borderRadius: "18px",
+      backgroundColor: "#142921",
+      borderWidth: "1px",
+      borderColor: "#36b877",
+      paddingLeft: "10px",
+      paddingRight: "8px",
+      paddingTop: "10px",
+      paddingBottom: "10px",
+      flexDirection: "row",
+      alignItems: "center",
+      position: "relative"
+    },
+    tileBuiltin: {
+      width: "168px",
+      height: "95px",
+      borderRadius: "18px",
+      backgroundColor: "#1d222e",
+      borderWidth: "1px",
+      borderColor: "#313a4d",
+      paddingLeft: "10px",
+      paddingRight: "8px",
+      paddingTop: "10px",
+      paddingBottom: "10px",
+      flexDirection: "row",
+      alignItems: "center",
+      position: "relative"
     },
     iconWrap: {
-      width: "66px",
-      height: "66px",
-      backgroundColor: "#141418",
-      borderRadius: "16px",
-      borderWidth: "1px",
-      borderColor: "#26262c",
+      width: "46px",
+      height: "46px",
+      borderRadius: "14px",
+      backgroundColor: "#232a3a",
+      alignItems: "center",
+      justifyContent: "center",
+      marginRight: "9px",
+      flexShrink: "0"
+    },
+    iconImg: {
+      width: "38px",
+      height: "38px",
+      borderRadius: "10px"
+    },
+    iconGlyph: {
+      fontSize: "20px",
+      fontWeight: "bold",
+      color: "#a8c7fa"
+    },
+    tileTextCol: {
+      flex: "1",
+      flexDirection: "column",
+      justifyContent: "center"
+    },
+    tileTitle: {
+      fontSize: "15px",
+      fontWeight: "bold",
+      color: "#f0f3fc",
+      maxLines: "1"
+    },
+    tileSub: {
+      fontSize: "11px",
+      color: "#8c95ab",
+      maxLines: "1",
+      marginTop: "3px"
+    },
+    tileSubPlaying: {
+      fontSize: "11px",
+      fontWeight: "bold",
+      color: "#7ee89d",
+      maxLines: "1",
+      marginTop: "3px"
+    },
+    tileSubRunning: {
+      fontSize: "11px",
+      color: "#a8c7fa",
+      maxLines: "1",
+      marginTop: "3px"
+    },
+    tileMoreBtn: {
+      position: "absolute",
+      top: "5px",
+      right: "5px",
+      width: "24px",
+      height: "20px",
+      borderRadius: "10px",
+      backgroundColor: "#232a39",
       alignItems: "center",
       justifyContent: "center"
     },
-    iconImg: {
-      width: "54px",
-      height: "54px",
-      borderRadius: "12px"
+    tileMoreTxt: {
+      fontSize: "11px",
+      color: "#9aa5be"
     },
-    iconGlyph: {
-      fontSize: "26px",
-      fontWeight: "bold",
-      color: "#0a84ff"
-    },
-    appTitle: {
-      fontSize: "19px",
-      fontWeight: "bold",
-      color: "#f5f5f7",
-      textAlign: "center",
-      maxLines: "1"
-    },
-    appSub: {
-      fontSize: "13px",
-      color: "#7c7c84",
-      textAlign: "center",
-      maxLines: "1"
-    },
-    appSubPlaying: {
-      fontSize: "13px",
-      fontWeight: "bold",
-      color: "#30d158",
-      textAlign: "center",
-      maxLines: "1"
-    },
-    appSubResident: {
-      fontSize: "13px",
-      color: "#64d2ff",
-      textAlign: "center",
-      maxLines: "1"
-    },
-    cardCloseBtn: {
+    modalOverlay: {
       position: "absolute",
-      top: "8px",
-      right: "8px",
-      width: "30px",
-      height: "30px",
-      borderRadius: "15px",
-      backgroundColor: "#2a1215",
-      borderWidth: "1px",
-      borderColor: "#7a262c",
+      left: "0px",
+      top: "0px",
+      right: "0px",
+      bottom: "0px",
+      backgroundColor: "rgba(6,8,12,0.82)",
       alignItems: "center",
       justifyContent: "center",
-      zIndex: "5"
+      zIndex: "20"
     },
-    cardCloseTxt: {
-      fontSize: "18px",
+    modalCard: {
+      width: "520px",
+      borderRadius: "20px",
+      backgroundColor: "#1b202b",
+      borderWidth: "1px",
+      borderColor: "#3a4559",
+      paddingTop: "14px",
+      paddingBottom: "14px",
+      paddingLeft: "16px",
+      paddingRight: "16px",
+      flexDirection: "column"
+    },
+    modalTitle: {
+      fontSize: "17px",
       fontWeight: "bold",
-      color: "#ff6961",
-      textAlign: "center"
+      color: "#eff2fb",
+      marginBottom: "10px",
+      maxLines: "1"
+    },
+    modalBtnRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      flexWrap: "wrap"
+    },
+    modalBtnPrimary: {
+      height: "36px",
+      paddingLeft: "14px",
+      paddingRight: "14px",
+      borderRadius: "12px",
+      backgroundColor: "#a8c7fa",
+      alignItems: "center",
+      justifyContent: "center",
+      marginRight: "8px",
+      marginTop: "4px"
+    },
+    modalBtnPrimaryTxt: {
+      fontSize: "13px",
+      fontWeight: "bold",
+      color: "#092140"
+    },
+    modalBtnTonal: {
+      height: "36px",
+      paddingLeft: "12px",
+      paddingRight: "12px",
+      borderRadius: "12px",
+      backgroundColor: "#283244",
+      alignItems: "center",
+      justifyContent: "center",
+      marginRight: "8px",
+      marginTop: "4px"
+    },
+    modalBtnTonalTxt: {
+      fontSize: "13px",
+      fontWeight: "bold",
+      color: "#d8e2f8"
+    },
+    modalBtnDanger: {
+      height: "36px",
+      paddingLeft: "12px",
+      paddingRight: "12px",
+      borderRadius: "12px",
+      backgroundColor: "#472227",
+      alignItems: "center",
+      justifyContent: "center",
+      marginRight: "8px",
+      marginTop: "4px"
+    },
+    modalBtnDangerTxt: {
+      fontSize: "13px",
+      fontWeight: "bold",
+      color: "#ffb4ab"
     }
   },
   render(h) {
-    const cards = this.apps.map((app) => {
-      const runInfo = this.runningMap && this.runningMap[app.appid];
-      const isPlaying = (this.audioAppId === app.appid && this.audioPlaying) ||
-                        !!(runInfo && runInfo.playingAudio);
-      const isResident = !!runInfo;
-      const cardCls = isPlaying ? "cardPlaying" : (isResident ? "cardResident" : "card");
-      const subCls = isPlaying ? "appSubPlaying" : (isResident ? "appSubResident" : "appSub");
-      const subText = isPlaying
-        ? "♪ 后台播放中"
-        : (isResident ? ("● 后台常驻 · v" + (app.version || "1.0")) : ("v" + (app.version || "1.0")));
+    const s = this.snap || {};
+    const ms = s.mediaSession || {};
+    const wifiObj = s.wifi || {};
+    const route = s.audioRoute || {};
+    const bat = s.battery || { level: 100, charging: false };
 
-      const cardChildren = [
-        h("div", { staticClass: ["iconWrap"] }, [
-          app.icon
-            ? h("image", { staticClass: ["iconImg"], attrs: { src: app.icon, resize: "contain" } })
-            : h("text", { staticClass: ["iconGlyph"] }, [(app.appName || "A").slice(0, 1)])
-        ]),
-        h("text", { staticClass: ["appTitle"] }, [app.appName || app.appid]),
-        h("text", { staticClass: [subCls] }, [subText])
-      ];
-      if (isResident || isPlaying) {
-        cardChildren.push(
-          h("div", {
-            staticClass: ["cardCloseBtn"],
-            on: {
-              click: (e) => {
-                if (e && e.stopPropagation) e.stopPropagation();
-                this.closeBgApp(app);
-              }
-            }
-          }, [
-            h("text", { staticClass: ["cardCloseTxt"] }, ["×"])
-          ])
-        );
-      }
+    const allCards = [];
+    for (let i = 0; i < this.apps.length; i++) {
+      const app = this.apps[i];
+      const runInfo = this.runningMap[app.appid];
+      const isPlaying = (ms.active && ms.playing && ms.appId === app.appid) || !!(runInfo && runInfo.playingAudio);
+      const isRun = !!runInfo;
+      const cls = isPlaying ? "tilePlaying" : (isRun ? "tileRunning" : "tile");
+      const subCls = isPlaying ? "tileSubPlaying" : (isRun ? "tileSubRunning" : "tileSub");
+      const subTxt = isPlaying ? "正在播放" : (isRun ? "● 后台运行" : ("v" + (app.version || "1.0")));
 
-      return h("div", {
-        key: app.appid,
-        staticClass: [cardCls],
-        on: { click: () => this.launchApp(app) }
-      }, cardChildren);
-    });
-
-    // Optional second desktop environment card (Denial Flutter/Wayland ecosystem)
-    if (this.denialInstalled) {
-      cards.push(
+      allCards.push(
         h("div", {
-          key: "__denial_desktop__",
-          staticClass: ["cardResident"],
-          on: { click: () => this.enterDenialDesktop() }
+          key: app.appid,
+          staticClass: [cls],
+          on: { click: () => this.launchApp(app) }
         }, [
           h("div", { staticClass: ["iconWrap"] }, [
-            h("text", { staticClass: ["iconGlyph"] }, ["D"])
+            app.icon && !this.imgErrorMap[app.appid]
+              ? h("image", {
+                  staticClass: ["iconImg"],
+                  attrs: { src: app.icon, resize: "contain" },
+                  on: { error: () => this.onIconError(app.appid) }
+                })
+              : h("text", { staticClass: ["iconGlyph"] }, [(app.appName || "A").slice(0, 1)])
           ]),
-          h("text", { staticClass: ["appTitle"] }, ["Denial 桌面"]),
-          h("text", { staticClass: ["appSubResident"] }, [
-            "Flutter 生态 · " + (this.denialVersion || "点击切换")
-          ])
+          h("div", { staticClass: ["tileTextCol"] }, [
+            h("text", { staticClass: ["tileTitle"] }, [app.appName || app.appid]),
+            h("text", { staticClass: [subCls] }, [subTxt])
+          ]),
+          h("div", {
+            staticClass: ["tileMoreBtn"],
+            on: { click: (e) => this.openCardMenu(app, e) }
+          }, [h("text", { staticClass: ["tileMoreTxt"] }, ["⋯"])])
         ])
       );
     }
 
-    // Built-in pure-black System Settings card
-    cards.push(
+    // Built-in system M3 cards
+    allCards.push(
       h("div", {
-        key: "__sys_settings__",
-        staticClass: ["card"],
-        on: { click: () => this.openSettings() }
+        key: "__sysui__",
+        staticClass: ["tileBuiltin"],
+        on: { click: () => this.openShade() }
       }, [
-        h("div", { staticClass: ["iconWrap"] }, [
-          h("text", { staticClass: ["iconGlyph"] }, ["≡"])
-        ]),
-        h("text", { staticClass: ["appTitle"] }, ["系统设置"]),
-        h("text", { staticClass: ["appSub"] }, ["握笔 · 网络 · 音量"])
-      ])
-    );
-
-    const brandChildren = [
-      h("text", { staticClass: ["brandTitle"] }, ["OpenPenOS"]),
-      h("text", { staticClass: ["clockText"] }, [this.clock])
-    ];
-    if (this.audioAppId && (this.audioPlaying || this.audioPaused)) {
-      brandChildren.push(
-        h("div", {
-          staticClass: ["audioPill"],
-          on: { click: () => this.resumeAudioApp() }
-        }, [
-          h("text", { staticClass: ["audioPillText"] }, [
-            (this.audioPlaying ? "♪ " : "❚❚ ") + this.audioAppName
-          ])
-        ])
-      );
-    }
-
-    return h("div", { staticClass: ["root"] }, [
-      h("div", { staticClass: ["topbar"] }, [
-        h("div", { staticClass: ["brandRow"] }, brandChildren),
-        h("div", { staticClass: ["statusRow"] }, [
-          ...(this.runningCount > 0 ? [
-            h("div", { staticClass: ["pillTasks"], on: { click: () => this.openTasks() } }, [
-              h("text", { staticClass: ["pillTasksText"] }, ["后台 " + this.runningCount])
-            ])
-          ] : []),
-          h("div", { staticClass: ["pillWifi"], on: { click: () => this.openSettings() } }, [
-            h("text", { staticClass: ["pillText"] }, ["Wi-Fi: " + this.wifiText])
-          ]),
-          h("div", { staticClass: ["pill"] }, [
-            h("text", { staticClass: [this.charging ? "pillBattCharging" : "pillText"] }, [
-              (this.charging ? "充电 " : "") + this.batteryPct + "%"
-            ])
-          ]),
-          h("div", { staticClass: ["pill"], on: { click: () => this.openPower() } }, [
-            h("text", { staticClass: ["pillText"] }, ["电源"])
+        h("div", { staticClass: ["iconWrap"] }, [h("text", { staticClass: ["iconGlyph"] }, ["控"])]),
+        h("div", { staticClass: ["tileTextCol"] }, [
+          h("text", { staticClass: ["tileTitle"] }, ["控制与通知"]),
+          h("text", { staticClass: ["tileSub"] }, [
+            s.unreadNotifications > 0 ? (s.unreadNotifications + " 条未读") : "快捷开关 · 媒体"
           ])
         ])
       ]),
+      h("div", {
+        key: "__settings__",
+        staticClass: ["tileBuiltin"],
+        on: { click: () => this.openSettings("") }
+      }, [
+        h("div", { staticClass: ["iconWrap"] }, [h("text", { staticClass: ["iconGlyph"] }, ["设"])]),
+        h("div", { staticClass: ["tileTextCol"] }, [
+          h("text", { staticClass: ["tileTitle"] }, ["系统设置"]),
+          h("text", { staticClass: ["tileSub"] }, ["显示 · 蓝牙 · 显隐"])
+        ])
+      ])
+    );
+
+    if (s.stockShellAvailable) {
+      allCards.push(
+        h("div", {
+          key: "__stock_shell__",
+          staticClass: ["tileBuiltin"],
+          on: { click: () => this.switchToStockShell() }
+        }, [
+          h("div", { staticClass: ["iconWrap"] }, [h("text", { staticClass: ["iconGlyph"] }, ["原"])]),
+          h("div", { staticClass: ["tileTextCol"] }, [
+            h("text", { staticClass: ["tileTitle"] }, ["原厂桌面"]),
+            h("text", { staticClass: ["tileSub"] }, ["切换原厂样式"])
+          ])
+        ])
+      );
+    }
+
+    // Group into 2-row columns for compact strip grid
+    const colNodes = [];
+    for (let i = 0; i < allCards.length; i += 2) {
+      const topCard = allCards[i];
+      const botCard = allCards[i + 1] || h("div", { style: { height: "95px" } });
+      colNodes.push(
+        h("div", { key: "col_" + i, staticClass: ["colPair"] }, [topCard, botCard])
+      );
+    }
+
+    const leftNodes = [
+      h("text", { staticClass: ["clockText"] }, [s.timeStr || "--:--"]),
+      h("text", { staticClass: ["dateText"] }, [s.dateStr || ""])
+    ];
+    if (ms.active) {
+      leftNodes.push(
+        h("div", { staticClass: ["mediaPill"], on: { click: () => this.openMediaApp() } }, [
+          h("text", { staticClass: ["mediaPillText"] }, [
+            (ms.playing && !ms.paused ? "播放中: " : "媒体: ") + (ms.title || ms.appName || "音频")
+          ]),
+          h("div", {
+            staticClass: ["mediaMiniBtn"],
+            style: { width: "36px" },
+            on: { click: (e) => this.toggleMedia(e) }
+          }, [
+            h("text", { staticClass: ["mediaMiniBtnTxt"] }, [ms.playing && !ms.paused ? "暂停" : "播放"])
+          ])
+        ])
+      );
+    }
+
+    const rightNodes = [];
+    if (this.runningCount > 0) {
+      rightNodes.push(
+        h("div", { staticClass: ["pillAccent"], on: { click: () => this.openTasks() } }, [
+          h("text", { staticClass: ["pillAccentText"] }, ["任务 " + this.runningCount])
+        ])
+      );
+    }
+    rightNodes.push(
+      h("div", {
+        staticClass: [s.unreadNotifications > 0 ? "pillAccent" : "pill"],
+        on: { click: () => this.openShade() }
+      }, [
+        h("text", { staticClass: [s.unreadNotifications > 0 ? "pillAccentText" : "pillText"] }, [
+          s.unreadNotifications > 0 ? ("通知 " + s.unreadNotifications) : "控制栏"
+        ])
+      ])
+    );
+    if (route.btConnected && !route.manualSpeakerOverride) {
+      rightNodes.push(
+        h("div", { staticClass: ["pillAccent"], on: { click: () => this.openShade() } }, [
+          h("text", { staticClass: ["pillAccentText"] }, ["BT · " + (route.deviceName || "音频")])
+        ])
+      );
+    }
+    rightNodes.push(
+      h("div", { staticClass: ["pill"], on: { click: () => this.openSettings("net") } }, [
+        h("text", { staticClass: ["pillText"] }, [wifiObj.connected ? (wifiObj.ssid || "Wi-Fi") : "离线"])
+      ]),
+      h("div", { staticClass: ["pill"] }, [
+        h("text", { staticClass: [bat.charging ? "pillBattChg" : "pillText"] }, [
+          (bat.charging ? "充电 " : "") + (bat.level || 100) + "%"
+        ])
+      ]),
+      h("div", { staticClass: ["pill"], on: { click: () => this.openSettings("") } }, [
+        h("text", { staticClass: ["pillText"] }, ["设置"])
+      ])
+    );
+
+    const children = [
+      h("div", { staticClass: ["topbar"] }, [
+        h("div", { staticClass: ["leftCluster"] }, leftNodes),
+        h("div", { staticClass: ["rightCluster"] }, rightNodes)
+      ]),
       h("scroller", {
-        staticClass: ["bodyScroller"],
+        staticClass: ["gridScroller"],
         attrs: { scrollDirection: "horizontal" }
-      }, cards)
-    ]);
+      }, colNodes)
+    ];
+
+    if (this.menuApp) {
+      const mApp = this.menuApp;
+      const vr = this.visMap[mApp.appid] || { showOnOpenFalcon: true, showOnStock: true, lockedOnStock: false, canToggleStock: true };
+      const isRun = !!(this.runningMap && this.runningMap[mApp.appid]);
+      children.push(
+        h("div", { staticClass: ["modalOverlay"], on: { click: () => this.closeCardMenu() } }, [
+          h("div", {
+            staticClass: ["modalCard"],
+            on: { click: (e) => { if (e && e.stopPropagation) e.stopPropagation(); } }
+          }, [
+            h("text", { staticClass: ["modalTitle"] }, [mApp.appName || mApp.appid]),
+            h("div", { staticClass: ["modalBtnRow"] }, [
+              h("div", {
+                staticClass: ["modalBtnPrimary"],
+                on: { click: () => { this.closeCardMenu(); this.launchApp(mApp); } }
+              }, [h("text", { staticClass: ["modalBtnPrimaryTxt"] }, ["打开应用"])]),
+              h("div", {
+                staticClass: ["modalBtnTonal"],
+                on: { click: () => this.toggleMenuAppVisibility("openfalcon") }
+              }, [h("text", { staticClass: ["modalBtnTonalTxt"] }, [vr.showOnOpenFalcon ? "OpenFalcon 隐藏" : "OpenFalcon 显示"])]),
+              h("div", {
+                staticClass: ["modalBtnTonal"],
+                on: { click: () => this.toggleMenuAppVisibility("stock") }
+              }, [
+                h("text", { staticClass: ["modalBtnTonalTxt"] }, [
+                  vr.lockedOnStock ? "原厂: 锁定显示" : (vr.showOnStock ? "原厂桌面隐藏" : "原厂桌面恢复显示")
+                ])
+              ]),
+              isRun ? h("div", {
+                staticClass: ["modalBtnDanger"],
+                on: { click: () => this.stopBgApp(mApp) }
+              }, [h("text", { staticClass: ["modalBtnDangerTxt"] }, ["结束运行"])]) : null,
+              h("div", {
+                staticClass: ["modalBtnTonal"],
+                on: { click: () => this.closeCardMenu() }
+              }, [h("text", { staticClass: ["modalBtnTonalTxt"] }, ["取消"])])
+            ])
+          ])
+        ])
+      );
+    }
+
+    return h("div", { staticClass: ["root"] }, children);
   }
 };

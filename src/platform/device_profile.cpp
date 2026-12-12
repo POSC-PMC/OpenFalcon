@@ -261,8 +261,25 @@ bool applyDeviceProfileJsonText(const std::string &txt, RuntimePlatformProfile &
     strField("fallbackSn", prof.fallbackSn);
     strField("fallbackSku", prof.fallbackSku);
     strField("defaultFontFamily", prof.defaultFontFamily);
+    std::string prevDefaultHome = prof.defaultHomeAppId;
+    std::string prevTopPanel = prof.topPanelAppId;
     strField("defaultHomeAppId", prof.defaultHomeAppId);
     strField("topPanelAppId", prof.topPanelAppId);
+    strField("stockHomeAppId", prof.stockHomeAppId);
+    strField("stockTopPanelAppId", prof.stockTopPanelAppId);
+    // Preserve stock IDs if an older custom device_profile.json overwrote defaultHomeAppId/topPanelAppId directly
+    if (prof.stockHomeAppId.empty() && prof.defaultHomeAppId != "openpen-home" &&
+        !prof.defaultHomeAppId.empty() && prevDefaultHome == "openpen-home") {
+        prof.stockHomeAppId = prof.defaultHomeAppId;
+    } else if (prof.stockHomeAppId.empty() && !prevDefaultHome.empty() && prevDefaultHome != "openpen-home") {
+        prof.stockHomeAppId = prevDefaultHome;
+    }
+    if (prof.stockTopPanelAppId.empty() && prof.topPanelAppId != "openfalcon-sysui" &&
+        !prof.topPanelAppId.empty() && prevTopPanel == "openfalcon-sysui") {
+        prof.stockTopPanelAppId = prof.topPanelAppId;
+    } else if (prof.stockTopPanelAppId.empty() && !prevTopPanel.empty() && prevTopPanel != "openfalcon-sysui") {
+        prof.stockTopPanelAppId = prevTopPanel;
+    }
 
     readJsonStringArray(j["protectedResidentAppIds"], prof.protectedResidentAppIds);
     readJsonStringArray(j["bootServices"], prof.bootServices);
@@ -861,9 +878,11 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
     prof.osName = "YoudaoOS";
     prof.osVersion = "YoudaoOS";
     prof.defaultFontFamily = "Noto Sans SC";
-    prof.defaultHomeAppId = "8080222437664451";
-    prof.topPanelAppId = "8080222501178405";
-    prof.protectedResidentAppIds = {"8080222501178405"};
+    prof.defaultHomeAppId = "openpen-home";
+    prof.topPanelAppId = "openfalcon-sysui";
+    prof.stockHomeAppId = "8080222437664451";
+    prof.stockTopPanelAppId = "8080222501178405";
+    prof.protectedResidentAppIds = {"openfalcon-sysui", "8080222501178405"};
     prof.bootServices = {"falcon://8080252464522508/lookup"};
     prof.yOffset = 0;
     prof.quirks.readOnlyStockFs = true;
@@ -1034,8 +1053,75 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
         prof.surfaceHeight = prof.screenHeight;
     }
 
+    applyShellModeToProfile(prof, loadShellModePref(prof));
     setActiveDeviceProfile(prof);
     return prof;
+}
+
+std::string shellPrefsPath(const RuntimePlatformProfile &prof) {
+    if (dirExists("/userdisk/openfalcon") || dirExists("/userdisk")) {
+        return "/userdisk/openfalcon/shell_prefs.json";
+    }
+    std::string base = prof.storage.tempDir.empty() ? std::string("/tmp") : prof.storage.tempDir;
+    while (base.size() > 1 && base.back() == '/') base.pop_back();
+    return base + "/openfalcon_shell_prefs.json";
+}
+
+std::string loadShellModePref(const RuntimePlatformProfile &prof) {
+    std::string txt = readWholeFile(shellPrefsPath(prof));
+    if (txt.empty()) return "openfalcon";
+    std::string err;
+    JQuick::Json j = JQuick::Json::parse(txt, err);
+    if (err.empty() && j.is_object() && j["shellMode"].is_string()) {
+        std::string m = j["shellMode"].string_value();
+        if (m == "stock") return "stock";
+    }
+    return "openfalcon";
+}
+
+bool saveShellModePref(const std::string &mode, const RuntimePlatformProfile &prof) {
+    const std::string norm = (mode == "stock") ? "stock" : "openfalcon";
+    const std::string path = shellPrefsPath(prof);
+    size_t sl = path.rfind('/');
+    if (sl != std::string::npos) {
+        mkdir(path.substr(0, sl).c_str(), 0755);
+    }
+    const std::string tmp = path + ".tmp";
+    FILE *fp = std::fopen(tmp.c_str(), "wb");
+    if (!fp) return false;
+    std::string payload = std::string("{\"shellMode\":\"") + norm + "\"}\n";
+    size_t wr = std::fwrite(payload.data(), 1, payload.size(), fp);
+    std::fflush(fp);
+    fsync(fileno(fp));
+    std::fclose(fp);
+    if (wr != payload.size()) {
+        unlink(tmp.c_str());
+        return false;
+    }
+    return rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+void applyShellModeToProfile(RuntimePlatformProfile &prof, const std::string &mode) {
+    if (mode == "stock" && !prof.stockHomeAppId.empty()) {
+        prof.defaultHomeAppId = prof.stockHomeAppId;
+        if (!prof.stockTopPanelAppId.empty()) {
+            prof.topPanelAppId = prof.stockTopPanelAppId;
+        }
+    } else {
+        prof.defaultHomeAppId = "openpen-home";
+        prof.topPanelAppId = "openfalcon-sysui";
+    }
+    if (prof.memory.maxIdleBackgroundApps > 0) {
+        auto addProtected = [&](const std::string &id) {
+            if (!id.empty() &&
+                std::find(prof.protectedResidentAppIds.begin(),
+                          prof.protectedResidentAppIds.end(), id) == prof.protectedResidentAppIds.end()) {
+                prof.protectedResidentAppIds.push_back(id);
+            }
+        };
+        addProtected(prof.topPanelAppId);
+        addProtected(prof.stockTopPanelAppId);
+    }
 }
 
 bool EdgeGestureRecognizer::onTouch(const RuntimePlatformProfile &profile,
@@ -1048,7 +1134,7 @@ bool EdgeGestureRecognizer::onTouch(const RuntimePlatformProfile &profile,
                                     const std::string &homeAppId,
                                     DomBridge *dom,
                                     const PlatformHostCallbacks &hostCbs) {
-    if (!profile.quirks.enableStockEdgeGestures || !window) return false;
+    if ((!profile.quirks.enableStockEdgeGestures && profile.topPanelAppId.empty()) || !window) return false;
     const std::string &panelId = profile.topPanelAppId;
 
     if (phase == TouchPhase::Down) {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/pkg_manager.h"
+#include "jquick/jquick_json.h"
 #include "openfalcon/device_identity.h"
 #include "openfalcon/platform_config.h"
 
@@ -376,7 +377,191 @@ std::string jsValueToCompactJson(JSContext *ctx, JSValueConst v) {
     return out;
 }
 
+bool isSystemShellOrOverlayAppId(const std::string &appId) {
+    if (appId.empty()) return true;
+    const auto &prof = activeDeviceProfile();
+    if (appId == "openpen-home" || appId == "openfalcon-sysui" ||
+        (!prof.stockHomeAppId.empty() && appId == prof.stockHomeAppId) ||
+        (!prof.stockTopPanelAppId.empty() && appId == prof.stockTopPanelAppId) ||
+        appId == "8080222437664451" || appId == "8080222501178405" ||
+        appId == "8080282888534774" || appId == "8001666679481944") {
+        return true;
+    }
+    return false;
+}
+
+bool evalAddDesktopJsonForPlatform(const JQuick::Json &ad, const std::string &platformId, bool defVal = true) {
+    if (ad.is_bool()) return ad.bool_value();
+    if (ad.is_string()) return ad.string_value() != "false";
+    if (ad.is_object() && !platformId.empty()) {
+        const JQuick::Json &pv = ad[platformId];
+        if (pv.is_bool()) return pv.bool_value();
+    }
+    return defVal;
+}
+
+struct StoredVisibilityRule {
+    bool present = false;
+    bool hasOpenFalcon = false;
+    bool showOnOpenFalcon = true;
+    bool hasStock = false;
+    bool showOnStock = true;
+    bool hasOrigStock = false;
+    bool origStockAddDesktop = true;
+};
+
+StoredVisibilityRule readStoredVisibilityRule(const std::string &appId) {
+    StoredVisibilityRule rule;
+    if (appId.empty()) return rule;
+    std::string txt = readFileText(appVisibilityConfigPath());
+    if (txt.empty()) return rule;
+    std::string err;
+    JQuick::Json root = JQuick::Json::parse(txt, err);
+    if (!err.empty() || !root.is_object()) return rule;
+    const JQuick::Json &apps = root["apps"];
+    if (!apps.is_object()) return rule;
+    const JQuick::Json &ent = apps[appId];
+    if (!ent.is_object()) return rule;
+    rule.present = true;
+    if (ent["showOnOpenFalcon"].is_bool()) {
+        rule.hasOpenFalcon = true;
+        rule.showOnOpenFalcon = ent["showOnOpenFalcon"].bool_value();
+    }
+    if (ent["showOnStock"].is_bool()) {
+        rule.hasStock = true;
+        rule.showOnStock = ent["showOnStock"].bool_value();
+    }
+    if (ent["origStockAddDesktop"].is_bool()) {
+        rule.hasOrigStock = true;
+        rule.origStockAddDesktop = ent["origStockAddDesktop"].bool_value();
+    }
+    return rule;
+}
+
+std::string jsonEscSimple(const std::string &s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+bool writeVisibilityMapFile(const std::map<std::string, StoredVisibilityRule> &rules) {
+    std::string out = "{\n  \"version\": 1,\n  \"apps\": {\n";
+    bool first = true;
+    for (const auto &kv : rules) {
+        if (!first) out += ",\n";
+        first = false;
+        out += "    \"" + jsonEscSimple(kv.first) + "\": { \"showOnOpenFalcon\": ";
+        out += (kv.second.showOnOpenFalcon ? "true" : "false");
+        out += ", \"showOnStock\": ";
+        out += (kv.second.showOnStock ? "true" : "false");
+        out += ", \"origStockAddDesktop\": ";
+        out += (kv.second.origStockAddDesktop ? "true" : "false");
+        out += " }";
+    }
+    out += "\n  }\n}\n";
+    return writeFileAtomic(appVisibilityConfigPath(), out);
+}
+
+std::map<std::string, StoredVisibilityRule> loadAllStoredVisibilityRules() {
+    std::map<std::string, StoredVisibilityRule> out;
+    std::string txt = readFileText(appVisibilityConfigPath());
+    if (txt.empty()) return out;
+    std::string err;
+    JQuick::Json root = JQuick::Json::parse(txt, err);
+    if (!err.empty() || !root.is_object()) return out;
+    const JQuick::Json &apps = root["apps"];
+    if (!apps.is_object()) return out;
+    for (const auto &kv : apps.object_items()) {
+        if (!kv.second.is_object()) continue;
+        StoredVisibilityRule r;
+        r.present = true;
+        if (kv.second["showOnOpenFalcon"].is_bool()) {
+            r.hasOpenFalcon = true;
+            r.showOnOpenFalcon = kv.second["showOnOpenFalcon"].bool_value();
+        }
+        if (kv.second["showOnStock"].is_bool()) {
+            r.hasStock = true;
+            r.showOnStock = kv.second["showOnStock"].bool_value();
+        }
+        if (kv.second["origStockAddDesktop"].is_bool()) {
+            r.hasOrigStock = true;
+            r.origStockAddDesktop = kv.second["origStockAddDesktop"].bool_value();
+        }
+        out[kv.first] = r;
+    }
+    return out;
+}
+
 } // namespace
+
+std::string appVisibilityConfigPath() {
+    struct stat st{};
+    if (stat("/userdisk/openfalcon", &st) == 0 || stat("/userdisk", &st) == 0) {
+        return "/userdisk/openfalcon/app_visibility.json";
+    }
+    std::string tmp = activeDeviceProfile().storage.tempDir;
+    if (tmp.empty()) tmp = "/tmp";
+    while (tmp.size() > 1 && tmp.back() == '/') tmp.pop_back();
+    return tmp + "/openfalcon_app_visibility.json";
+}
+
+bool isOpenFalconExclusiveManifest(const std::string &appId,
+                                   const std::string &pkgDir,
+                                   std::string *outRuntime) {
+    if (outRuntime) outRuntime->clear();
+    if (appId == "8080261207849201") {
+        // OpenFalcon Hub always supports both runtimes
+        return false;
+    }
+    if (pkgDir.empty()) {
+        return appId == "org.openpen.starter";
+    }
+    AppOpenFalconManifest ofm = parseAppOpenFalconManifest(pkgDir);
+    if (outRuntime) *outRuntime = ofm.runtime;
+    if (!ofm.present) return false;
+    if (ofm.runtime == "flutter-v1" || !ofm.requiresCapabilities.empty() || ofm.minApiLevel > 0) {
+        return true;
+    }
+    return appId == "org.openpen.starter";
+}
+
+bool evaluateEffectiveDesktopVisibility(const std::string &appId,
+                                        bool stockAddDesktop,
+                                        const std::string &pkgDir,
+                                        const std::string &shellMode) {
+    if (isSystemShellOrOverlayAppId(appId)) return false;
+    const std::string mode = shellMode.empty() ? loadShellModePref() : shellMode;
+    StoredVisibilityRule rule = readStoredVisibilityRule(appId);
+    if (appId == "8080261207849201") {
+        if (mode == "stock") return true;
+        return rule.hasOpenFalcon ? rule.showOnOpenFalcon : true;
+    }
+    const bool isOfExcl = isOpenFalconExclusiveManifest(appId, pkgDir);
+    if (mode == "stock") {
+        if (rule.hasStock) return rule.showOnStock;
+        return isOfExcl ? false : stockAddDesktop;
+    }
+    if (rule.hasOpenFalcon) return rule.showOnOpenFalcon;
+    return isOfExcl ? true : stockAddDesktop;
+}
 
 PackageManager::PackageManager() = default;
 PackageManager::~PackageManager() = default;
@@ -447,6 +632,8 @@ std::string PackageManager::computeRegistryFingerprint() const {
     if (!mReadOnlyStockMode) {
         appendStat(kUserPkgRoot);
     }
+    appendStat(appVisibilityConfigPath());
+    appendStat(shellPrefsPath(prof));
     return fp;
 }
 
@@ -970,19 +1157,19 @@ std::vector<MiniAppInfo> PackageManager::listInstalledApps(JSContext *parseCtx, 
                 if (!regCat.empty()) info.category = regCat;
 
                 // Registry props override manifest props (e.g. PStore desktop visibility & icon preferences!)
+                bool stockShow = info.showOnDesktop;
                 if (JS_IsObject(regProps)) {
                     info.propsJson = jsValueToCompactJson(parseCtx, regProps);
-                    info.showOnDesktop = evaluateDesktopVisibility(parseCtx, regProps);
-                    if (info.showOnDesktop) {
-                        std::string ovrIcon = resolvePreferredIcon(parseCtx, regProps, pkgDir, jsPropStr(parseCtx, item, "icon"));
-                        if (!ovrIcon.empty()) info.iconPath = ovrIcon;
-                    }
+                    stockShow = evaluateDesktopVisibility(parseCtx, regProps);
+                    std::string ovrIcon = resolvePreferredIcon(parseCtx, regProps, pkgDir, jsPropStr(parseCtx, item, "icon"));
+                    if (!ovrIcon.empty()) info.iconPath = ovrIcon;
                     extractBootupAliases(parseCtx, regProps, info.bootupAliases);
                     JSValue su = JS_GetPropertyStr(parseCtx, regProps, "supportUnInstall");
                     if (JS_IsBool(su)) info.supportUninstall = JS_ToBool(parseCtx, su) != 0;
                     JS_FreeValue(parseCtx, su);
                 }
                 JS_FreeValue(parseCtx, regProps);
+                info.showOnDesktop = evaluateEffectiveDesktopVisibility(info.appid, stockShow, info.pkgDir);
 
                 info.isSystem = isSys;
                 if (!info.appid.empty()) {
@@ -1339,6 +1526,205 @@ bool PackageManager::uninstallApp(JSContext *parseCtx, const std::string &appId,
     mCacheValid = false;
     sync();
     return true;
+}
+
+std::vector<AppVisibilityInfo> PackageManager::listAppsWithVisibility(JSContext *parseCtx) {
+    std::lock_guard<std::recursive_mutex> lk(mMutex);
+    auto all = listInstalledApps(parseCtx, true);
+    const std::string platId = activeDeviceProfile().platformId;
+    const auto rules = loadAllStoredVisibilityRules();
+
+    std::set<std::string> writableIds;
+    std::map<std::string, bool> writableStockAdd;
+    const std::string regPath = registryFilePath();
+    {
+        std::string regTxt = readFileText(regPath);
+        if (!regTxt.empty()) {
+            std::string err;
+            JQuick::Json regJson = JQuick::Json::parse(regTxt, err);
+            if (err.empty() && regJson.is_object() && regJson["packages"].is_array()) {
+                for (const auto &it : regJson["packages"].array_items()) {
+                    std::string id = it["appid"].is_string() ? it["appid"].string_value() : std::string();
+                    if (id.empty()) continue;
+                    writableIds.insert(id);
+                    bool adVal = true;
+                    if (it["props"].is_object() && !it["props"]["addDesktop"].is_null()) {
+                        adVal = evalAddDesktopJsonForPlatform(it["props"]["addDesktop"], platId, true);
+                    }
+                    writableStockAdd[id] = adVal;
+                }
+            }
+        }
+    }
+
+    std::vector<AppVisibilityInfo> out;
+    for (const auto &a : all) {
+        if (isSystemShellOrOverlayAppId(a.appid)) continue;
+        if (a.category == "HOME" || a.category == "TOP_PANEL" || a.category == "GUIDE" || a.category == "Youdao_IM") {
+            continue;
+        }
+        bool stockShow = true;
+        auto wsIt = writableStockAdd.find(a.appid);
+        if (wsIt != writableStockAdd.end()) {
+            stockShow = wsIt->second;
+        } else if (!a.propsJson.empty()) {
+            std::string err;
+            JQuick::Json p = JQuick::Json::parse(a.propsJson, err);
+            if (err.empty() && p.is_object() && !p["addDesktop"].is_null()) {
+                stockShow = evalAddDesktopJsonForPlatform(p["addDesktop"], platId, true);
+            }
+        }
+
+        std::string rt;
+        const bool isOfExcl = isOpenFalconExclusiveManifest(a.appid, a.pkgDir, &rt);
+        auto ruleIt = rules.find(a.appid);
+        const bool hasRule = (ruleIt != rules.end());
+        const bool origStock = (hasRule && ruleIt->second.hasOrigStock)
+                                   ? ruleIt->second.origStockAddDesktop
+                                   : stockShow;
+        if (!isOfExcl && a.appid != "8080261207849201" && (a.flag & 0x3) != 0 &&
+            !origStock && !(hasRule && (ruleIt->second.showOnOpenFalcon || ruleIt->second.showOnStock))) {
+            continue;
+        }
+
+        AppVisibilityInfo v;
+        v.appid = a.appid;
+        v.appName = a.appName.empty() ? a.appid : a.appName;
+        v.version = a.version;
+        v.iconPath = a.iconPath;
+        v.pkgDir = a.pkgDir;
+        v.runtime = rt;
+        v.isOpenFalconExclusive = isOfExcl;
+        v.origStockAddDesktop = origStock;
+        v.lockedOnStock = (a.appid == "8080261207849201");
+        v.canToggleOpenFalcon = true;
+        v.canToggleStock = (!v.lockedOnStock && writableIds.count(a.appid) > 0 && (a.flag & 0x3) == 0);
+        v.showOnOpenFalcon = (hasRule && ruleIt->second.hasOpenFalcon)
+                                 ? ruleIt->second.showOnOpenFalcon
+                                 : (isOfExcl || a.appid == "8080261207849201" ? true : origStock);
+        v.showOnStock = v.lockedOnStock
+                            ? true
+                            : ((hasRule && ruleIt->second.hasStock)
+                                   ? ruleIt->second.showOnStock
+                                   : (isOfExcl ? false : stockShow));
+        out.push_back(std::move(v));
+    }
+    return out;
+}
+
+bool PackageManager::setAppVisibility(JSContext *parseCtx,
+                                      const std::string &appId,
+                                      bool hasOpenFalcon,
+                                      bool showOnOpenFalcon,
+                                      bool hasStock,
+                                      bool showOnStock) {
+    std::lock_guard<std::recursive_mutex> lk(mMutex);
+    if (appId.empty() || isSystemShellOrOverlayAppId(appId)) return false;
+
+    const std::string platId = activeDeviceProfile().platformId;
+    auto rules = loadAllStoredVisibilityRules();
+    StoredVisibilityRule r = rules[appId];
+
+    MiniAppInfo info;
+    if (!findApp(parseCtx, appId, info)) return false;
+    bool curStockAdd = true;
+    if (!info.propsJson.empty()) {
+        std::string err;
+        JQuick::Json p = JQuick::Json::parse(info.propsJson, err);
+        if (err.empty() && p.is_object() && !p["addDesktop"].is_null()) {
+            curStockAdd = evalAddDesktopJsonForPlatform(p["addDesktop"], platId, true);
+        }
+    }
+    const bool isOfExcl = isOpenFalconExclusiveManifest(appId, info.pkgDir);
+    if (!r.present) {
+        r.origStockAddDesktop = curStockAdd;
+        r.showOnOpenFalcon = (isOfExcl || appId == "8080261207849201") ? true : curStockAdd;
+        r.showOnStock = (appId == "8080261207849201") ? true : (isOfExcl ? false : curStockAdd);
+    }
+    if (!r.hasOrigStock) {
+        r.origStockAddDesktop = curStockAdd;
+        r.hasOrigStock = true;
+    }
+    if (hasOpenFalcon) {
+        r.showOnOpenFalcon = showOnOpenFalcon;
+        r.hasOpenFalcon = true;
+    }
+    if (hasStock) {
+        r.showOnStock = (appId == "8080261207849201") ? true : showOnStock;
+        r.hasStock = true;
+    }
+    rules[appId] = r;
+    if (!writeVisibilityMapFile(rules)) return false;
+
+    if (hasStock && appId != "8080261207849201" && parseCtx) {
+        const std::string targetRegPath = registryFilePath();
+        std::string regTxt = readFileText(targetRegPath);
+        if (!regTxt.empty()) {
+            JSValue root = JS_ParseJSON(parseCtx, regTxt.c_str(), regTxt.size(), "packages.json");
+            if (JS_IsObject(root)) {
+                JSValue arr = JS_GetPropertyStr(parseCtx, root, "packages");
+                if (JS_IsArray(parseCtx, arr)) {
+                    uint32_t len = 0;
+                    JSValue lv = JS_GetPropertyStr(parseCtx, arr, "length");
+                    JS_ToUint32(parseCtx, &len, lv);
+                    JS_FreeValue(parseCtx, lv);
+                    bool touched = false;
+                    for (uint32_t i = 0; i < len; ++i) {
+                        JSValue it = JS_GetPropertyUint32(parseCtx, arr, i);
+                        if (jsPropStr(parseCtx, it, "appid") == appId) {
+                            JSValue props = JS_GetPropertyStr(parseCtx, it, "props");
+                            if (!JS_IsObject(props)) {
+                                JS_FreeValue(parseCtx, props);
+                                props = JS_NewObject(parseCtx);
+                                JS_SetPropertyStr(parseCtx, it, "props", JS_DupValue(parseCtx, props));
+                            }
+                            JSValue ad = JS_GetPropertyStr(parseCtx, props, "addDesktop");
+                            if (JS_IsObject(ad) && !platId.empty()) {
+                                JS_SetPropertyStr(parseCtx, ad, platId.c_str(), JS_NewBool(parseCtx, r.showOnStock ? 1 : 0));
+                            } else {
+                                JS_SetPropertyStr(parseCtx, props, "addDesktop", JS_NewBool(parseCtx, r.showOnStock ? 1 : 0));
+                            }
+                            JS_FreeValue(parseCtx, ad);
+                            JS_FreeValue(parseCtx, props);
+                            touched = true;
+                            JS_FreeValue(parseCtx, it);
+                            break;
+                        }
+                        JS_FreeValue(parseCtx, it);
+                    }
+                    if (touched) {
+                        JSValue outJson = JS_JSONStringify(parseCtx, root, JS_UNDEFINED, JS_NewInt32(parseCtx, 2));
+                        const char *cs = JS_ToCString(parseCtx, outJson);
+                        if (cs) {
+                            writeFileAtomic(targetRegPath, std::string(cs) + "\n");
+                            JS_FreeCString(parseCtx, cs);
+                        }
+                        JS_FreeValue(parseCtx, outJson);
+                    }
+                }
+                JS_FreeValue(parseCtx, arr);
+            }
+            JS_FreeValue(parseCtx, root);
+        }
+    }
+
+    mCacheValid = false;
+    sync();
+    return true;
+}
+
+bool PackageManager::hideOpenFalconExclusiveOnStock(JSContext *parseCtx) {
+    std::lock_guard<std::recursive_mutex> lk(mMutex);
+    auto apps = listAppsWithVisibility(parseCtx);
+    bool any = false;
+    for (const auto &a : apps) {
+        if (a.isOpenFalconExclusive && a.canToggleStock) {
+            if (setAppVisibility(parseCtx, a.appid, false, false, true, false)) {
+                any = true;
+            }
+        }
+    }
+    return any;
 }
 
 // ControlSocketServer

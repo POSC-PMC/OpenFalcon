@@ -130,8 +130,10 @@ struct RuntimePlatformProfile {
     std::string defaultFontFamily = "WenQuanYi Micro Hei";
 
     std::string defaultHomeAppId = "openpen-home";
-    std::string topPanelAppId;
-    std::vector<std::string> protectedResidentAppIds;
+    std::string topPanelAppId = "openfalcon-sysui";
+    std::string stockHomeAppId;
+    std::string stockTopPanelAppId;
+    std::vector<std::string> protectedResidentAppIds = {"openfalcon-sysui"};
     std::vector<std::string> bootServices;
     std::vector<std::string> desktopFallbackPlatforms = {"x3s_platform"};
     std::vector<std::string> iconFallbackKeys = {"x3s_platform", "theme-coco", "default"};
@@ -211,5 +213,10 @@ std::vector<std::string> listRuntimeCapabilities(bool isGpuAccel = false,
 RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
                                              const std::string &explicitProfilePath = "",
                                              int stripOverride = -1);
+
+std::string shellPrefsPath(const RuntimePlatformProfile &prof = activeDeviceProfile());
+std::string loadShellModePref(const RuntimePlatformProfile &prof = activeDeviceProfile());
+bool saveShellModePref(const std::string &mode, const RuntimePlatformProfile &prof = activeDeviceProfile());
+void applyShellModeToProfile(RuntimePlatformProfile &prof, const std::string &mode);
 
 } // namespace openfalcon

@@ -44,6 +44,10 @@ struct SystemSessionHooks {
                        const std::string &paramsJson)>
         dispatchServiceCommand;
     std::function<void(const std::string &serviceKey, bool connected)> notifyServiceLinkState;
+    std::function<std::string()> getShellMode;
+    std::function<bool(const std::string &mode)> setShellMode;
+    std::function<bool()> openControlShade;
+    std::function<bool()> closeControlShade;
 };
 
 void notifyServiceReady(const std::string &serviceKey);

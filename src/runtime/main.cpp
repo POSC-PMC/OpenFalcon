@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MIT
 #include "jquick/jquick_abi.h"
 #include "jquick/jquick_pkg_bridge.h"
+#include "openfalcon/audio_player.h"
 #include "openfalcon/compat_audit.h"
+#include "openfalcon/device_hal.h"
 #include "openfalcon/dom_bridge.h"
 #include "openfalcon/font_manager.h"
 #include "openfalcon/guardrail.h"
+#include "openfalcon/host_audio_mixer.h"
+#include "openfalcon/media_session.h"
+#include "openfalcon/notification_center.h"
 #include "openfalcon/pkg_manager.h"
 #include "openfalcon/platform_backend.h"
 #include "openfalcon/platform_config.h"
@@ -1184,6 +1189,64 @@ public:
             }
         }
 
+        std::string mediaMpvDir;
+        std::string mediaMpvAlsaDir;
+        bool enableOfAudioShm = false;
+        if (mKind == SubEngineKind::FlutterV1) {
+            mediaMpvDir = openfalcon::resolveAddonDir("media-mpv-v1");
+            if (!mediaMpvDir.empty()) {
+                std::string alsaCand = mediaMpvDir + "/lib/alsa-lib";
+                if (::access(alsaCand.c_str(), F_OK) == 0) {
+                    mediaMpvAlsaDir = alsaCand;
+                    std::string ofshmSo = mediaMpvAlsaDir + "/libasound_module_pcm_ofshm.so";
+                    enableOfAudioShm = (::access(ofshmSo.c_str(), R_OK) == 0);
+                }
+            }
+            if (enableOfAudioShm) {
+                mAudioShmFd = static_cast<int>(::syscall(SYS_memfd_create, "of-sub-audio", MFD_CLOEXEC));
+                if (mAudioShmFd >= 0 &&
+                    ::ftruncate(mAudioShmFd, static_cast<off_t>(sizeof(openfalcon::OfAudioShmRing))) == 0) {
+                    void *amap = ::mmap(nullptr, sizeof(openfalcon::OfAudioShmRing),
+                                        PROT_READ | PROT_WRITE, MAP_SHARED, mAudioShmFd, 0);
+                    if (amap != MAP_FAILED) {
+                        std::memset(amap, 0, sizeof(openfalcon::OfAudioShmRing));
+                        auto *ring = static_cast<openfalcon::OfAudioShmRing *>(amap);
+                        ring->magic = openfalcon::kOfAudioShmMagic;
+                        ring->version = openfalcon::kOfAudioShmVersion;
+                        ring->sampleRate = openfalcon::kOfAudioSampleRate;
+                        ring->channels = openfalcon::kOfAudioChannels;
+                        ring->capacityFrames = openfalcon::kOfAudioRingFrames;
+                        ::munmap(amap, sizeof(openfalcon::OfAudioShmRing));
+                        if (FILE *afp = ::fopen("/tmp/of-sidecar-alsa.conf", "w")) {
+                            std::fprintf(afp,
+                                         "pcm.ofshm_raw {\n"
+                                         "    type ofshm\n"
+                                         "}\n"
+                                         "pcm.!default {\n"
+                                         "    type plug\n"
+                                         "    slave.pcm \"ofshm_raw\"\n"
+                                         "}\n"
+                                         "ctl.!default {\n"
+                                         "    type hw\n"
+                                         "    card 0\n"
+                                         "}\n");
+                            ::fclose(afp);
+                        }
+                    } else {
+                        ::close(mAudioShmFd);
+                        mAudioShmFd = -1;
+                        enableOfAudioShm = false;
+                    }
+                } else {
+                    if (mAudioShmFd >= 0) {
+                        ::close(mAudioShmFd);
+                        mAudioShmFd = -1;
+                    }
+                    enableOfAudioShm = false;
+                }
+            }
+        }
+
         int sv[2] = {-1, -1};
         if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
             shutdown();
@@ -1198,20 +1261,16 @@ public:
 
         std::string shmFdEnv = std::to_string(mUiShmFd);
         std::string vfbFdEnv = (mVfbShmFd >= 0) ? std::to_string(mVfbShmFd) : std::string("-1");
+        std::string audioFdEnv = (mAudioShmFd >= 0) ? std::to_string(mAudioShmFd) : std::string("-1");
         std::string ipcFdEnv = std::to_string(sv[1]);
-        std::string mediaMpvDir;
-        std::string mediaMpvAlsaDir;
         std::string ldLibPath;
         if (mKind == SubEngineKind::FlutterV1) {
             std::vector<std::string> libDirs;
             std::string appLibDir = workspaceDir + "/of_flutter/lib";
             if (::access(appLibDir.c_str(), F_OK) == 0) libDirs.push_back(appLibDir);
-            mediaMpvDir = openfalcon::resolveAddonDir("media-mpv-v1");
             if (!mediaMpvDir.empty()) {
                 std::string mpvLib = mediaMpvDir + "/lib";
                 if (::access(mpvLib.c_str(), F_OK) == 0) libDirs.push_back(mpvLib);
-                std::string alsaCand = mpvLib + "/alsa-lib";
-                if (::access(alsaCand.c_str(), F_OK) == 0) mediaMpvAlsaDir = alsaCand;
             }
             libDirs.push_back(cand.libDir);
             libDirs.push_back(workspaceDir + "/of_flutter");
@@ -1257,6 +1316,7 @@ public:
             ::close(sv[0]);
             ::fcntl(mUiShmFd, F_SETFD, 0);
             if (mVfbShmFd >= 0) ::fcntl(mVfbShmFd, F_SETFD, 0);
+            if (mAudioShmFd >= 0) ::fcntl(mAudioShmFd, F_SETFD, 0);
             ::fcntl(sv[1], F_SETFD, 0);
 
             // Close all inherited FDs except stdio + our IPC descriptors
@@ -1267,7 +1327,8 @@ public:
                 while ((ent = ::readdir(fdDir)) != nullptr) {
                     if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
                     int fd = std::atoi(ent->d_name);
-                    if (fd >= 3 && fd != dfd && fd != mUiShmFd && fd != mVfbShmFd && fd != sv[1]) {
+                    if (fd >= 3 && fd != dfd && fd != mUiShmFd && fd != mVfbShmFd &&
+                        fd != mAudioShmFd && fd != sv[1]) {
                         toClose.push_back(fd);
                     }
                 }
@@ -1282,6 +1343,11 @@ public:
                 ::setenv("OPENFALCON_VFB_FD", vfbFdEnv.c_str(), 1);
             } else {
                 ::unsetenv("OPENFALCON_VFB_FD");
+            }
+            if (mAudioShmFd >= 0) {
+                ::setenv("OPENFALCON_AUDIO_SHM_FD", audioFdEnv.c_str(), 1);
+            } else {
+                ::unsetenv("OPENFALCON_AUDIO_SHM_FD");
             }
             ::setenv("OPENFALCON_IPC_FD", ipcFdEnv.c_str(), 1);
             ::setenv("LD_LIBRARY_PATH", ldLibPath.c_str(), 1);
@@ -1306,6 +1372,11 @@ public:
                 }
                 if (!mediaMpvAlsaDir.empty()) {
                     ::setenv("ALSA_PLUGIN_DIR", mediaMpvAlsaDir.c_str(), 1);
+                }
+                if (enableOfAudioShm && mAudioShmFd >= 0) {
+                    ::setenv("ALSA_CONFIG_PATH", "/tmp/of-sidecar-alsa.conf", 1);
+                } else if (::access("/tmp/openfalcon_asound.conf", R_OK) == 0) {
+                    ::setenv("ALSA_CONFIG_PATH", "/tmp/openfalcon_asound.conf", 1);
                 }
             } else if (::access(vuePath.c_str(), R_OK) == 0) {
                 ::setenv("OPENFALCON_VUE_RUNTIME", vuePath.c_str(), 1);
@@ -1347,6 +1418,9 @@ public:
         int fl = ::fcntl(mIpcFd, F_GETFL, 0);
         if (fl >= 0) (void)::fcntl(mIpcFd, F_SETFL, fl | O_NONBLOCK);
         mLastRotate180 = initialRotate180;
+        if (mAudioShmFd >= 0) {
+            openfalcon::HostAudioMixer::instance().registerSubEngineRing(appId, mAudioShmFd);
+        }
 
         mCanvasNodeId = mDom->createNode("canvas");
         if (openfalcon::DomNode *root = mDom->getNode(mCanvasNodeId)) {
@@ -1448,9 +1522,13 @@ public:
             mUiShmSize = 0;
         }
         mHdr = nullptr;
+        if (!mAppId.empty()) {
+            openfalcon::HostAudioMixer::instance().unregisterSubEngineRing(mAppId);
+        }
         if (mIpcFd >= 0) { ::close(mIpcFd); mIpcFd = -1; }
         if (mUiShmFd >= 0) { ::close(mUiShmFd); mUiShmFd = -1; }
         if (mVfbShmFd >= 0) { ::close(mVfbShmFd); mVfbShmFd = -1; }
+        if (mAudioShmFd >= 0) { ::close(mAudioShmFd); mAudioShmFd = -1; }
         if (!mSockPath.empty()) {
             ::unlink(mSockPath.c_str());
             mSockPath.clear();
@@ -1668,6 +1746,7 @@ private:
     pid_t mPid = -1;
     int mUiShmFd = -1;
     int mVfbShmFd = -1;
+    int mAudioShmFd = -1;
     int mIpcFd = -1;
     uint8_t *mUiShmMap = nullptr;
     size_t mUiShmSize = 0;
@@ -1761,19 +1840,21 @@ public:
             }
         }
 
-        std::string exe = executableDir();
-        std::string modDir = runtimeModuleDir();
+        mExeDir = executableDir();
+        mModDir = runtimeModuleDir();
         std::vector<std::string> vueCandidates;
         if (const char *envVue = std::getenv("OPENFALCON_VUE_RUNTIME")) {
             if (envVue[0]) vueCandidates.emplace_back(envVue);
         }
         vueCandidates.insert(vueCandidates.end(), {
-            modDir + "/vue.runtime.common.prod.js",
+            mModDir + "/vue.runtime.common.prod.js",
+            mModDir + "/../vue.runtime.common.prod.js",
+            "/userdisk/openfalcon/current/vue.runtime.common.prod.js",
             "/userdisk/openfalcon/vue.runtime.common.prod.js",
             "/usr/share/openfalcon/vue.runtime.common.prod.js",
             "/etc/miniapp/resources/vue.runtime.common.prod.js",
-            exe + "/../third_party/vue2/vue.runtime.common.prod.js",
-            exe + "/../../third_party/vue2/vue.runtime.common.prod.js",
+            mExeDir + "/../third_party/vue2/vue.runtime.common.prod.js",
+            mExeDir + "/../../third_party/vue2/vue.runtime.common.prod.js",
             "./third_party/vue2/vue.runtime.common.prod.js"
         });
         std::string vuePath = findFirstExisting(vueCandidates);
@@ -1783,17 +1864,21 @@ public:
         }
         mVueRuntimeJs = readTextFile(vuePath);
 
-        mHomeAppDir = findFirstExisting({
-            "/usr/share/openfalcon/apps/openpen-home",
-            modDir + "/apps/openpen-home",
-            "/userdisk/openfalcon/apps/openpen-home",
-            exe + "/../apps/openpen-home",
-            exe + "/../../apps/openpen-home",
-            "./apps/openpen-home"
-        });
+        mHomeAppDir = resolveBuiltinAppDir("openpen-home");
         if (mHomeAppId == "openpen-home" && mHomeAppDir.empty()) {
-            fprintf(stderr, "[OpenFalcon] Cannot find built-in apps/openpen-home\n");
-            return false;
+            if (!mProfile.stockHomeAppId.empty()) {
+                fprintf(stderr, "[OpenFalcon] Built-in openpen-home missing; falling back to stock home %s\n",
+                        mProfile.stockHomeAppId.c_str());
+                mHomeAppId = mProfile.stockHomeAppId;
+                mProfile.defaultHomeAppId = mProfile.stockHomeAppId;
+            } else {
+                fprintf(stderr, "[OpenFalcon] Cannot find built-in apps/openpen-home\n");
+                return false;
+            }
+        }
+        if (mProfile.topPanelAppId == "openfalcon-sysui" && resolveBuiltinAppDir("openfalcon-sysui").empty()) {
+            mProfile.topPanelAppId = mProfile.stockTopPanelAppId;
+            openfalcon::setActiveDeviceProfile(mProfile);
         }
 
         if (!mWindow.init(mProfile.stripMode, mProfile.screenWidth, mProfile.screenHeight,
@@ -1836,6 +1921,11 @@ public:
             if (phase == openfalcon::TouchPhase::Down && mPanelSlide.active && mPanelSlide.settling) {
                 commitPanelSlideFinish();
             }
+            openfalcon::vhalNotifyLogicalTouch(static_cast<int>(phase),
+                                             static_cast<int>(std::lround(lx)),
+                                             static_cast<int>(std::lround(ly)),
+                                             mWindow.logicalWidth(),
+                                             mWindow.logicalHeight());
             auto *dom = activeDom();
             if (mBackend && mBackend->onTouchIntercept(phase, lx, ly, eventTimeMs,
                                                        mCurrentAppId, mHomeAppId, dom)) {
@@ -1900,8 +1990,14 @@ public:
             if (mProfile.quirks.resolveHomeAliasFromRegistry) {
                 std::string resolvedHome = mPkgMgr.resolveAppIdAlias(tmpCtx, "HOME");
                 if (!resolvedHome.empty() && resolvedHome != "HOME") {
-                    std::lock_guard<std::mutex> lk(mControlMutex);
-                    mHomeAppId = resolvedHome;
+                    if (mProfile.stockHomeAppId.empty()) {
+                        mProfile.stockHomeAppId = resolvedHome;
+                        openfalcon::setActiveDeviceProfile(mProfile);
+                    }
+                    if (openfalcon::loadShellModePref(mProfile) == "stock" || mHomeAppId != "openpen-home") {
+                        std::lock_guard<std::mutex> lk(mControlMutex);
+                        mHomeAppId = resolvedHome;
+                    }
                 }
             }
             JS_FreeContext(tmpCtx);
@@ -2023,6 +2119,87 @@ public:
         };
         if (mBackend) {
             mBackend->init(mProfile, &mWindow, &mPkgMgr, hostCbs);
+        }
+        if (!mIsSubEngine) {
+            auto &hal = openfalcon::DeviceHalHub::instance();
+            hal.init(mProfile, &mWindow);
+            hal.setRouteChangedCallback([this](const openfalcon::AudioRouteState &prev,
+                                               const openfalcon::AudioRouteState &curr,
+                                               bool hardwareDisconnect) {
+                openfalcon::HostAudioMixer::instance().notifyRouteChanged();
+                if (hardwareDisconnect) {
+                    openfalcon::MediaSessionManager::instance().handleBecomingNoisy();
+                }
+                if (prev.btConnected != curr.btConnected) {
+                    openfalcon::NotificationPostOptions nopts;
+                    nopts.appId = mProfile.topPanelAppId.empty() ? std::string("openfalcon-sysui") : mProfile.topPanelAppId;
+                    nopts.appName = "音频";
+                    nopts.tag = "audio_route";
+                    nopts.title = curr.btConnected ? "蓝牙音频已连接" : "音频输出已切换";
+                    nopts.body = curr.btConnected ? ("当前输出: " + curr.deviceName)
+                                                  : "蓝牙已断开，已切回设备扬声器";
+                    nopts.priority = openfalcon::NotificationPriority::Default;
+                    openfalcon::NotificationCenter::instance().post(nopts);
+                }
+                postMainCallback([this]() { mWindow.markDirty(); });
+            });
+            auto &mixer = openfalcon::HostAudioMixer::instance();
+            mixer.start();
+            mixer.setActivityCallback([this](const std::string &appId, bool outputting) {
+                openfalcon::MediaSessionManager::instance().reportImplicitActivity(appId, outputting, false);
+                postMainCallback([this]() { mWindow.markDirty(); });
+            });
+            auto &media = openfalcon::MediaSessionManager::instance();
+            media.setMetadataResolver([this](const std::string &appId, std::string &outName, std::string &outIcon) {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                auto it = mAppMetaCache.find(appId);
+                if (it != mAppMetaCache.end()) {
+                    outName = it->second.first;
+                    outIcon = it->second.second;
+                }
+            });
+            media.setActionDispatcher([this](const std::string &appId,
+                                             openfalcon::MediaControlAction action,
+                                             int64_t seekMs) {
+                postMainCallback([this, appId, action, seekMs]() {
+                    dispatchMediaControlOnMain(appId, action, seekMs);
+                });
+            });
+            media.setChangeCallback([this]() {
+                postMainCallback([this]() { mWindow.markDirty(); });
+            });
+            auto &nc = openfalcon::NotificationCenter::instance();
+            nc.setHeadsUpCallback([this](const openfalcon::NotificationItem &item) {
+                postMainCallback([this, item]() {
+                    if (!mProfile.topPanelAppId.empty() && mCurrentAppId == mProfile.topPanelAppId) {
+                        return;
+                    }
+                    std::string appName = item.appName;
+                    if (appName.empty() && !item.appId.empty()) {
+                        std::lock_guard<std::mutex> lk(mControlMutex);
+                        auto it = mAppMetaCache.find(item.appId);
+                        if (it != mAppMetaCache.end()) appName = it->second.first;
+                    }
+                    mWindow.showHeadsUpBanner(item.id, appName, item.title, item.body, item.actionUrl, 3200);
+                });
+            });
+            nc.setChangeCallback([this]() {
+                postMainCallback([this]() { mWindow.markDirty(); });
+            });
+            mWindow.setHeadsUpActionCallback([this](const std::string &actionUrl) {
+                if (actionUrl.empty()) return;
+                std::string rest = actionUrl;
+                if (rest.rfind("falcon://", 0) == 0) rest = rest.substr(9);
+                while (!rest.empty() && rest[0] == '/') rest.erase(0, 1);
+                size_t sl = rest.find('/');
+                std::string appPart = (sl != std::string::npos) ? rest.substr(0, sl) : rest;
+                std::string pagePart = (sl != std::string::npos) ? rest.substr(sl + 1) : std::string("index");
+                if (pagePart.empty()) pagePart = "index";
+                std::string targetId = resolveAppAlias(appPart);
+                if (!targetId.empty()) {
+                    launchApp(targetId, pagePart, false, true);
+                }
+            });
         }
 
         if (mStockPkgObsId == 0) {
@@ -2159,8 +2336,10 @@ public:
         auto apps = mPkgMgr.listInstalledApps(parseCtx, true);
         std::unordered_map<std::string, std::string> dirCache;
         std::unordered_map<std::string, std::string> aliasCache;
+        std::unordered_map<std::string, std::pair<std::string, std::string>> metaCache;
         for (const auto &a : apps) {
             if (a.appid.empty()) continue;
+            metaCache[a.appid] = {a.appName, a.iconPath};
             if (!a.pkgDir.empty()) {
                 dirCache[a.appid] = openfalcon::resolveAppDataDirectory(a.appid, a.pkgDir);
             }
@@ -2187,6 +2366,7 @@ public:
         std::lock_guard<std::mutex> lk(mControlMutex);
         mAppDataDirCache.swap(dirCache);
         mAppAliasCache.swap(aliasCache);
+        mAppMetaCache.swap(metaCache);
     }
 
     bool findAppFast(const std::string &idOrAlias, openfalcon::MiniAppInfo &outInfo) {
@@ -2220,8 +2400,48 @@ public:
         return openfalcon::resolveAppDataDirectory(appId);
     }
 
+    std::string resolveBuiltinAppDir(const std::string &appId) const {
+        if (appId.empty()) return {};
+        return findFirstExisting({
+            mModDir + "/../apps/" + appId,
+            mModDir + "/apps/" + appId,
+            "/userdisk/openfalcon/current/apps/" + appId,
+            "/userdisk/openfalcon/apps/" + appId,
+            "/usr/share/openfalcon/apps/" + appId,
+            mExeDir + "/../apps/" + appId,
+            mExeDir + "/../../apps/" + appId,
+            "./apps/" + appId
+        });
+    }
+
+    void setShellModeOnMain(const std::string &mode) {
+        const std::string norm = (mode == "stock" && !mProfile.stockHomeAppId.empty()) ? "stock" : "openfalcon";
+        if (norm == "openfalcon" && resolveBuiltinAppDir("openpen-home").empty()) {
+            mWindow.showToast("未安装 OpenFalcon 桌面资源", 2200);
+            return;
+        }
+        openfalcon::saveShellModePref(norm, mProfile);
+        openfalcon::applyShellModeToProfile(mProfile, norm);
+        if (mProfile.topPanelAppId == "openfalcon-sysui" && resolveBuiltinAppDir("openfalcon-sysui").empty()) {
+            mProfile.topPanelAppId = mProfile.stockTopPanelAppId;
+        }
+        openfalcon::setActiveDeviceProfile(mProfile);
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            mHomeAppId = mProfile.defaultHomeAppId;
+        }
+        mAppBackStack.clear();
+        syncPackagesAndNotifyHome();
+        if (!mProfile.topPanelAppId.empty() && mProfile.memory.maxIdleBackgroundApps > 0) {
+            mTopPanelPrewarmPending = true;
+            mTopPanelPrewarmDueMs = monotonicNowMs() + 500;
+        }
+        launchApp(mHomeAppId, "index", /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
+    }
+
     std::string resolveAppAlias(const std::string &idOrAlias) {
         if (idOrAlias.empty()) return idOrAlias;
+        if (idOrAlias == "HOME" || idOrAlias == "home") return mHomeAppId;
         if (mMainThreadId != 0 && jquick_thread_get_current() != mMainThreadId) {
             std::lock_guard<std::mutex> lk(mControlMutex);
             if (idOrAlias == mHomeAppId) return idOrAlias;
@@ -2327,6 +2547,7 @@ public:
                 std::lock_guard<std::mutex> lk(mControlMutex);
                 mAcceptingControlTasks = false;
                 leftover.swap(mPendingControlTasks);
+                mPendingMainCallbacks.clear();
                 oldActiveLooper = std::move(mActiveLooper);
             }
             for (auto &task : leftover) {
@@ -2354,6 +2575,18 @@ public:
             mBootstrapLooper->stop();
             mBootstrapLooper->clearPendingTasks();
             mBootstrapLooper = JQuick::sp<JQuick::Looper>();
+        }
+        if (!mIsSubEngine) {
+            mWindow.setHeadsUpActionCallback(nullptr);
+            openfalcon::NotificationCenter::instance().setHeadsUpCallback(nullptr);
+            openfalcon::NotificationCenter::instance().setChangeCallback(nullptr);
+            openfalcon::MediaSessionManager::instance().setMetadataResolver(nullptr);
+            openfalcon::MediaSessionManager::instance().setActionDispatcher(nullptr);
+            openfalcon::MediaSessionManager::instance().setChangeCallback(nullptr);
+            openfalcon::HostAudioMixer::instance().setActivityCallback(nullptr);
+            openfalcon::HostAudioMixer::instance().shutdown();
+            openfalcon::DeviceHalHub::instance().setRouteChangedCallback(nullptr);
+            openfalcon::DeviceHalHub::instance().shutdown();
         }
         if (mBackend) {
             mBackend->shutdown();
@@ -2469,6 +2702,9 @@ public:
                 mBackgroundSessions.erase(mBackgroundSessions.begin() + static_cast<std::ptrdiff_t>(i));
 
                 if (mWindow.isImeActive()) mWindow.closeIme("", false);
+        if (!mProfile.topPanelAppId.empty() && appId == mProfile.topPanelAppId) {
+            mWindow.dismissHeadsUpBanner();
+        }
                 presentPendingPressBeforeTransition();
                 if (mSession) {
                     if (forceCloseCurrent && !isProtectedResidentApp(mSession->appId)) {
@@ -2510,6 +2746,7 @@ public:
                     JQuick::setTopApp(mCurrentAppId);
                     JQuick::Looper::setMainLooper(mBootstrapLooper);
                     openfalcon::vhalSetCurrentAppId(mCurrentAppId);
+                    openfalcon::vhalSetForegroundAppId(mCurrentAppId);
                     if (mBackend) mBackend->onActiveDomChanged(mSession->domBridge.get());
                     mSession->domBridge->setForeground(true);
                     mSession->subEngine->sendRotate180(mWindow.isRotated180());
@@ -2641,8 +2878,12 @@ public:
             mPkgMgr.invalidateCache();
             openfalcon::reloadStockPackageBridge();
         }
-        if (appId == "openpen-home" && !mHomeAppDir.empty()) {
-            workspaceDir = mHomeAppDir;
+        std::string builtinDir;
+        if (appId == "openpen-home" || appId == "openfalcon-sysui") {
+            builtinDir = resolveBuiltinAppDir(appId);
+        }
+        if (!builtinDir.empty()) {
+            workspaceDir = builtinDir;
         } else {
             openfalcon::MiniAppInfo info;
             if (!findAppFast(appId, info) || info.pkgDir.empty()) {
@@ -2655,6 +2896,9 @@ public:
         }
 
         if (mWindow.isImeActive()) mWindow.closeIme("", false);
+        if (!mProfile.topPanelAppId.empty() && appId == mProfile.topPanelAppId) {
+            mWindow.dismissHeadsUpBanner();
+        }
         presentPendingPressBeforeTransition();
         if (mSession) {
             if (forceCloseCurrent && !isProtectedResidentApp(mSession->appId)) {
@@ -2683,6 +2927,7 @@ public:
         setCrashBreadcrumb(appId.c_str(), "launch", entryPage.c_str());
         std::string dataDir = openfalcon::resolveAppDataDirectory(appId, workspaceDir);
         openfalcon::vhalSetCurrentAppId(appId);
+        openfalcon::vhalSetForegroundAppId(appId);
 
         std::string precomputedGuardTitle;
         std::string precomputedGuardDetail;
@@ -3003,6 +3248,7 @@ public:
                 syncPackagesAndNotifyHome();
             }
             drainCustomEnvUpdates();
+            drainMainCallbacks();
             drainAidEvents();
             drainPendingHostJsMsgs();
             drainJobs();
@@ -3012,6 +3258,7 @@ public:
             int64_t now = monotonicNowMs();
             int64_t nextLooperMs = drainAllLoopersAndJobs();
             drainCustomEnvUpdates();
+            drainMainCallbacks();
             drainAidEvents();
             drainPendingHostJsMsgs();
             drainJobs();
@@ -3175,6 +3422,8 @@ public:
             mWindow.appendPollFds(pfds);
             size_t evStartIdx = pfds.size();
             if (mBackend) mBackend->appendPollFds(pfds);
+            size_t halStartIdx = pfds.size();
+            if (!mIsSubEngine) openfalcon::DeviceHalHub::instance().appendPollFds(pfds);
 #if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
             size_t subEngineIdx = pfds.size();
             int subEngineFd = -1;
@@ -3256,6 +3505,7 @@ public:
             }
             mWindow.processPollEvents(pfds, winStartIdx);
             if (mBackend) mBackend->processPollEvents(pfds, evStartIdx);
+            if (!mIsSubEngine) openfalcon::DeviceHalHub::instance().processPollEvents(pfds, halStartIdx);
 #if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
             if (mSession && mSession->subEngine) {
                 SubEngineHostController *activeSub = mSession->subEngine.get();
@@ -3451,6 +3701,12 @@ private:
 
     bool isAppPlayingAudio(const std::string &appId) const {
         if (appId.empty() || appId == mHomeAppId) return false;
+        if (openfalcon::MediaSessionManager::instance().isAppPlaying(appId)) {
+            return true;
+        }
+        if (openfalcon::HostAudioMixer::instance().isAppOutputtingAudio(appId)) {
+            return true;
+        }
         if (mBackend) {
             auto st = mBackend->queryAudioStatus();
             if (st.playing) {
@@ -3487,9 +3743,21 @@ private:
         };
         hooks.stopAudioForApp = [this](const std::string &targetAppId) {
             if (mBackend) mBackend->stopAudioForApp(targetAppId);
+            openfalcon::AudioPlayerEngine::instance().stopForApp(targetAppId);
+            openfalcon::MediaSessionManager::instance().clearSession(targetAppId);
         };
         hooks.queryAudioStatus = [this]() {
             openfalcon::SessionAudioSnapshot snap;
+            auto ms = openfalcon::MediaSessionManager::instance().currentSession();
+            if (ms.active) {
+                snap.active = true;
+                snap.playing = ms.playing;
+                snap.paused = ms.paused;
+                snap.appId = ms.appId;
+                snap.positionMs = ms.estimatedPositionMs();
+                snap.rate = ms.rate;
+                return snap;
+            }
             if (mBackend) {
                 auto st = mBackend->queryAudioStatus();
                 snap.active = st.active;
@@ -3549,6 +3817,28 @@ private:
                 if (sess->rt) drainRuntimeJobs(sess->rt);
             });
         };
+        hooks.getShellMode = [this]() {
+            if (mHomeAppId == "openpen-home") return std::string("openfalcon");
+            return openfalcon::loadShellModePref(mProfile);
+        };
+        hooks.setShellMode = [this](const std::string &mode) {
+            postMainCallback([this, mode]() { setShellModeOnMain(mode); });
+            return true;
+        };
+        hooks.openControlShade = [this]() {
+            if (mProfile.topPanelAppId.empty()) return false;
+            postMainCallback([this]() {
+                if (!mProfile.topPanelAppId.empty() && mCurrentAppId != mProfile.topPanelAppId) {
+                    launchApp(mProfile.topPanelAppId, "index", false, true);
+                }
+            });
+            return true;
+        };
+        hooks.closeControlShade = [this]() {
+            if (mProfile.topPanelAppId.empty()) return false;
+            postMainCallback([this]() { startAutoCloseTopPanel(); });
+            return true;
+        };
         return hooks;
     }
 
@@ -3581,8 +3871,12 @@ private:
             mPkgMgr.invalidateCache();
             openfalcon::reloadStockPackageBridge();
         }
-        if (appId == "openpen-home" && !mHomeAppDir.empty()) {
-            workspaceDir = mHomeAppDir;
+        std::string builtinDir;
+        if (appId == "openpen-home" || appId == "openfalcon-sysui") {
+            builtinDir = resolveBuiltinAppDir(appId);
+        }
+        if (!builtinDir.empty()) {
+            workspaceDir = builtinDir;
         } else {
             openfalcon::MiniAppInfo info;
             if (!findAppFast(appId, info) || info.pkgDir.empty()) return nullptr;
@@ -4335,24 +4629,9 @@ private:
         if (!sub) return;
         const std::string &m = rpc.method;
         if (m == "device.getInfo") {
-            int batPct = 100;
-            bool batCharging = false;
-            for (const auto &bp : mProfile.hal.batteryPaths) {
-                if (bp.empty()) continue;
-                std::string capTxt = readSmallTextFile(bp + "/capacity");
-                if (!capTxt.empty()) {
-                    batPct = std::clamp(std::atoi(capTxt.c_str()), 0, 100);
-                    std::string stTxt = readSmallTextFile(bp + "/status");
-                    batCharging = (stTxt.find("Charging") != std::string::npos ||
-                                   stTxt.find("Full") != std::string::npos);
-                    break;
-                }
-            }
-            int brightness = mProfile.hal.backlightDefault;
-            if (!mProfile.hal.backlightPath.empty()) {
-                std::string blTxt = readSmallTextFile(mProfile.hal.backlightPath);
-                if (!blTxt.empty()) brightness = std::atoi(blTxt.c_str());
-            }
+            auto &hal = openfalcon::DeviceHalHub::instance();
+            const openfalcon::HalBatteryStatus bat = hal.getBatteryStatus();
+            const int brightness = hal.getBacklightRaw();
             const openfalcon::PenGripHand grip = mWindow.gripHand();
             const std::string dataDir =
                 mSession ? mSession->dataDir : openfalcon::resolveAppDataDirectory(mCurrentAppId, mCurrentWorkspace);
@@ -4382,8 +4661,8 @@ private:
                 openfalcon::gripHandToString(grip),
                 mProfile.supportsLeftHandMode ? "true" : "false",
                 mWindow.screenRotationDeg(),
-                batPct,
-                batCharging ? "true" : "false",
+                bat.level,
+                bat.charging ? "true" : "false",
                 brightness,
                 std::max(1, mProfile.hal.backlightMax),
                 readMemAvailableKB(),
@@ -4395,19 +4674,12 @@ private:
             return;
         }
         if (m == "device.setBrightness") {
-            int maxBl = std::max(1, mProfile.hal.backlightMax);
-            int val = std::clamp(jsonExtractFieldInt(rpc.argsJson, "value", mProfile.hal.backlightDefault), 0, maxBl);
-            bool wrote = false;
-            if (!mProfile.hal.backlightPath.empty()) {
-                if (FILE *fp = ::fopen(mProfile.hal.backlightPath.c_str(), "w")) {
-                    std::fprintf(fp, "%d\n", val);
-                    ::fclose(fp);
-                    wrote = true;
-                }
-            }
+            auto &hal = openfalcon::DeviceHalHub::instance();
+            int val = jsonExtractFieldInt(rpc.argsJson, "value", mProfile.hal.backlightDefault);
+            bool wrote = hal.setBacklightRaw(val);
             sub->sendChannelRpcResp(rpc.reqId, true,
                                     std::string("{\"ok\":") + (wrote ? "true" : "false") +
-                                        ",\"brightness\":" + std::to_string(val) + "}");
+                                        ",\"brightness\":" + std::to_string(hal.getBacklightRaw()) + "}");
             return;
         }
         if (m == "device.setGripHand") {
@@ -4417,8 +4689,7 @@ private:
                 grip = mProfile.supportsLeftHandMode
                            ? openfalcon::parseGripHand(handStr, grip)
                            : openfalcon::PenGripHand::Right;
-                openfalcon::saveGripHand(grip);
-                mWindow.setGripHand(grip);
+                openfalcon::DeviceHalHub::instance().setGripHand(grip);
                 openfalcon::setActiveWindowRotated180(mWindow.isRotated180());
                 sub->syncRotate180(mWindow.isRotated180());
                 mWindow.markDirty();
@@ -4437,42 +4708,9 @@ private:
             return;
         }
         if (m == "audio.getVolume" || m == "audio.setVolume") {
-            static int sCachedVolPct = 60;
-            auto runAmixer = [](const std::string &cmd) -> std::string {
-                std::string out;
-                if (FILE *fp = ::popen(cmd.c_str(), "r")) {
-                    char buf[256];
-                    while (std::fgets(buf, sizeof(buf), fp)) out += buf;
-                    ::pclose(fp);
-                }
-                return out;
-            };
-            auto parseAmixerPct = [](const std::string &out, int &outPct) -> bool {
-                size_t lb = out.find('[');
-                size_t pc = (lb != std::string::npos) ? out.find("%]", lb) : std::string::npos;
-                if (pc == std::string::npos) return false;
-                outPct = std::clamp(std::atoi(out.substr(lb + 1, pc - lb - 1).c_str()), 0, 100);
-                return true;
-            };
-            const int profCard = mProfile.hal.alsaCard;
-            std::vector<std::pair<int, std::string>> mixerCands = {
-                {1, "Master"},
-                {profCard, "Master"},
-            };
-            if (!mProfile.hal.alsaVolumeControl.empty()) {
-                mixerCands.emplace_back(profCard, mProfile.hal.alsaVolumeControl);
-            }
+            auto &hal = openfalcon::DeviceHalHub::instance();
             if (m == "audio.getVolume") {
-                int pct = sCachedVolPct;
-                for (const auto &mc : mixerCands) {
-                    char cmd[192];
-                    std::snprintf(cmd, sizeof(cmd), "amixer -c %d sget '%s' 2>/dev/null",
-                                  mc.first, mc.second.c_str());
-                    if (parseAmixerPct(runAmixer(cmd), pct)) {
-                        sCachedVolPct = pct;
-                        break;
-                    }
-                }
+                int pct = hal.getVolumePercent();
                 char buf[96];
                 std::snprintf(buf, sizeof(buf), "{\"percent\":%d,\"level\":%.4f}",
                               pct, static_cast<double>(pct) / 100.0);
@@ -4487,23 +4725,103 @@ private:
                     pct = static_cast<int>(std::lround(parsed["level"].number_value() * 100.0));
                 }
             }
-            if (pct < 0) pct = sCachedVolPct;
-            pct = std::clamp(pct, 0, 100);
-            sCachedVolPct = pct;
-            bool okSet = false;
-            for (const auto &mc : mixerCands) {
-                char cmd[192];
-                std::snprintf(cmd, sizeof(cmd), "amixer -c %d -q sset '%s' %d%% 2>/dev/null",
-                              mc.first, mc.second.c_str(), pct);
-                if (::system(cmd) == 0) {
-                    okSet = true;
-                    break;
-                }
-            }
+            if (pct < 0) pct = hal.getVolumePercent();
+            bool okSet = hal.setVolumePercent(pct);
+            int actualPct = hal.getVolumePercent();
             char buf[112];
             std::snprintf(buf, sizeof(buf), "{\"ok\":%s,\"percent\":%d,\"level\":%.4f}",
-                          okSet ? "true" : "false", pct, static_cast<double>(pct) / 100.0);
+                          okSet ? "true" : "false", actualPct, static_cast<double>(actualPct) / 100.0);
             sub->sendChannelRpcResp(rpc.reqId, true, buf);
+            return;
+        }
+        if (m == "audio.getRoute") {
+            const auto rt = openfalcon::DeviceHalHub::instance().currentAudioRoute();
+            char buf[512];
+            std::snprintf(buf, sizeof(buf),
+                          "{\"kind\":\"%s\",\"deviceName\":\"%s\",\"btMac\":\"%s\","
+                          "\"btConnected\":%s,\"manualSpeakerOverride\":%s}",
+                          openfalcon::audioOutputKindToString(rt.kind),
+                          jsonEscapeStr(rt.deviceName).c_str(),
+                          jsonEscapeStr(rt.btMac).c_str(),
+                          rt.btConnected ? "true" : "false",
+                          rt.manualSpeakerOverride ? "true" : "false");
+            sub->sendChannelRpcResp(rpc.reqId, true, buf);
+            return;
+        }
+        if (m == "audio.setManualSpeaker") {
+            std::string err;
+            JQuick::Json parsed = JQuick::Json::parse(rpc.argsJson, err);
+            bool force = (err.empty() && parsed.is_object() && parsed["force"].is_bool())
+                             ? parsed["force"].bool_value()
+                             : false;
+            bool ok = openfalcon::DeviceHalHub::instance().setManualSpeakerOverride(force);
+            sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            return;
+        }
+        if (m == "media.updateSession") {
+            if (!mCurrentAppId.empty()) {
+                std::string err;
+                JQuick::Json p = JQuick::Json::parse(rpc.argsJson, err);
+                if (err.empty() && p.is_object()) {
+                    openfalcon::MediaSessionUpdate upd;
+                    if (p["title"].is_string()) { upd.hasTitle = true; upd.title = p["title"].string_value(); }
+                    if (p["artist"].is_string()) { upd.hasArtist = true; upd.artist = p["artist"].string_value(); }
+                    if (p["coverUri"].is_string()) { upd.hasCoverUri = true; upd.coverUri = p["coverUri"].string_value(); }
+                    if (p["durationMs"].is_number()) { upd.hasDurationMs = true; upd.durationMs = static_cast<int64_t>(p["durationMs"].number_value()); }
+                    if (p["positionMs"].is_number()) { upd.hasPositionMs = true; upd.positionMs = static_cast<int64_t>(p["positionMs"].number_value()); }
+                    if (p["rate"].is_number()) { upd.hasRate = true; upd.rate = p["rate"].number_value(); }
+                    if (p["playing"].is_bool()) { upd.hasPlaying = true; upd.playing = p["playing"].bool_value(); }
+                    if (p["paused"].is_bool()) { upd.hasPaused = true; upd.paused = p["paused"].bool_value(); }
+                    if (p["capabilitiesMask"].is_number()) {
+                        upd.hasCapabilitiesMask = true;
+                        upd.capabilitiesMask = static_cast<uint32_t>(p["capabilitiesMask"].int_value());
+                    }
+                    openfalcon::MediaSessionManager::instance().updateExplicitSession(mCurrentAppId, upd);
+                }
+            }
+            sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":true}");
+            return;
+        }
+        if (m == "media.clearSession") {
+            if (!mCurrentAppId.empty()) {
+                openfalcon::MediaSessionManager::instance().clearSession(mCurrentAppId);
+            }
+            sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":true}");
+            return;
+        }
+        if (m == "notification.post") {
+            std::string err;
+            JQuick::Json p = JQuick::Json::parse(rpc.argsJson, err);
+            uint64_t id = 0;
+            if (err.empty() && p.is_object()) {
+                openfalcon::NotificationPostOptions opts;
+                opts.appId = mCurrentAppId;
+                if (p["appName"].is_string()) opts.appName = p["appName"].string_value();
+                if (p["tag"].is_string()) opts.tag = p["tag"].string_value();
+                if (p["title"].is_string()) opts.title = p["title"].string_value();
+                if (p["body"].is_string()) opts.body = p["body"].string_value();
+                if (p["actionUrl"].is_string()) opts.actionUrl = p["actionUrl"].string_value();
+                if (p["ongoing"].is_bool()) opts.ongoing = p["ongoing"].bool_value();
+                if (p["headsUp"].is_bool()) opts.headsUp = p["headsUp"].bool_value();
+                if (p["priority"].is_number()) {
+                    int pv = p["priority"].int_value();
+                    opts.priority = (pv <= 0) ? openfalcon::NotificationPriority::Low
+                                  : (pv >= 2) ? openfalcon::NotificationPriority::High
+                                              : openfalcon::NotificationPriority::Default;
+                }
+                id = openfalcon::NotificationCenter::instance().post(opts);
+            }
+            sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"id\":") + std::to_string(id) + "}");
+            return;
+        }
+        if (m == "notification.dismiss") {
+            std::string err;
+            JQuick::Json p = JQuick::Json::parse(rpc.argsJson, err);
+            uint64_t id = (err.empty() && p.is_object() && p["id"].is_number())
+                              ? static_cast<uint64_t>(p["id"].number_value())
+                              : 0ULL;
+            bool ok = openfalcon::NotificationCenter::instance().dismiss(id);
+            sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
             return;
         }
         if (m == "app.finish") {
@@ -4527,6 +4845,80 @@ private:
         sub->sendChannelRpcResp(rpc.reqId, false, "\"unknown method: " + jsonEscapeStr(m) + "\"");
     }
 #endif
+
+    void postMainCallback(std::function<void()> fn) {
+        if (!fn) return;
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            mPendingMainCallbacks.push_back(std::move(fn));
+        }
+        wakeMainLooper();
+    }
+
+    void drainMainCallbacks() {
+        std::vector<std::function<void()>> batch;
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            if (mPendingMainCallbacks.empty()) return;
+            batch.swap(mPendingMainCallbacks);
+        }
+        for (auto &fn : batch) {
+            if (fn) fn();
+        }
+    }
+
+    void dispatchMediaControlOnMain(const std::string &appId,
+                                    openfalcon::MediaControlAction action,
+                                    int64_t seekMs) {
+        auto &audio = openfalcon::AudioPlayerEngine::instance();
+        const auto st = audio.status();
+        if (st.active && (appId.empty() || st.appId == appId)) {
+            bool handledAudio = true;
+            switch (action) {
+                case openfalcon::MediaControlAction::Play:
+                    audio.resume(st.uuid);
+                    break;
+                case openfalcon::MediaControlAction::Pause:
+                    audio.pause(st.uuid);
+                    break;
+                case openfalcon::MediaControlAction::Toggle:
+                    if (st.playing && !st.paused) audio.pause(st.uuid);
+                    else audio.resume(st.uuid);
+                    break;
+                case openfalcon::MediaControlAction::Stop:
+                    audio.stop(st.uuid);
+                    break;
+                case openfalcon::MediaControlAction::Seek:
+                    audio.seek(seekMs, st.uuid);
+                    break;
+                default:
+                    handledAudio = false;
+                    break;
+            }
+            if (handledAudio) return;
+        }
+        JsSession *target = appId.empty() ? mSession.get() : findLiveSession(appId);
+        if (!target) return;
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+        if (target->subEngine && target->subEngine->kind() == SubEngineKind::FlutterV1) {
+            std::string raw = std::string("{\"action\":\"") + openfalcon::mediaControlActionToString(action) +
+                              "\",\"seekMs\":" + std::to_string(seekMs) + "}";
+            target->subEngine->sendAidEvent("media_action", raw);
+            return;
+        }
+#endif
+        if (target->ctx) {
+            withSessionLooperScope(target, [&]() {
+                std::string js = std::string("if (typeof __of_dispatch_media_action === 'function') { "
+                                             "__of_dispatch_media_action('") +
+                                 openfalcon::mediaControlActionToString(action) + "'," +
+                                 std::to_string(seekMs) + "); }";
+                JSValue r = JS_Eval(target->ctx, js.c_str(), js.size(), "<media_action>", JS_EVAL_TYPE_GLOBAL);
+                JS_FreeValue(target->ctx, r);
+                if (target->rt) drainRuntimeJobs(target->rt);
+            });
+        }
+    }
 
     void drainAidEvents() {
         std::vector<std::pair<std::string, std::string>> batch;
@@ -5029,6 +5421,9 @@ private:
         if (mBackend) mBackend->onSessionClosing(s->domBridge.get(), s->appId);
         if (!s->appId.empty()) {
             if (mBackend) mBackend->stopAudioForApp(s->appId);
+            openfalcon::AudioPlayerEngine::instance().stopForApp(s->appId);
+            openfalcon::MediaSessionManager::instance().clearSession(s->appId);
+            openfalcon::vhalCleanupForSessionClosing(s->appId);
             if (mLastNativePluginAppId == s->appId) {
                 mLastNativePluginAppId.clear();
             }
@@ -7230,6 +7625,8 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     std::unique_ptr<openfalcon::IPlatformBackend> mBackend;
 
     std::string mVueRuntimeJs;
+    std::string mExeDir;
+    std::string mModDir;
     std::string mHomeAppDir;
 
     JSRuntime *mRt = nullptr;
@@ -7643,6 +8040,8 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     bool mAcceptingControlTasks = false;
     std::unordered_map<std::string, std::string> mAppDataDirCache;
     std::unordered_map<std::string, std::string> mAppAliasCache;
+    std::unordered_map<std::string, std::pair<std::string, std::string>> mAppMetaCache;
+    std::vector<std::function<void()>> mPendingMainCallbacks;
     std::string mCurrentAppIdCopy;
     struct LastLaunchSnapshot {
         std::string appId;

@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/audio_player.h"
+#include "openfalcon/host_audio_mixer.h"
+#include "openfalcon/media_session.h"
 
-#if defined(OF_HAVE_ASOUND)
-#include <alsa/asoundlib.h>
-#endif
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -37,6 +36,14 @@ bool isRemoteUrl(const std::string &s) {
            s.rfind("https://", 0) == 0 ||
            s.rfind("rtsp://", 0) == 0 ||
            s.rfind("rtmp://", 0) == 0;
+}
+
+std::string extractSourceTitleHint(const std::string &src) {
+    if (src.empty()) return {};
+    size_t q = src.find('?');
+    std::string clean = (q == std::string::npos) ? src : src.substr(0, q);
+    size_t sl = clean.rfind('/');
+    return (sl == std::string::npos) ? clean : clean.substr(sl + 1);
 }
 
 std::string buildAtempoFilter(double rate) {
@@ -179,25 +186,13 @@ pid_t spawnFfmpegDecoder(const std::string &source, int64_t startMs, double rate
     return pid;
 }
 
-void scalePcmVolume(int16_t *samples, size_t sampleCount, double gain) {
-    if (std::fabs(gain - 1.0) < 0.005) return;
-    if (gain <= 0.0005) {
-        std::memset(samples, 0, sampleCount * sizeof(int16_t));
-        return;
-    }
-    int32_t scaleQ15 = static_cast<int32_t>(std::round(std::clamp(gain, 0.0, 2.0) * 32768.0));
-    for (size_t i = 0; i < sampleCount; ++i) {
-        int32_t v = (static_cast<int32_t>(samples[i]) * scaleQ15) >> 15;
-        samples[i] = static_cast<int16_t>(std::clamp(v, -32768, 32767));
-    }
-}
-
 } // namespace
 
 struct AudioPlayerEngine::ActiveStream {
     std::string uuid;
     std::string appId;
     std::string source;
+    std::string titleHint;
     int64_t startMs = 0;
     std::atomic<int64_t> currentPosMs{0};
     double rate = 1.0;
@@ -213,6 +208,7 @@ struct AudioPlayerEngine::ActiveStream {
     std::condition_variable stateCv;
     pid_t decoderPid = -1;
     int pipeFd = -1;
+    std::shared_ptr<HostAudioMixer::InternalStream> mixerStream;
     std::thread worker;
 
     void requestAbort() {
@@ -223,9 +219,8 @@ struct AudioPlayerEngine::ActiveStream {
             if (decoderPid > 0) {
                 kill(decoderPid, SIGKILL);
             }
-            if (pipeFd >= 0) {
-                // Shutdown/close read end on worker exit; killing child closes write end immediately,
-                // which unblocks any read() in < 1 ms without fd-reuse races!
+            if (mixerStream) {
+                mixerStream->close();
             }
         }
         stateCv.notify_all();
@@ -254,6 +249,7 @@ void AudioPlayerEngine::stopLocked(std::unique_lock<std::mutex> &lk) {
     if (old->worker.joinable() && old->worker.get_id() != std::this_thread::get_id()) {
         old->worker.join();
     }
+    MediaSessionManager::instance().reportImplicitActivity(old->appId, false, false);
     lk.lock();
 }
 
@@ -299,6 +295,7 @@ bool AudioPlayerEngine::play(const std::string &appId,
     stream->uuid = uuidBuf;
     stream->appId = appId;
     stream->source = normSrc;
+    stream->titleHint = extractSourceTitleHint(normSrc);
     stream->startMs = clampedStartMs;
     stream->currentPosMs.store(clampedStartMs, std::memory_order_relaxed);
     stream->rate = clampedRate;
@@ -309,11 +306,21 @@ bool AudioPlayerEngine::play(const std::string &appId,
     outUuid = stream->uuid;
     mCurrent = stream;
 
+    MediaSessionManager::instance().requestAudioFocus(appId, AudioFocusType::Gain);
+    MediaSessionManager::instance().reportImplicitActivity(
+        appId, true, false, stream->titleHint, clampedStartMs, -1, clampedRate);
+
     stream->worker = std::thread([this, stream]() {
         pthread_setname_np(pthread_self(), "of_audio_out");
         int64_t passStartMs = stream->startMs;
         bool hadError = false;
         std::string errMsg;
+
+        auto mixerStream = HostAudioMixer::instance().createInternalStream(stream->appId);
+        {
+            std::lock_guard<std::mutex> slk(stream->stateMutex);
+            stream->mixerStream = mixerStream;
+        }
 
         for (;;) {
             if (stream->stopRequested.load(std::memory_order_acquire)) break;
@@ -335,118 +342,22 @@ bool AudioPlayerEngine::play(const std::string &appId,
                 kill(pid, SIGKILL);
             }
 
-#if defined(OF_HAVE_ASOUND)
-            snd_pcm_t *pcm = nullptr;
-            bool pcmReady = false;
-#else
-            pid_t sinkPid = -1;
-            int sinkWriteFd = -1;
-#endif
             std::vector<uint8_t> pcmBuf(kChunkBytes);
             uint64_t framesPlayedThisPass = 0;
             uint64_t totalBytesDecoded = 0;
-
-            auto ensurePcmOpen = [&]() -> bool {
-#if defined(OF_HAVE_ASOUND)
-                if (pcmReady && pcm) return true;
-                if (pcm) {
-                    snd_pcm_close(pcm);
-                    pcm = nullptr;
-                }
-                int rc = snd_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, 0);
-                if (rc < 0) {
-                    rc = snd_pcm_open(&pcm, "plughw:0,0", SND_PCM_STREAM_PLAYBACK, 0);
-                }
-                if (rc < 0 || !pcm) {
-                    errMsg = std::string("ALSA open failed: ") + snd_strerror(rc);
-                    return false;
-                }
-                rc = snd_pcm_set_params(pcm,
-                                        SND_PCM_FORMAT_S16_LE,
-                                        SND_PCM_ACCESS_RW_INTERLEAVED,
-                                        kChannels,
-                                        kSampleRate,
-                                        1,
-                                        120000);
-                if (rc < 0) {
-                    errMsg = std::string("ALSA set_params failed: ") + snd_strerror(rc);
-                    snd_pcm_close(pcm);
-                    pcm = nullptr;
-                    return false;
-                }
-                pcmReady = true;
-                return true;
-#else
-                if (sinkPid > 0 && sinkWriteFd >= 0) return true;
-                int aFds[2] = {-1, -1};
-                if (pipe2(aFds, O_CLOEXEC) != 0) {
-                    errMsg = "aplay pipe failed";
-                    return false;
-                }
-                pid_t ap = fork();
-                if (ap < 0) {
-                    close(aFds[0]);
-                    close(aFds[1]);
-                    errMsg = "aplay fork failed";
-                    return false;
-                }
-                if (ap == 0) {
-                    signal(SIGINT, SIG_DFL);
-                    signal(SIGTERM, SIG_DFL);
-                    signal(SIGPIPE, SIG_DFL);
-                    dup2(aFds[0], STDIN_FILENO);
-                    int devNull = open("/dev/null", O_RDWR);
-                    if (devNull >= 0) {
-                        dup2(devNull, STDOUT_FILENO);
-                        dup2(devNull, STDERR_FILENO);
-                        if (devNull > 2) close(devNull);
-                    }
-                    close(aFds[0]);
-                    close(aFds[1]);
-                    closeExtraFdsFrom(3);
-                    const char *aArgv[] = {"aplay", "-q", "-f", "S16_LE", "-r", "48000", "-c", "2", nullptr};
-                    execvp("aplay", const_cast<char *const *>(aArgv));
-                    _exit(127);
-                }
-                close(aFds[0]);
-                sinkPid = ap;
-                sinkWriteFd = aFds[1];
-                return true;
-#endif
-            };
-
-            auto closeAudioSink = [&](bool drain) {
-#if defined(OF_HAVE_ASOUND)
-                if (pcm) {
-                    if (drain) snd_pcm_drain(pcm);
-                    else snd_pcm_drop(pcm);
-                    snd_pcm_close(pcm);
-                    pcm = nullptr;
-                }
-                pcmReady = false;
-#else
-                if (sinkWriteFd >= 0) {
-                    close(sinkWriteFd);
-                    sinkWriteFd = -1;
-                }
-                if (sinkPid > 0) {
-                    if (!drain) kill(sinkPid, SIGKILL);
-                    int st = 0;
-                    while (waitpid(sinkPid, &st, 0) < 0 && errno == EINTR) {}
-                    sinkPid = -1;
-                }
-#endif
-            };
-
             bool aborted = false;
+
             while (!stream->stopRequested.load(std::memory_order_acquire)) {
                 if (stream->paused.load(std::memory_order_acquire)) {
-                    closeAudioSink(false);
+                    if (mixerStream) mixerStream->setPaused(true);
                     std::unique_lock<std::mutex> slk(stream->stateMutex);
                     stream->stateCv.wait_for(slk, std::chrono::milliseconds(200), [&]() {
                         return stream->stopRequested.load(std::memory_order_acquire) ||
                                !stream->paused.load(std::memory_order_acquire);
                     });
+                    if (!stream->paused.load(std::memory_order_acquire) && mixerStream) {
+                        mixerStream->setPaused(false);
+                    }
                     continue;
                 }
 
@@ -469,61 +380,24 @@ bool AudioPlayerEngine::play(const std::string &appId,
                 }
                 totalBytesDecoded += usableBytes;
 
-                if (!ensurePcmOpen()) {
-                    hadError = true;
-                    aborted = true;
-                    break;
-                }
-
                 double gain = stream->streamGain.load(std::memory_order_relaxed) * this->volume();
                 size_t framesToWrite = usableBytes / kBytesPerFrame;
-                scalePcmVolume(reinterpret_cast<int16_t *>(pcmBuf.data()),
-                               framesToWrite * kChannels,
-                               gain);
-
-                const uint8_t *ptr = pcmBuf.data();
-                size_t remFrames = framesToWrite;
-                while (remFrames > 0 && !stream->stopRequested.load(std::memory_order_acquire)) {
-                    if (stream->paused.load(std::memory_order_acquire)) {
-                        closeAudioSink(false);
-                        break;
-                    }
-#if defined(OF_HAVE_ASOUND)
-                    snd_pcm_sframes_t written = snd_pcm_writei(pcm, ptr, remFrames);
-                    if (written < 0) {
-                        written = snd_pcm_recover(pcm, static_cast<int>(written), 1);
-                        if (written < 0) {
-                            snd_pcm_prepare(pcm);
-                            break;
-                        }
-                        continue;
-                    }
-#else
-                    ssize_t wb = write(sinkWriteFd, ptr, remFrames * kBytesPerFrame);
-                    if (wb <= 0) {
-                        if (wb < 0 && errno == EINTR) continue;
-                        aborted = true;
-                        break;
-                    }
-                    ssize_t written = wb / static_cast<ssize_t>(kBytesPerFrame);
-                    if (written <= 0) break;
-#endif
-                    ptr += static_cast<size_t>(written) * kBytesPerFrame;
-                    remFrames -= static_cast<size_t>(written);
-                    framesPlayedThisPass += static_cast<uint64_t>(written);
-
-                    int64_t mediaElapsedMs = static_cast<int64_t>(
-                        std::llround(static_cast<double>(framesPlayedThisPass) * 1000.0 * stream->rate /
-                                     static_cast<double>(kSampleRate)));
-                    stream->currentPosMs.store(passStartMs + mediaElapsedMs, std::memory_order_relaxed);
+                if (mixerStream) {
+                    mixerStream->setGain(gain);
+                    mixerStream->setPaused(false);
+                    mixerStream->writePcm(reinterpret_cast<const int16_t *>(pcmBuf.data()), framesToWrite);
                 }
+
+                framesPlayedThisPass += static_cast<uint64_t>(framesToWrite);
+                int64_t mediaElapsedMs = static_cast<int64_t>(
+                    std::llround(static_cast<double>(framesPlayedThisPass) * 1000.0 * stream->rate /
+                                 static_cast<double>(kSampleRate)));
+                stream->currentPosMs.store(passStartMs + mediaElapsedMs, std::memory_order_relaxed);
 
                 if (aborted || fill < kChunkBytes) {
                     break; // Reached EOF on partial final chunk
                 }
             }
-
-            closeAudioSink(!stream->stopRequested.load(std::memory_order_acquire) && !aborted && totalBytesDecoded > 0);
 
             int status = 0;
             {
@@ -564,6 +438,14 @@ bool AudioPlayerEngine::play(const std::string &appId,
             stream->currentPosMs.store(0, std::memory_order_relaxed);
         }
 
+        if (mixerStream) {
+            mixerStream->close();
+        }
+        {
+            std::lock_guard<std::mutex> slk(stream->stateMutex);
+            stream->mixerStream.reset();
+        }
+
         stream->finished.store(true, std::memory_order_release);
         bool wasStopped = stream->stopRequested.load(std::memory_order_acquire);
         int64_t finalPos = stream->currentPosMs.load(std::memory_order_relaxed);
@@ -579,6 +461,10 @@ bool AudioPlayerEngine::play(const std::string &appId,
             }
         }
 
+        if (!wasStopped) {
+            MediaSessionManager::instance().reportImplicitActivity(stream->appId, false, false);
+        }
+
         if (!wasStopped && stream->onEvent) {
             if (hadError) {
                 stream->onEvent("error", stream->uuid, stream->appId, finalPos, errMsg);
@@ -592,20 +478,46 @@ bool AudioPlayerEngine::play(const std::string &appId,
 }
 
 bool AudioPlayerEngine::pause(const std::string &uuid) {
-    std::lock_guard<std::mutex> lk(mMutex);
-    if (!mCurrent || mCurrent->finished.load(std::memory_order_acquire)) return false;
-    if (!uuid.empty() && mCurrent->uuid != uuid) return false;
-    mCurrent->paused.store(true, std::memory_order_release);
-    mCurrent->stateCv.notify_all();
+    std::string appId;
+    int64_t posMs = 0;
+    double rate = 1.0;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        if (!mCurrent || mCurrent->finished.load(std::memory_order_acquire)) return false;
+        if (!uuid.empty() && mCurrent->uuid != uuid) return false;
+        mCurrent->paused.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> slk(mCurrent->stateMutex);
+            if (mCurrent->mixerStream) mCurrent->mixerStream->setPaused(true);
+        }
+        mCurrent->stateCv.notify_all();
+        appId = mCurrent->appId;
+        posMs = mCurrent->currentPosMs.load(std::memory_order_relaxed);
+        rate = mCurrent->rate;
+    }
+    MediaSessionManager::instance().reportImplicitActivity(appId, false, true, "", posMs, -1, rate);
     return true;
 }
 
 bool AudioPlayerEngine::resume(const std::string &uuid) {
-    std::lock_guard<std::mutex> lk(mMutex);
-    if (!mCurrent || mCurrent->finished.load(std::memory_order_acquire)) return false;
-    if (!uuid.empty() && mCurrent->uuid != uuid) return false;
-    mCurrent->paused.store(false, std::memory_order_release);
-    mCurrent->stateCv.notify_all();
+    std::string appId;
+    int64_t posMs = 0;
+    double rate = 1.0;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        if (!mCurrent || mCurrent->finished.load(std::memory_order_acquire)) return false;
+        if (!uuid.empty() && mCurrent->uuid != uuid) return false;
+        mCurrent->paused.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> slk(mCurrent->stateMutex);
+            if (mCurrent->mixerStream) mCurrent->mixerStream->setPaused(false);
+        }
+        mCurrent->stateCv.notify_all();
+        appId = mCurrent->appId;
+        posMs = mCurrent->currentPosMs.load(std::memory_order_relaxed);
+        rate = mCurrent->rate;
+    }
+    MediaSessionManager::instance().reportImplicitActivity(appId, true, false, "", posMs, -1, rate);
     return true;
 }
 

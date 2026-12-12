@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import * as ofMod from "openfalcon";
 import * as pm from "pm";
 
 export default {
@@ -11,7 +12,7 @@ export default {
   },
   mounted() {
     this.reload();
-    this.pollTimer = setInterval(() => this.reload(), 4000);
+    this.pollTimer = setInterval(() => this.reload(), 2500);
   },
   beforeDestroy() {
     if (this.pollTimer) {
@@ -26,16 +27,10 @@ export default {
     reload() {
       let running = [];
       let installed = [];
-      let audioSt = null;
-      try {
-        running = (pm.getRunningApps && pm.getRunningApps()) || [];
-      } catch (_) {}
-      try {
-        installed = (pm.getInstalledPackages && pm.getInstalledPackages()) || [];
-      } catch (_) {}
-      try {
-        audioSt = (pm.getAudioStatus && pm.getAudioStatus()) || null;
-      } catch (_) {}
+      let ms = null;
+      try { running = (pm.getRunningApps && pm.getRunningApps()) || []; } catch (_) {}
+      try { installed = (pm.getInstalledPackages && pm.getInstalledPackages()) || []; } catch (_) {}
+      try { ms = ofMod.getMediaSession ? ofMod.getMediaSession() : null; } catch (_) {}
 
       const metaMap = {};
       if (Array.isArray(installed)) {
@@ -44,19 +39,36 @@ export default {
           if (pkg && pkg.appid) metaMap[pkg.appid] = pkg;
         }
       }
+      const visIconMap = {};
+      try {
+        const vlist = ofMod.listAppsWithVisibility ? ofMod.listAppsWithVisibility() : [];
+        if (Array.isArray(vlist)) {
+          for (let i = 0; i < vlist.length; i++) {
+            if (vlist[i] && vlist[i].appid && vlist[i].icon) {
+              visIconMap[vlist[i].appid] = vlist[i].icon;
+            }
+          }
+        }
+      } catch (_) {}
 
       const list = [];
       if (Array.isArray(running)) {
         for (let i = 0; i < running.length; i++) {
           const r = running[i];
-          if (!r || !r.appid || r.appid === "openpen-home") continue;
+          if (!r || !r.appid || r.appid === "openpen-home" || r.appid === "openfalcon-sysui") continue;
           const meta = metaMap[r.appid] || {};
-          const isAudioPlaying = !!(r.playingAudio || (audioSt && audioSt.active && audioSt.playing && audioSt.appid === r.appid));
-          const isAudioPaused = !isAudioPlaying && !!(audioSt && audioSt.active && audioSt.paused && audioSt.appid === r.appid);
+          const isAudioPlaying = !!(r.playingAudio || (ms && ms.active && ms.playing && ms.appId === r.appid));
+          const isAudioPaused = !isAudioPlaying && !!(ms && ms.active && ms.paused && ms.appId === r.appid);
+          let rawIcon = visIconMap[r.appid] || meta.icon || "";
+          if (rawIcon && rawIcon.charAt(0) === "/") rawIcon = "file://" + rawIcon;
+          else if (rawIcon && rawIcon.indexOf("://") < 0 && (meta.installPath || meta.path)) {
+            const base = (meta.installPath || meta.path).replace(/\/$/, "");
+            rawIcon = "file://" + base + "/" + rawIcon;
+          }
           list.push({
             appid: r.appid,
             appName: meta.appName || r.appid,
-            icon: meta.icon || "",
+            icon: rawIcon,
             version: meta.version || "1.0",
             playingAudio: isAudioPlaying,
             pausedAudio: isAudioPaused
@@ -76,6 +88,11 @@ export default {
       if (!item || !item.appid) return;
       pm.startApp(item.appid, "index");
     },
+    toggleAudio(e) {
+      if (e && e.stopPropagation) e.stopPropagation();
+      ofMod.dispatchMediaControl("toggle", 0);
+      setTimeout(() => this.reload(), 80);
+    },
     closeOne(item) {
       if (!item || !item.appid) return;
       try {
@@ -92,262 +109,246 @@ export default {
           if (pm.stopApp) pm.stopApp(snap[i].appid);
         } catch (_) {}
       }
-      $falcon.toast("已关闭全部后台应用");
+      $falcon.toast("已清理全部后台任务");
       this.reload();
-      if (!this.items.length) {
-        this.goBack();
-      }
+      if (!this.items.length) this.goBack();
     }
   },
   style: {
     root: {
       width: "100vw",
       height: "100vh",
-      backgroundColor: "#000000",
+      backgroundColor: "#0c0f16",
       flexDirection: "column"
     },
     header: {
-      width: "100vw",
-      height: "40px",
+      width: "100%",
+      height: "42px",
       flexShrink: "0",
-      backgroundColor: "#000000",
-      borderBottomWidth: "1px",
-      borderColor: "#1c1c21",
       flexDirection: "row",
       alignItems: "center",
       justifyContent: "space-between",
-      paddingLeft: "14px",
-      paddingRight: "14px"
+      paddingLeft: "12px",
+      paddingRight: "12px",
+      borderBottomWidth: "1px",
+      borderColor: "#1f2533"
     },
-    backBtn: {
+    hdrTitle: {
+      fontSize: "16px",
+      fontWeight: "bold",
+      color: "#eff2fb"
+    },
+    hdrActions: {
+      flexDirection: "row",
+      alignItems: "center"
+    },
+    btnTonal: {
       height: "28px",
       paddingLeft: "12px",
       paddingRight: "12px",
-      backgroundColor: "#101014",
-      borderRadius: "8px",
-      borderWidth: "1px",
-      borderColor: "#28282f",
+      borderRadius: "14px",
+      backgroundColor: "#232a38",
+      alignItems: "center",
       justifyContent: "center",
-      alignItems: "center"
+      marginLeft: "8px"
     },
-    backTxt: {
-      fontSize: "15px",
-      color: "#f5f5f7"
-    },
-    titleTxt: {
-      fontSize: "18px",
-      fontWeight: "bold",
-      color: "#f5f5f7"
-    },
-    clearAllBtn: {
+    btnDanger: {
       height: "28px",
       paddingLeft: "12px",
       paddingRight: "12px",
-      backgroundColor: "#2a1215",
-      borderRadius: "8px",
-      borderWidth: "1px",
-      borderColor: "#7a262c",
+      borderRadius: "14px",
+      backgroundColor: "#4a2428",
+      alignItems: "center",
       justifyContent: "center",
-      alignItems: "center"
+      marginLeft: "8px"
     },
-    clearAllTxt: {
-      fontSize: "14px",
+    btnTxt: {
+      fontSize: "12px",
       fontWeight: "bold",
-      color: "#ff6961"
+      color: "#e2e6f2"
     },
-    headerPlaceholder: {
-      width: "92px",
-      height: "28px"
+    btnDangerTxt: {
+      fontSize: "12px",
+      fontWeight: "bold",
+      color: "#ffb4ab"
     },
     scroller: {
-      width: "100vw",
       flex: "1",
-      backgroundColor: "#000000",
-      paddingLeft: "18px",
-      paddingRight: "18px",
+      width: "100%",
       paddingTop: "10px",
-      paddingBottom: "12px"
+      paddingLeft: "12px",
+      paddingRight: "12px"
     },
-    emptyBox: {
-      width: "100%",
-      height: "186px",
-      alignItems: "center",
-      justifyContent: "center",
-      flexDirection: "column"
-    },
-    emptyTitle: {
-      fontSize: "19px",
-      fontWeight: "bold",
-      color: "#8e8e93"
-    },
-    emptyHint: {
-      fontSize: "14px",
-      color: "#636366",
-      marginTop: "8px"
-    },
-    rowCard: {
-      width: "100%",
-      height: "62px",
-      backgroundColor: "#0b0b0e",
+    card: {
+      width: "194px",
+      height: "192px",
+      flexShrink: "0",
+      borderRadius: "20px",
+      backgroundColor: "#171c26",
       borderWidth: "1px",
-      borderColor: "#222227",
-      borderRadius: "12px",
-      marginBottom: "8px",
+      borderColor: "#2a3244",
+      paddingTop: "12px",
+      paddingBottom: "12px",
       paddingLeft: "12px",
       paddingRight: "12px",
-      flexDirection: "row",
-      alignItems: "center",
+      marginRight: "10px",
+      flexDirection: "column",
       justifyContent: "space-between"
     },
-    rowCardPlaying: {
-      width: "100%",
-      height: "62px",
-      backgroundColor: "#09160f",
+    cardPlaying: {
+      width: "194px",
+      height: "192px",
+      flexShrink: "0",
+      borderRadius: "20px",
+      backgroundColor: "#142921",
       borderWidth: "1px",
-      borderColor: "#266841",
-      borderRadius: "12px",
-      marginBottom: "8px",
+      borderColor: "#36b877",
+      paddingTop: "12px",
+      paddingBottom: "12px",
       paddingLeft: "12px",
       paddingRight: "12px",
-      flexDirection: "row",
-      alignItems: "center",
+      marginRight: "10px",
+      flexDirection: "column",
       justifyContent: "space-between"
     },
-    leftInfo: {
+    cardTop: {
       flexDirection: "row",
       alignItems: "center"
     },
     iconWrap: {
-      width: "42px",
-      height: "42px",
-      backgroundColor: "#141418",
-      borderRadius: "10px",
-      borderWidth: "1px",
-      borderColor: "#26262c",
+      width: "48px",
+      height: "48px",
+      borderRadius: "14px",
+      backgroundColor: "#232a3a",
       alignItems: "center",
       justifyContent: "center",
-      marginRight: "12px"
+      marginRight: "10px",
+      flexShrink: "0"
     },
     iconImg: {
-      width: "34px",
-      height: "34px",
-      borderRadius: "8px"
+      width: "40px",
+      height: "40px",
+      borderRadius: "10px"
     },
     iconGlyph: {
-      fontSize: "18px",
+      fontSize: "20px",
       fontWeight: "bold",
-      color: "#0a84ff"
+      color: "#a8c7fa"
     },
-    textCol: {
-      flexDirection: "column",
-      justifyContent: "center"
+    cardTitles: {
+      flex: "1",
+      flexDirection: "column"
     },
     appName: {
-      fontSize: "17px",
+      fontSize: "15px",
       fontWeight: "bold",
-      color: "#f5f5f7",
+      color: "#f0f3fc",
       maxLines: "1"
     },
-    subPlaying: {
-      fontSize: "13px",
-      color: "#30d158",
+    statusSub: {
+      fontSize: "12px",
+      color: "#9aa4b8",
       marginTop: "2px",
       maxLines: "1"
     },
-    subResident: {
-      fontSize: "13px",
-      color: "#64d2ff",
+    statusSubPlaying: {
+      fontSize: "12px",
+      fontWeight: "bold",
+      color: "#7ee89d",
       marginTop: "2px",
       maxLines: "1"
     },
-    actions: {
+    cardBtns: {
       flexDirection: "row",
+      justifyContent: "space-between",
       alignItems: "center"
     },
-    btnSwitch: {
-      height: "32px",
-      paddingLeft: "14px",
-      paddingRight: "14px",
-      backgroundColor: "#141419",
-      borderWidth: "1px",
-      borderColor: "#2c2c34",
-      borderRadius: "8px",
-      justifyContent: "center",
+    primaryBtn: {
+      flex: "1",
+      height: "34px",
+      borderRadius: "12px",
+      backgroundColor: "#a8c7fa",
       alignItems: "center",
+      justifyContent: "center",
       marginRight: "8px"
     },
-    btnSwitchTxt: {
-      fontSize: "14px",
-      color: "#f2f2f7"
-    },
-    btnClose: {
-      height: "32px",
-      paddingLeft: "14px",
-      paddingRight: "14px",
-      backgroundColor: "#2a1215",
-      borderWidth: "1px",
-      borderColor: "#7a262c",
-      borderRadius: "8px",
-      justifyContent: "center",
-      alignItems: "center"
-    },
-    btnCloseTxt: {
-      fontSize: "14px",
+    primaryTxt: {
+      fontSize: "13px",
       fontWeight: "bold",
-      color: "#ff6961"
+      color: "#092140"
+    },
+    closeBtn: {
+      width: "62px",
+      height: "34px",
+      borderRadius: "12px",
+      backgroundColor: "#472227",
+      alignItems: "center",
+      justifyContent: "center"
+    },
+    emptyBox: {
+      flex: "1",
+      alignItems: "center",
+      justifyContent: "center"
+    },
+    emptyTxt: {
+      fontSize: "15px",
+      color: "#8892a8"
     }
   },
   render(h) {
-    const bodyChildren = this.items.length
-      ? this.items.map((item) => {
-          const statusTxt = item.playingAudio
-            ? "♪ 正在后台播放音频"
-            : (item.pausedAudio ? "❚❚ 音频已暂停 · 后台常驻" : ("● 后台常驻 · v" + item.version));
-          return h("div", {
-            key: item.appid,
-            staticClass: [item.playingAudio ? "rowCardPlaying" : "rowCard"]
-          }, [
-            h("div", { staticClass: ["leftInfo"] }, [
-              h("div", { staticClass: ["iconWrap"] }, [
-                item.icon
-                  ? h("image", { staticClass: ["iconImg"], attrs: { src: item.icon, resize: "contain" } })
-                  : h("text", { staticClass: ["iconGlyph"] }, [(item.appName || "A").slice(0, 1)])
-              ]),
-              h("div", { staticClass: ["textCol"] }, [
-                h("text", { staticClass: ["appName"] }, [item.appName]),
-                h("text", { staticClass: [item.playingAudio ? "subPlaying" : "subResident"] }, [statusTxt])
-              ])
-            ]),
-            h("div", { staticClass: ["actions"] }, [
-              h("div", { staticClass: ["btnSwitch"], on: { click: () => this.switchTo(item) } }, [
-                h("text", { staticClass: ["btnSwitchTxt"] }, ["切回"])
-              ]),
-              h("div", { staticClass: ["btnClose"], on: { click: () => this.closeOne(item) } }, [
-                h("text", { staticClass: ["btnCloseTxt"] }, ["关闭"])
-              ])
-            ])
-          ]);
-        })
-      : [
-          h("div", { staticClass: ["emptyBox"] }, [
-            h("text", { staticClass: ["emptyTitle"] }, ["暂无后台运行的应用"]),
-            h("text", { staticClass: ["emptyHint"] }, ["应用切回桌面后可在此单独关闭或一键清理"])
+    const cards = this.items.map((item) => {
+      const cardCls = item.playingAudio ? "cardPlaying" : "card";
+      const subCls = item.playingAudio ? "statusSubPlaying" : "statusSub";
+      const subTxt = item.playingAudio ? "正在播放" : (item.pausedAudio ? "媒体已暂停" : ("后台常驻 · v" + item.version));
+      return h("div", {
+        key: item.appid,
+        staticClass: [cardCls],
+        on: { click: () => this.switchTo(item) }
+      }, [
+        h("div", { staticClass: ["cardTop"] }, [
+          h("div", { staticClass: ["iconWrap"] }, [
+            item.icon
+              ? h("image", { staticClass: ["iconImg"], attrs: { src: item.icon, resize: "contain" } })
+              : h("text", { staticClass: ["iconGlyph"] }, [(item.appName || "A").slice(0, 1)])
+          ]),
+          h("div", { staticClass: ["cardTitles"] }, [
+            h("text", { staticClass: ["appName"] }, [item.appName]),
+            h("text", { staticClass: [subCls] }, [subTxt])
           ])
-        ];
+        ]),
+        h("div", { staticClass: ["cardBtns"] }, [
+          h("div", {
+            staticClass: ["primaryBtn"],
+            on: { click: (e) => { if (e && e.stopPropagation) e.stopPropagation(); this.switchTo(item); } }
+          }, [h("text", { staticClass: ["primaryTxt"] }, ["切换进入"])]),
+          (item.playingAudio || item.pausedAudio) ? h("div", {
+            staticClass: ["btnTonal"],
+            style: { marginLeft: "0px", marginRight: "6px", height: "34px", paddingLeft: "10px", paddingRight: "10px" },
+            on: { click: (e) => this.toggleAudio(e) }
+          }, [h("text", { staticClass: ["btnTxt"] }, [item.playingAudio ? "暂停" : "播放"])]) : null,
+          h("div", {
+            staticClass: ["closeBtn"],
+            on: { click: (e) => { if (e && e.stopPropagation) e.stopPropagation(); this.closeOne(item); } }
+          }, [h("text", { staticClass: ["btnDangerTxt"] }, ["结束"])])
+        ])
+      ]);
+    });
 
     return h("div", { staticClass: ["root"] }, [
       h("div", { staticClass: ["header"] }, [
-        h("div", { staticClass: ["backBtn"], on: { click: () => this.goBack() } }, [
-          h("text", { staticClass: ["backTxt"] }, ["← 返回桌面"])
-        ]),
-        h("text", { staticClass: ["titleTxt"] }, ["后台应用 (" + this.items.length + ")"]),
-        this.items.length > 0
-          ? h("div", { staticClass: ["clearAllBtn"], on: { click: () => this.closeAll() } }, [
-              h("text", { staticClass: ["clearAllTxt"] }, ["全部关闭"])
-            ])
-          : h("div", { staticClass: ["headerPlaceholder"] })
+        h("text", { staticClass: ["hdrTitle"] }, ["后台任务管理 (" + this.items.length + ")"]),
+        h("div", { staticClass: ["hdrActions"] }, [
+          this.items.length > 0 ? h("div", { staticClass: ["btnDanger"], on: { click: () => this.closeAll() } }, [
+            h("text", { staticClass: ["btnDangerTxt"] }, ["全部清理"])
+          ]) : null,
+          h("div", { staticClass: ["btnTonal"], on: { click: () => this.goBack() } }, [
+            h("text", { staticClass: ["btnTxt"] }, ["返回"])
+          ])
+        ])
       ]),
-      h("scroller", { staticClass: ["scroller"] }, bodyChildren)
+      cards.length
+        ? h("scroller", { staticClass: ["scroller"], attrs: { scrollDirection: "horizontal" } }, cards)
+        : h("div", { staticClass: ["emptyBox"] }, [h("text", { staticClass: ["emptyTxt"] }, ["当前没有后台运行的应用"])])
     ]);
   }
 };

@@ -28,6 +28,9 @@ void vhalSetSubEngineMode(bool enabled);
 // Set / read current appId for VHAL audit attribution.
 void vhalSetCurrentAppId(const std::string &appId);
 std::string vhalCurrentAppId();
+void vhalSetForegroundAppId(const std::string &appId);
+void vhalNotifyLogicalTouch(int phase, int lx, int ly, int screenW, int screenH);
+void vhalCleanupForSessionClosing(const std::string &appId);
 
 // Patch third-party plugin ELF GOT/PLT tables for VHAL interception:
 // - Layer 2: popen, pclose, system, execvp, execlp, execl (guardrails + cmd translation)

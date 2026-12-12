@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "jquick/jquick_pkg_bridge.h"
 #include "jquick/jquick_json.h"
+#include "openfalcon/pkg_manager.h"
 #include "openfalcon/platform_config.h"
 
 #include <algorithm>
@@ -58,16 +59,17 @@ std::string jsonEsc(const std::string &s) {
 
 bool isShownOnPlatform(const PackageInfo &pkg, const std::string &platformId) {
     if ((pkg.flag & 0x1000) != 0) return false;
+    bool stockShow = true;
     if (pkg.props.is_object()) {
         const Json &ad = pkg.props["addDesktop"];
-        if (ad.is_bool()) return ad.bool_value();
-        if (ad.is_string() && ad.string_value() == "false") return false;
-        if (ad.is_object() && !platformId.empty()) {
+        if (ad.is_bool()) stockShow = ad.bool_value();
+        else if (ad.is_string() && ad.string_value() == "false") stockShow = false;
+        else if (ad.is_object() && !platformId.empty()) {
             const Json &pv = ad[platformId];
-            if (pv.is_bool() && !pv.bool_value()) return false;
+            if (pv.is_bool() && !pv.bool_value()) stockShow = false;
         }
     }
-    return true;
+    return openfalcon::evaluateEffectiveDesktopVisibility(pkg.appid, stockShow, pkg.installPath);
 }
 
 std::vector<std::string> resolveRegistryFiles() {
@@ -101,6 +103,24 @@ std::string computeFilesFingerprint(const std::vector<std::string> &files) {
             fp += ":missing;";
         }
     }
+    auto appendExtra = [&](const std::string &path) {
+        if (path.empty()) return;
+        struct stat st{};
+        if (stat(path.c_str(), &st) == 0) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), ":%lld:%ld:%lld;",
+                          static_cast<long long>(st.st_mtim.tv_sec),
+                          static_cast<long>(st.st_mtim.tv_nsec),
+                          static_cast<long long>(st.st_size));
+            fp += path;
+            fp += buf;
+        } else {
+            fp += path;
+            fp += ":missing;";
+        }
+    };
+    appendExtra(openfalcon::appVisibilityConfigPath());
+    appendExtra(openfalcon::shellPrefsPath());
     return fp;
 }
 

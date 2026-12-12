@@ -1,150 +1,67 @@
 // SPDX-License-Identifier: MIT
-import * as wifi from "wifi";
-import * as volume from "volume";
-import * as systemInfo from "systemInfo";
-import * as globalMod from "global";
-import * as aiMod from "ai";
+import * as ofMod from "openfalcon";
 
 export default {
   name: "OpenPenSettings",
   data() {
     return {
-      brightness: 65,
-      vol: 60,
-      gripHand: "right",
-      defaultDesktop: "openfalcon",
-      denialInstalled: false,
-      denialVersion: "",
-      ocrModel: "ppocrv5-mobile",
-      asrModel: "sense-voice-zh-en-ja-ko-yue",
-      ocrModels: [],
-      asrModels: [],
-      inputPreview: "",
-      wifiConnected: false,
-      connectedSsid: "",
-      wifiState: "未连接",
-      wifiIp: "",
-      scanning: false,
-      connectingSsid: "",
-      scanHint: "正在搜索附近 2.4GHz 热点...",
-      networks: [],
-      sn: "",
-      mac: "",
-      renderer: "GLES2",
-      imeUuid: "",
+      activeTab: "display",
+      rtInfo: ofMod.getRuntimeInfo ? ofMod.getRuntimeInfo() : {},
+      snap: {
+        battery: { level: 100, charging: false },
+        wifi: { enabled: true, connected: false, ssid: "", ip: "" },
+        bluetooth: { supported: false, enabled: false, connected: false, deviceName: "", deviceMac: "" },
+        audioRoute: { kind: "speaker", deviceName: "扬声器", btConnected: false, manualSpeakerOverride: false },
+        volume: 65,
+        brightness: 80,
+        gripHand: "right",
+        supportsLeftHandMode: true,
+        shellMode: "openfalcon",
+        stockShellAvailable: true
+      },
+      visApps: [],
       pollTimer: 0
     };
   },
+  onLoad(query) {
+    if (query && query.tab) {
+      if (query.tab === "net" || query.tab === "desktop" || query.tab === "about") {
+        this.activeTab = query.tab;
+      }
+    }
+  },
   mounted() {
     this.reload();
-    this.scanWifi(true);
+    this.pollTimer = setInterval(() => this.reloadSnapshotOnly(), 2500);
   },
   beforeDestroy() {
-    if (this.pollTimer) clearInterval(this.pollTimer);
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = 0;
+    }
   },
   methods: {
+    onShow() {
+      this.reload();
+    },
     reload() {
-      try { this.brightness = globalMod.getBrightness(); } catch (_) {}
+      this.reloadSnapshotOnly();
       try {
-        const gh = globalMod.getGripHand();
-        if (gh === "left" || gh === "right") this.gripHand = gh;
-      } catch (_) {}
+        const list = ofMod.listAppsWithVisibility ? ofMod.listAppsWithVisibility() : [];
+        this.visApps = Array.isArray(list) ? list : [];
+      } catch (_) {
+        this.visApps = [];
+      }
+    },
+    reloadSnapshotOnly() {
       try {
-        if (globalMod.getDesktopInfo) {
-          const d = globalMod.getDesktopInfo();
-          if (d) {
-            this.defaultDesktop = d.defaultDesktop || "openfalcon";
-            this.denialInstalled = !!d.denialInstalled;
-            this.denialVersion = d.denialVersion || "";
-          }
-        }
-      } catch (_) {}
-      try {
-        const v = volume.getVolume();
-        if (v && typeof v.volume === "number") this.vol = v.volume;
-      } catch (_) {}
-      try {
-        const w = wifi.getStatus();
-        if (w) {
-          this.wifiConnected = !!w.connected;
-          this.connectedSsid = w.connected ? (w.ssid || "") : "";
-          if (w.connected) {
-            this.wifiState = "已连接: " + (w.ssid || "");
-          } else if (w.state === "ASSOCIATING" || w.state === "AUTHENTICATING" || w.state === "FOUR_WAY_HANDSHAKE" || w.state === "GROUP_HANDSHAKE") {
-            this.wifiState = "正在握手: " + (w.ssid || this.connectingSsid || "");
-          } else {
-            this.wifiState = "未连接";
-          }
-          this.wifiIp = w.ip || "";
-        }
-      } catch (_) {}
-      try {
-        const s = systemInfo.getSystemInfo();
-        if (s) {
-          this.sn = s.sn || "";
-          this.mac = s.mac || "";
-          this.renderer = s.renderer || "Cairo-SHM";
-        }
-      } catch (_) {}
-      try {
-        aiMod.getModels({
-          success: (res) => {
-            if (!res || !res.ok) return;
-            if (res.active_ocr) this.ocrModel = res.active_ocr;
-            if (res.active_asr) this.asrModel = res.active_asr;
-            const list = Array.isArray(res.models) ? res.models : [];
-            this.ocrModels = list.filter((m) => m.task === "ocr");
-            this.asrModels = list.filter((m) => m.task === "asr");
-          }
-        });
+        const s = ofMod.getSystemSnapshot();
+        if (s) this.snap = s;
       } catch (_) {}
     },
-    cycleModel(task) {
-      const list = task === "ocr" ? this.ocrModels : this.asrModels;
-      if (!list.length) {
-        $falcon.toast("未检测到可用 " + task.toUpperCase() + " 模型");
-        return;
-      }
-      const cur = task === "ocr" ? this.ocrModel : this.asrModel;
-      let idx = list.findIndex((m) => m.id === cur);
-      const next = list[(idx + 1) % list.length];
-      if (!next || next.id === cur) {
-        $falcon.toast("当前仅安装 1 个 " + task.toUpperCase() + " 模型 (" + cur + ")，可将新模型放入 /userdata/models/" + task);
-        return;
-      }
-      $falcon.toast("正在切换 " + task.toUpperCase() + " 模型: " + next.id + " ...");
-      aiMod.selectModel({
-        task: task,
-        id: next.id,
-        success: () => {
-          if (task === "ocr") this.ocrModel = next.id;
-          else this.asrModel = next.id;
-          $falcon.toast("已切换模型: " + next.id);
-        },
-        fail: (e) => {
-          $falcon.toast("切换失败: " + ((e && e.error) || "未知错误"));
-        }
-      });
-    },
-    openInputSandbox() {
-      const onDone = (uuid, jsonStr) => {
-        if (uuid !== this.imeUuid) return;
-        globalMod.off("textEditFinished", onDone);
-        try {
-          const res = JSON.parse(jsonStr || "{}");
-          if (res.editConfirmed) {
-            this.inputPreview = res.text || "";
-            if (this.inputPreview) {
-              $falcon.toast("输入内容: " + this.inputPreview);
-            }
-          }
-        } catch (_) {}
-      };
-      globalMod.on("textEditFinished", onDone);
-      this.imeUuid = globalMod.startTextEdit({
-        text: this.inputPreview,
-        placeholder: "支持拼音26键/9键、直接提笔扫入或点「语音」输入..."
-      });
+    selectTab(k) {
+      this.activeTab = k;
+      if (k === "desktop") this.reload();
     },
     goBack() {
       if ($falcon.getCurrentPages().length > 1) {
@@ -153,262 +70,154 @@ export default {
         $falcon.redirectTo("index");
       }
     },
-    setBright(v) {
-      globalMod.setBrightness(v);
-      this.brightness = v;
+    setVol(pct) {
+      this.snap.volume = ofMod.setVolume(Math.max(0, Math.min(100, pct)));
     },
-    setVol(v) {
-      volume.setVolume(v);
-      this.vol = v;
+    setBright(pct) {
+      this.snap.brightness = ofMod.setBrightness(Math.max(5, Math.min(100, pct)));
     },
     setGrip(hand) {
-      if (hand !== "left" && hand !== "right") return;
-      try { globalMod.setGripHand(hand); } catch (_) {}
-      this.gripHand = hand;
-      $falcon.toast(hand === "right"
-        ? "已切换为右手握笔（屏幕旋转 180° · 右手拼图方向）"
-        : "已切换为左手握笔（默认方向 · 左手 OCR 拼图方向）");
+      ofMod.setGripHand(hand);
+      this.reloadSnapshotOnly();
+      $falcon.toast(hand === "right" ? "已切至右手握持 (180°)" : "已切至左手握持");
     },
-    setDefaultDesktopEnv(target) {
-      if (!globalMod.setDefaultDesktop) {
-        $falcon.toast("当前运行时未启用桌面切换接口");
-        return;
-      }
-      const res = globalMod.setDefaultDesktop(target);
-      if (res && res.ok) {
-        this.defaultDesktop = target;
-        $falcon.toast(target === "denial"
-          ? "已将开机默认桌面设为 Denial（重启后自动进入）"
-          : "已将开机默认桌面设为 OpenFalcon");
-      } else {
-        $falcon.toast((res && res.error) || "设置默认桌面失败");
-      }
+    toggleSpeakerOverride() {
+      const next = !(this.snap.audioRoute && this.snap.audioRoute.manualSpeakerOverride);
+      ofMod.setManualSpeakerOverride(next);
+      this.reloadSnapshotOnly();
+      $falcon.toast(next ? "已强制切至本机扬声器" : "已恢复蓝牙优先路由");
     },
-    switchToDenialNow() {
-      if (!this.denialInstalled) {
-        $falcon.toast("未检测到 /mnt/userdisk/denial，请先执行 scripts/deploy-denial.sh 部署");
-        return;
-      }
-      if (!globalMod.switchDesktop) return;
-      $falcon.toast("正在热切换至 Denial 桌面...");
-      const res = globalMod.switchDesktop("denial");
-      if (res && res.ok === false) {
-        $falcon.toast(res.error || "切换失败");
-      }
+    toggleWifi() {
+      const next = !(this.snap.wifi && this.snap.wifi.enabled);
+      ofMod.setWifiEnabled(next);
+      this.reloadSnapshotOnly();
     },
-    scanWifi(silent) {
-      if (this.scanning) return;
-      this.scanning = true;
-      this.scanHint = "正在扫描附近 2.4GHz 热点...";
-      if (!silent) {
-        $falcon.toast("正在扫描附近 2.4GHz Wi-Fi...");
-      }
-      try {
-        wifi.scan({
-          success: (list) => {
-            this.scanning = false;
-            const arr = Array.isArray(list) ? list : [];
-            this.networks = arr;
-            this.reload();
-            if (arr.length > 0) {
-              this.scanHint = "已发现 " + arr.length + " 个热点（上下滑动查看更多）";
-              if (!silent) {
-                $falcon.toast("扫描完成，发现 " + arr.length + " 个热点");
-              }
-            } else {
-              this.scanHint = "未发现附近 2.4GHz 热点（本机仅支持 2.4GHz 频段）";
-              if (!silent) {
-                $falcon.toast("未发现附近 2.4GHz 热点");
-              }
-            }
-          },
-          complete: () => {
-            this.scanning = false;
-          }
-        });
-      } catch (_) {
-        this.scanning = false;
-        this.scanHint = "Wi-Fi 扫描调用失败";
-      }
+    toggleBt() {
+      const next = !(this.snap.bluetooth && this.snap.bluetooth.enabled);
+      ofMod.setBluetoothEnabled(next);
+      this.reloadSnapshotOnly();
     },
-    startConnectPoll(targetSsid) {
-      if (this.pollTimer) clearInterval(this.pollTimer);
-      this.connectingSsid = targetSsid;
-      let ticks = 0;
-      this.pollTimer = setInterval(() => {
-        ticks++;
-        this.reload();
-        if (this.wifiConnected && this.connectedSsid === targetSsid) {
-          if (this.wifiIp || ticks >= 4) {
-            clearInterval(this.pollTimer);
-            this.pollTimer = 0;
-            this.connectingSsid = "";
-            $falcon.toast("已连接 " + targetSsid + (this.wifiIp ? (" · " + this.wifiIp) : ""));
-          }
-        } else if (ticks >= 8) {
-          clearInterval(this.pollTimer);
-          this.pollTimer = 0;
-          this.connectingSsid = "";
-          $falcon.toast("连接未完成，请检查密码或热点认证");
-        }
-      }, 1500);
-    },
-    disconnectWifi() {
-      try {
-        wifi.disconnect();
-        this.wifiConnected = false;
-        this.connectedSsid = "";
-        this.wifiIp = "";
-        this.wifiState = "已断开";
-        $falcon.toast("已断开当前 Wi-Fi");
-        setTimeout(() => this.reload(), 800);
-      } catch (_) {}
-    },
-    connectNetwork(net) {
-      if (!net || !net.ssid) return;
-      const ssid = net.ssid;
-      const sec = net.security || (net.secure ? "PSK" : "OPEN");
-
-      if (sec === "OPEN") {
-        wifi.connect({ ssid: ssid, password: "", security: "OPEN" });
-        $falcon.toast("正在直连开放网络 " + ssid + " ...");
-        this.startConnectPoll(ssid);
-        return;
-      }
-
-      const onDone = (uuid, jsonStr) => {
-        if (uuid !== this.imeUuid) return;
-        globalMod.off("textEditFinished", onDone);
-        try {
-          const res = JSON.parse(jsonStr || "{}");
-          if (res.editConfirmed) {
-            const pwd = res.text || "";
-            if (!pwd) {
-              $falcon.toast("密码不能为空");
-              return;
-            }
-            wifi.connect({ ssid: ssid, password: pwd, security: sec });
-            $falcon.toast("正在连接 " + ssid + " ...");
-            this.startConnectPoll(ssid);
-          }
-        } catch (_) {}
-      };
-      globalMod.on("textEditFinished", onDone);
-      this.imeUuid = globalMod.startTextEdit({
-        text: "",
-        inputType: "password",
-        placeholder: sec === "EAP"
-          ? ("输入 账号:密码 连接企业网 " + ssid)
-          : ("输入 " + ssid + " 密码（至少 8 位）")
+    sendTestNotification() {
+      ofMod.postNotification({
+        appName: "系统测试",
+        tag: "test_pill",
+        title: "OpenFalcon Material Design 3",
+        body: "顶部悬浮提示与三栏通知中心联动正常",
+        priority: 2
       });
+      $falcon.toast("已发送顶部通知横幅");
     },
-    formatNetRight(n) {
-      const secTxt = n.security === "OPEN" ? "开放直连" : (n.security === "EAP" ? "企业网" : "加密");
-      if (this.wifiConnected && n.ssid === this.connectedSsid) {
-        return "当前已连接" + (this.wifiIp ? (" · " + this.wifiIp) : "");
+    switchShell(mode) {
+      ofMod.setShellMode(mode);
+    },
+    restoreStockRuntime() {
+      const r = ofMod.switchToStockRuntime();
+      $falcon.toast(r && r.ok ? "正在切回原厂系统..." : "未检测到 of-agent，当前以模拟模式运行");
+    },
+    hideAllOfOnStock() {
+      ofMod.hideOpenFalconOnlyOnStock();
+      this.reload();
+      $falcon.toast("已在原厂桌面隐藏所有 OpenFalcon 专属应用");
+    },
+    toggleVis(app, side) {
+      if (side === "stock") {
+        if (app.lockedOnStock) {
+          $falcon.toast("OpenFalcon Hub 在原厂锁定显示");
+          return;
+        }
+        if (!app.canToggleStock) {
+          $falcon.toast("该系统应用暂不支持从原厂隐藏");
+          return;
+        }
+        ofMod.setAppVisibility(app.appid, { showOnStock: !app.showOnStock });
+      } else {
+        ofMod.setAppVisibility(app.appid, { showOnOpenFalcon: !app.showOnOpenFalcon });
       }
-      if (this.connectingSsid && n.ssid === this.connectingSsid) {
-        return "正在连接...";
-      }
-      return secTxt + " · " + n.rssi + " dBm · 点击连接";
+      this.reload();
     }
   },
   style: {
     root: {
       width: "100vw",
       height: "100vh",
-      backgroundColor: "#000000",
+      backgroundColor: "#0c0f16",
+      flexDirection: "row",
+      paddingTop: "8px",
+      paddingBottom: "8px",
+      paddingLeft: "8px",
+      paddingRight: "10px"
+    },
+    rail: {
+      width: "122px",
+      flexShrink: "0",
+      backgroundColor: "#141821",
+      borderRadius: "18px",
+      borderWidth: "1px",
+      borderColor: "#242b3a",
+      paddingTop: "8px",
+      paddingBottom: "8px",
+      paddingLeft: "6px",
+      paddingRight: "6px",
+      flexDirection: "column",
+      justifyContent: "space-between",
+      marginRight: "10px"
+    },
+    railItems: {
       flexDirection: "column"
     },
-    header: {
-      width: "100vw",
-      height: "40px",
-      flexShrink: "0",
-      backgroundColor: "#000000",
-      borderBottomWidth: "1px",
-      borderColor: "#1c1c21",
-      flexDirection: "row",
-      alignItems: "center",
-      justifyContent: "space-between",
-      paddingLeft: "14px",
-      paddingRight: "16px"
+    railBtn: {
+      height: "36px",
+      borderRadius: "12px",
+      justifyContent: "center",
+      paddingLeft: "10px",
+      marginBottom: "4px",
+      backgroundColor: "transparent"
+    },
+    railBtnActive: {
+      height: "36px",
+      borderRadius: "12px",
+      justifyContent: "center",
+      paddingLeft: "10px",
+      marginBottom: "4px",
+      backgroundColor: "#263854"
+    },
+    railTxt: {
+      fontSize: "13px",
+      color: "#9aa4b8",
+      maxLines: "1"
+    },
+    railTxtActive: {
+      fontSize: "13px",
+      fontWeight: "bold",
+      color: "#c8deff",
+      maxLines: "1"
     },
     backBtn: {
-      height: "28px",
-      paddingLeft: "12px",
-      paddingRight: "12px",
-      backgroundColor: "#101014",
-      borderRadius: "8px",
-      borderWidth: "1px",
-      borderColor: "#28282f",
+      height: "34px",
+      borderRadius: "12px",
+      backgroundColor: "#232a38",
+      alignItems: "center",
       justifyContent: "center"
     },
     backTxt: {
-      fontSize: "15px",
-      color: "#f5f5f7"
-    },
-    titleTxt: {
-      fontSize: "18px",
+      fontSize: "13px",
       fontWeight: "bold",
-      color: "#f5f5f7"
+      color: "#e2e6f2"
     },
-    scroller: {
-      width: "100vw",
+    pane: {
       flex: "1",
-      backgroundColor: "#000000",
-      paddingLeft: "18px",
-      paddingRight: "18px",
-      paddingTop: "8px",
-      paddingBottom: "14px"
+      height: "100%"
     },
-    dualRow: {
-      width: "100%",
-      flexDirection: "row",
-      justifyContent: "space-between",
-      marginBottom: "8px"
-    },
-    halfSection: {
-      width: "49.2%",
-      backgroundColor: "#0b0b0e",
+    card: {
+      borderRadius: "16px",
+      backgroundColor: "#171c26",
       borderWidth: "1px",
-      borderColor: "#222227",
-      borderRadius: "12px",
-      padding: "10px",
-      flexDirection: "column"
-    },
-    section: {
-      width: "100%",
-      backgroundColor: "#0b0b0e",
-      borderWidth: "1px",
-      borderColor: "#222227",
-      borderRadius: "12px",
-      padding: "11px",
-      marginBottom: "10px",
-      flexDirection: "column"
-    },
-    gripSection: {
-      width: "100%",
-      backgroundColor: "#0b0b0e",
-      borderWidth: "1px",
-      borderColor: "#222227",
-      borderRadius: "12px",
-      paddingTop: "9px",
-      paddingBottom: "9px",
+      borderColor: "#262e3e",
+      paddingTop: "10px",
+      paddingBottom: "10px",
       paddingLeft: "12px",
       paddingRight: "12px",
       marginBottom: "8px",
-      flexDirection: "row",
-      alignItems: "center",
-      justifyContent: "space-between"
-    },
-    gripInfoCol: {
-      flex: "1",
-      marginRight: "10px",
-      flexDirection: "column"
-    },
-    aiInfoCol: {
-      flex: "1",
-      marginRight: "10px",
       flexDirection: "column"
     },
     rowBetween: {
@@ -416,253 +225,279 @@ export default {
       alignItems: "center",
       justifyContent: "space-between"
     },
-    btnGroup: {
+    colText: {
+      flex: "1",
+      flexDirection: "column",
+      marginRight: "8px"
+    },
+    title: {
+      fontSize: "15px",
+      fontWeight: "bold",
+      color: "#eff2fb",
+      maxLines: "1"
+    },
+    sub: {
+      fontSize: "12px",
+      color: "#9aa4b8",
+      maxLines: "2",
+      marginTop: "2px"
+    },
+    btnRow: {
       flexDirection: "row",
-      alignItems: "center"
-    },
-    chipRow: {
-      flexDirection: "row",
-      alignItems: "center",
-      marginTop: "6px"
-    },
-    chipSm: {
-      height: "30px",
-      paddingLeft: "12px",
-      paddingRight: "12px",
-      backgroundColor: "#141419",
-      borderWidth: "1px",
-      borderColor: "#2c2c34",
-      borderRadius: "7px",
-      marginRight: "7px",
-      justifyContent: "center",
-      alignItems: "center"
-    },
-    chipSmActive: {
-      height: "30px",
-      paddingLeft: "12px",
-      paddingRight: "12px",
-      backgroundColor: "#0a84ff",
-      borderRadius: "7px",
-      marginRight: "7px",
-      justifyContent: "center",
       alignItems: "center"
     },
     chip: {
       height: "30px",
-      paddingLeft: "14px",
-      paddingRight: "14px",
-      backgroundColor: "#141419",
-      borderWidth: "1px",
-      borderColor: "#2c2c34",
-      borderRadius: "8px",
-      marginLeft: "8px",
+      paddingLeft: "10px",
+      paddingRight: "10px",
+      borderRadius: "11px",
+      backgroundColor: "#232a38",
+      alignItems: "center",
       justifyContent: "center",
-      alignItems: "center"
+      marginLeft: "6px"
     },
     chipActive: {
       height: "30px",
-      paddingLeft: "14px",
-      paddingRight: "14px",
-      backgroundColor: "#0a84ff",
-      borderRadius: "8px",
-      marginLeft: "8px",
+      paddingLeft: "10px",
+      paddingRight: "10px",
+      borderRadius: "11px",
+      backgroundColor: "#a8c7fa",
+      alignItems: "center",
       justifyContent: "center",
-      alignItems: "center"
+      marginLeft: "6px"
+    },
+    chipWarn: {
+      height: "30px",
+      paddingLeft: "10px",
+      paddingRight: "10px",
+      borderRadius: "11px",
+      backgroundColor: "#4a2428",
+      alignItems: "center",
+      justifyContent: "center",
+      marginLeft: "6px"
     },
     chipTxt: {
-      fontSize: "14px",
-      color: "#f2f2f7"
-    },
-    ssidName: {
-      fontSize: "15px",
-      color: "#f5f5f7"
-    },
-    ssidConnected: {
-      fontSize: "15px",
+      fontSize: "12px",
       fontWeight: "bold",
-      color: "#30d158"
+      color: "#dce3f5"
     },
-    label: {
-      fontSize: "16px",
+    chipTxtDark: {
+      fontSize: "12px",
       fontWeight: "bold",
-      color: "#f5f5f7"
+      color: "#092140"
     },
-    sub: {
-      fontSize: "13px",
-      color: "#8e8e93"
-    },
-    hintTxt: {
-      fontSize: "13px",
-      color: "#8e8e93",
-      marginTop: "4px"
-    },
-    ssidRow: {
-      height: "36px",
-      borderTopWidth: "1px",
-      borderColor: "#1c1c22",
-      marginTop: "5px",
-      flexDirection: "row",
-      alignItems: "center",
-      justifyContent: "space-between"
+    chipTxtWarn: {
+      fontSize: "12px",
+      fontWeight: "bold",
+      color: "#ffb4ab"
     }
   },
   render(h) {
-    const bLevels = [
-      { label: "省电 25", val: 25 },
-      { label: "标准 65", val: 65 },
-      { label: "明亮 130", val: 130 },
-      { label: "最高 220", val: 220 }
-    ];
-    const vLevels = [
-      { label: "静音", val: 0 },
-      { label: "40%", val: 40 },
-      { label: "70%", val: 70 },
-      { label: "100%", val: 100 }
+    const s = this.snap || {};
+    const wifiObj = s.wifi || {};
+    const btObj = s.bluetooth || {};
+    const route = s.audioRoute || {};
+
+    const railTabs = [
+      { k: "display", label: "显示声音" },
+      { k: "net", label: "连接与通知" },
+      { k: "desktop", label: "桌面与显隐" },
+      { k: "about", label: "关于系统" }
     ];
 
-    return h("div", { staticClass: ["root"] }, [
-      h("div", { staticClass: ["header"] }, [
-        h("div", { staticClass: ["backBtn"], on: { click: () => this.goBack() } }, [
-          h("text", { staticClass: ["backTxt"] }, ["← 返回桌面"])
-        ]),
-        h("text", { staticClass: ["titleTxt"] }, ["系统设置"]),
-        h("text", { staticClass: ["sub"] }, ["OpenFalcon PureBlack"])
-      ]),
-      h("scroller", { staticClass: ["scroller"] }, [
-        h("div", { staticClass: ["dualRow"] }, [
-          h("div", { staticClass: ["halfSection"] }, [
-            h("text", { staticClass: ["label"] }, ["屏幕亮度（纯黑省电）"]),
-            h("div", { staticClass: ["chipRow"] }, bLevels.map((b) =>
-              h("div", {
-                key: "b" + b.val,
-                staticClass: [Math.abs(this.brightness - b.val) < 15 ? "chipSmActive" : "chipSm"],
-                on: { click: () => this.setBright(b.val) }
-              }, [h("text", { staticClass: ["chipTxt"] }, [b.label])])
-            ))
-          ]),
-          h("div", { staticClass: ["halfSection"] }, [
-            h("text", { staticClass: ["label"] }, ["扬声器音量"]),
-            h("div", { staticClass: ["chipRow"] }, vLevels.map((v) =>
-              h("div", {
-                key: "v" + v.val,
-                staticClass: [Math.abs(this.vol - v.val) < 12 ? "chipSmActive" : "chipSm"],
-                on: { click: () => this.setVol(v.val) }
-              }, [h("text", { staticClass: ["chipTxt"] }, [v.label])])
-            ))
-          ])
-        ]),
-        h("div", { staticClass: ["gripSection"] }, [
-          h("div", { staticClass: ["gripInfoCol"] }, [
-            h("text", { staticClass: ["label"] }, ["握笔方式"]),
-            h("text", { staticClass: ["hintTxt"] }, [
-              this.gripHand === "right"
-                ? "当前：右手握笔 · 屏幕旋转 180° · 右手 OCR 拼图方向"
-                : "当前：左手握笔 · 屏幕默认方向 · 左手 OCR 拼图方向"
-            ])
-          ]),
-          h("div", { staticClass: ["btnGroup"] }, [
-            h("div", {
-              staticClass: [this.gripHand === "right" ? "chipActive" : "chip"],
-              on: { click: () => this.setGrip("right") }
-            }, [h("text", { staticClass: ["chipTxt"] }, ["右手握笔"])]),
-            h("div", {
-              staticClass: [this.gripHand === "left" ? "chipActive" : "chip"],
-              on: { click: () => this.setGrip("left") }
-            }, [h("text", { staticClass: ["chipTxt"] }, ["左手握笔"])])
-          ])
-        ]),
-        h("div", { staticClass: ["gripSection"] }, [
-          h("div", { staticClass: ["gripInfoCol"] }, [
-            h("text", { staticClass: ["label"] }, ["桌面环境 (OpenFalcon / Denial)"]),
-            h("text", { staticClass: ["hintTxt"] }, [
-              this.denialInstalled
-                ? ("已部署 Denial " + (this.denialVersion || "") + " · 开机默认: " + (this.defaultDesktop === "denial" ? "Denial" : "OpenFalcon"))
-                : "Denial 未部署 · 可在宿主机运行 ./scripts/deploy-denial.sh 安装至 userdisk"
-            ])
-          ]),
-          h("div", { staticClass: ["btnGroup"] }, [
-            h("div", {
-              staticClass: [this.defaultDesktop === "openfalcon" ? "chipActive" : "chip"],
-              on: { click: () => this.setDefaultDesktopEnv("openfalcon") }
-            }, [h("text", { staticClass: ["chipTxt"] }, ["默认Falcon"])]),
-            h("div", {
-              staticClass: [this.defaultDesktop === "denial" ? "chipActive" : "chip"],
-              on: { click: () => this.setDefaultDesktopEnv("denial") }
-            }, [h("text", { staticClass: ["chipTxt"] }, ["默认Denial"])]),
-            ...(this.denialInstalled ? [
-              h("div", {
-                staticClass: ["chipActive"],
-                on: { click: () => this.switchToDenialNow() }
-              }, [h("text", { staticClass: ["chipTxt"] }, ["进入Denial"])])
-            ] : [])
-          ])
-        ]),
-        h("div", { staticClass: ["gripSection"] }, [
-          h("div", { staticClass: ["aiInfoCol"] }, [
-            h("text", { staticClass: ["label"] }, ["OCR 与语音模型 (openpen-aid)"]),
-            h("text", { staticClass: ["hintTxt"] }, [
-              this.inputPreview
-                ? ("最近输入: " + this.inputPreview)
-                : ("OCR: " + this.ocrModel + " · 语音: " + this.asrModel + " · 双击回桌面/长按语音")
-            ])
-          ]),
-          h("div", { staticClass: ["btnGroup"] }, [
-            h("div", {
-              staticClass: ["chip"],
-              on: { click: () => this.cycleModel("ocr") }
-            }, [h("text", { staticClass: ["chipTxt"] }, ["换OCR"])]),
-            h("div", {
-              staticClass: ["chip"],
-              on: { click: () => this.cycleModel("asr") }
-            }, [h("text", { staticClass: ["chipTxt"] }, ["换语音"])]),
-            h("div", {
-              staticClass: ["chipActive"],
-              on: { click: () => this.openInputSandbox() }
-            }, [h("text", { staticClass: ["chipTxt"] }, ["测试输入"])])
-          ])
-        ]),
-        h("div", { staticClass: ["section"] }, [
+    const contentCards = [];
+    if (this.activeTab === "display") {
+      contentCards.push(
+        h("div", { key: "bright", staticClass: ["card"] }, [
           h("div", { staticClass: ["rowBetween"] }, [
-            h("text", { staticClass: ["label"] }, [
-              "无线网络 (" + this.wifiState + (this.wifiIp ? " · " + this.wifiIp : "") + ")"
+            h("div", { staticClass: ["colText"] }, [
+              h("text", { staticClass: ["title"] }, ["屏幕亮度 · " + (s.brightness || 0) + "%"]),
+              h("text", { staticClass: ["sub"] }, ["全局背光与护眼调节"])
             ]),
-            h("div", { staticClass: ["btnGroup"] }, [
-              ...(this.wifiConnected ? [
-                h("div", { staticClass: ["chip"], on: { click: () => this.disconnectWifi() } }, [
-                  h("text", { staticClass: ["chipTxt"] }, ["断开"])
-                ])
-              ] : []),
-              h("div", {
-                staticClass: [this.scanning ? "chipActive" : "chip"],
-                on: { click: () => this.scanWifi(false) }
-              }, [
-                h("text", { staticClass: ["chipTxt"] }, [this.scanning ? "扫描中..." : "扫描热点"])
-              ])
+            h("div", { staticClass: ["btnRow"] }, [
+              ...[20, 50, 80, 100].map((v) =>
+                h("div", {
+                  staticClass: [Math.abs((s.brightness || 0) - v) <= 12 ? "chipActive" : "chip"],
+                  on: { click: () => this.setBright(v) }
+                }, [h("text", { staticClass: [Math.abs((s.brightness || 0) - v) <= 12 ? "chipTxtDark" : "chipTxt"] }, [v + "%"])])
+              )
             ])
-          ]),
-          h("text", { staticClass: ["hintTxt"] }, [this.scanHint]),
-          ...this.networks.slice(0, 24).map((n) =>
-            h("div", {
-              key: n.ssid,
-              staticClass: ["ssidRow"],
-              on: { click: () => this.connectNetwork(n) }
-            }, [
-              h("text", {
-                staticClass: [(this.wifiConnected && n.ssid === this.connectedSsid) ? "ssidConnected" : "ssidName"]
-              }, [n.ssid]),
-              h("text", { staticClass: ["sub"] }, [this.formatNetRight(n)])
-            ])
-          )
+          ])
         ]),
-        h("div", { staticClass: ["section"] }, [
-          h("text", { staticClass: ["label"] }, ["设备信息"]),
-          h("text", { staticClass: ["sub"] }, [
-            "SN: " + this.sn + "   MAC: " + this.mac +
-            "   握笔: " + (this.gripHand === "right" ? "右手(180°)" : "左手(0°)") +
-            "   图形渲染: " + this.renderer
+        h("div", { key: "vol", staticClass: ["card"] }, [
+          h("div", { staticClass: ["rowBetween"] }, [
+            h("div", { staticClass: ["colText"] }, [
+              h("text", { staticClass: ["title"] }, ["音量 · " + (s.volume || 0) + "%"]),
+              h("text", { staticClass: ["sub"] }, [
+                "当前路由: " + (route.btConnected && !route.manualSpeakerOverride ? ("蓝牙 " + (route.deviceName || "")) : "本机扬声器")
+              ])
+            ]),
+            h("div", { staticClass: ["btnRow"] }, [
+              ...[0, 35, 70, 100].map((v) =>
+                h("div", {
+                  staticClass: [Math.abs((s.volume || 0) - v) <= 12 ? "chipActive" : "chip"],
+                  on: { click: () => this.setVol(v) }
+                }, [h("text", { staticClass: [Math.abs((s.volume || 0) - v) <= 12 ? "chipTxtDark" : "chipTxt"] }, [v === 0 ? "静音" : (v + "%")])])
+              )
+            ])
+          ])
+        ]),
+        h("div", { key: "route_grip", staticClass: ["card"] }, [
+          h("div", { staticClass: ["rowBetween"] }, [
+            h("div", { staticClass: ["colText"] }, [
+              h("text", { staticClass: ["title"] }, ["握持方向与扬声器路由"]),
+              h("text", { staticClass: ["sub"] }, [
+                route.btConnected ? ("检测到蓝牙耳机 " + (route.deviceName || "")) : "未连接蓝牙音频设备"
+              ])
+            ]),
+            h("div", { staticClass: ["btnRow"] }, [
+              s.supportsLeftHandMode ? h("div", {
+                staticClass: [s.gripHand === "left" ? "chipActive" : "chip"],
+                on: { click: () => this.setGrip("left") }
+              }, [h("text", { staticClass: [s.gripHand === "left" ? "chipTxtDark" : "chipTxt"] }, ["左手"])]) : null,
+              s.supportsLeftHandMode ? h("div", {
+                staticClass: [s.gripHand === "right" ? "chipActive" : "chip"],
+                on: { click: () => this.setGrip("right") }
+              }, [h("text", { staticClass: [s.gripHand === "right" ? "chipTxtDark" : "chipTxt"] }, ["右手 180°"])]) : null,
+              route.btConnected ? h("div", {
+                staticClass: [route.manualSpeakerOverride ? "chipActive" : "chip"],
+                on: { click: () => this.toggleSpeakerOverride() }
+              }, [h("text", { staticClass: [route.manualSpeakerOverride ? "chipTxtDark" : "chipTxt"] }, [route.manualSpeakerOverride ? "扬声器中" : "切回BT"])]) : null
+            ])
           ])
         ])
-      ])
+      );
+    } else if (this.activeTab === "net") {
+      contentCards.push(
+        h("div", { key: "wifi", staticClass: ["card"] }, [
+          h("div", { staticClass: ["rowBetween"] }, [
+            h("div", { staticClass: ["colText"] }, [
+              h("text", { staticClass: ["title"] }, ["Wi-Fi · " + (wifiObj.connected ? (wifiObj.ssid || "已连接") : "未连接")]),
+              h("text", { staticClass: ["sub"] }, [wifiObj.ip ? ("IP: " + wifiObj.ip) : "请至原厂设置或系统网络配置热点"])
+            ]),
+            h("div", {
+              staticClass: [wifiObj.enabled ? "chipActive" : "chip"],
+              on: { click: () => this.toggleWifi() }
+            }, [h("text", { staticClass: [wifiObj.enabled ? "chipTxtDark" : "chipTxt"] }, [wifiObj.enabled ? "已开启" : "已关闭"])])
+          ])
+        ]),
+        h("div", { key: "bt", staticClass: ["card"] }, [
+          h("div", { staticClass: ["rowBetween"] }, [
+            h("div", { staticClass: ["colText"] }, [
+              h("text", { staticClass: ["title"] }, ["蓝牙 · " + (btObj.connected ? (btObj.deviceName || "已连接") : (btObj.enabled ? "已开启" : "已关闭"))]),
+              h("text", { staticClass: ["sub"] }, [btObj.deviceMac ? ("MAC: " + btObj.deviceMac) : "连接蓝牙耳机后所有音频将自动路由至 A2DP"])
+            ]),
+            h("div", {
+              staticClass: [btObj.enabled ? "chipActive" : "chip"],
+              on: { click: () => this.toggleBt() }
+            }, [h("text", { staticClass: [btObj.enabled ? "chipTxtDark" : "chipTxt"] }, [btObj.enabled ? "开启" : "关闭"])])
+          ])
+        ]),
+        h("div", { key: "notif_test", staticClass: ["card"] }, [
+          h("div", { staticClass: ["rowBetween"] }, [
+            h("div", { staticClass: ["colText"] }, [
+              h("text", { staticClass: ["title"] }, ["通知与顶部悬浮横幅"]),
+              h("text", { staticClass: ["sub"] }, ["发送一条测试通知以预览 Material 3 顶部胶囊横幅与控制栏通知中心"])
+            ]),
+            h("div", { staticClass: ["chipActive"], on: { click: () => this.sendTestNotification() } }, [
+              h("text", { staticClass: ["chipTxtDark"] }, ["发送测试通知"])
+            ])
+          ])
+        ])
+      );
+    } else if (this.activeTab === "desktop") {
+      contentCards.push(
+        h("div", { key: "shell_mode", staticClass: ["card"] }, [
+          h("div", { staticClass: ["rowBetween"] }, [
+            h("div", { staticClass: ["colText"] }, [
+              h("text", { staticClass: ["title"] }, ["默认桌面与运行环境"]),
+              h("text", { staticClass: ["sub"] }, ["支持 OpenFalcon Material 3 桌面与原厂桌面秒切；也可在原厂桌面隐藏 OpenFalcon 专属应用"])
+            ]),
+            h("div", { staticClass: ["btnRow"] }, [
+              s.stockShellAvailable ? h("div", {
+                staticClass: ["chipActive"],
+                on: { click: () => this.switchShell("stock") }
+              }, [h("text", { staticClass: ["chipTxtDark"] }, ["切原厂桌面"])]) : null,
+              h("div", {
+                staticClass: ["chip"],
+                on: { click: () => this.hideAllOfOnStock() }
+              }, [h("text", { staticClass: ["chipTxt"] }, ["原厂隐OF专属"])]),
+              h("div", {
+                staticClass: ["chipWarn"],
+                on: { click: () => this.restoreStockRuntime() }
+              }, [h("text", { staticClass: ["chipTxtWarn"] }, ["退回原厂系统"])])
+            ])
+          ])
+        ])
+      );
+      for (let i = 0; i < this.visApps.length; i++) {
+        const a = this.visApps[i];
+        contentCards.push(
+          h("div", { key: "vis_" + a.appid, staticClass: ["card"] }, [
+            h("div", { staticClass: ["rowBetween"] }, [
+              h("div", { staticClass: ["colText"] }, [
+                h("text", { staticClass: ["title"] }, [a.appName || a.appid]),
+                h("text", { staticClass: ["sub"] }, [
+                  (a.isOpenFalconExclusive ? "依赖 OpenFalcon 运行时 · " : "") + a.appid
+                ])
+              ]),
+              h("div", { staticClass: ["btnRow"] }, [
+                h("div", {
+                  staticClass: [a.showOnOpenFalcon ? "chipActive" : "chip"],
+                  on: { click: () => this.toggleVis(a, "openfalcon") }
+                }, [h("text", { staticClass: [a.showOnOpenFalcon ? "chipTxtDark" : "chipTxt"] }, [a.showOnOpenFalcon ? "OF:显示" : "OF:隐藏"])]),
+                h("div", {
+                  staticClass: [a.showOnStock ? "chipActive" : "chip"],
+                  on: { click: () => this.toggleVis(a, "stock") }
+                }, [
+                  h("text", { staticClass: [a.showOnStock ? "chipTxtDark" : "chipTxt"] }, [
+                    a.lockedOnStock ? "原厂:锁定" : (a.showOnStock ? "原厂:显示" : "原厂:隐藏")
+                  ])
+                ])
+              ])
+            ])
+          ])
+        );
+      }
+    } else {
+      const r = this.rtInfo || {};
+      contentCards.push(
+        h("div", { key: "about_main", staticClass: ["card"] }, [
+          h("text", { staticClass: ["title"] }, ["OpenFalcon Runtime · " + (r.version || "1.0")]),
+          h("text", { staticClass: ["sub"] }, [
+            (r.deviceModel || r.shortModel || "Device") + " (" + (r.platformId || "") + ") · " + (r.osName || "")
+          ]),
+          h("text", { staticClass: ["sub"] }, [
+            "渲染引擎: " + (r.renderer || "GLES2") + " · 分辨率 " + (r.screenWidth || 0) + "x" + (r.screenHeight || 0)
+          ])
+        ]),
+        h("div", { key: "about_audio", staticClass: ["card"] }, [
+          h("text", { staticClass: ["title"] }, ["音频混合器与虚拟化层 (VHAL 2.0)"]),
+          h("text", { staticClass: ["sub"] }, [
+            "支持 Sidecar 跨 glibc 共享内存混音、BlueALSA 蓝牙路由热切换、媒体会话联动与顶部通知横幅"
+          ])
+        ])
+      );
+    }
+
+    return h("div", { staticClass: ["root"] }, [
+      h("div", { staticClass: ["rail"] }, [
+        h("div", { staticClass: ["railItems"] },
+          railTabs.map((t) =>
+            h("div", {
+              key: t.k,
+              staticClass: [this.activeTab === t.k ? "railBtnActive" : "railBtn"],
+              on: { click: () => this.selectTab(t.k) }
+            }, [
+              h("text", { staticClass: [this.activeTab === t.k ? "railTxtActive" : "railTxt"] }, [t.label])
+            ])
+          )
+        ),
+        h("div", { staticClass: ["backBtn"], on: { click: () => this.goBack() } }, [
+          h("text", { staticClass: ["backTxt"] }, ["返回桌面"])
+        ])
+      ]),
+      h("scroller", { staticClass: ["pane"], attrs: { scrollDirection: "vertical" } }, contentCards)
     ]);
   }
 };

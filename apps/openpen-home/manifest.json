@@ -1,7 +1,7 @@
 {
-  "appName": "OpenPen 桌面",
+  "appName": "OpenFalcon 桌面",
   "appid": "openpen-home",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "icon": "",
   "props": {
     "addDesktop": false,

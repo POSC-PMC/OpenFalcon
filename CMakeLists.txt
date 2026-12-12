@@ -368,13 +368,18 @@ set(OF_RUNTIME_SRCS
     src/ipc/pkg_manager.cpp
     src/jsapi/system_jsapis.cpp
     src/platform/device_profile.cpp
+    src/hal/device_hal.cpp
+    src/hal/host_audio_mixer.cpp
     src/renderer/font_manager.cpp
     src/ime/pinyin_dict_blob.S
     src/ime/pinyin_engine.cpp
     src/ime/ime_controller.cpp
     src/ime/ime_painter.cpp
+    src/runtime/audio_player.cpp
     src/runtime/compat_audit.cpp
     src/runtime/guardrail.cpp
+    src/runtime/media_session.cpp
+    src/runtime/notification_center.cpp
     src/runtime/vhal.cpp
     src/runtime/main.cpp
     ${OF_COMPAT_SRCS}
@@ -461,12 +466,7 @@ else()
         src/platform/openpenos_platform.cpp
         src/runtime/power_manager.cpp
         src/runtime/aid_client.cpp
-        src/runtime/audio_player.cpp
     )
-    if(OF_USE_ASOUND)
-        add_compile_definitions(OF_HAVE_ASOUND=1)
-        list(APPEND OF_PLATFORM_LIBS asound)
-    endif()
 endif()
 
 if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
