@@ -2,8 +2,10 @@
 #include "openfalcon/platform_backend.h"
 #include "openfalcon/audio_player.h"
 #include "openfalcon/device_hal.h"
+#include "openfalcon/device_hal.h"
 #include "openfalcon/dom_node.h"
 #include "openfalcon/font_manager.h"
+#include "openfalcon/guardrail.h"
 #include "openfalcon/media_session.h"
 #include "openfalcon/renderer.h"
 #include "openfalcon/stock_ocr_voice.h"
@@ -159,8 +161,10 @@ public:
 
         JQuick::registerScreenFlippedCallback([](bool flipped) {
             const bool isRightHand = g_stockGripRightRotates180 ? flipped : !flipped;
+            const PenGripHand hand = isRightHand ? PenGripHand::Right : PenGripHand::Left;
+            DeviceHalHub::instance().setGripHand(hand);
             if (g_stockWin) {
-                g_stockWin->setGripHand(isRightHand ? PenGripHand::Right : PenGripHand::Left);
+                g_stockWin->setGripHand(hand);
                 g_stockWin->markDirty();
             }
             JQuick::setCustomEnvBool("IsRightHandMode", isRightHand);
@@ -261,7 +265,12 @@ public:
                 (void)system("/usr/bin/hal-screen on >/dev/null 2>&1");
             }
             if (mProfile.supportsLeftHandMode && mWindow) {
-                pollWestonSpinConfig();
+                if (hasSavedGripHandPref()) {
+                    seedWestonSpinStatBaseline();
+                    JQuick::setCustomEnvBool("IsRightHandMode", mWindow->gripHand() == PenGripHand::Right);
+                } else {
+                    pollWestonSpinConfig();
+                }
             }
         } else {
             syncInitialHandedness(exportHandle);
@@ -291,7 +300,9 @@ public:
     void onSessionClosing(DomBridge * /*dom*/, const std::string & /*appId*/) override {}
     void onImeActiveChanged(bool active) override {
         if (!mProfile.quirks.useStockFalconSidecar && mProfile.quirks.useStockJsapiExport) {
-            if (!active) {
+            if (active) {
+                StockOcrVoiceBridge::instance().installHooks();
+            } else {
                 StockOcrVoiceBridge::instance().onImeClosed();
             }
         }
@@ -528,6 +539,16 @@ private:
         if (mWindow) mWindow->markDirty();
     }
 
+    void seedWestonSpinStatBaseline() {
+        constexpr const char *kSpinConf = "/tmp/.weston_spin_drm.conf";
+        struct stat st{};
+        if (stat(kSpinConf, &st) == 0) {
+            mWestonSpinMtimeSec = static_cast<int64_t>(st.st_mtim.tv_sec);
+            mWestonSpinMtimeNsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+            mWestonSpinSize = static_cast<int64_t>(st.st_size);
+        }
+    }
+
     bool pollWestonSpinConfig() {
         constexpr const char *kSpinConf = "/tmp/.weston_spin_drm.conf";
         struct stat st{};
@@ -550,8 +571,12 @@ private:
         const bool has0 = (line.find("rotate0") != std::string::npos);
         if (has180 || has0) {
             const bool isRightHand = mProfile.gripRightRotates180 ? has180 : !has180;
-            mWindow->setGripHand(isRightHand ? PenGripHand::Right : PenGripHand::Left);
+            const PenGripHand newHand = isRightHand ? PenGripHand::Right : PenGripHand::Left;
+            saveGripHand(newHand);
+            mWindow->setGripHand(newHand);
+            setActiveWindowRotated180(mWindow->isRotated180());
             JQuick::setCustomEnvBool("IsRightHandMode", isRightHand);
+            mWindow->markDirty();
             return true;
         }
         return false;
@@ -559,7 +584,16 @@ private:
 
     void syncInitialHandedness(void *exportHandle) {
         if (!mProfile.supportsLeftHandMode || !mWindow) return;
+        if (hasSavedGripHandPref() && mProfile.quirks.westonHandlesSpinRotation) {
+            seedWestonSpinStatBaseline();
+            JQuick::setCustomEnvBool("IsRightHandMode", mWindow->gripHand() == PenGripHand::Right);
+            return;
+        }
         if (pollWestonSpinConfig()) return;
+        if (hasSavedGripHandPref()) {
+            JQuick::setCustomEnvBool("IsRightHandMode", mWindow->gripHand() == PenGripHand::Right);
+            return;
+        }
 
         // Query persisted handedness from YSystemInfoModule::Instance()->getScreenFliped() when available (e.g. X7P)
         void *lookupHandle = (exportHandle && exportHandle != reinterpret_cast<void *>(1))

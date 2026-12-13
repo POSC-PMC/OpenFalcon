@@ -111,6 +111,8 @@ public:
     bool isScreenOff() const;
     bool isScreenDimmed() const;
     bool setScreenOff(bool off);
+    std::string resolveAlsaCapturePcm() const;
+    static std::string resolveAlsaCapturePcmForProfile(const RuntimePlatformProfile &prof);
 
 private:
     struct KeyEvdevDev {
@@ -153,6 +155,7 @@ private:
     mutable std::atomic<bool> mLogicalScreenOff{false};
     mutable std::atomic<int64_t> mLastScreenTransitionMs{0};
     mutable std::atomic<int64_t> mLastScreenProbeMs{0};
+    mutable std::atomic<int> mSavedPreOffBrightnessRaw{0};
 
     AudioRouteState mRoute;
     bool mManualSpeakerOverride = false;

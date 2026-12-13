@@ -68,6 +68,19 @@
       "/oem/secondary/etc/miniapp/jsapis/libjsapi_export.so"
     ]
   },
+  "hal": {
+    "backlightPath": "/sys/class/backlight/backlight/brightness",
+    "backlightMax": 255,
+    "backlightDefault": 127,
+    "backlightDim": 12,
+    "wifiIface": "wlan0",
+    "alsaCard": 0,
+    "alsaVolumeControl": "Master",
+    "alsaFallbackControl": "DAC Playback Volume",
+    "volumeCurve": "linear_percent",
+    "powerKeyCode": 116,
+    "homeKeyCodes": [102]
+  },
   "quirks": {
     "readOnlyStockFs": true,
     "useStockJsapiExport": true,

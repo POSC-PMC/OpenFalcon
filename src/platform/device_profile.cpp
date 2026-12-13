@@ -338,6 +338,7 @@ bool applyDeviceProfileJsonText(const std::string &txt, RuntimePlatformProfile &
         if (hal["alsaCard"].is_number()) prof.hal.alsaCard = hal["alsaCard"].int_value();
         if (hal["alsaVolumeControl"].is_string()) prof.hal.alsaVolumeControl = hal["alsaVolumeControl"].string_value();
         if (hal["alsaFallbackControl"].is_string()) prof.hal.alsaFallbackControl = hal["alsaFallbackControl"].string_value();
+        if (hal["alsaCapturePcm"].is_string()) prof.hal.alsaCapturePcm = hal["alsaCapturePcm"].string_value();
         if (hal["volumeCurve"].is_string()) {
             std::string vc = hal["volumeCurve"].string_value();
             prof.hal.volumeCurve = (vc == "linear" || vc == "linear_percent")
@@ -895,6 +896,13 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
     prof.quirks.interceptStockTextEdit = true;
     prof.quirks.filterSyntheticKeepAwakeTap = true;
     prof.quirks.enableStockEdgeGestures = true;
+#else
+    prof.hal.alsaCard = 0;
+    prof.hal.alsaVolumeControl = "DAC Playback Volume";
+    prof.hal.alsaFallbackControl = "DAC";
+    prof.hal.volumeCurve = VolumeCurveKind::Rk817Db;
+    prof.hal.volumeRawMin = 148;
+    prof.hal.volumeRawMax = 252;
 #endif
 
     // 0. Auto-tune safe RAM defaults (128 MB RV1106 R3 vs <=1.2 GB RK3562 X7P/X3S) before JSON profile overrides
@@ -946,6 +954,7 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
         prof.hal.alsaVolumeControl = "Master Playback Volume";
         prof.hal.alsaFallbackControl = "Master";
         prof.hal.volumeCurve = VolumeCurveKind::LinearPercent;
+        prof.hal.alsaCapturePcm = "hw:0,1";
         prof.hal.powerKeyCode = 116;
         prof.hal.homeKeyCodes = {102, 115};
         prof.hal.penTipKeyCodes = {134, 183, 184};
@@ -953,13 +962,24 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
             prof.yOffset = 107;
             prof.surfaceHeight = 480;
         }
-    } else if (prof.platformId == "x3s_platform") {
-        // X3S runs an 800x254 strip centered inside an 800x480 Weston fullscreen surface
+    } else if (prof.platformId == "x3s_platform" || prof.platformId == "cherry3566_platform") {
+        // X3S strip mode (800x254 centered inside 800x480 Weston fullscreen surface)
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+        prof.hal.homeKeyCodes = {102, 115};
+        prof.hal.penTipKeyCodes = {134, 183, 184};
+#endif
         if (prof.screenWidth == 800 && prof.screenHeight == 254 && prof.surfaceHeight == 0) {
             if (prof.yOffset == 0) prof.yOffset = 113;
             prof.surfaceWidth = 800;
             prof.surfaceHeight = 480;
         }
+        prof.desktopFallbackPlatforms = {
+            "x3s_platform", "cherry3566_platform", "almond_platform", "coco_platform", "apollo_platform"
+        };
+        prof.iconFallbackKeys = {
+            "x3s_platform", "theme-x3s", "cherry3566_platform", "theme-cherry3566",
+            "almond_platform", "theme-almond", "coco_platform", "theme-coco", "default"
+        };
     } else if (prof.platformId == "melon_platform" || prof.platformId == "melon_pro_platform") {
 #if defined(__aarch64__)
         prof.defaultFontFamily = "HarmonyOS Sans SC";
@@ -1014,6 +1034,9 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
         if (!applyDeviceProfileJsonText(readWholeFile(overridePath), prof)) {
             fprintf(stderr, "[OpenFalcon] Warning: failed loading profile '%s'\n", overridePath.c_str());
         }
+    }
+    if (prof.memory.maxIdleBackgroundApps <= 0) {
+        prof.protectedResidentAppIds.clear();
     }
 
     // 5. Apply runtime CLI/environment overrides (for Host simulation & windowed debugging)

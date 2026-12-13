@@ -17,10 +17,68 @@ function isSystemShellId(appid, snap) {
   return false;
 }
 
+function computeTasksMetrics(rtInfo) {
+  const scrW = Number(rtInfo && rtInfo.screenWidth) || 960;
+  const scrH = Number(rtInfo && rtInfo.screenHeight) || 266;
+  const compact = scrH < 250;
+  if (compact) {
+    const hdrH = 34;
+    const padTop = 4;
+    const cardH = Math.max(114, scrH - hdrH - padTop - 6);
+    return {
+      compact: true,
+      headerStyle: { height: hdrH + "px", paddingLeft: "10px", paddingRight: "10px" },
+      hdrTitleStyle: { fontSize: "14px" },
+      hdrBtnStyle: { height: "26px", paddingLeft: "10px", paddingRight: "10px", borderRadius: "13px", marginLeft: "6px" },
+      hdrBtnTxtStyle: { fontSize: "11px" },
+      scrollerStyle: { paddingTop: padTop + "px", paddingLeft: "10px", paddingRight: "10px" },
+      cardStyle: {
+        width: (scrW < 700 ? 176 : 198) + "px",
+        height: cardH + "px",
+        borderRadius: "16px",
+        paddingTop: "10px",
+        paddingBottom: "10px",
+        paddingLeft: "10px",
+        paddingRight: "10px",
+        marginRight: "8px"
+      },
+      iconWrapStyle: { width: "36px", height: "36px", borderRadius: "10px", marginRight: "8px" },
+      iconImgStyle: { width: "28px", height: "28px", borderRadius: "8px" },
+      iconGlyphStyle: { fontSize: "16px" },
+      appNameStyle: { fontSize: "13px" },
+      subStyle: { fontSize: "11px" },
+      actionBtnStyle: { height: "28px", borderRadius: "10px" },
+      closeBtnStyle: { width: "52px", height: "28px", borderRadius: "10px" },
+      actionTxtStyle: { fontSize: "11px" },
+      audioBtnStyle: { marginLeft: "0px", marginRight: "5px", height: "28px", paddingLeft: "8px", paddingRight: "8px", borderRadius: "10px", backgroundColor: "#282b36" }
+    };
+  }
+  const cardH = Math.min(194, scrH - 54);
+  return {
+    compact: false,
+    headerStyle: {},
+    hdrTitleStyle: {},
+    hdrBtnStyle: {},
+    hdrBtnTxtStyle: {},
+    scrollerStyle: {},
+    cardStyle: { height: cardH + "px" },
+    iconWrapStyle: {},
+    iconImgStyle: {},
+    iconGlyphStyle: {},
+    appNameStyle: {},
+    subStyle: {},
+    actionBtnStyle: {},
+    closeBtnStyle: {},
+    actionTxtStyle: {},
+    audioBtnStyle: { marginLeft: "0px", marginRight: "6px", height: "36px", paddingLeft: "10px", paddingRight: "10px", backgroundColor: "#282b36" }
+  };
+}
+
 export default {
   name: "OpenFalconTasks",
   data() {
     return {
+      rtInfo: ofMod.getRuntimeInfo ? ofMod.getRuntimeInfo() : {},
       items: [],
       pollTimer: 0
     };
@@ -318,6 +376,7 @@ export default {
     }
   },
   render(h) {
+    const m = computeTasksMetrics(this.rtInfo);
     const cards = this.items.map((item) => {
       const cardCls = item.playingAudio ? "cardPlaying" : "card";
       const subCls = item.playingAudio ? "statusSubPlaying" : "statusSub";
@@ -325,51 +384,54 @@ export default {
       return h("div", {
         key: item.appid,
         staticClass: [cardCls],
+        style: m.cardStyle,
         on: { click: () => this.switchTo(item) }
       }, [
         h("div", { staticClass: ["cardTop"] }, [
-          h("div", { staticClass: ["iconWrap"] }, [
+          h("div", { staticClass: ["iconWrap"], style: m.iconWrapStyle }, [
             item.icon
-              ? h("image", { staticClass: ["iconImg"], attrs: { src: item.icon, resize: "contain" } })
-              : h("text", { staticClass: ["iconGlyph"] }, [(item.appName || "A").slice(0, 1)])
+              ? h("image", { staticClass: ["iconImg"], style: m.iconImgStyle, attrs: { src: item.icon, resize: "contain" } })
+              : h("text", { staticClass: ["iconGlyph"], style: m.iconGlyphStyle }, [(item.appName || "A").slice(0, 1)])
           ]),
           h("div", { staticClass: ["cardTitles"] }, [
-            h("text", { staticClass: ["appName"] }, [item.appName]),
-            h("text", { staticClass: [subCls] }, [subTxt])
+            h("text", { staticClass: ["appName"], style: m.appNameStyle }, [item.appName]),
+            h("text", { staticClass: [subCls], style: m.subStyle }, [subTxt])
           ])
         ]),
         h("div", { staticClass: ["cardBtns"] }, [
           h("div", {
             staticClass: ["primaryBtn"],
+            style: m.actionBtnStyle,
             on: { click: (e) => { if (e && e.stopPropagation) e.stopPropagation(); this.switchTo(item); } }
-          }, [h("text", { staticClass: ["primaryTxt"] }, ["切换"])]),
+          }, [h("text", { staticClass: ["primaryTxt"], style: m.actionTxtStyle }, ["切换"])]),
           (item.playingAudio || item.pausedAudio) ? h("div", {
             staticClass: ["btnTonal"],
-            style: { marginLeft: "0px", marginRight: "6px", height: "36px", paddingLeft: "10px", paddingRight: "10px", backgroundColor: "#282b36" },
+            style: m.audioBtnStyle,
             on: { click: (e) => this.toggleAudio(e) }
-          }, [h("text", { staticClass: ["btnTxt"] }, [item.playingAudio ? "暂停" : "播放"])]) : null,
+          }, [h("text", { staticClass: ["btnTxt"], style: m.actionTxtStyle }, [item.playingAudio ? "暂停" : "播放"])]) : null,
           h("div", {
             staticClass: ["closeBtn"],
+            style: m.closeBtnStyle,
             on: { click: (e) => { if (e && e.stopPropagation) e.stopPropagation(); this.closeOne(item); } }
-          }, [h("text", { staticClass: ["btnDangerTxt"] }, ["结束"])])
+          }, [h("text", { staticClass: ["btnDangerTxt"], style: m.actionTxtStyle }, ["结束"])])
         ])
       ]);
     });
 
     return h("div", { staticClass: ["root"] }, [
-      h("div", { staticClass: ["header"] }, [
-        h("text", { staticClass: ["hdrTitle"] }, ["后台任务 (" + this.items.length + ")"]),
+      h("div", { staticClass: ["header"], style: m.headerStyle }, [
+        h("text", { staticClass: ["hdrTitle"], style: m.hdrTitleStyle }, ["后台任务 (" + this.items.length + ")"]),
         h("div", { staticClass: ["hdrActions"] }, [
-          this.items.length > 0 ? h("div", { staticClass: ["btnDanger"], on: { click: () => this.closeAll() } }, [
-            h("text", { staticClass: ["btnDangerTxt"] }, ["全部清理"])
+          this.items.length > 0 ? h("div", { staticClass: ["btnDanger"], style: m.hdrBtnStyle, on: { click: () => this.closeAll() } }, [
+            h("text", { staticClass: ["btnDangerTxt"], style: m.hdrBtnTxtStyle }, ["全部清理"])
           ]) : null,
-          h("div", { staticClass: ["btnTonal"], on: { click: () => this.goBack() } }, [
-            h("text", { staticClass: ["btnTxt"] }, ["返回"])
+          h("div", { staticClass: ["btnTonal"], style: m.hdrBtnStyle, on: { click: () => this.goBack() } }, [
+            h("text", { staticClass: ["btnTxt"], style: m.hdrBtnTxtStyle }, ["返回"])
           ])
         ])
       ]),
       cards.length
-        ? h("scroller", { staticClass: ["scroller"], attrs: { scrollDirection: "horizontal" } }, cards)
+        ? h("scroller", { staticClass: ["scroller"], style: m.scrollerStyle, attrs: { scrollDirection: "horizontal" } }, cards)
         : h("div", { staticClass: ["emptyBox"] }, [h("text", { staticClass: ["emptyTxt"] }, ["当前没有后台运行的应用"])])
     ]);
   }

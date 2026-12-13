@@ -41,13 +41,14 @@ struct HardwareHalConfig {
     };
     std::string wifiIface = "wlan0";
     int alsaCard = 0;
-    std::string alsaVolumeControl = "DAC Playback Volume";
-    std::string alsaFallbackControl = "DAC";
-    VolumeCurveKind volumeCurve = VolumeCurveKind::Rk817Db;
-    int volumeRawMin = 148;
-    int volumeRawMax = 252;
+    std::string alsaVolumeControl = "Master";
+    std::string alsaFallbackControl = "DAC Playback Volume";
+    std::string alsaCapturePcm;
+    VolumeCurveKind volumeCurve = VolumeCurveKind::LinearPercent;
+    int volumeRawMin = 0;
+    int volumeRawMax = 255;
     int powerKeyCode = 116; // KEY_POWER
-    std::vector<int> homeKeyCodes = {102, 115}; // KEY_HOME, P5 adc-keys Home/Voice
+    std::vector<int> homeKeyCodes = {102}; // KEY_HOME (board profiles may add e.g. 115)
     std::vector<int> penTipKeyCodes = {183, 184}; // KEY_F13, KEY_F14
     std::vector<int> funcKeyCodes = {115, 1, 158}; // KEY_VOLUMEUP, KEY_ESC, KEY_BACK
 
@@ -160,8 +161,8 @@ struct RuntimePlatformProfile {
     StoragePathsConfig storage;
 
     bool isProtectedResidentApp(const std::string &appId) const {
-        if (appId.empty()) return false;
-        if (memory.maxIdleBackgroundApps > 0 && !topPanelAppId.empty() && appId == topPanelAppId) {
+        if (appId.empty() || memory.maxIdleBackgroundApps <= 0) return false;
+        if (!topPanelAppId.empty() && appId == topPanelAppId) {
             return true;
         }
         return std::find(protectedResidentAppIds.begin(),

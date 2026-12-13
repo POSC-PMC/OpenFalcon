@@ -245,6 +245,11 @@ inline bool saveGripHand(PenGripHand hand) {
     return detail::writeSysConfigValue("grip_hand", gripHandToString(hand));
 }
 
+inline bool hasSavedGripHandPref() {
+    return !detail::readSysConfigValue("grip_hand").empty() ||
+           !detail::readSysConfigValue("hand_mode").empty();
+}
+
 inline std::string queryDeviceSerial(const std::string &fallbackSn = "OPENPENOS-X3S") {
     std::string vs = detail::readVendorStorageString(detail::kVendorSnId);
     if (!vs.empty()) return vs;

@@ -1,6 +1,76 @@
 // SPDX-License-Identifier: MIT
 import * as ofMod from "openfalcon";
 
+function computeSettingsMetrics(rtInfo) {
+  const scrW = Number(rtInfo && rtInfo.screenWidth) || 960;
+  const scrH = Number(rtInfo && rtInfo.screenHeight) || 266;
+  const ultraCompact = scrH < 210;
+  const compact = ultraCompact || scrH < 260 || scrW < 840;
+  if (ultraCompact) {
+    return {
+      ultraCompact: true,
+      compact: true,
+      rootStyle: { paddingTop: "4px", paddingBottom: "4px", paddingLeft: "8px", paddingRight: "8px" },
+      railStyle: {
+        width: "104px",
+        borderRadius: "14px",
+        paddingTop: "4px",
+        paddingBottom: "4px",
+        paddingLeft: "5px",
+        paddingRight: "5px",
+        marginRight: "8px"
+      },
+      railBtnStyle: { height: "24px", borderRadius: "9px", paddingLeft: "8px", marginBottom: "2px", flexShrink: "0" },
+      railTxtStyle: { fontSize: "11px" },
+      backBtnStyle: { height: "26px", borderRadius: "9px", marginTop: "2px", flexShrink: "0" },
+      backTxtStyle: { fontSize: "11px" },
+      cardStyle: { borderRadius: "14px", paddingTop: "7px", paddingBottom: "7px", paddingLeft: "10px", paddingRight: "10px", marginBottom: "5px" },
+      colTextStyle: { marginRight: "6px" },
+      titleStyle: { fontSize: "13px" },
+      subStyle: { fontSize: "11px", marginTop: "1px" },
+      btnRowStyle: { flexWrap: "wrap", alignItems: "center" },
+      chipStyle: { height: "26px", paddingLeft: "8px", paddingRight: "8px", borderRadius: "9px", marginLeft: "4px", marginTop: "2px", marginBottom: "2px" },
+      chipTxtStyle: { fontSize: "11px" }
+    };
+  }
+  if (compact) {
+    return {
+      ultraCompact: false,
+      compact: true,
+      rootStyle: {},
+      railStyle: { width: "114px", marginRight: "8px" },
+      railBtnStyle: { height: "31px", paddingLeft: "9px", marginBottom: "3px" },
+      railTxtStyle: { fontSize: "12px" },
+      backBtnStyle: { height: "32px" },
+      backTxtStyle: { fontSize: "12px" },
+      cardStyle: { paddingTop: "9px", paddingBottom: "9px", paddingLeft: "12px", paddingRight: "12px", marginBottom: "7px" },
+      colTextStyle: {},
+      titleStyle: { fontSize: "14px" },
+      subStyle: { fontSize: "11px" },
+      btnRowStyle: { flexWrap: "wrap" },
+      chipStyle: { height: "30px", paddingLeft: "9px", paddingRight: "9px", marginLeft: "5px", marginTop: "2px", marginBottom: "2px" },
+      chipTxtStyle: { fontSize: "12px" }
+    };
+  }
+  return {
+    ultraCompact: false,
+    compact: false,
+    rootStyle: {},
+    railStyle: {},
+    railBtnStyle: {},
+    railTxtStyle: {},
+    backBtnStyle: {},
+    backTxtStyle: {},
+    cardStyle: {},
+    colTextStyle: {},
+    titleStyle: {},
+    subStyle: {},
+    btnRowStyle: {},
+    chipStyle: {},
+    chipTxtStyle: {}
+  };
+}
+
 export default {
   name: "OpenFalconSettings",
   data() {
@@ -403,6 +473,7 @@ export default {
     }
   },
   render(h) {
+    const m = computeSettingsMetrics(this.rtInfo);
     const s = this.snap || {};
     const wifiObj = s.wifi || {};
     const btObj = s.bluetooth || {};
@@ -415,144 +486,157 @@ export default {
       { k: "guard", label: "护栏与兼容" },
       { k: "about", label: "关于系统" }
     ];
+    const mkChipStyle = (extra) => (extra ? Object.assign({}, m.chipStyle, extra) : m.chipStyle);
 
     const contentCards = [];
     if (this.activeTab === "display") {
       contentCards.push(
-        h("div", { key: "bright", staticClass: ["card"] }, [
+        h("div", { key: "bright", staticClass: ["card"], style: m.cardStyle }, [
           h("div", { staticClass: ["rowBetween"] }, [
-            h("div", { staticClass: ["colText"] }, [
-              h("text", { staticClass: ["title"] }, ["屏幕亮度 · " + (s.brightness || 0) + "%"]),
-              h("text", { staticClass: ["sub"] }, ["全局背光与护眼调节"])
+            h("div", { staticClass: ["colText"], style: m.colTextStyle }, [
+              h("text", { staticClass: ["title"], style: m.titleStyle }, ["屏幕亮度 · " + (s.brightness || 0) + "%"]),
+              h("text", { staticClass: ["sub"], style: m.subStyle }, ["全局背光与护眼调节"])
             ]),
-            h("div", { staticClass: ["btnRow"] }, [
+            h("div", { staticClass: ["btnRow"], style: m.btnRowStyle }, [
               ...[20, 50, 80, 100].map((v) =>
                 h("div", {
                   staticClass: [Math.abs((s.brightness || 0) - v) <= 12 ? "chipActive" : "chip"],
+                  style: m.chipStyle,
                   on: { click: () => this.setBright(v) }
-                }, [h("text", { staticClass: [Math.abs((s.brightness || 0) - v) <= 12 ? "chipTxtDark" : "chipTxt"] }, [v + "%"])])
+                }, [h("text", { staticClass: [Math.abs((s.brightness || 0) - v) <= 12 ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, [v + "%"])])
               )
             ])
           ])
         ]),
-        h("div", { key: "vol", staticClass: ["card"] }, [
+        h("div", { key: "vol", staticClass: ["card"], style: m.cardStyle }, [
           h("div", { staticClass: ["rowBetween"] }, [
-            h("div", { staticClass: ["colText"] }, [
-              h("text", { staticClass: ["title"] }, ["音量 · " + (s.volume || 0) + "%"]),
-              h("text", { staticClass: ["sub"] }, [
+            h("div", { staticClass: ["colText"], style: m.colTextStyle }, [
+              h("text", { staticClass: ["title"], style: m.titleStyle }, ["音量 · " + (s.volume || 0) + "%"]),
+              h("text", { staticClass: ["sub"], style: m.subStyle }, [
                 "当前路由: " + (route.btConnected && !route.manualSpeakerOverride ? ("蓝牙 " + (route.deviceName || "")) : "本机扬声器")
               ])
             ]),
-            h("div", { staticClass: ["btnRow"] }, [
+            h("div", { staticClass: ["btnRow"], style: m.btnRowStyle }, [
               ...[0, 35, 70, 100].map((v) =>
                 h("div", {
                   staticClass: [Math.abs((s.volume || 0) - v) <= 12 ? "chipActive" : "chip"],
+                  style: m.chipStyle,
                   on: { click: () => this.setVol(v) }
-                }, [h("text", { staticClass: [Math.abs((s.volume || 0) - v) <= 12 ? "chipTxtDark" : "chipTxt"] }, [v === 0 ? "静音" : (v + "%")])])
+                }, [h("text", { staticClass: [Math.abs((s.volume || 0) - v) <= 12 ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, [v === 0 ? "静音" : (v + "%")])])
               )
             ])
           ])
         ]),
-        h("div", { key: "route_grip", staticClass: ["card"] }, [
+        h("div", { key: "route_grip", staticClass: ["card"], style: m.cardStyle }, [
           h("div", { staticClass: ["rowBetween"] }, [
-            h("div", { staticClass: ["colText"] }, [
-              h("text", { staticClass: ["title"] }, ["握持方向与扬声器路由"]),
-              h("text", { staticClass: ["sub"] }, [
+            h("div", { staticClass: ["colText"], style: m.colTextStyle }, [
+              h("text", { staticClass: ["title"], style: m.titleStyle }, ["握持方向与扬声器路由"]),
+              h("text", { staticClass: ["sub"], style: m.subStyle }, [
                 route.btConnected ? ("检测到蓝牙耳机 " + (route.deviceName || "")) : "未连接蓝牙音频设备"
               ])
             ]),
-            h("div", { staticClass: ["btnRow"] }, [
+            h("div", { staticClass: ["btnRow"], style: m.btnRowStyle }, [
               s.supportsLeftHandMode ? h("div", {
                 staticClass: [s.gripHand === "left" ? "chipActive" : "chip"],
+                style: m.chipStyle,
                 on: { click: () => this.setGrip("left") }
-              }, [h("text", { staticClass: [s.gripHand === "left" ? "chipTxtDark" : "chipTxt"] }, [
+              }, [h("text", { staticClass: [s.gripHand === "left" ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, [
                 s.gripRightRotates180 === false ? "左手 180°" : "左手"
               ])]) : null,
               s.supportsLeftHandMode ? h("div", {
                 staticClass: [s.gripHand === "right" ? "chipActive" : "chip"],
+                style: m.chipStyle,
                 on: { click: () => this.setGrip("right") }
-              }, [h("text", { staticClass: [s.gripHand === "right" ? "chipTxtDark" : "chipTxt"] }, [
+              }, [h("text", { staticClass: [s.gripHand === "right" ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, [
                 s.gripRightRotates180 === false ? "右手" : "右手 180°"
               ])]) : null,
               route.btConnected ? h("div", {
                 staticClass: [route.manualSpeakerOverride ? "chipActive" : "chip"],
+                style: m.chipStyle,
                 on: { click: () => this.toggleSpeakerOverride() }
-              }, [h("text", { staticClass: [route.manualSpeakerOverride ? "chipTxtDark" : "chipTxt"] }, [route.manualSpeakerOverride ? "扬声器中" : "切回BT"])]) : null
+              }, [h("text", { staticClass: [route.manualSpeakerOverride ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, [route.manualSpeakerOverride ? "扬声器中" : "切回BT"])]) : null
             ])
           ])
         ])
       );
     } else if (this.activeTab === "net") {
       contentCards.push(
-        h("div", { key: "wifi", staticClass: ["card"] }, [
+        h("div", { key: "wifi", staticClass: ["card"], style: m.cardStyle }, [
           h("div", { staticClass: ["rowBetween"] }, [
-            h("div", { staticClass: ["colText"] }, [
-              h("text", { staticClass: ["title"] }, ["Wi-Fi · " + (wifiObj.connected ? (wifiObj.ssid || "已连接") : "未连接")]),
-              h("text", { staticClass: ["sub"] }, [wifiObj.ip ? ("IP: " + wifiObj.ip) : "可在原厂网络设置中配网与切换热点"])
+            h("div", { staticClass: ["colText"], style: m.colTextStyle }, [
+              h("text", { staticClass: ["title"], style: m.titleStyle }, ["Wi-Fi · " + (wifiObj.connected ? (wifiObj.ssid || "已连接") : "未连接")]),
+              h("text", { staticClass: ["sub"], style: m.subStyle }, [wifiObj.ip ? ("IP: " + wifiObj.ip) : "可在原厂网络设置中配网与切换热点"])
             ]),
-            h("div", { staticClass: ["btnRow"] }, [
+            h("div", { staticClass: ["btnRow"], style: m.btnRowStyle }, [
               s.stockShellAvailable ? h("div", {
                 staticClass: ["chip"],
+                style: m.chipStyle,
                 on: { click: () => this.openStockSettingsPage("wifi") }
-              }, [h("text", { staticClass: ["chipTxt"] }, ["原厂配网"])]) : null,
+              }, [h("text", { staticClass: ["chipTxt"], style: m.chipTxtStyle }, ["原厂配网"])]) : null,
               h("div", {
                 staticClass: [wifiObj.enabled ? "chipActive" : "chip"],
+                style: m.chipStyle,
                 on: { click: () => this.toggleWifi() }
-              }, [h("text", { staticClass: [wifiObj.enabled ? "chipTxtDark" : "chipTxt"] }, [wifiObj.enabled ? "已开启" : "已关闭"])])
+              }, [h("text", { staticClass: [wifiObj.enabled ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, [wifiObj.enabled ? "已开启" : "已关闭"])])
             ])
           ])
         ]),
-        h("div", { key: "bt", staticClass: ["card"] }, [
+        h("div", { key: "bt", staticClass: ["card"], style: m.cardStyle }, [
           h("div", { staticClass: ["rowBetween"] }, [
-            h("div", { staticClass: ["colText"] }, [
-              h("text", { staticClass: ["title"] }, ["蓝牙 · " + (btObj.connected ? (btObj.deviceName || "已连接") : (btObj.enabled ? "已开启" : "已关闭"))]),
-              h("text", { staticClass: ["sub"] }, [btObj.deviceMac ? ("MAC: " + btObj.deviceMac) : "连接蓝牙耳机后所有音频将自动路由至 A2DP"])
+            h("div", { staticClass: ["colText"], style: m.colTextStyle }, [
+              h("text", { staticClass: ["title"], style: m.titleStyle }, ["蓝牙 · " + (btObj.connected ? (btObj.deviceName || "已连接") : (btObj.enabled ? "已开启" : "已关闭"))]),
+              h("text", { staticClass: ["sub"], style: m.subStyle }, [btObj.deviceMac ? ("MAC: " + btObj.deviceMac) : "连接蓝牙耳机后所有音频将自动路由至 A2DP"])
             ]),
-            h("div", { staticClass: ["btnRow"] }, [
+            h("div", { staticClass: ["btnRow"], style: m.btnRowStyle }, [
               s.stockShellAvailable ? h("div", {
                 staticClass: ["chip"],
+                style: m.chipStyle,
                 on: { click: () => this.openStockSettingsPage("bt") }
-              }, [h("text", { staticClass: ["chipTxt"] }, ["原厂配对"])]) : null,
+              }, [h("text", { staticClass: ["chipTxt"], style: m.chipTxtStyle }, ["原厂配对"])]) : null,
               h("div", {
                 staticClass: [btObj.enabled ? "chipActive" : "chip"],
+                style: m.chipStyle,
                 on: { click: () => this.toggleBt() }
-              }, [h("text", { staticClass: [btObj.enabled ? "chipTxtDark" : "chipTxt"] }, [btObj.enabled ? "开启" : "关闭"])])
+              }, [h("text", { staticClass: [btObj.enabled ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, [btObj.enabled ? "开启" : "关闭"])])
             ])
           ])
         ]),
-        h("div", { key: "notif_test", staticClass: ["card"] }, [
+        h("div", { key: "notif_test", staticClass: ["card"], style: m.cardStyle }, [
           h("div", { staticClass: ["rowBetween"] }, [
-            h("div", { staticClass: ["colText"] }, [
-              h("text", { staticClass: ["title"] }, ["通知与顶部悬浮横幅"]),
-              h("text", { staticClass: ["sub"] }, ["发送一条测试通知以预览顶部胶囊横幅与控制栏通知中心"])
+            h("div", { staticClass: ["colText"], style: m.colTextStyle }, [
+              h("text", { staticClass: ["title"], style: m.titleStyle }, ["通知与顶部悬浮横幅"]),
+              h("text", { staticClass: ["sub"], style: m.subStyle }, ["发送一条测试通知以预览顶部胶囊横幅与控制栏通知中心"])
             ]),
-            h("div", { staticClass: ["chipActive"], on: { click: () => this.sendTestNotification() } }, [
-              h("text", { staticClass: ["chipTxtDark"] }, ["发送测试通知"])
+            h("div", { staticClass: ["chipActive"], style: m.chipStyle, on: { click: () => this.sendTestNotification() } }, [
+              h("text", { staticClass: ["chipTxtDark"], style: m.chipTxtStyle }, ["发送测试通知"])
             ])
           ])
         ])
       );
     } else if (this.activeTab === "desktop") {
       contentCards.push(
-        h("div", { key: "shell_mode", staticClass: ["card"] }, [
+        h("div", { key: "shell_mode", staticClass: ["card"], style: m.cardStyle }, [
           h("div", { staticClass: ["rowBetween"] }, [
-            h("div", { staticClass: ["colText"] }, [
-              h("text", { staticClass: ["title"] }, ["默认桌面与运行环境"]),
-              h("text", { staticClass: ["sub"] }, ["支持 OpenFalcon 桌面与原厂桌面秒切；也可在原厂桌面隐藏 OpenFalcon 专属应用"])
+            h("div", { staticClass: ["colText"], style: m.colTextStyle }, [
+              h("text", { staticClass: ["title"], style: m.titleStyle }, ["默认桌面与运行环境"]),
+              h("text", { staticClass: ["sub"], style: m.subStyle }, ["支持 OpenFalcon 桌面与原厂桌面秒切；也可在原厂桌面隐藏 OpenFalcon 专属应用"])
             ]),
-            h("div", { staticClass: ["btnRow"] }, [
+            h("div", { staticClass: ["btnRow"], style: m.btnRowStyle }, [
               s.stockShellAvailable ? h("div", {
                 staticClass: ["chipActive"],
+                style: m.chipStyle,
                 on: { click: () => this.switchShell("stock") }
-              }, [h("text", { staticClass: ["chipTxtDark"] }, ["切原厂桌面"])]) : null,
+              }, [h("text", { staticClass: ["chipTxtDark"], style: m.chipTxtStyle }, ["切原厂桌面"])]) : null,
               h("div", {
                 staticClass: ["chip"],
+                style: m.chipStyle,
                 on: { click: () => this.hideAllOfOnStock() }
-              }, [h("text", { staticClass: ["chipTxt"] }, ["原厂隐OF专属"])]),
+              }, [h("text", { staticClass: ["chipTxt"], style: m.chipTxtStyle }, ["原厂隐OF专属"])]),
               h("div", {
                 staticClass: ["chipWarn"],
+                style: m.chipStyle,
                 on: { click: () => this.restoreStockRuntime() }
-              }, [h("text", { staticClass: ["chipTxtWarn"] }, ["退回原厂系统"])])
+              }, [h("text", { staticClass: ["chipTxtWarn"], style: m.chipTxtStyle }, ["退回原厂系统"])])
             ])
           ])
         ])
@@ -560,24 +644,26 @@ export default {
       for (let i = 0; i < this.visApps.length; i++) {
         const a = this.visApps[i];
         contentCards.push(
-          h("div", { key: "vis_" + a.appid, staticClass: ["card"] }, [
+          h("div", { key: "vis_" + a.appid, staticClass: ["card"], style: m.cardStyle }, [
             h("div", { staticClass: ["rowBetween"] }, [
-              h("div", { staticClass: ["colText"] }, [
-                h("text", { staticClass: ["title"] }, [a.appName || a.appid]),
-                h("text", { staticClass: ["sub"] }, [
+              h("div", { staticClass: ["colText"], style: m.colTextStyle }, [
+                h("text", { staticClass: ["title"], style: m.titleStyle }, [a.appName || a.appid]),
+                h("text", { staticClass: ["sub"], style: m.subStyle }, [
                   (a.isOpenFalconExclusive ? "依赖 OpenFalcon 运行时 · " : "") + a.appid
                 ])
               ]),
-              h("div", { staticClass: ["btnRow"] }, [
+              h("div", { staticClass: ["btnRow"], style: m.btnRowStyle }, [
                 h("div", {
                   staticClass: [a.showOnOpenFalcon ? "chipActive" : "chip"],
+                  style: m.chipStyle,
                   on: { click: () => this.toggleVis(a, "openfalcon") }
-                }, [h("text", { staticClass: [a.showOnOpenFalcon ? "chipTxtDark" : "chipTxt"] }, [a.showOnOpenFalcon ? "OF:显示" : "OF:隐藏"])]),
+                }, [h("text", { staticClass: [a.showOnOpenFalcon ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, [a.showOnOpenFalcon ? "OF:显示" : "OF:隐藏"])]),
                 h("div", {
                   staticClass: [a.showOnStock ? "chipActive" : "chip"],
+                  style: m.chipStyle,
                   on: { click: () => this.toggleVis(a, "stock") }
                 }, [
-                  h("text", { staticClass: [a.showOnStock ? "chipTxtDark" : "chipTxt"] }, [
+                  h("text", { staticClass: [a.showOnStock ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, [
                     a.lockedOnStock ? "原厂:锁定" : (a.showOnStock ? "原厂:显示" : "原厂:隐藏")
                   ])
                 ])
@@ -591,11 +677,11 @@ export default {
       const st = gp.stats || {};
       const evs = gp.recentEvents || [];
       contentCards.push(
-        h("div", { key: "guard_mode", staticClass: ["card"] }, [
+        h("div", { key: "guard_mode", staticClass: ["card"], style: m.cardStyle }, [
           h("div", { staticClass: ["rowBetween"] }, [
-            h("div", { staticClass: ["colText"] }, [
-              h("text", { staticClass: ["title"] }, ["全局安全护栏 (原生 + Sidecar)"]),
-              h("text", { staticClass: ["sub"] }, [
+            h("div", { staticClass: ["colText"], style: m.colTextStyle }, [
+              h("text", { staticClass: ["title"], style: m.titleStyle }, ["全局安全护栏 (原生 + Sidecar)"]),
+              h("text", { staticClass: ["sub"], style: m.subStyle }, [
                 gp.globalMode === "off"
                   ? "⚠ 已关闭：高危野生插件可直接抢占按键或改写系统分区，存在变砖风险"
                   : (gp.globalMode === "warn"
@@ -603,89 +689,95 @@ export default {
                       : "严格拦截 [推荐]：自动中和 evtest/kmssink 并拦截写系统分区与杀 adb")
               ])
             ]),
-            h("div", { staticClass: ["btnRow"] }, [
+            h("div", { staticClass: ["btnRow"], style: m.btnRowStyle }, [
               h("div", {
                 staticClass: [gp.globalMode === "enforce" ? "chipActive" : "chip"],
+                style: m.chipStyle,
                 on: { click: () => this.setGlobalGuardMode("enforce") }
-              }, [h("text", { staticClass: [gp.globalMode === "enforce" ? "chipTxtDark" : "chipTxt"] }, ["严格"])]),
+              }, [h("text", { staticClass: [gp.globalMode === "enforce" ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, ["严格"])]),
               h("div", {
                 staticClass: [gp.globalMode === "warn" ? "chipActive" : "chip"],
+                style: m.chipStyle,
                 on: { click: () => this.setGlobalGuardMode("warn") }
-              }, [h("text", { staticClass: [gp.globalMode === "warn" ? "chipTxtDark" : "chipTxt"] }, ["告警"])]),
+              }, [h("text", { staticClass: [gp.globalMode === "warn" ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, ["告警"])]),
               h("div", {
                 staticClass: [gp.globalMode === "off" ? "chipWarn" : "chip"],
+                style: m.chipStyle,
                 on: { click: () => this.setGlobalGuardMode("off") }
-              }, [h("text", { staticClass: [gp.globalMode === "off" ? "chipTxtWarn" : "chipTxt"] }, ["关闭"])])
+              }, [h("text", { staticClass: [gp.globalMode === "off" ? "chipTxtWarn" : "chipTxt"], style: m.chipTxtStyle }, ["关闭"])])
             ])
           ])
         ])
       );
       if (gp.stockSidecarAvailable) {
         contentCards.push(
-          h("div", { key: "guard_3p_eng", staticClass: ["card"] }, [
+          h("div", { key: "guard_3p_eng", staticClass: ["card"], style: m.cardStyle }, [
             h("div", { staticClass: ["rowBetween"] }, [
-              h("div", { staticClass: ["colText"] }, [
-                h("text", { staticClass: ["title"] }, ["第三方野生应用默认引擎"]),
-                h("text", { staticClass: ["sub"] }, [
+              h("div", { staticClass: ["colText"], style: m.colTextStyle }, [
+                h("text", { staticClass: ["title"], style: m.titleStyle }, ["第三方野生应用默认引擎"]),
+                h("text", { staticClass: ["sub"], style: m.subStyle }, [
                   "原厂 Sidecar 兼容性高且已内置 LD 护栏；也可切为 OpenFalcon 原生沙箱，或在桌面 ⋯ 单独设置"
                 ])
               ]),
-              h("div", { staticClass: ["btnRow"] }, [
+              h("div", { staticClass: ["btnRow"], style: m.btnRowStyle }, [
                 h("div", {
                   staticClass: [gp.thirdPartyPreferEngine !== "openfalcon" ? "chipActive" : "chip"],
+                  style: m.chipStyle,
                   on: { click: () => this.setDefault3pEngine("stock") }
-                }, [h("text", { staticClass: [gp.thirdPartyPreferEngine !== "openfalcon" ? "chipTxtDark" : "chipTxt"] }, ["Sidecar"])]),
+                }, [h("text", { staticClass: [gp.thirdPartyPreferEngine !== "openfalcon" ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, ["Sidecar"])]),
                 h("div", {
                   staticClass: [gp.thirdPartyPreferEngine === "openfalcon" ? "chipActive" : "chip"],
+                  style: m.chipStyle,
                   on: { click: () => this.setDefault3pEngine("openfalcon") }
-                }, [h("text", { staticClass: [gp.thirdPartyPreferEngine === "openfalcon" ? "chipTxtDark" : "chipTxt"] }, ["OF原生"])])
+                }, [h("text", { staticClass: [gp.thirdPartyPreferEngine === "openfalcon" ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, ["OF原生"])])
               ])
             ])
           ])
         );
       }
       contentCards.push(
-        h("div", { key: "guard_cats", staticClass: ["card"] }, [
+        h("div", { key: "guard_cats", staticClass: ["card"], style: m.cardStyle }, [
           h("div", { staticClass: ["rowBetween"] }, [
-            h("div", { staticClass: ["colText"] }, [
-              h("text", { staticClass: ["title"] }, ["细分防护项与按键救援"]),
-              h("text", { staticClass: ["sub"] }, ["按需开关某类拦截（按键抢占/系统分区/核心服务/DRM显示）"])
+            h("div", { staticClass: ["colText"], style: m.colTextStyle }, [
+              h("text", { staticClass: ["title"], style: m.titleStyle }, ["细分防护项与按键救援"]),
+              h("text", { staticClass: ["sub"], style: m.subStyle }, ["按需开关某类拦截（按键抢占/系统分区/核心服务/DRM显示）"])
             ]),
             h("div", {
               staticClass: ["chipActive"],
+              style: m.chipStyle,
               on: { click: () => this.reapInputGrabsNow() }
-            }, [h("text", { staticClass: ["chipTxtDark"] }, ["清理按键抢占"])])
+            }, [h("text", { staticClass: ["chipTxtDark"], style: m.chipTxtStyle }, ["清理按键抢占"])])
           ]),
-          h("div", { staticClass: ["btnRow"], style: { marginTop: "8px", flexWrap: "wrap" } }, [
+          h("div", { staticClass: ["btnRow"], style: { marginTop: m.ultraCompact ? "5px" : "8px", flexWrap: "wrap" } }, [
             h("div", {
               staticClass: [gp.protectInputGrab ? "chipActive" : "chip"],
-              style: { marginLeft: "0px", marginRight: "6px" },
+              style: mkChipStyle({ marginLeft: "0px", marginRight: m.ultraCompact ? "4px" : "6px" }),
               on: { click: () => this.toggleGuardCategory("protectInputGrab") }
-            }, [h("text", { staticClass: [gp.protectInputGrab ? "chipTxtDark" : "chipTxt"] }, ["防按键抢占"])]),
+            }, [h("text", { staticClass: [gp.protectInputGrab ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, ["防按键抢占"])]),
             h("div", {
               staticClass: [gp.protectSystemFs ? "chipActive" : "chip"],
-              style: { marginLeft: "0px", marginRight: "6px" },
+              style: mkChipStyle({ marginLeft: "0px", marginRight: m.ultraCompact ? "4px" : "6px" }),
               on: { click: () => this.toggleGuardCategory("protectSystemFs") }
-            }, [h("text", { staticClass: [gp.protectSystemFs ? "chipTxtDark" : "chipTxt"] }, ["防系统篡改"])]),
+            }, [h("text", { staticClass: [gp.protectSystemFs ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, ["防系统篡改"])]),
             h("div", {
               staticClass: [gp.protectCoreDaemons ? "chipActive" : "chip"],
-              style: { marginLeft: "0px", marginRight: "6px" },
+              style: mkChipStyle({ marginLeft: "0px", marginRight: m.ultraCompact ? "4px" : "6px" }),
               on: { click: () => this.toggleGuardCategory("protectCoreDaemons") }
-            }, [h("text", { staticClass: [gp.protectCoreDaemons ? "chipTxtDark" : "chipTxt"] }, ["防杀ADB/进程"])]),
+            }, [h("text", { staticClass: [gp.protectCoreDaemons ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, ["防杀ADB/进程"])]),
             h("div", {
               staticClass: [gp.protectDisplayHijack ? "chipActive" : "chip"],
-              style: { marginLeft: "0px", marginRight: "6px" },
+              style: mkChipStyle({ marginLeft: "0px", marginRight: m.ultraCompact ? "4px" : "6px" }),
               on: { click: () => this.toggleGuardCategory("protectDisplayHijack") }
-            }, [h("text", { staticClass: [gp.protectDisplayHijack ? "chipTxtDark" : "chipTxt"] }, ["防显示劫持"])])
+            }, [h("text", { staticClass: [gp.protectDisplayHijack ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, ["防显示劫持"])])
           ])
         ]),
-        h("div", { key: "guard_log", staticClass: ["card"] }, [
+        h("div", { key: "guard_log", staticClass: ["card"], style: m.cardStyle }, [
           h("div", { staticClass: ["rowBetween"] }, [
-            h("div", { staticClass: ["colText"] }, [
-              h("text", { staticClass: ["title"] }, [
+            h("div", { staticClass: ["colText"], style: m.colTextStyle }, [
+              h("text", { staticClass: ["title"], style: m.titleStyle }, [
                 "拦截统计 · 拦截 " + (st.blockedCount || 0) + " / 中和 " + (st.sanitizedCount || 0) + " / 告警 " + (st.warnedCount || 0)
               ]),
-              h("text", { staticClass: ["sub"] }, [
+              h("text", { staticClass: ["sub"], style: m.subStyle }, [
                 evs.length > 0
                   ? ("最近[" + (evs[0].engine || "of") + "] " + (evs[0].appId || "-") + ": " + (evs[0].category || "") + " (" + (evs[0].target || "") + ")")
                   : "暂无高危调用拦截记录"
@@ -693,22 +785,24 @@ export default {
             ]),
             evs.length > 0 ? h("div", {
               staticClass: ["chip"],
+              style: m.chipStyle,
               on: { click: () => this.clearGuardEventsNow() }
-            }, [h("text", { staticClass: ["chipTxt"] }, ["清空记录"])]) : null
+            }, [h("text", { staticClass: ["chipTxt"], style: m.chipTxtStyle }, ["清空记录"])]) : null
           ])
         ])
       );
       const editableApps = this.visApps.filter((a) => !a.isOpenFalconExclusive && (this.showAllGuardApps || !a.isSystemPreset));
       contentCards.push(
-        h("div", { key: "guard_apps_hdr", staticClass: ["card"] }, [
+        h("div", { key: "guard_apps_hdr", staticClass: ["card"], style: m.cardStyle }, [
           h("div", { staticClass: ["rowBetween"] }, [
-            h("div", { staticClass: ["colText"] }, [
-              h("text", { staticClass: ["title"] }, ["单应用运行环境与护栏 (" + editableApps.length + ")"])
+            h("div", { staticClass: ["colText"], style: m.colTextStyle }, [
+              h("text", { staticClass: ["title"], style: m.titleStyle }, ["单应用运行环境与护栏 (" + editableApps.length + ")"])
             ]),
             h("div", {
               staticClass: [this.showAllGuardApps ? "chipActive" : "chip"],
+              style: m.chipStyle,
               on: { click: () => { this.showAllGuardApps = !this.showAllGuardApps; } }
-            }, [h("text", { staticClass: [this.showAllGuardApps ? "chipTxtDark" : "chipTxt"] }, [
+            }, [h("text", { staticClass: [this.showAllGuardApps ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, [
               this.showAllGuardApps ? "含系统应用" : "显示全部应用"
             ])])
           ])
@@ -729,22 +823,25 @@ export default {
                   ? "护栏:严格"
                   : ("跟随(" + (a.effectiveGuardrail === "off" ? "关" : (a.effectiveGuardrail === "warn" ? "告警" : "严格")) + ")")));
         contentCards.push(
-          h("div", { key: "ga_" + a.appid, staticClass: ["card"] }, [
+          h("div", { key: "ga_" + a.appid, staticClass: ["card"], style: m.cardStyle }, [
             h("div", { staticClass: ["rowBetween"] }, [
-              h("div", { staticClass: ["colText"] }, [
-                h("text", { staticClass: ["title"] }, [a.appName || a.appid]),
-                h("text", { staticClass: ["sub"] }, [(a.isSystemPreset ? "系统预设 · " : "第三方 · ") + a.appid])
+              h("div", { staticClass: ["colText"], style: m.colTextStyle }, [
+                h("text", { staticClass: ["title"], style: m.titleStyle }, [a.appName || a.appid]),
+                h("text", { staticClass: ["sub"], style: m.subStyle }, [(a.isSystemPreset ? "系统预设 · " : "第三方 · ") + a.appid])
               ]),
-              h("div", { staticClass: ["btnRow"] }, [
+              h("div", { staticClass: ["btnRow"], style: m.btnRowStyle }, [
                 h("div", {
                   staticClass: [a.enginePolicy !== "auto" ? "chipActive" : "chip"],
+                  style: m.chipStyle,
                   on: { click: () => this.cycleAppEngine(a) }
-                }, [h("text", { staticClass: [a.enginePolicy !== "auto" ? "chipTxtDark" : "chipTxt"] }, [engTxt])]),
+                }, [h("text", { staticClass: [a.enginePolicy !== "auto" ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, [engTxt])]),
                 h("div", {
                   staticClass: [a.effectiveGuardrail === "off" ? "chipWarn" : (a.guardrailPolicy !== "inherit" ? "chipActive" : "chip")],
+                  style: m.chipStyle,
                   on: { click: () => this.cycleAppGuardrail(a) }
                 }, [h("text", {
-                  staticClass: [a.effectiveGuardrail === "off" ? "chipTxtWarn" : (a.guardrailPolicy !== "inherit" ? "chipTxtDark" : "chipTxt")]
+                  staticClass: [a.effectiveGuardrail === "off" ? "chipTxtWarn" : (a.guardrailPolicy !== "inherit" ? "chipTxtDark" : "chipTxt")],
+                  style: m.chipTxtStyle
                 }, [grdTxt])])
               ])
             ])
@@ -754,50 +851,56 @@ export default {
     } else {
       const r = this.rtInfo || {};
       contentCards.push(
-        h("div", { key: "about_main", staticClass: ["card"] }, [
-          h("text", { staticClass: ["title"] }, ["OpenFalcon Runtime · " + (r.version || "1.0")]),
-          h("text", { staticClass: ["sub"] }, [
+        h("div", { key: "about_main", staticClass: ["card"], style: m.cardStyle }, [
+          h("text", { staticClass: ["title"], style: m.titleStyle }, ["OpenFalcon Runtime · " + (r.version || "1.0")]),
+          h("text", { staticClass: ["sub"], style: m.subStyle }, [
             (r.deviceModel || r.shortModel || "Device") + " (" + (r.platformId || "") + ") · " + (r.osName || "")
           ]),
-          h("text", { staticClass: ["sub"] }, [
+          h("text", { staticClass: ["sub"], style: m.subStyle }, [
             "渲染引擎: " + (r.renderer || "GLES2") + " · 分辨率 " + (r.screenWidth || 0) + "x" + (r.screenHeight || 0)
           ])
         ]),
-        h("div", { key: "about_audio", staticClass: ["card"] }, [
-          h("text", { staticClass: ["title"] }, ["音频混合器与虚拟化层 (VHAL 2.0)"]),
-          h("text", { staticClass: ["sub"] }, [
+        h("div", { key: "about_audio", staticClass: ["card"], style: m.cardStyle }, [
+          h("text", { staticClass: ["title"], style: m.titleStyle }, ["音频混合器与虚拟化层 (VHAL 2.0)"]),
+          h("text", { staticClass: ["sub"], style: m.subStyle }, [
             "支持 Sidecar 跨 glibc 共享内存混音、BlueALSA 蓝牙路由热切换、媒体会话联动与顶部通知横幅"
           ])
         ]),
-        s.stockShellAvailable ? h("div", { key: "about_stock_set", staticClass: ["card"] }, [
+        s.stockShellAvailable ? h("div", { key: "about_stock_set", staticClass: ["card"], style: m.cardStyle }, [
           h("div", { staticClass: ["rowBetween"] }, [
-            h("div", { staticClass: ["colText"] }, [
-              h("text", { staticClass: ["title"] }, ["原厂系统设置"]),
-              h("text", { staticClass: ["sub"] }, ["管理原厂网络、蓝牙配对、词典与笔端系统参数"])
+            h("div", { staticClass: ["colText"], style: m.colTextStyle }, [
+              h("text", { staticClass: ["title"], style: m.titleStyle }, ["原厂系统设置"]),
+              h("text", { staticClass: ["sub"], style: m.subStyle }, ["管理原厂网络、蓝牙配对、词典与笔端系统参数"])
             ]),
-            h("div", { staticClass: ["chipActive"], on: { click: () => this.openStockSettingsPage("index") } }, [
-              h("text", { staticClass: ["chipTxtDark"] }, ["打开原厂设置"])
+            h("div", { staticClass: ["chipActive"], style: m.chipStyle, on: { click: () => this.openStockSettingsPage("index") } }, [
+              h("text", { staticClass: ["chipTxtDark"], style: m.chipTxtStyle }, ["打开原厂设置"])
             ])
           ])
         ]) : null
       );
     }
 
-    return h("div", { staticClass: ["root"] }, [
-      h("div", { staticClass: ["rail"] }, [
-        h("div", { staticClass: ["railItems"] },
-          railTabs.map((t) =>
-            h("div", {
-              key: t.k,
-              staticClass: [this.activeTab === t.k ? "railBtnActive" : "railBtn"],
-              on: { click: () => this.selectTab(t.k) }
-            }, [
-              h("text", { staticClass: [this.activeTab === t.k ? "railTxtActive" : "railTxt"] }, [t.label])
-            ])
+    return h("div", { staticClass: ["root"], style: m.rootStyle }, [
+      h("div", { staticClass: ["rail"], style: m.railStyle }, [
+        h("scroller", {
+          attrs: { scrollDirection: "vertical" },
+          style: { flex: "1", width: "100%" }
+        }, [
+          h("div", { staticClass: ["railItems"] },
+            railTabs.map((t) =>
+              h("div", {
+                key: t.k,
+                staticClass: [this.activeTab === t.k ? "railBtnActive" : "railBtn"],
+                style: m.railBtnStyle,
+                on: { click: () => this.selectTab(t.k) }
+              }, [
+                h("text", { staticClass: [this.activeTab === t.k ? "railTxtActive" : "railTxt"], style: m.railTxtStyle }, [t.label])
+              ])
+            )
           )
-        ),
-        h("div", { staticClass: ["backBtn"], on: { click: () => this.goBack() } }, [
-          h("text", { staticClass: ["backTxt"] }, ["返回"])
+        ]),
+        h("div", { staticClass: ["backBtn"], style: m.backBtnStyle, on: { click: () => this.goBack() } }, [
+          h("text", { staticClass: ["backTxt"], style: m.backTxtStyle }, ["返回"])
         ])
       ]),
       h("scroller", { staticClass: ["pane"], attrs: { scrollDirection: "vertical" } }, contentCards)

@@ -80,7 +80,10 @@
     "alsaCard": 1,
     "alsaVolumeControl": "Master",
     "alsaFallbackControl": "Master",
-    "volumeCurve": "linear_percent"
+    "volumeCurve": "linear_percent",
+    "powerKeyCode": 116,
+    "homeKeyCodes": [102],
+    "penTipKeyCodes": [134, 183, 184]
   },
   "storage": {
     "tempDir": "/tmp",

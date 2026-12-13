@@ -57,6 +57,7 @@
     "alsaCard": 1,
     "alsaVolumeControl": "Master Playback Volume",
     "alsaFallbackControl": "Master",
+    "alsaCapturePcm": "hw:0,1",
     "volumeCurve": "linear",
     "powerKeyCode": 116,
     "homeKeyCodes": [102, 115],

@@ -670,7 +670,7 @@ JSValue js_global_setGripHand(JSContext *ctx, JSValueConst, int argc, JSValueCon
     if (!activeDeviceProfile().supportsLeftHandMode) {
         hand = PenGripHand::Right;
     }
-    saveGripHand(hand);
+    DeviceHalHub::instance().setGripHand(hand);
     if (g_win) {
         g_win->setGripHand(hand);
     }

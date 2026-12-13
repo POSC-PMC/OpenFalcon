@@ -36,6 +36,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -155,6 +156,20 @@ using ExecvFn = int (*)(const char *, char *const[]);
 using IoctlFn = int (*)(int, unsigned long, ...);
 using XstatFn = int (*)(int, const char *, struct stat *);
 using Xstat64Fn = int (*)(int, const char *, struct stat64 *);
+using FxstatatFn = int (*)(int, int, const char *, struct stat *, int);
+using Fxstatat64Fn = int (*)(int, int, const char *, struct stat64 *, int);
+using StatFn = int (*)(const char *, struct stat *);
+using Stat64Fn = int (*)(const char *, struct stat64 *);
+using FstatatFn = int (*)(int, const char *, struct stat *, int);
+using Fstatat64Fn = int (*)(int, const char *, struct stat64 *, int);
+
+#if defined(__aarch64__)
+constexpr int kGlibcStatVer = 0;
+#elif defined(__x86_64__)
+constexpr int kGlibcStatVer = 1;
+#else
+constexpr int kGlibcStatVer = 3;
+#endif
 using BootCompleteFn = void (*)(void *);
 using NotifyLifecycleFn = void (*)(int, const std::string &);
 using StartFalconAppFn = void (*)(const std::string &,
@@ -214,6 +229,7 @@ bool isOpenFalconOwnedApp(const std::string &appId) {
     }
     const char *roots[] = {
         "/userdisk/miniapp/data/mini_app/pkg/",
+        "/userdisk/secondary/miniapp/data/mini_app/pkg/",
         "/userdata/miniapp/data/mini_app/pkg/",
     };
     const char *markers[] = {
@@ -856,6 +872,7 @@ void surfaceCommit(struct wl_client * /*client*/, struct wl_resource *res) {
         struct wl_shm_buffer *shm = wl_shm_buffer_get(st->pendingBuf);
         if (shm && !st->isSubsurface && g_shmMap && g_hdr) {
             wl_shm_buffer_begin_access(shm);
+            const uint32_t fmt = wl_shm_buffer_get_format(shm);
             const int32_t bw = wl_shm_buffer_get_width(shm);
             const int32_t bh = wl_shm_buffer_get_height(shm);
             const int32_t bstride = wl_shm_buffer_get_stride(shm);
@@ -869,19 +886,37 @@ void surfaceCommit(struct wl_client * /*client*/, struct wl_resource *res) {
                 const int srcY = (g_yOffset >= 0 && bh >= g_yOffset + lh) ? g_yOffset : 0;
                 const int copyW = std::max(0, std::min(lw, bw - srcX));
                 const int copyH = std::max(0, std::min(lh, bh - srcY));
+                const bool isRgb565 = (fmt == WL_SHM_FORMAT_RGB565);
+                const int maxStrideW = isRgb565 ? (bstride / 2) : (bstride / 4);
+                const int safeCopyW = std::max(0, std::min(copyW, maxStrideW - srcX));
 
                 const int nextSlot = g_curSlot ^ 1;
                 uint8_t *dstBase = g_shmMap + g_hdr->uiOffset[nextSlot];
                 for (int y = 0; y < copyH; ++y) {
-                    const auto *srcRow = reinterpret_cast<const uint32_t *>(
-                        srcBase + static_cast<size_t>(srcY + y) * static_cast<size_t>(bstride)) + srcX;
+                    const uint8_t *srcLine =
+                        srcBase + static_cast<size_t>(srcY + y) * static_cast<size_t>(bstride);
                     auto *dstRow = reinterpret_cast<uint32_t *>(
                         dstBase + static_cast<size_t>(y) * static_cast<size_t>(dstStride));
-                    for (int x = 0; x < copyW; ++x) {
-                        dstRow[x] = srcRow[x] | 0xFF000000u;
+                    if (isRgb565) {
+                        const auto *src16 = reinterpret_cast<const uint16_t *>(srcLine) + srcX;
+                        for (int x = 0; x < safeCopyW; ++x) {
+                            const uint16_t px = src16[x];
+                            const uint32_t r5 = (px >> 11) & 0x1Fu;
+                            const uint32_t g6 = (px >> 5) & 0x3Fu;
+                            const uint32_t b5 = px & 0x1Fu;
+                            const uint32_t r8 = (r5 << 3) | (r5 >> 2);
+                            const uint32_t g8 = (g6 << 2) | (g6 >> 4);
+                            const uint32_t b8 = (b5 << 3) | (b5 >> 2);
+                            dstRow[x] = 0xFF000000u | (r8 << 16) | (g8 << 8) | b8;
+                        }
+                    } else {
+                        const auto *src32 = reinterpret_cast<const uint32_t *>(srcLine) + srcX;
+                        for (int x = 0; x < safeCopyW; ++x) {
+                            dstRow[x] = src32[x] | 0xFF000000u;
+                        }
                     }
-                    if (copyW < lw) {
-                        for (int x = copyW; x < lw; ++x) {
+                    if (safeCopyW < lw) {
+                        for (int x = safeCopyW; x < lw; ++x) {
                             dstRow[x] = 0xFF000000u;
                         }
                     }
@@ -1995,21 +2030,177 @@ extern "C" int ioctl(int fd, unsigned long request, ...) {
 
 extern "C" int __xstat(int ver, const char *path, struct stat *statbuf) {
     static auto orig = reinterpret_cast<XstatFn>(::dlsym(RTLD_NEXT, "__xstat"));
-    if (!orig) {
-        errno = ENOSYS;
-        return -1;
-    }
-    return orig(ver, maybeRedirectDbgPath(path), statbuf);
+    const char *effPath = maybeRedirectDbgPath(path);
+    if (orig) return orig(ver, effPath, statbuf);
+    static auto origStat = reinterpret_cast<StatFn>(::dlsym(RTLD_NEXT, "stat"));
+    if (origStat) return origStat(effPath, statbuf);
+#ifdef SYS_newfstatat
+    return static_cast<int>(::syscall(SYS_newfstatat, AT_FDCWD, effPath, statbuf, 0));
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
 }
 
 extern "C" int __xstat64(int ver, const char *path, struct stat64 *statbuf) {
     static auto orig = reinterpret_cast<Xstat64Fn>(::dlsym(RTLD_NEXT, "__xstat64"));
-    if (!orig) {
-        errno = ENOSYS;
-        return -1;
-    }
-    return orig(ver, maybeRedirectDbgPath(path), statbuf);
+    const char *effPath = maybeRedirectDbgPath(path);
+    if (orig) return orig(ver, effPath, statbuf);
+    static auto origStat64 = reinterpret_cast<Stat64Fn>(::dlsym(RTLD_NEXT, "stat64"));
+    if (origStat64) return origStat64(effPath, statbuf);
+#ifdef SYS_newfstatat
+    return static_cast<int>(::syscall(SYS_newfstatat, AT_FDCWD, effPath, statbuf, 0));
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
 }
+
+extern "C" int __lxstat(int ver, const char *path, struct stat *statbuf) {
+    static auto orig = reinterpret_cast<XstatFn>(::dlsym(RTLD_NEXT, "__lxstat"));
+    const char *effPath = maybeRedirectDbgPath(path);
+    if (orig) return orig(ver, effPath, statbuf);
+    static auto origLstat = reinterpret_cast<StatFn>(::dlsym(RTLD_NEXT, "lstat"));
+    if (origLstat) return origLstat(effPath, statbuf);
+#ifdef SYS_newfstatat
+    return static_cast<int>(::syscall(SYS_newfstatat, AT_FDCWD, effPath, statbuf, AT_SYMLINK_NOFOLLOW));
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+extern "C" int __lxstat64(int ver, const char *path, struct stat64 *statbuf) {
+    static auto orig = reinterpret_cast<Xstat64Fn>(::dlsym(RTLD_NEXT, "__lxstat64"));
+    const char *effPath = maybeRedirectDbgPath(path);
+    if (orig) return orig(ver, effPath, statbuf);
+    static auto origLstat64 = reinterpret_cast<Stat64Fn>(::dlsym(RTLD_NEXT, "lstat64"));
+    if (origLstat64) return origLstat64(effPath, statbuf);
+#ifdef SYS_newfstatat
+    return static_cast<int>(::syscall(SYS_newfstatat, AT_FDCWD, effPath, statbuf, AT_SYMLINK_NOFOLLOW));
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+extern "C" int __fxstatat(int ver, int dirfd, const char *path, struct stat *statbuf, int flags) {
+    static auto orig = reinterpret_cast<FxstatatFn>(::dlsym(RTLD_NEXT, "__fxstatat"));
+    const char *effPath = maybeRedirectDbgPath(path);
+    if (orig) return orig(ver, dirfd, effPath, statbuf, flags);
+    static auto origFstatat = reinterpret_cast<FstatatFn>(::dlsym(RTLD_NEXT, "fstatat"));
+    if (origFstatat) return origFstatat(dirfd, effPath, statbuf, flags);
+#ifdef SYS_newfstatat
+    return static_cast<int>(::syscall(SYS_newfstatat, dirfd, effPath, statbuf, flags));
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+extern "C" int __fxstatat64(int ver, int dirfd, const char *path, struct stat64 *statbuf, int flags) {
+    static auto orig = reinterpret_cast<Fxstatat64Fn>(::dlsym(RTLD_NEXT, "__fxstatat64"));
+    const char *effPath = maybeRedirectDbgPath(path);
+    if (orig) return orig(ver, dirfd, effPath, statbuf, flags);
+    static auto origFstatat64 = reinterpret_cast<Fstatat64Fn>(::dlsym(RTLD_NEXT, "fstatat64"));
+    if (origFstatat64) return origFstatat64(dirfd, effPath, statbuf, flags);
+#ifdef SYS_newfstatat
+    return static_cast<int>(::syscall(SYS_newfstatat, dirfd, effPath, statbuf, flags));
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+#if !defined(OF_GLIBC_COMPAT_229)
+#if !defined(__USE_FILE_OFFSET64)
+extern "C" int stat(const char *path, struct stat *statbuf) noexcept {
+    static auto orig = reinterpret_cast<StatFn>(::dlsym(RTLD_NEXT, "stat"));
+    const char *effPath = maybeRedirectDbgPath(path);
+    if (orig) return orig(effPath, statbuf);
+    static auto origX = reinterpret_cast<XstatFn>(::dlsym(RTLD_NEXT, "__xstat"));
+    if (origX) return origX(kGlibcStatVer, effPath, statbuf);
+#ifdef SYS_newfstatat
+    return static_cast<int>(::syscall(SYS_newfstatat, AT_FDCWD, effPath, statbuf, 0));
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+extern "C" int lstat(const char *path, struct stat *statbuf) noexcept {
+    static auto orig = reinterpret_cast<StatFn>(::dlsym(RTLD_NEXT, "lstat"));
+    const char *effPath = maybeRedirectDbgPath(path);
+    if (orig) return orig(effPath, statbuf);
+    static auto origX = reinterpret_cast<XstatFn>(::dlsym(RTLD_NEXT, "__lxstat"));
+    if (origX) return origX(kGlibcStatVer, effPath, statbuf);
+#ifdef SYS_newfstatat
+    return static_cast<int>(::syscall(SYS_newfstatat, AT_FDCWD, effPath, statbuf, AT_SYMLINK_NOFOLLOW));
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+extern "C" int fstatat(int dirfd, const char *path, struct stat *statbuf, int flags) noexcept {
+    static auto orig = reinterpret_cast<FstatatFn>(::dlsym(RTLD_NEXT, "fstatat"));
+    const char *effPath = maybeRedirectDbgPath(path);
+    if (orig) return orig(dirfd, effPath, statbuf, flags);
+    static auto origX = reinterpret_cast<FxstatatFn>(::dlsym(RTLD_NEXT, "__fxstatat"));
+    if (origX) return origX(kGlibcStatVer, dirfd, effPath, statbuf, flags);
+#ifdef SYS_newfstatat
+    return static_cast<int>(::syscall(SYS_newfstatat, dirfd, effPath, statbuf, flags));
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+#endif
+
+#if defined(__USE_LARGEFILE64)
+extern "C" int stat64(const char *path, struct stat64 *statbuf) noexcept {
+    static auto orig = reinterpret_cast<Stat64Fn>(::dlsym(RTLD_NEXT, "stat64"));
+    const char *effPath = maybeRedirectDbgPath(path);
+    if (orig) return orig(effPath, statbuf);
+    static auto origX = reinterpret_cast<Xstat64Fn>(::dlsym(RTLD_NEXT, "__xstat64"));
+    if (origX) return origX(kGlibcStatVer, effPath, statbuf);
+#ifdef SYS_newfstatat
+    return static_cast<int>(::syscall(SYS_newfstatat, AT_FDCWD, effPath, statbuf, 0));
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+extern "C" int lstat64(const char *path, struct stat64 *statbuf) noexcept {
+    static auto orig = reinterpret_cast<Stat64Fn>(::dlsym(RTLD_NEXT, "lstat64"));
+    const char *effPath = maybeRedirectDbgPath(path);
+    if (orig) return orig(effPath, statbuf);
+    static auto origX = reinterpret_cast<Xstat64Fn>(::dlsym(RTLD_NEXT, "__lxstat64"));
+    if (origX) return origX(kGlibcStatVer, effPath, statbuf);
+#ifdef SYS_newfstatat
+    return static_cast<int>(::syscall(SYS_newfstatat, AT_FDCWD, effPath, statbuf, AT_SYMLINK_NOFOLLOW));
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+extern "C" int fstatat64(int dirfd, const char *path, struct stat64 *statbuf, int flags) noexcept {
+    static auto orig = reinterpret_cast<Fstatat64Fn>(::dlsym(RTLD_NEXT, "fstatat64"));
+    const char *effPath = maybeRedirectDbgPath(path);
+    if (orig) return orig(dirfd, effPath, statbuf, flags);
+    static auto origX = reinterpret_cast<Fxstatat64Fn>(::dlsym(RTLD_NEXT, "__fxstatat64"));
+    if (origX) return origX(kGlibcStatVer, dirfd, effPath, statbuf, flags);
+#ifdef SYS_newfstatat
+    return static_cast<int>(::syscall(SYS_newfstatat, dirfd, effPath, statbuf, flags));
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+#endif
+#endif // !OF_GLIBC_COMPAT_229
 
 extern "C" void _ZN6falcon16initSettingPanelEv() {
     if (isSidecarOwner()) {
@@ -2134,7 +2325,9 @@ extern "C" void _ZN7greenui12NativeWindow12bootCompleteEv(void *self) {
         cbs.isOcrCaptureActive = []() {
             return g_hostImeCaptureWanted.load(std::memory_order_acquire);
         };
-        openfalcon::StockOcrVoiceBridge::instance().init("almond_platform", /*preloadMode=*/true, cbs);
+        const char *platEnv = std::getenv("OPENFALCON_STOCK_PLATFORM_ID");
+        const char *platId = (platEnv && platEnv[0]) ? platEnv : "almond_platform";
+        openfalcon::StockOcrVoiceBridge::instance().init(platId, /*preloadMode=*/true, cbs);
         openfalcon::StockOcrVoiceBridge::instance().installHooks();
     }
 

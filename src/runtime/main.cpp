@@ -1623,18 +1623,32 @@ public:
                         if (::access("/etc/alsa/conf.d/20-bluealsa.conf", R_OK) == 0) {
                             std::fprintf(afp, "</etc/alsa/conf.d/20-bluealsa.conf>\n");
                         }
-                        std::fprintf(afp,
-                                     "pcm.ofshm_raw {\n"
-                                     "    type ofshm\n"
-                                     "}\n"
-                                     "pcm.!default {\n"
-                                     "    type asym\n"
-                                     "    playback.pcm {\n"
-                                     "        type plug\n"
-                                     "        slave.pcm \"ofshm_raw\"\n"
-                                     "    }\n"
-                                     "    capture.pcm \"hw:0,1\"\n"
-                                     "}\n");
+                        const std::string capPcm =
+                            openfalcon::DeviceHalHub::resolveAlsaCapturePcmForProfile(profile);
+                        if (!capPcm.empty()) {
+                            std::fprintf(afp,
+                                         "pcm.ofshm_raw {\n"
+                                         "    type ofshm\n"
+                                         "}\n"
+                                         "pcm.!default {\n"
+                                         "    type asym\n"
+                                         "    playback.pcm {\n"
+                                         "        type plug\n"
+                                         "        slave.pcm \"ofshm_raw\"\n"
+                                         "    }\n"
+                                         "    capture.pcm \"%s\"\n"
+                                         "}\n",
+                                         capPcm.c_str());
+                        } else {
+                            std::fprintf(afp,
+                                         "pcm.ofshm_raw {\n"
+                                         "    type ofshm\n"
+                                         "}\n"
+                                         "pcm.!default {\n"
+                                         "    type plug\n"
+                                         "    slave.pcm \"ofshm_raw\"\n"
+                                         "}\n");
+                        }
                         ::fclose(afp);
                         enableOfAudioShm = true;
                     }
@@ -1749,6 +1763,11 @@ public:
             if (!profile.stockHomeAppId.empty()) {
                 ::setenv("OPENFALCON_STOCK_HOME_ID", profile.stockHomeAppId.c_str(), 1);
             }
+            if (!profile.platformId.empty()) {
+                ::setenv("OPENFALCON_STOCK_PLATFORM_ID", profile.platformId.c_str(), 1);
+            }
+            ::setenv("OPENFALCON_WESTON_HANDLES_SPIN",
+                     profile.quirks.westonHandlesSpinRotation ? "1" : "0", 1);
             if (!profile.stockTopPanelAppId.empty()) {
                 ::setenv("OPENFALCON_STOCK_PANEL_ID", profile.stockTopPanelAppId.c_str(), 1);
             }
@@ -2534,6 +2553,11 @@ public:
                                    const std::map<std::string, std::string> &params) {
             if (!g_activeHost || appid.empty()) return;
             std::string resolvedId = g_activeHost->resolveAppAlias(appid);
+            if (!g_activeHost->mProfile.stockHomeAppId.empty() &&
+                resolvedId == g_activeHost->mProfile.stockHomeAppId &&
+                (page.empty() || page == "index") && params.empty()) {
+                resolvedId = g_activeHost->currentHomeAppId();
+            }
             std::string targetPage = page.empty() ? "index" : page;
             if (!params.empty()) {
                 bool first = (targetPage.find('?') == std::string::npos);
@@ -2652,12 +2676,13 @@ public:
         if (!mIsSubEngine) {
             auto &hal = openfalcon::DeviceHalHub::instance();
 #if defined(OF_PLATFORM_YOUDAO_STOCK)
-            constexpr bool kEnableHalKeyMonitor = true;
+            const bool enableHalKeyMonitor =
+                mProfile.quirks.useStockFalconSidecar || !mProfile.quirks.useStockJsapiExport;
 #else
-            constexpr bool kEnableHalKeyMonitor = false;
+            constexpr bool enableHalKeyMonitor = false;
 #endif
-            hal.init(mProfile, &mWindow, kEnableHalKeyMonitor);
-            if (kEnableHalKeyMonitor) {
+            hal.init(mProfile, &mWindow, enableHalKeyMonitor);
+            if (enableHalKeyMonitor) {
                 hal.setHomeLongPressHandler([this]() {
                     postMainCallback([this]() {
                         if (mWindow.isImeActive()) {
@@ -3109,9 +3134,14 @@ public:
         return "8080272425914438";
     }
 
+    std::string currentHomeAppId() const {
+        std::lock_guard<std::mutex> lk(mControlMutex);
+        return mHomeAppId;
+    }
+
     std::string resolveAppAlias(const std::string &idOrAlias) {
         if (idOrAlias.empty()) return idOrAlias;
-        if (idOrAlias == "HOME" || idOrAlias == "home") return mHomeAppId;
+        if (idOrAlias == "HOME" || idOrAlias == "home") return currentHomeAppId();
         if (idOrAlias == "SYSTEM_UI" || idOrAlias == "TOP_PANEL" || idOrAlias == "sysui") {
             return !mProfile.topPanelAppId.empty() ? mProfile.topPanelAppId : std::string("openfalcon-sysui");
         }
@@ -7418,7 +7448,7 @@ private:
                     grip = prof.supportsLeftHandMode
                                ? openfalcon::parseGripHand(requested, grip)
                                : openfalcon::PenGripHand::Right;
-                    openfalcon::saveGripHand(grip);
+                    openfalcon::DeviceHalHub::instance().setGripHand(grip);
                     mWindow.setGripHand(grip);
                     openfalcon::setActiveWindowRotated180(mWindow.isRotated180());
                     mWindow.markDirty();
@@ -9438,7 +9468,7 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     int64_t mLastIdleMemTrimMs = 0;
     int64_t mLastIdleGcMallocSize = -1;
 
-    std::mutex mControlMutex;
+    mutable std::mutex mControlMutex;
     uintptr_t mMainThreadId = 0;
     JQuick::sp<JQuick::Looper> mBootstrapLooper;
     JQuick::sp<JQuick::Looper> mActiveLooper;
