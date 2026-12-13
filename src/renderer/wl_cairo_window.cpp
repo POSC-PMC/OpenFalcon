@@ -5,6 +5,7 @@
 #include "openfalcon/platform_config.h"
 #include "openfalcon/qrcode_gen.h"
 #include "openfalcon/richtext.h"
+#include "openfalcon/vhal.h"
 
 #if defined(OF_DISPLAY_KMS)
 #include "openfalcon/kms_display.h"
@@ -1987,6 +1988,9 @@ bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stri
     if (manageSysConfig) {
         ensureSysConfigFile(prof.fallbackSn, prof.fallbackSku, prof.hal.backlightDefault);
     }
+#if !defined(OF_DISPLAY_SHM_PROXY)
+    initHostVfb();
+#endif
     mGripHand = prof.supportsLeftHandMode ? queryGripHand() : PenGripHand::Right;
     mRotate180 = !prof.quirks.westonHandlesSpinRotation &&
                  (gripHandScreenRotationDeg(mGripHand, prof.gripRightRotates180, prof.supportsLeftHandMode) == 180);
@@ -2095,6 +2099,9 @@ bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stri
 }
 
 void WlCairoWindow::shutdown() {
+#if !defined(OF_DISPLAY_SHM_PROXY)
+    shutdownHostVfb();
+#endif
 #if defined(OF_DISPLAY_KMS)
     if (mKms) {
         mKms->shutdown();
@@ -2374,9 +2381,140 @@ int64_t WlCairoWindow::checkTimers(int64_t nowMs) {
         mDirty = true;
         mergeWait(33);
     }
+#else
+    if (mHostVfbActive.load(std::memory_order_acquire)) {
+        mDirty = true;
+        mergeWait(33);
+    }
 #endif
     return nextWait;
 }
+
+#if !defined(OF_DISPLAY_SHM_PROXY)
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+
+void WlCairoWindow::initHostVfb() {
+    if (mLogicalW <= 0 || mLogicalH <= 0) return;
+    const size_t expectedSize = static_cast<size_t>(mLogicalW) * 4ULL * static_cast<size_t>(mLogicalH) * 2ULL;
+    if (mHostVfbFd >= 0 && mHostVfbMap && mHostVfbSize == expectedSize) {
+        return;
+    }
+    shutdownHostVfb();
+
+    int fd = static_cast<int>(::syscall(SYS_memfd_create, "of-host-vfb", MFD_CLOEXEC));
+    if (fd < 0 || ::ftruncate(fd, static_cast<off_t>(expectedSize)) != 0) {
+        if (fd >= 0) ::close(fd);
+        return;
+    }
+    void *mapped = ::mmap(nullptr, expectedSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (mapped == MAP_FAILED) {
+        ::close(fd);
+        return;
+    }
+    mHostVfbFd = fd;
+    mHostVfbMap = static_cast<uint8_t *>(mapped);
+    mHostVfbSize = expectedSize;
+    std::memset(mHostVfbMap, 0, mHostVfbSize);
+
+    vhalConfigureExternalVfb(
+        mHostVfbFd, mLogicalW, mLogicalH,
+        [this](uint32_t yOffset) {
+            mHostVfbYOffset.store(yOffset, std::memory_order_release);
+            mHostVfbActive.store(true, std::memory_order_release);
+            mHostVfbPanCount.fetch_add(1u, std::memory_order_release);
+            mHostVfbEverVisible = true;
+            mDirty.store(true, std::memory_order_release);
+            if (mAsyncWakeCb) mAsyncWakeCb();
+        },
+        [this](bool active) {
+            mHostVfbActive.store(active, std::memory_order_release);
+            if (!active) {
+                mHostVfbYOffset.store(0u, std::memory_order_release);
+                mHostVfbPanCount.store(0u, std::memory_order_release);
+                mHostVfbEverVisible = false;
+            }
+            mDirty.store(true, std::memory_order_release);
+            if (mAsyncWakeCb) mAsyncWakeCb();
+        });
+}
+
+void WlCairoWindow::shutdownHostVfb() {
+    mHostVfbActive.store(false, std::memory_order_release);
+    mHostVfbEverVisible = false;
+    vhalConfigureExternalVfb(-1, 0, 0, nullptr, nullptr);
+    if (mHostVfbMap && mHostVfbSize > 0) {
+        ::munmap(mHostVfbMap, mHostVfbSize);
+        mHostVfbMap = nullptr;
+        mHostVfbSize = 0;
+    }
+    if (mHostVfbFd >= 0) {
+        ::close(mHostVfbFd);
+        mHostVfbFd = -1;
+    }
+}
+
+bool WlCairoWindow::hasNonZeroHostVfbPixels(uint32_t yOffset) const {
+    if (!mHostVfbMap || mHostVfbSize == 0 || mLogicalW <= 0 || mLogicalH <= 0) return false;
+    const size_t stride = static_cast<size_t>(mLogicalW) * 4ULL;
+    const size_t byteOff = static_cast<size_t>(yOffset) * stride;
+    const size_t planeBytes = static_cast<size_t>(mLogicalH) * stride;
+    if (byteOff + planeBytes > mHostVfbSize) return false;
+    const auto *p = reinterpret_cast<const uint32_t *>(mHostVfbMap + byteOff);
+    const size_t count = planeBytes / 4ULL;
+    const size_t step = std::max<size_t>(1, count / 128);
+    for (size_t i = 0; i < count; i += step) {
+        if ((p[i] & 0x00FFFFFFu) != 0) return true;
+    }
+    return false;
+}
+
+void WlCairoWindow::paintHostVfbLayer(cairo_t *cr, DomNode *root) {
+    if (!mHostVfbActive.load(std::memory_order_acquire) || !mHostVfbMap || mHostVfbSize == 0 ||
+        mLogicalW <= 0 || mLogicalH <= 0) {
+        return;
+    }
+    uint32_t yOff = mHostVfbYOffset.load(std::memory_order_acquire);
+    if (yOff > static_cast<uint32_t>(mLogicalH)) yOff = 0;
+    const int stride = mLogicalW * 4;
+    const size_t byteOff = static_cast<size_t>(yOff) * static_cast<size_t>(stride);
+    const size_t planeBytes = static_cast<size_t>(mLogicalH) * static_cast<size_t>(stride);
+    if (byteOff + planeBytes > mHostVfbSize) return;
+
+    bool hasHole = false;
+    auto checkHole = [&](auto &self, DomNode *n) -> void {
+        if (!n || hasHole || n->style.displayNone) return;
+        if (!n->style.visibilityHidden && n->style.opacity > 0.002f &&
+            n->layout.w > 0.5f && n->layout.h > 0.5f && n->tag == "hole") {
+            hasHole = true;
+            return;
+        }
+        for (DomNode *ch : n->children) {
+            self(self, ch);
+            if (hasHole) return;
+        }
+    };
+    if (root) checkHole(checkHole, root);
+
+    if (!mHostVfbEverVisible &&
+        (mHostVfbPanCount.load(std::memory_order_acquire) > 0 || hasNonZeroHostVfbPixels(yOff))) {
+        mHostVfbEverVisible = true;
+    }
+    if (!hasHole && !mHostVfbEverVisible) return;
+
+    cairo_surface_t *vfbSurf = cairo_image_surface_create_for_data(
+        mHostVfbMap + byteOff, CAIRO_FORMAT_RGB24, mLogicalW, mLogicalH, stride);
+    if (vfbSurf && cairo_surface_status(vfbSurf) == CAIRO_STATUS_SUCCESS) {
+        cairo_save(cr);
+        cairo_set_operator(cr, hasHole ? CAIRO_OPERATOR_DEST_OVER : CAIRO_OPERATOR_OVER);
+        cairo_set_source_surface(cr, vfbSurf, 0.0, 0.0);
+        cairo_paint(cr);
+        cairo_restore(cr);
+    }
+    if (vfbSurf) cairo_surface_destroy(vfbSurf);
+}
+#endif
 
 void WlCairoWindow::clearScaledSprites() {
     for (auto &kv : mScaledSprites) {
@@ -4198,6 +4336,9 @@ void WlCairoWindow::paintScene(cairo_t *cr, DomNode *root, bool flip180) {
         if (root && !overlayCoversAll) {
             computeFlexLayout(root, static_cast<float>(mLogicalW), static_cast<float>(mLogicalH), mMeasureCr);
             paintNode(cr, root);
+#if !defined(OF_DISPLAY_SHM_PROXY)
+            paintHostVfbLayer(cr, root);
+#endif
             if (mSlideOverlay.root && mSlideOverlay.offsetY > -static_cast<float>(mLogicalH) + 0.5f) {
                 float progress = std::clamp(1.0f + mSlideOverlay.offsetY / std::max(1.0f, static_cast<float>(mLogicalH)),
                                             0.0f, 1.0f);

@@ -1656,6 +1656,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
   FalconApp.prototype.setViewPort = applyViewPort;
   FalconApp.prototype.finish = function() { $falcon.finish(); };
   FalconApp.prototype.closeApp = function(appid) { $falcon.closeApp(appid); };
+  FalconApp.prototype.destroyApp = function(appid) { $falcon.closeApp(appid); };
 
   function FalconPage(compOrOpts, maybeOpts) {
     if (compOrOpts && (compOrOpts.render || compOrOpts._compiled || compOrOpts.methods || compOrOpts.template)) {
@@ -1672,6 +1673,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
     this.$pageId = nextPageId++;
     this.pageName = "";
     this.$pageName = "";
+    this.route = "";
     this.$vm = null;
     this.$root = {};
     this.$npage = makeNativePage();
@@ -2019,6 +2021,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
     }
     pageInst.pageName = pageKey;
     pageInst.$pageName = pageKey;
+    pageInst.route = pageKey;
     pageInst.options = pageOpts;
     pageInst.loadOptions = pageOpts;
     pageInst.$options = pageOpts;
@@ -2414,6 +2417,11 @@ static const char *const kPostVueBootstrapJs = R"JS(
       return (m && typeof m.resolvePath === "function") ? m.resolvePath(String(uri || "")) : String(uri || "");
     }
   };
+  if (typeof g.getVolumeManager !== "function") {
+    g.getVolumeManager = function() {
+      return __of_require_jsapi("volume");
+    };
+  }
   g.__openfalcon__ = ofRuntimeObj;
 
   var $falcon = {
@@ -2430,6 +2438,14 @@ static const char *const kPostVueBootstrapJs = R"JS(
     $dataDir: g.$dataDir || "",
     $appid: g.$appid || "",
     get $app() { return appInstance; },
+    get page() { return pageStack.length ? pageStack[pageStack.length - 1] : null; },
+    get route() {
+      var p = pageStack.length ? pageStack[pageStack.length - 1] : null;
+      return (p && (p.route || p.pageName)) || "";
+    },
+    get bridge() { return g.bridge || jsapiProxy.bridge; },
+    get _pageMap() { return ($falcon.__AppClazz && $falcon.__AppClazz.meta && $falcon.__AppClazz.meta.pages) || {}; },
+    destroyApp: function(appid) { return this.closeApp ? this.closeApp(appid) : undefined; },
     setBasePage: function(cls) {
       if (typeof cls === "function") $falcon.Page = cls;
     },

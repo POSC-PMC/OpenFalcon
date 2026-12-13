@@ -242,6 +242,12 @@ private:
     void emitMappedWaylandEvdevTouch(TouchPhase phase, int rawX, int rawY, int64_t eventTimeMs);
 #endif
     void paintScene(cairo_t *cr, DomNode *root, bool flip180 = false);
+#if !defined(OF_DISPLAY_SHM_PROXY)
+    void initHostVfb();
+    void shutdownHostVfb();
+    bool hasNonZeroHostVfbPixels(uint32_t yOffset) const;
+    void paintHostVfbLayer(cairo_t *cr, DomNode *root);
+#endif
     void paintNode(cairo_t *cr, DomNode *node);
     void paintImeOverlay(cairo_t *cr);
     void paintPowerMenuOverlay(cairo_t *cr);
@@ -377,6 +383,15 @@ private:
 #endif
 #if defined(OF_DISPLAY_SHM_PROXY)
     std::unique_ptr<ShmProxyDisplayBackend> mShmProxy;
+#endif
+#if !defined(OF_DISPLAY_SHM_PROXY)
+    int mHostVfbFd = -1;
+    uint8_t *mHostVfbMap = nullptr;
+    size_t mHostVfbSize = 0;
+    std::atomic<uint32_t> mHostVfbYOffset{0};
+    std::atomic<bool> mHostVfbActive{false};
+    std::atomic<uint32_t> mHostVfbPanCount{0};
+    bool mHostVfbEverVisible = false;
 #endif
 
     cairo_surface_t *mMeasureSurface = nullptr;

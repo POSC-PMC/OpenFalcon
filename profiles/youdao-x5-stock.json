@@ -110,6 +110,7 @@
     "suppressSliderEcho": true,
     "interceptStockTextEdit": true,
     "filterSyntheticKeepAwakeTap": true,
-    "enableStockEdgeGestures": true
+    "enableStockEdgeGestures": true,
+    "useStockFalconSidecar": true
   }
 }

@@ -325,8 +325,11 @@ int64_t PowerManager::checkIdleAndHoldTimers(int64_t nowMs) {
         }
     }
 
-    // Screen idle dim / off policy
-    if (!mScreenOff) {
+    // Screen idle dim / off policy (skip when remote debug keep-awake flag is active)
+    const char *keepEnv = std::getenv("OPENFALCON_KEEP_AWAKE");
+    const bool keepAwake = (keepEnv && std::strcmp(keepEnv, "1") == 0) ||
+                           (::access("/tmp/of_keep_awake", F_OK) == 0);
+    if (!mScreenOff && !keepAwake) {
         int64_t idle = nowMs - mLastActivityMs;
         if (idle >= kScreenOffTimeoutMs) {
             setScreenOff(true);

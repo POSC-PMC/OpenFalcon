@@ -323,6 +323,50 @@ bool isFbDevicePath(const char *path) {
            std::strcmp(path, "/dev/graphics/fb0") == 0;
 }
 
+bool isMiniappCfgPath(const std::string &lexPath) {
+    return lexPath == "/etc/miniapp/resources/cfg.json";
+}
+
+int openVirtualMiniappCfgFd() {
+    int w = 800, h = 254;
+    getVfbGeometry(w, h);
+    const auto &prof = activeDeviceProfile();
+    const std::string tpDev = prof.display.touchDevice.empty()
+                                  ? std::string("/dev/input/by-path/platform-4020000.i2c-event")
+                                  : prof.display.touchDevice;
+    char buf[1024];
+    int len = std::snprintf(
+        buf, sizeof(buf),
+        "{\n"
+        "  \"resLocation\": \"/etc/miniapp/resources/\",\n"
+        "  \"storageLocation\": \"/userdisk/miniapp/\",\n"
+        "  \"screen\": {\n"
+        "    \"width\": %d,\n"
+        "    \"height\": %d,\n"
+        "    \"xoffset\": 0,\n"
+        "    \"yoffset\": 0,\n"
+        "    \"dbuffer\": true,\n"
+        "    \"direction\": 0,\n"
+        "    \"tp_direction\": 0,\n"
+        "    \"tp_xoffset\": 0,\n"
+        "    \"tp_yoffset\": 0\n"
+        "  },\n"
+        "  \"device\": {\n"
+        "    \"fb\": \"/dev/fb0\",\n"
+        "    \"tp\": \"%s\"\n"
+        "  }\n"
+        "}\n",
+        w, h, tpDev.c_str());
+    if (len <= 0 || static_cast<size_t>(len) >= sizeof(buf)) return -1;
+    int fd = static_cast<int>(::syscall(SYS_memfd_create, "of-vhal-cfg", MFD_CLOEXEC));
+    if (fd < 0) return -1;
+    if (::write(fd, buf, static_cast<size_t>(len)) != len || ::lseek(fd, 0, SEEK_SET) < 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 bool shouldVirtualizeFb0() {
     if (g_vhalSubEngineMode.load(std::memory_order_relaxed)) {
         return true;
@@ -997,12 +1041,20 @@ int handleOpenPathCommon(const char *path, int oflag, mode_t mode, bool hasMode,
     const bool evdevProbe = !g_vhalSubEngineMode.load(std::memory_order_acquire) && isEvdevTouchPath(lexPath);
     const bool blWrite = writeIntent && isBacklightBrightnessPath(lexPath);
     const bool ledWrite = writeIntent && isLedBrightnessPath(lexPath);
+    const bool cfgProbe = !writeIntent && shouldVirtualizeFb0() && isMiniappCfgPath(lexPath);
     const bool hwProbe = isHardwareProbePath(path);
-    if (!writeIntent && !hwProbe && !evdevProbe) {
+    if (!writeIntent && !hwProbe && !evdevProbe && !cfgProbe) {
         return forwardReal(path);
     }
 
     ScopedVhalGuard guard;
+    if (cfgProbe) {
+        int cfd = openVirtualMiniappCfgFd();
+        if (cfd >= 0) {
+            recordVhalAudit("open", path, "memfd:of-vhal-cfg", "virtualized", 0);
+            return cfd;
+        }
+    }
     if (evdevProbe) {
         int efd = openVirtualEvdevFd(path);
         if (efd >= 0) return efd;
@@ -1111,12 +1163,24 @@ FILE *handleFopenCommon(const char *path, const char *mode, bool is64) {
     const bool writeIntent = isWriteIntentMode(mode);
     const bool blWrite = writeIntent && isBacklightBrightnessPath(lexPath);
     const bool ledWrite = writeIntent && isLedBrightnessPath(lexPath);
+    const bool cfgProbe = !writeIntent && shouldVirtualizeFb0() && isMiniappCfgPath(lexPath);
     const bool hwProbe = isHardwareProbePath(path);
-    if (!writeIntent && !hwProbe) {
+    if (!writeIntent && !hwProbe && !cfgProbe) {
         return forwardReal(path);
     }
 
     ScopedVhalGuard guard;
+    if (cfgProbe) {
+        int cfd = openVirtualMiniappCfgFd();
+        if (cfd >= 0) {
+            FILE *fp = ::fdopen(cfd, mode ? mode : "r");
+            if (fp) {
+                recordVhalAudit("fopen", path, "memfd:of-vhal-cfg", "virtualized", 0);
+                return fp;
+            }
+            ::close(cfd);
+        }
+    }
     if (isFbDevicePath(path) && shouldVirtualizeFb0()) {
         int fd = openVirtualFbFd(path);
         if (fd >= 0) {

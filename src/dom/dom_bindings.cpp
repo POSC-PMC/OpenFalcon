@@ -512,7 +512,7 @@ bool computeNodeScreenRect(DomNode *node, float vw, float vh,
 
 bool isKnownRenderedDomTag(const std::string &t) {
     static const std::unordered_set<std::string> kKnownTags = {
-        "div", "text", "image", "img", "image-frame", "scroller", "list", "cell",
+        "div", "text", "image", "img", "image-frame", "scroller", "list", "waterfall", "cell",
         "header", "textarea", "input", "richtext", "canvas", "video", "span", "p", "a",
         "button", "switch", "slider", "seekbar", "modal", "indicator", "loading",
         "refresh", "qrcode", "hole", "#text", "#comment"

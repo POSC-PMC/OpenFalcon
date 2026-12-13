@@ -512,7 +512,7 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
         set(OF_HAS_WAYLAND_SERVER TRUE)
     endif()
 
-    if(OF_PLATFORM STREQUAL "youdao_stock" AND OF_DISPLAY STREQUAL "wayland" AND OF_HAS_WAYLAND_SERVER)
+    if(OF_PLATFORM STREQUAL "youdao_stock")
         add_library(of_stock_sidecar SHARED
             src/stock_sidecar/stock_sidecar_preload.cpp
             src/platform/stock_ocr_voice.cpp
@@ -524,7 +524,13 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
             INSTALL_RPATH "\$ORIGIN"
         )
         target_link_options(of_stock_sidecar PRIVATE "-Wl,--disable-new-dtags")
-        target_link_libraries(of_stock_sidecar PRIVATE wayland-server dl pthread)
+        if(OF_DISPLAY STREQUAL "wayland" AND OF_HAS_WAYLAND_SERVER)
+            target_compile_definitions(of_stock_sidecar PRIVATE OF_SIDECAR_HAS_WAYLAND=1)
+            target_link_libraries(of_stock_sidecar PRIVATE wayland-server dl pthread)
+        else()
+            target_compile_definitions(of_stock_sidecar PRIVATE OF_SIDECAR_HAS_WAYLAND=0)
+            target_link_libraries(of_stock_sidecar PRIVATE dl pthread)
+        endif()
     endif()
 
     set(OF_HAS_SYSROOT_ASOUND FALSE)
@@ -540,7 +546,12 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
         set(OF_HAS_SYSROOT_ASOUND TRUE)
     endif()
 
-    if(OF_PLATFORM STREQUAL "youdao_stock" AND OF_USE_ASOUND AND OF_HAS_SYSROOT_ASOUND)
+    set(OF_IS_UCLIBC_SYSROOT FALSE)
+    if(OF_SYSROOT AND EXISTS "${OF_SYSROOT}/lib/libc.so.0")
+        set(OF_IS_UCLIBC_SYSROOT TRUE)
+    endif()
+
+    if(OF_PLATFORM STREQUAL "youdao_stock" AND OF_USE_ASOUND AND NOT OF_IS_UCLIBC_SYSROOT)
         add_library(asound_module_pcm_ofshm SHARED
             src/hal/alsa_pcm_ofshm.c
         )
@@ -548,7 +559,14 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
             OUTPUT_NAME "asound_module_pcm_ofshm"
         )
         target_compile_definitions(asound_module_pcm_ofshm PRIVATE PIC=1)
-        target_link_libraries(asound_module_pcm_ofshm PRIVATE asound pthread rt)
+        if(OF_HAS_SYSROOT_ASOUND)
+            target_compile_definitions(asound_module_pcm_ofshm PRIVATE OF_HAS_ALSA_HEADERS=1)
+            target_link_libraries(asound_module_pcm_ofshm PRIVATE asound pthread rt)
+        else()
+            target_compile_definitions(asound_module_pcm_ofshm PRIVATE OF_HAS_ALSA_HEADERS=0)
+            target_link_options(asound_module_pcm_ofshm PRIVATE "-Wl,--allow-shlib-undefined")
+            target_link_libraries(asound_module_pcm_ofshm PRIVATE pthread rt)
+        endif()
     endif()
 else()
     add_executable(miniapp ${OF_RUNTIME_SRCS})

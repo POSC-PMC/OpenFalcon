@@ -8,10 +8,134 @@
 #ifndef PIC
 #define PIC 1
 #endif
+#include <poll.h>
+#if defined(OF_HAS_ALSA_HEADERS) && OF_HAS_ALSA_HEADERS
 #include <alsa/asoundlib.h>
 #include <alsa/pcm_external.h>
+#else
+typedef struct _snd_pcm snd_pcm_t;
+typedef struct _snd_config snd_config_t;
+typedef struct _snd_pcm_hw_params snd_pcm_hw_params_t;
+typedef struct _snd_pcm_sw_params snd_pcm_sw_params_t;
+typedef struct _snd_output snd_output_t;
+typedef struct _snd_pcm_chmap snd_pcm_chmap_t;
+typedef struct _snd_pcm_chmap_query snd_pcm_chmap_query_t;
+typedef long snd_pcm_sframes_t;
+typedef unsigned long snd_pcm_uframes_t;
+
+typedef enum _snd_pcm_stream {
+    SND_PCM_STREAM_PLAYBACK = 0,
+    SND_PCM_STREAM_CAPTURE
+} snd_pcm_stream_t;
+
+typedef enum _snd_pcm_access {
+    SND_PCM_ACCESS_MMAP_INTERLEAVED = 0,
+    SND_PCM_ACCESS_MMAP_NONINTERLEAVED,
+    SND_PCM_ACCESS_MMAP_COMPLEX,
+    SND_PCM_ACCESS_RW_INTERLEAVED,
+    SND_PCM_ACCESS_RW_NONINTERLEAVED
+} snd_pcm_access_t;
+
+typedef enum _snd_pcm_format {
+    SND_PCM_FORMAT_S16_LE = 2
+} snd_pcm_format_t;
+
+typedef enum _snd_pcm_state {
+    SND_PCM_STATE_OPEN = 0,
+    SND_PCM_STATE_SETUP,
+    SND_PCM_STATE_PREPARED,
+    SND_PCM_STATE_RUNNING
+} snd_pcm_state_t;
+
+typedef struct _snd_pcm_channel_area {
+    void *addr;
+    unsigned int first;
+    unsigned int step;
+} snd_pcm_channel_area_t;
+
+enum {
+    SND_PCM_IOPLUG_HW_ACCESS = 0,
+    SND_PCM_IOPLUG_HW_FORMAT,
+    SND_PCM_IOPLUG_HW_CHANNELS,
+    SND_PCM_IOPLUG_HW_RATE,
+    SND_PCM_IOPLUG_HW_PERIOD_BYTES,
+    SND_PCM_IOPLUG_HW_BUFFER_BYTES,
+    SND_PCM_IOPLUG_HW_PERIODS,
+    SND_PCM_IOPLUG_HW_PARAMS
+};
+
+#define SND_PCM_IOPLUG_FLAG_MONOTONIC   (1 << 1)
+#define SND_PCM_IOPLUG_FLAG_BOUNDARY_WA (1 << 2)
+#define SND_PCM_IOPLUG_VERSION          ((1 << 16) | (0 << 8) | 2)
+
+typedef struct snd_pcm_ioplug snd_pcm_ioplug_t;
+typedef struct snd_pcm_ioplug_callback snd_pcm_ioplug_callback_t;
+
+struct snd_pcm_ioplug {
+    unsigned int version;
+    const char *name;
+    unsigned int flags;
+    int poll_fd;
+    unsigned int poll_events;
+    unsigned int mmap_rw;
+    const snd_pcm_ioplug_callback_t *callback;
+    void *private_data;
+    snd_pcm_t *pcm;
+    snd_pcm_stream_t stream;
+    snd_pcm_state_t state;
+    volatile snd_pcm_uframes_t appl_ptr;
+    volatile snd_pcm_uframes_t hw_ptr;
+    int nonblock;
+    snd_pcm_access_t access;
+    snd_pcm_format_t format;
+    unsigned int channels;
+    unsigned int rate;
+    snd_pcm_uframes_t period_size;
+    snd_pcm_uframes_t buffer_size;
+};
+
+struct snd_pcm_ioplug_callback {
+    int (*start)(snd_pcm_ioplug_t *io);
+    int (*stop)(snd_pcm_ioplug_t *io);
+    snd_pcm_sframes_t (*pointer)(snd_pcm_ioplug_t *io);
+    snd_pcm_sframes_t (*transfer)(snd_pcm_ioplug_t *io,
+                                  const snd_pcm_channel_area_t *areas,
+                                  snd_pcm_uframes_t offset,
+                                  snd_pcm_uframes_t size);
+    int (*close)(snd_pcm_ioplug_t *io);
+    int (*hw_params)(snd_pcm_ioplug_t *io, snd_pcm_hw_params_t *params);
+    int (*hw_free)(snd_pcm_ioplug_t *io);
+    int (*sw_params)(snd_pcm_ioplug_t *io, snd_pcm_sw_params_t *params);
+    int (*prepare)(snd_pcm_ioplug_t *io);
+    int (*drain)(snd_pcm_ioplug_t *io);
+    int (*pause)(snd_pcm_ioplug_t *io, int enable);
+    int (*resume)(snd_pcm_ioplug_t *io);
+    int (*poll_descriptors_count)(snd_pcm_ioplug_t *io);
+    int (*poll_descriptors)(snd_pcm_ioplug_t *io, struct pollfd *pfd, unsigned int space);
+    int (*poll_revents)(snd_pcm_ioplug_t *io, struct pollfd *pfd, unsigned int nfds, unsigned short *revents);
+    void (*dump)(snd_pcm_ioplug_t *io, snd_output_t *out);
+    int (*delay)(snd_pcm_ioplug_t *io, snd_pcm_sframes_t *delayp);
+    snd_pcm_chmap_query_t **(*query_chmaps)(snd_pcm_ioplug_t *io);
+    snd_pcm_chmap_t *(*get_chmap)(snd_pcm_ioplug_t *io);
+    int (*set_chmap)(snd_pcm_ioplug_t *io, const snd_pcm_chmap_t *map);
+};
+
+extern int snd_pcm_ioplug_create(snd_pcm_ioplug_t *io, const char *name, snd_pcm_stream_t stream, int mode);
+extern int snd_pcm_ioplug_set_param_list(snd_pcm_ioplug_t *io, int type, unsigned int num_list, const unsigned int *list);
+extern int snd_pcm_ioplug_set_param_minmax(snd_pcm_ioplug_t *io, int type, unsigned int min, unsigned int max);
+extern snd_pcm_uframes_t snd_pcm_ioplug_hw_avail(const snd_pcm_ioplug_t *ioplug,
+                                                 const snd_pcm_uframes_t hw_ptr,
+                                                 const snd_pcm_uframes_t appl_ptr);
+extern int snd_pcm_sw_params_get_boundary(const snd_pcm_sw_params_t *params, snd_pcm_uframes_t *val);
+
+#define SND_PCM_PLUGIN_DEFINE_FUNC(plugin) \
+    int _snd_pcm_##plugin##_open(snd_pcm_t **pcmp, const char *name, \
+                                 snd_config_t *root, snd_config_t *conf, \
+                                 snd_pcm_stream_t stream, int mode)
+#define SND_PCM_PLUGIN_SYMBOL(plugin) \
+    const char *snd_pcm_##plugin##_open_dlsym_name = "_snd_pcm_" #plugin "_open"
+#endif
 #include <errno.h>
-#include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>

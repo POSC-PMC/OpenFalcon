@@ -358,7 +358,7 @@ struct DomNode {
     }
 
     bool isScrollable() const {
-        return tag == "scroller" || tag == "list" || isSliderCarousel();
+        return tag == "scroller" || tag == "list" || tag == "waterfall" || isSliderCarousel();
     }
 
     bool isHorizontalScroller() const {

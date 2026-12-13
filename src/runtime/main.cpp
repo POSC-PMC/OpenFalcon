@@ -890,7 +890,7 @@ bool forwardHttpUnixCommand(const std::string &sockPath,
     return !outBody.empty();
 }
 
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
 enum class SubEngineKind : uint8_t {
     None = 0,
     Compat32Uclibc = 1,
@@ -1000,6 +1000,7 @@ SubEngineCandidate detectSubEngineForApp(const std::string &workspaceDir,
         return cand;
     }
 
+#if INTPTR_MAX == INT64_MAX
     std::string libsDir = workspaceDir + "/libs";
     DIR *d = ::opendir(libsDir.c_str());
     if (!d) return cand;
@@ -1098,6 +1099,7 @@ SubEngineCandidate detectSubEngineForApp(const std::string &workspaceDir,
     size_t sl2 = binDir.rfind('/');
     cand.compatBaseDir = (sl2 == std::string::npos) ? binDir : binDir.substr(0, sl2);
     cand.libDir = cand.compatBaseDir + "/lib";
+#endif
     return cand;
 }
 
@@ -1637,6 +1639,10 @@ public:
                                          "        slave.pcm \"ofshm_raw\"\n"
                                          "    }\n"
                                          "    capture.pcm \"%s\"\n"
+                                         "}\n"
+                                         "pcm.!speaker {\n"
+                                         "    type plug\n"
+                                         "    slave.pcm \"ofshm_raw\"\n"
                                          "}\n",
                                          capPcm.c_str());
                         } else {
@@ -1645,6 +1651,10 @@ public:
                                          "    type ofshm\n"
                                          "}\n"
                                          "pcm.!default {\n"
+                                         "    type plug\n"
+                                         "    slave.pcm \"ofshm_raw\"\n"
+                                         "}\n"
+                                         "pcm.!speaker {\n"
                                          "    type plug\n"
                                          "    slave.pcm \"ofshm_raw\"\n"
                                          "}\n");
@@ -1760,6 +1770,19 @@ public:
             ::setenv("OPENFALCON_STOCK_YOFFSET", yOffStr.c_str(), 1);
             ::setenv("OPENFALCON_STOCK_SURFACE_W", surfWStr.c_str(), 1);
             ::setenv("OPENFALCON_STOCK_SURFACE_H", surfHStr.c_str(), 1);
+            {
+                const std::string rotStr = std::to_string(profile.display.panelRotation);
+                const std::string tpDirStr = std::to_string(profile.display.tpDirection);
+                const std::string tpXStr = std::to_string(profile.display.tpXOffset);
+                const std::string tpYStr = std::to_string(profile.display.tpYOffset);
+                ::setenv("OPENFALCON_STOCK_ROTATION", rotStr.c_str(), 1);
+                ::setenv("OPENFALCON_STOCK_TP_DIRECTION", tpDirStr.c_str(), 1);
+                ::setenv("OPENFALCON_STOCK_TP_XOFFSET", tpXStr.c_str(), 1);
+                ::setenv("OPENFALCON_STOCK_TP_YOFFSET", tpYStr.c_str(), 1);
+                if (!profile.display.touchDevice.empty()) {
+                    ::setenv("OPENFALCON_STOCK_TOUCH_DEV", profile.display.touchDevice.c_str(), 1);
+                }
+            }
             if (!profile.stockHomeAppId.empty()) {
                 ::setenv("OPENFALCON_STOCK_HOME_ID", profile.stockHomeAppId.c_str(), 1);
             }
@@ -2400,7 +2423,7 @@ public:
             if (mBackend && mBackend->onTouchIntercept(phase, lx, ly, eventTimeMs,
                                                        mCurrentAppId, mHomeAppId, dom,
                                                        /*allowLeftSwipeBack=*/!stockSidecarActive)) {
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
                 if (stockSidecarActive && mStockSidecar && mStockSidecarForwardedDown) {
                     mStockSidecar->sendTouch(openfalcon::TouchPhase::Cancel, lx, ly, eventTimeMs);
                 }
@@ -2409,7 +2432,7 @@ public:
 #endif
                 return;
             }
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
             if (stockSidecarActive && mStockSidecar) {
                 const bool trackingPanel = (mBackend && mBackend->isTrackingPanelGesture());
                 if (phase == openfalcon::TouchPhase::Down) {
@@ -2658,7 +2681,7 @@ public:
         mWindow.setImeActiveChangedCallback([this](bool /*active*/) {
             syncImeCaptureState();
         });
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
         if (!mIsSubEngine && mProfile.quirks.useStockFalconSidecar) {
             mWindow.setImeVoiceCallback([this](bool cancelOnly) {
                 if (cancelOnly) {
@@ -2715,7 +2738,7 @@ public:
                             std::lock_guard<std::mutex> lk(mControlMutex);
                             mHomeAppId = homeTarget;
                         }
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
                         if (mStockSidecar && homeTarget == "openpen-home") {
                             mStockSidecar->sendLifecycleShow(false);
                         }
@@ -2907,7 +2930,7 @@ public:
             return false;
         }
         if (!mIsSubEngine && mProfile.quirks.useStockFalconSidecar) {
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
             mStockSidecarPrewarmPending = true;
             mStockSidecarPrewarmDueMs = monotonicNowMs() + 300;
 #endif
@@ -2982,7 +3005,7 @@ public:
         } else {
             openfalcon::reloadStockPackageBridge(outSummary);
         }
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
         syncGuardrailPolicyToSidecar();
 #endif
         mWindow.markDirty();
@@ -3116,7 +3139,7 @@ public:
         }
         mAppBackStack.clear();
         syncPackagesAndNotifyHome();
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
         if (mStockSidecar) {
             mStockSidecar->sendSetShellMode(norm == "stock");
         }
@@ -3279,7 +3302,7 @@ public:
             mBackgroundSessions.pop_back();
             destroySession(std::move(bg));
         }
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
         if (mStockSidecar) {
             mStockSidecar->shutdown();
             mStockSidecar.reset();
@@ -3360,7 +3383,7 @@ public:
         std::string bp = jsonEscapeStr(basePage);
         std::string ep = jsonEscapeStr(entryPage.empty() ? "index" : entryPage);
 
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
         if (mSession && mSession->subEngine && appId == mCurrentAppId) {
             if (!entryPage.empty()) {
                 std::string reqBody = "{\"appID\":\"" + jsonEscapeStr(appId) +
@@ -3426,7 +3449,7 @@ public:
         // Check if target app is already resident in mBackgroundSessions
         for (size_t i = 0; i < mBackgroundSessions.size(); ++i) {
             if (mBackgroundSessions[i] && mBackgroundSessions[i]->appId == appId) {
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
                 if (mBackgroundSessions[i]->subEngine && !mBackgroundSessions[i]->subEngine->checkAlive()) {
                     auto deadSess = std::move(mBackgroundSessions[i]);
                     mBackgroundSessions.erase(mBackgroundSessions.begin() + static_cast<std::ptrdiff_t>(i));
@@ -3462,7 +3485,7 @@ public:
                 mSession = std::move(target);
                 setCrashBreadcrumb(mSession->appId.c_str(), "resume", entryPage.c_str());
                 mSession->lastActiveMs = monotonicNowMs();
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
                 if (mSession->isStockSidecarProxy) {
                     if (!ensureStockSidecarAlive(/*waitFirstFrame=*/true)) {
                         destroySession(std::move(mSession));
@@ -3724,7 +3747,7 @@ public:
 
         std::string precomputedGuardTitle;
         std::string precomputedGuardDetail;
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
         if (shouldRouteAppToStockSidecar(appId, workspaceDir, ofManifest)) {
             if (ensureStockSidecarAlive(/*waitFirstFrame=*/true)) {
                 mRt = nullptr;
@@ -4177,7 +4200,7 @@ public:
                 now = monotonicNowMs();
                 if (!screenOff && mWindow.isDirty() && fgDom && mWindow.canPresentFrame(now)) {
                     renderOrCaptureScene(nullptr);
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
                     if (mSession && mSession->subEngine &&
                         mSession->subEngine->kind() == SubEngineKind::FlutterV1) {
                         mSession->subEngine->sendFrameAckIfPending(now);
@@ -4190,7 +4213,7 @@ public:
             }
             mWindow.flush();
 
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
             if (mStockSidecarPrewarmPending) {
                 now = monotonicNowMs();
                 if (now >= mStockSidecarPrewarmDueMs) {
@@ -4266,7 +4289,7 @@ public:
             if (mTopPanelPrewarmPending) {
                 mergeTimeout(std::max<int64_t>(0, mTopPanelPrewarmDueMs - now));
             }
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
             if (mStockSidecarPrewarmPending) {
                 mergeTimeout(std::max<int64_t>(0, mStockSidecarPrewarmDueMs - now));
             }
@@ -4317,7 +4340,7 @@ public:
             if (mBackend) mBackend->appendPollFds(pfds);
             size_t halStartIdx = pfds.size();
             if (!mIsSubEngine) openfalcon::DeviceHalHub::instance().appendPollFds(pfds);
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
             size_t subEngineIdx = pfds.size();
             int subEngineFd = -1;
             if (mSession && mSession->subEngine) {
@@ -4408,7 +4431,7 @@ public:
             mWindow.processPollEvents(pfds, winStartIdx);
             if (mBackend) mBackend->processPollEvents(pfds, evStartIdx);
             if (!mIsSubEngine) openfalcon::DeviceHalHub::instance().processPollEvents(pfds, halStartIdx);
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
             if (mSession && mSession->subEngine) {
                 SubEngineHostController *activeSub = mSession->subEngine.get();
                 const bool hasSubEv = (subEngineFd >= 0 && subEngineIdx < pfds.size() &&
@@ -4603,7 +4626,7 @@ private:
         std::string guardReason;
         std::vector<std::string> activeShims;
         std::vector<std::string> cmoduleNames;
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
         std::unique_ptr<SubEngineHostController> subEngine;
 #endif
     };
@@ -4920,7 +4943,7 @@ private:
                     mCurrentAppId,
                     openfalcon::resolveEffectiveGuardrailMode(mCurrentAppId),
                     openfalcon::getRuntimeGuardrailPolicy().categoryFlags);
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
                 syncGuardrailPolicyToSidecar();
                 if (!changedAppId.empty()) {
                     openfalcon::MiniAppInfo info;
@@ -5737,7 +5760,7 @@ private:
         }
     }
 
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
     void handleSubEngineRpc(SubEngineHostController *sub,
                             const SubEngineHostController::ChannelRpcReqItem &rpc) {
         if (!sub) return;
@@ -6013,7 +6036,7 @@ private:
         }
         JsSession *target = appId.empty() ? mSession.get() : findLiveSession(appId);
         if (!target) return;
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
         if (target->subEngine && target->subEngine->kind() == SubEngineKind::FlutterV1) {
             std::string raw = std::string("{\"action\":\"") + openfalcon::mediaControlActionToString(action) +
                               "\",\"seekMs\":" + std::to_string(seekMs) + "}";
@@ -6042,7 +6065,7 @@ private:
             batch.swap(mPendingAidEvents);
         }
 
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
         auto forwardAidToFlutter = [&](const std::string &ev, const std::string &raw) -> bool {
             if (mSession && mSession->subEngine &&
                 mSession->subEngine->kind() == SubEngineKind::FlutterV1) {
@@ -6272,7 +6295,7 @@ private:
                 mWindow.closeIme("", true);
                 return;
             }
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
             if (mSession && mSession->isStockSidecarProxy) {
                 if (mStockSidecar) {
                     (void)mStockSidecar->sendNavigateBack();
@@ -6425,7 +6448,7 @@ private:
 
     void suspendCurrentSession() {
         if (!mSession) return;
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
         if (mSession->isStockSidecarProxy) {
             if (mWindow.isImeActive()) mWindow.closeIme("", false);
             if (mBackend) mBackend->onSessionClosing(mSession->domBridge.get(), mSession->appId);
@@ -6612,7 +6635,7 @@ private:
             s->domBridge->detachContext();
             s->domBridge.reset();
         }
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
         if (s->isStockSidecarProxy) {
             {
                 std::lock_guard<std::mutex> lk(mControlMutex);
@@ -7300,7 +7323,7 @@ private:
                     }
                 }
                 pid_t fgSubPid = 0;
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
                 if (mSession && mSession->subEngine) fgSubPid = mSession->subEngine->pid();
 #endif
                 std::string out = "{\"ret\":0,\"code\":0,\"activeApp\":\"" + jsonEscapeStr(mCurrentAppId) +
@@ -7767,7 +7790,7 @@ private:
                         mCurrentAppId,
                         openfalcon::resolveEffectiveGuardrailMode(mCurrentAppId),
                         openfalcon::getRuntimeGuardrailPolicy().categoryFlags);
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
                     syncGuardrailPolicyToSidecar();
                     if (!changedAppId.empty()) {
                         openfalcon::MiniAppInfo info;
@@ -8461,7 +8484,7 @@ private:
                     mWindow.triggerImeVoiceToggle();
                 } else if (act == "voice-start" || act == "voice-stop" || act == "voice-cancel") {
                     uint32_t code = (act == "voice-start") ? 1u : ((act == "voice-stop") ? 2u : 3u);
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
                     if (mProfile.quirks.useStockFalconSidecar) {
                         if (ensureStockSidecarAlive(/*waitFirstFrame=*/false) && mStockSidecar) {
                             mStockSidecar->sendVoiceControl(code);
@@ -8478,7 +8501,7 @@ private:
 #endif
                     }
                 } else if (act == "test-ocr") {
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
                     if (mProfile.quirks.useStockFalconSidecar) {
                         if (ensureStockSidecarAlive(/*waitFirstFrame=*/false) && mStockSidecar) {
                             mStockSidecar->sendVoiceControl(99u, txt);
@@ -9297,7 +9320,7 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
 
     bool shouldCaptureImeOcr() const {
         if (mWindow.isImeActive()) return true;
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
         if (mSession && mSession->subEngine &&
             mSession->subEngine->kind() == SubEngineKind::FlutterV1 &&
             mSession->subEngine->hasActiveTextClient()) {
@@ -9312,7 +9335,7 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
         if (mBackend) {
             mBackend->onImeActiveChanged(want);
         }
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
         if (mProfile.quirks.useStockFalconSidecar) {
             if (want) {
                 (void)ensureStockSidecarAlive(/*waitFirstFrame=*/false);
@@ -9327,7 +9350,7 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     PanelSlideState mPanelSlide;
     bool mTopPanelPrewarmPending = false;
     int64_t mTopPanelPrewarmDueMs = 0;
-#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+#if !defined(OF_DISPLAY_SHM_PROXY)
     bool ensureStockSidecarAlive(bool waitFirstFrame) {
         if (mStockSidecar && mStockSidecar->checkAlive()) {
             if (waitFirstFrame) {

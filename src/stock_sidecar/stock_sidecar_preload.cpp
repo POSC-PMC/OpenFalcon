@@ -10,8 +10,14 @@
 #include "openfalcon/subengine_ipc.h"
 #include "openfalcon/stock_ocr_voice.h"
 
+#if defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND
 #include <wayland-server-core.h>
 #include <wayland-server-protocol.h>
+#else
+#include <linux/fb.h>
+#include <linux/input.h>
+#include <poll.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -123,16 +129,58 @@ int g_yOffset = 107;
 int g_surfaceW = 960;
 int g_surfaceH = 480;
 
+#if defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND
 struct wl_display *g_wlDisplay = nullptr;
 struct wl_event_loop *g_wlLoop = nullptr;
 struct wl_event_source *g_ipcEvSrc = nullptr;
 pthread_t g_wlThread{};
 bool g_wlThreadStarted = false;
-bool g_running = false;
 
 struct wl_resource *g_mainSurface = nullptr;
 struct wl_resource *g_touchResources[kMaxTouchResources] = {};
 size_t g_touchResourceCount = 0;
+#else
+int g_fbRotation = 270;
+int g_tpDirection = 270;
+int g_tpXOffset = 113;
+int g_tpYOffset = 0;
+char g_touchDevPath[256] = "/dev/input/by-path/platform-4020000.i2c-event";
+char g_touchRealPath[256] = "";
+
+int g_vfbMemfd = -1;
+uint8_t *g_vfbMap = nullptr;
+size_t g_vfbSize = 0;
+struct fb_fix_screeninfo g_vfbFix{};
+struct fb_var_screeninfo g_vfbVar{};
+
+struct VirtualInputFdInfo {
+    int writeFd = -1;
+    bool isTouch = false;
+    bool isSecondaryTouch = false;
+};
+
+struct CachedTouchCaps {
+    bool valid = false;
+    struct input_id id{};
+    char name[128] = "OpenFalcon Virtual Touch";
+    uint8_t evBits[(EV_MAX + 7) / 8 + 4] = {};
+    uint8_t keyBits[(KEY_MAX + 7) / 8 + 4] = {};
+    uint8_t absBits[(ABS_MAX + 7) / 8 + 4] = {};
+    struct input_absinfo absInfo[ABS_CNT]{};
+};
+
+CachedTouchCaps g_cachedTouchCaps;
+std::mutex g_fbEvdevMutex;
+int g_primaryVfbFd = -1;
+std::unordered_set<int> g_vfbFds;
+std::unordered_set<int> g_secondaryVfbFds;
+bool g_primaryTouchSeen = false;
+std::unordered_map<int, VirtualInputFdInfo> g_virtualInputFds;
+std::atomic<uint32_t> g_vfbPresentedSeq{0};
+pthread_t g_fbThread{};
+bool g_fbThreadStarted = false;
+#endif
+bool g_running = false;
 bool g_touchActive = false;
 
 bool g_visible = false;
@@ -153,6 +201,7 @@ using SystemFn = int (*)(const char *);
 using PopenFn = FILE *(*)(const char *, const char *);
 using ExecveFn = int (*)(const char *, char *const[], char *const[]);
 using ExecvFn = int (*)(const char *, char *const[]);
+using CloseFn = int (*)(int);
 using IoctlFn = int (*)(int, unsigned long, ...);
 using XstatFn = int (*)(int, const char *, struct stat *);
 using Xstat64Fn = int (*)(int, const char *, struct stat64 *);
@@ -780,6 +829,7 @@ bool onStockStartAppIntercept(const std::string &appId,
     return true;
 }
 
+#if defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND
 // --- Wayland Headless Server ---
 
 struct SurfaceState {
@@ -1294,6 +1344,10 @@ void emitTouchEventToWayland(uint32_t phase, float lx, float ly, int64_t tsMs) {
     wl_display_flush_clients(g_wlDisplay);
 }
 
+void emitTouchEventToSidecar(uint32_t phase, float lx, float ly, int64_t tsMs) {
+    emitTouchEventToWayland(phase, lx, ly, tsMs);
+}
+
 void emitSyntheticBackSwipe() {
     if (!g_wlDisplay || !g_mainSurface || g_touchResourceCount == 0) return;
     const float midY = (g_hdr && g_hdr->height > 0) ? (static_cast<float>(g_hdr->height) * 0.5f) : 133.0f;
@@ -1303,12 +1357,249 @@ void emitSyntheticBackSwipe() {
     emitTouchEventToWayland(1, 72.0f, midY, t0 + 24);
     emitTouchEventToWayland(2, 72.0f, midY, t0 + 36);
 }
+#else
+// --- Direct fbdev + evdev Headless Sidecar Backend (e.g. Youdao X5 CV1826) ---
+
+#ifndef FBIO_WAITFORVSYNC
+#define FBIO_WAITFORVSYNC _IOW('F', 0x20, __u32)
+#endif
+
+void presentVirtualFbToHostShm() {
+    if (!g_shmMap || !g_hdr || !g_vfbMap || g_vfbSize == 0) return;
+
+    uint32_t physW = g_vfbVar.xres;
+    uint32_t physH = g_vfbVar.yres;
+    uint32_t lineLen = g_vfbFix.line_length;
+    uint32_t yOff = g_vfbVar.yoffset;
+    if (lineLen < 4 || physW == 0 || physH == 0) return;
+    if (static_cast<size_t>(yOff + physH) * static_cast<size_t>(lineLen) > g_vfbSize) {
+        yOff = 0;
+    }
+
+    const uint32_t *src32 = reinterpret_cast<const uint32_t *>(
+        g_vfbMap + static_cast<size_t>(yOff) * static_cast<size_t>(lineLen));
+    const int vfbStride32 = static_cast<int>(lineLen / 4);
+    const int lw = static_cast<int>(g_hdr->width);
+    const int lh = static_cast<int>(g_hdr->height);
+    const int dstStride32 = static_cast<int>(g_hdr->stride / 4);
+    if (lw <= 0 || lh <= 0 || dstStride32 < lw) return;
+
+    const int nextSlot = g_curSlot ^ 1;
+    uint32_t *dst32 = reinterpret_cast<uint32_t *>(g_shmMap + g_hdr->uiOffset[nextSlot]);
+    const int rot = ((g_fbRotation % 360) + 360) % 360;
+
+    if (rot == 270 && static_cast<int>(physW) >= lh && static_cast<int>(physH) >= lw) {
+        for (int ly = 0; ly < lh; ++ly) {
+            uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+            for (int lx = 0; lx < lw; ++lx) {
+                drow[lx] = src32[static_cast<size_t>(lw - 1 - lx) * static_cast<size_t>(vfbStride32) + ly] | 0xFF000000u;
+            }
+        }
+    } else if (rot == 90 && static_cast<int>(physW) >= lh && static_cast<int>(physH) >= lw) {
+        for (int ly = 0; ly < lh; ++ly) {
+            uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+            for (int lx = 0; lx < lw; ++lx) {
+                drow[lx] = src32[static_cast<size_t>(lx) * static_cast<size_t>(vfbStride32) + (lh - 1 - ly)] | 0xFF000000u;
+            }
+        }
+    } else if (rot == 180 && static_cast<int>(physW) >= lw && static_cast<int>(physH) >= lh) {
+        for (int ly = 0; ly < lh; ++ly) {
+            uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+            const uint32_t *srow = src32 + static_cast<size_t>(lh - 1 - ly) * static_cast<size_t>(vfbStride32);
+            for (int lx = 0; lx < lw; ++lx) {
+                drow[lx] = srow[lw - 1 - lx] | 0xFF000000u;
+            }
+        }
+    } else {
+        const int copyW = std::min<int>(lw, static_cast<int>(physW));
+        const int copyH = std::min<int>(lh, static_cast<int>(physH));
+        for (int ly = 0; ly < copyH; ++ly) {
+            uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+            const uint32_t *srow = src32 + static_cast<size_t>(ly) * static_cast<size_t>(vfbStride32);
+            for (int lx = 0; lx < copyW; ++lx) {
+                drow[lx] = srow[lx] | 0xFF000000u;
+            }
+            for (int lx = copyW; lx < lw; ++lx) {
+                drow[lx] = 0xFF000000u;
+            }
+        }
+        for (int ly = copyH; ly < lh; ++ly) {
+            uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+            for (int lx = 0; lx < lw; ++lx) {
+                drow[lx] = 0xFF000000u;
+            }
+        }
+    }
+
+    g_curSlot = nextSlot;
+    __atomic_store_n(&g_hdr->uiReadySlot, static_cast<uint32_t>(nextSlot), __ATOMIC_RELEASE);
+    const uint32_t seq = __atomic_add_fetch(&g_hdr->uiFrameSeq, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&g_hdr->bootDone, 1u, __ATOMIC_RELEASE);
+    g_vfbPresentedSeq.fetch_add(1u, std::memory_order_release);
+    sendHostMsg(openfalcon::OfSubMsgType::FramePresented, seq, static_cast<uint32_t>(nextSlot));
+}
+
+bool isVirtualFbPath(const char *path) {
+    if (!path || !path[0]) return false;
+    return std::strcmp(path, "/dev/fb0") == 0 || std::strcmp(path, "/dev/graphics/fb0") == 0;
+}
+
+bool isVirtualInputPath(const char *path) {
+    if (!path || !path[0]) return false;
+    return std::strncmp(path, "/dev/input/", 11) == 0 || std::strcmp(path, "/dev/input") == 0;
+}
+
+bool isTouchscreenPath(const char *path) {
+    if (!path || !path[0]) return false;
+    if (g_touchDevPath[0] && std::strcmp(path, g_touchDevPath) == 0) return true;
+    if (g_touchRealPath[0] && std::strcmp(path, g_touchRealPath) == 0) return true;
+    char resolved[PATH_MAX] = {};
+    if (::realpath(path, resolved)) {
+        if (g_touchRealPath[0] && std::strcmp(resolved, g_touchRealPath) == 0) return true;
+        if (g_touchDevPath[0] && std::strcmp(resolved, g_touchDevPath) == 0) return true;
+    }
+    return std::strstr(path, "i2c-event") != nullptr || std::strstr(path, "touch") != nullptr;
+}
+
+bool hasSecondaryVfbOpen() {
+    std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+    return !g_secondaryVfbFds.empty();
+}
+
+uint64_t sampleVfbPageHash() {
+    if (!g_vfbMap || g_vfbSize == 0 || g_vfbVar.yres == 0 || g_vfbFix.line_length < 4) return 0;
+    uint32_t yOff = g_vfbVar.yoffset;
+    if (static_cast<size_t>(yOff + g_vfbVar.yres) * static_cast<size_t>(g_vfbFix.line_length) > g_vfbSize) {
+        yOff = 0;
+    }
+    const size_t base = static_cast<size_t>(yOff) * static_cast<size_t>(g_vfbFix.line_length);
+    const size_t pageBytes = static_cast<size_t>(g_vfbVar.yres) * static_cast<size_t>(g_vfbFix.line_length);
+    const size_t wordCount = std::min(pageBytes, g_vfbSize - base) / 4;
+    if (wordCount == 0) return 0;
+    const uint32_t *p = reinterpret_cast<const uint32_t *>(g_vfbMap + base);
+    const size_t step = std::max<size_t>(1, wordCount / 96);
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (size_t i = 0; i < wordCount; i += step) {
+        h ^= p[i];
+        h *= 0x100000001B3ULL;
+    }
+    return h;
+}
+
+void writeSecondaryEvdevTouch(uint32_t phase, float lx, float ly, int64_t tsMs) {
+    std::vector<int> writeFds;
+    {
+        std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+        for (const auto &kv : g_virtualInputFds) {
+            if (kv.second.isSecondaryTouch && kv.second.writeFd >= 0) {
+                writeFds.push_back(kv.second.writeFd);
+            }
+        }
+    }
+    if (writeFds.empty()) return;
+
+    const int lw = (g_hdr && g_hdr->width > 0) ? static_cast<int>(g_hdr->width) : 800;
+    const int lh = (g_hdr && g_hdr->height > 0) ? static_cast<int>(g_hdr->height) : 254;
+    const int tpDir = ((g_tpDirection % 360) + 360) % 360;
+    int rx = 0;
+    int ry = 0;
+    if (tpDir == 270) {
+        rx = g_tpXOffset + static_cast<int>(ly);
+        ry = g_tpYOffset + std::max(0, (lw - 1) - static_cast<int>(lx));
+    } else if (tpDir == 90) {
+        rx = g_tpXOffset + std::max(0, (lh - 1) - static_cast<int>(ly));
+        ry = g_tpYOffset + static_cast<int>(lx);
+    } else if (tpDir == 180) {
+        rx = g_tpXOffset + std::max(0, (lw - 1) - static_cast<int>(lx));
+        ry = g_tpYOffset + std::max(0, (lh - 1) - static_cast<int>(ly));
+    } else {
+        rx = g_tpXOffset + static_cast<int>(lx);
+        ry = g_tpYOffset + static_cast<int>(ly);
+    }
+
+    struct input_event evs[8]{};
+    int cnt = 0;
+    const int64_t effMs = (tsMs > 0) ? tsMs : monotonicMs64();
+    auto pushEv = [&](uint16_t type, uint16_t code, int32_t val) {
+        if (cnt >= 8) return;
+        evs[cnt].time.tv_sec = static_cast<long>(effMs / 1000LL);
+        evs[cnt].time.tv_usec = static_cast<long>((effMs % 1000LL) * 1000LL);
+        evs[cnt].type = type;
+        evs[cnt].code = code;
+        evs[cnt].value = val;
+        ++cnt;
+    };
+
+    pushEv(EV_ABS, ABS_MT_SLOT, 0);
+    if (phase == 0 || phase == 1) {
+        if (phase == 0) {
+            pushEv(EV_ABS, ABS_MT_TRACKING_ID, 1);
+            pushEv(EV_KEY, BTN_TOUCH, 1);
+        }
+        pushEv(EV_ABS, ABS_MT_POSITION_X, rx);
+        pushEv(EV_ABS, ABS_MT_POSITION_Y, ry);
+        pushEv(EV_ABS, ABS_X, rx);
+        pushEv(EV_ABS, ABS_Y, ry);
+    } else {
+        pushEv(EV_ABS, ABS_MT_TRACKING_ID, -1);
+        pushEv(EV_KEY, BTN_TOUCH, 0);
+    }
+    pushEv(EV_SYN, SYN_REPORT, 0);
+
+    const size_t bytes = static_cast<size_t>(cnt) * sizeof(struct input_event);
+    for (int wfd : writeFds) {
+        (void)::write(wfd, evs, bytes);
+    }
+}
+
+void emitTouchEventToSidecar(uint32_t phase, float lx, float ly, int64_t tsMs) {
+    using MotionCtorFn = void (*)(void *, const int *, float, float, int64_t, int);
+    using InputTouchFn = int (*)(void *, const void *);
+
+    static auto pWin = reinterpret_cast<void **>(::dlsym(RTLD_DEFAULT, "_ZN7greenui7_windowE"));
+    static auto fnCtor = reinterpret_cast<MotionCtorFn>(
+        ::dlsym(RTLD_DEFAULT, "_ZN7greenui11MotionEventC1ERK6Actionffxi"));
+    static auto fnInput = reinterpret_cast<InputTouchFn>(
+        ::dlsym(RTLD_DEFAULT, "_ZN7greenui14FBNativeWindow15inputTouchEventERKNS_11MotionEventE"));
+
+    if (pWin && *pWin && fnCtor && fnInput) {
+        const int action = (phase == 0) ? 1 : (phase == 1) ? 3 : (phase == 2) ? 2 : 4;
+        const int64_t effTs = (tsMs > 0) ? tsMs : monotonicMs64();
+        alignas(8) uint8_t evBuf[64] = {};
+        fnCtor(evBuf, &action, lx, ly, effTs, 0);
+        fnInput(*pWin, evBuf);
+        void *vecBegin = *reinterpret_cast<void **>(evBuf + sizeof(void *));
+        if (vecBegin) {
+            ::operator delete(vecBegin);
+        }
+        g_touchActive = (phase == 0 || phase == 1);
+    }
+
+    writeSecondaryEvdevTouch(phase, lx, ly, tsMs);
+}
+
+void emitSyntheticBackSwipe() {
+    const float midY = (g_hdr && g_hdr->height > 0) ? (static_cast<float>(g_hdr->height) * 0.5f) : 127.0f;
+    const int64_t t0 = monotonicMs64();
+    emitTouchEventToSidecar(0, 6.0f, midY, t0);
+    emitTouchEventToSidecar(1, 30.0f, midY, t0 + 12);
+    emitTouchEventToSidecar(1, 72.0f, midY, t0 + 24);
+    emitTouchEventToSidecar(2, 72.0f, midY, t0 + 36);
+}
+#endif // OF_SIDECAR_HAS_WAYLAND
 
 int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
+#if defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND
     if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) {
         __atomic_store_n(&g_running, false, __ATOMIC_RELEASE);
         return 0;
     }
+#else
+    if (mask & (POLLHUP | POLLERR)) {
+        __atomic_store_n(&g_running, false, __ATOMIC_RELEASE);
+        return 0;
+    }
+#endif
     for (;;) {
         openfalcon::OfSubEngineMsg msg{};
         ssize_t n = ::recv(fd, &msg, sizeof(msg), MSG_DONTWAIT);
@@ -1323,7 +1614,7 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
         const auto mtype = static_cast<openfalcon::OfSubMsgType>(msg.type);
         switch (mtype) {
             case openfalcon::OfSubMsgType::TouchEvent:
-                emitTouchEventToWayland(msg.param0, msg.x, msg.y, msg.timestampMs);
+                emitTouchEventToSidecar(msg.param0, msg.x, msg.y, msg.timestampMs);
                 break;
 
             case openfalcon::OfSubMsgType::LaunchStockApp: {
@@ -1437,7 +1728,7 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
                 const bool vis = (msg.param0 != 0);
                 __atomic_store_n(&g_visible, vis, __ATOMIC_RELEASE);
                 if (!vis && g_touchActive) {
-                    emitTouchEventToWayland(3, 0.0f, 0.0f, monotonicMs32());
+                    emitTouchEventToSidecar(3, 0.0f, 0.0f, monotonicMs32());
                 }
                 break;
             }
@@ -1453,6 +1744,7 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
     return 0;
 }
 
+#if defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND
 void *waylandServerThread(void * /*arg*/) {
     while (__atomic_load_n(&g_running, __ATOMIC_ACQUIRE)) {
         if (g_wlLoop && g_wlDisplay) {
@@ -1465,6 +1757,29 @@ void *waylandServerThread(void * /*arg*/) {
     }
     return nullptr;
 }
+#else
+void *fbdevSidecarLoopThread(void * /*arg*/) {
+    uint64_t lastHash = 0;
+    bool hasHash = false;
+    while (__atomic_load_n(&g_running, __ATOMIC_ACQUIRE)) {
+        struct pollfd pfd{g_ipcFd, POLLIN, 0};
+        int prc = ::poll(&pfd, 1, 30);
+        if (prc > 0) {
+            onHostIpcReadable(g_ipcFd, static_cast<uint32_t>(pfd.revents), nullptr);
+        }
+        openfalcon::StockOcrVoiceBridge::instance().tick(monotonicMs64());
+        if (__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) && hasSecondaryVfbOpen()) {
+            uint64_t h = sampleVfbPageHash();
+            if (!hasHash || h != lastHash) {
+                lastHash = h;
+                hasHash = true;
+                presentVirtualFbToHostShm();
+            }
+        }
+    }
+    return nullptr;
+}
+#endif
 
 bool isSidecarOwner() {
     return g_sidecarEnabled && g_ownerPid > 0 && ::getpid() == g_ownerPid;
@@ -1603,6 +1918,7 @@ __attribute__((constructor)) void initStockSidecar() {
     int fl = ::fcntl(g_ipcFd, F_GETFL, 0);
     if (fl >= 0) (void)::fcntl(g_ipcFd, F_SETFL, fl | O_NONBLOCK);
 
+#if defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND
     g_wlDisplay = wl_display_create();
     if (!g_wlDisplay) {
         std::fprintf(stderr, "[StockSidecar] wl_display_create failed\n");
@@ -1643,6 +1959,113 @@ __attribute__((constructor)) void initStockSidecar() {
     std::fprintf(stderr,
                  "[StockSidecar] Embedded Wayland server '%s' ready (%dx%d surface, offset=%d,%d, dbg=%s)\n",
                  fullWlSock.c_str(), g_surfaceW, g_surfaceH, g_xOffset, g_yOffset, g_stockDbgSockPath);
+#else
+    g_fbRotation = parseEnvInt("OPENFALCON_STOCK_ROTATION", 270);
+    g_tpDirection = parseEnvInt("OPENFALCON_STOCK_TP_DIRECTION", 270);
+    g_tpXOffset = parseEnvInt("OPENFALCON_STOCK_TP_XOFFSET", 113);
+    g_tpYOffset = parseEnvInt("OPENFALCON_STOCK_TP_YOFFSET", 0);
+    if (const char *tdEnv = std::getenv("OPENFALCON_STOCK_TOUCH_DEV"); tdEnv && tdEnv[0]) {
+        std::snprintf(g_touchDevPath, sizeof(g_touchDevPath), "%s", tdEnv);
+    }
+    if (g_touchDevPath[0]) {
+        char resolved[PATH_MAX] = {};
+        if (::realpath(g_touchDevPath, resolved)) {
+            std::snprintf(g_touchRealPath, sizeof(g_touchRealPath), "%s", resolved);
+        }
+    }
+
+    // Probe real /dev/fb0 once BEFORE activating hooks so geometry matches hardware/cfg.json
+    std::memset(&g_vfbFix, 0, sizeof(g_vfbFix));
+    std::memset(&g_vfbVar, 0, sizeof(g_vfbVar));
+    bool probedFb = false;
+    {
+        int rfd = ::open("/dev/fb0", O_RDONLY | O_CLOEXEC);
+        if (rfd >= 0) {
+            if (::ioctl(rfd, FBIOGET_FSCREENINFO, &g_vfbFix) == 0 &&
+                ::ioctl(rfd, FBIOGET_VSCREENINFO, &g_vfbVar) == 0 &&
+                g_vfbVar.xres > 0 && g_vfbVar.yres > 0) {
+                probedFb = true;
+            }
+            ::close(rfd);
+        }
+    }
+    if (!probedFb) {
+        const uint32_t lw = (g_hdr->width > 0) ? g_hdr->width : 800u;
+        const uint32_t lh = (g_hdr->height > 0) ? g_hdr->height : 254u;
+        const bool swapped = (g_fbRotation == 90 || g_fbRotation == 270);
+        const uint32_t physW = swapped ? lh : lw;
+        const uint32_t physH = swapped ? lw : lh;
+        std::snprintf(g_vfbFix.id, sizeof(g_vfbFix.id), "of-sidecar-vfb");
+        g_vfbFix.type = FB_TYPE_PACKED_PIXELS;
+        g_vfbFix.visual = FB_VISUAL_TRUECOLOR;
+        g_vfbFix.ypanstep = 1;
+        g_vfbFix.line_length = ((physW * 4u + 63u) & ~63u);
+        if (g_vfbFix.line_length < physW * 4u) g_vfbFix.line_length = physW * 4u;
+        g_vfbVar.xres = physW;
+        g_vfbVar.yres = physH;
+        g_vfbVar.xres_virtual = g_vfbFix.line_length / 4u;
+        g_vfbVar.yres_virtual = physH * 2u;
+        g_vfbVar.bits_per_pixel = 32;
+        g_vfbVar.red = {16, 8, 0};
+        g_vfbVar.green = {8, 8, 0};
+        g_vfbVar.blue = {0, 8, 0};
+        g_vfbVar.transp = {24, 8, 0};
+        g_vfbFix.smem_len = g_vfbFix.line_length * g_vfbVar.yres_virtual;
+    }
+    if (g_vfbVar.yres_virtual < g_vfbVar.yres) g_vfbVar.yres_virtual = g_vfbVar.yres;
+    if (g_vfbFix.line_length < g_vfbVar.xres * 4u) g_vfbFix.line_length = g_vfbVar.xres * 4u;
+    const size_t minVfbBytes = static_cast<size_t>(g_vfbFix.line_length) * static_cast<size_t>(g_vfbVar.yres_virtual);
+    if (g_vfbFix.smem_len < minVfbBytes) {
+        g_vfbFix.smem_len = static_cast<__u32>(minVfbBytes);
+    }
+
+    g_vfbSize = static_cast<size_t>(g_vfbFix.smem_len);
+    g_vfbMemfd = static_cast<int>(::syscall(SYS_memfd_create, "of-sidecar-vfb0", MFD_CLOEXEC));
+    if (g_vfbMemfd < 0 || ::ftruncate(g_vfbMemfd, static_cast<off_t>(g_vfbSize)) != 0) {
+        std::fprintf(stderr, "[StockSidecar] Failed to allocate virtual fb memfd (%s)\n", std::strerror(errno));
+        if (g_vfbMemfd >= 0) { ::close(g_vfbMemfd); g_vfbMemfd = -1; }
+        return;
+    }
+    void *vfbMapped = ::mmap(nullptr, g_vfbSize, PROT_READ | PROT_WRITE, MAP_SHARED, g_vfbMemfd, 0);
+    if (vfbMapped == MAP_FAILED) {
+        std::fprintf(stderr, "[StockSidecar] Failed to mmap virtual fb (%s)\n", std::strerror(errno));
+        ::close(g_vfbMemfd);
+        g_vfbMemfd = -1;
+        return;
+    }
+    g_vfbMap = static_cast<uint8_t *>(vfbMapped);
+    std::memset(g_vfbMap, 0, g_vfbSize);
+
+    // Probe real touchscreen evdev caps once BEFORE activating /dev/input/* isolation
+    {
+        const char *probeDev = g_touchRealPath[0] ? g_touchRealPath : g_touchDevPath;
+        int tfd = (probeDev && probeDev[0]) ? ::open(probeDev, O_RDONLY | O_NONBLOCK | O_CLOEXEC) : -1;
+        if (tfd >= 0) {
+            (void)::ioctl(tfd, EVIOCGID, &g_cachedTouchCaps.id);
+            (void)::ioctl(tfd, EVIOCGNAME(sizeof(g_cachedTouchCaps.name) - 1), g_cachedTouchCaps.name);
+            (void)::ioctl(tfd, EVIOCGBIT(0, sizeof(g_cachedTouchCaps.evBits)), g_cachedTouchCaps.evBits);
+            (void)::ioctl(tfd, EVIOCGBIT(EV_KEY, sizeof(g_cachedTouchCaps.keyBits)), g_cachedTouchCaps.keyBits);
+            (void)::ioctl(tfd, EVIOCGBIT(EV_ABS, sizeof(g_cachedTouchCaps.absBits)), g_cachedTouchCaps.absBits);
+            for (int code = 0; code < ABS_CNT; ++code) {
+                if ((g_cachedTouchCaps.absBits[code / 8] & (1u << (code % 8))) != 0) {
+                    (void)::ioctl(tfd, EVIOCGABS(code), &g_cachedTouchCaps.absInfo[code]);
+                }
+            }
+            g_cachedTouchCaps.valid = true;
+            ::close(tfd);
+        }
+    }
+
+    g_sidecarEnabled = true;
+    __atomic_store_n(&g_running, true, __ATOMIC_RELEASE);
+    if (::pthread_create(&g_fbThread, nullptr, fbdevSidecarLoopThread, nullptr) == 0) {
+        __atomic_store_n(&g_fbThreadStarted, true, __ATOMIC_RELEASE);
+        ::pthread_setname_np(g_fbThread, "of_stock_fb");
+    }
+    std::fprintf(stderr,
+                 "[StockSidecar] Embedded fbdev+evdev sidecar ready (%ux%u rot=%d tp=%s dbg=%s)\n",
+                 g_vfbVar.xres, g_vfbVar.yres, g_fbRotation, g_touchDevPath, g_stockDbgSockPath);
+#endif
 }
 
 __attribute__((destructor)) void finiStockSidecar() {
@@ -1650,6 +2073,7 @@ __attribute__((destructor)) void finiStockSidecar() {
         return;
     }
     __atomic_store_n(&g_running, false, __ATOMIC_RELEASE);
+#if defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND
     if (__atomic_load_n(&g_wlThreadStarted, __ATOMIC_ACQUIRE)) {
         ::pthread_join(g_wlThread, nullptr);
         __atomic_store_n(&g_wlThreadStarted, false, __ATOMIC_RELEASE);
@@ -1666,10 +2090,81 @@ __attribute__((destructor)) void finiStockSidecar() {
         std::string fullWl = std::string("/tmp/") + g_stockWlSockName;
         ::unlink(fullWl.c_str());
     }
+#else
+    if (__atomic_load_n(&g_fbThreadStarted, __ATOMIC_ACQUIRE)) {
+        ::pthread_join(g_fbThread, nullptr);
+        __atomic_store_n(&g_fbThreadStarted, false, __ATOMIC_RELEASE);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+        for (auto &kv : g_virtualInputFds) {
+            if (kv.second.writeFd >= 0) ::close(kv.second.writeFd);
+        }
+        g_virtualInputFds.clear();
+        g_vfbFds.clear();
+        g_secondaryVfbFds.clear();
+    }
+    if (g_vfbMap && g_vfbSize > 0) {
+        ::munmap(g_vfbMap, g_vfbSize);
+        g_vfbMap = nullptr;
+        g_vfbSize = 0;
+    }
+    if (g_vfbMemfd >= 0) {
+        ::close(g_vfbMemfd);
+        g_vfbMemfd = -1;
+    }
+#endif
     if (g_stockDbgSockPath[0] && std::strcmp(g_stockDbgSockPath, kDefaultRealDbgSocket) != 0) {
         ::unlink(g_stockDbgSockPath);
     }
 }
+
+#if !(defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND)
+int openVirtualSidecarDevice(const char *pathname, int flags) {
+    if (!pathname || !pathname[0] || !isSidecarOwner()) return -2;
+    if (isVirtualFbPath(pathname) && g_vfbMemfd >= 0) {
+        int dupFd = ::fcntl(g_vfbMemfd, (flags & O_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD, 3);
+        if (dupFd < 0) return -1;
+        std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+        if (g_primaryVfbFd < 0) {
+            g_primaryVfbFd = dupFd;
+        } else {
+            g_secondaryVfbFds.insert(dupFd);
+        }
+        g_vfbFds.insert(dupFd);
+        return dupFd;
+    }
+    if (isVirtualInputPath(pathname)) {
+        if (std::strncmp(pathname, "/dev/input/mouse", 16) == 0) {
+            errno = ENOENT;
+            return -1;
+        }
+        int pfd[2] = {-1, -1};
+        if (::pipe(pfd) != 0) {
+            return -1;
+        }
+        if (flags & O_CLOEXEC) (void)::fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+        if (flags & O_NONBLOCK) (void)::fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+        (void)::fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+        (void)::fcntl(pfd[1], F_SETFL, O_NONBLOCK);
+
+        const bool isTouch = isTouchscreenPath(pathname);
+        VirtualInputFdInfo info;
+        info.writeFd = pfd[1];
+        info.isTouch = isTouch;
+        {
+            std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+            if (isTouch) {
+                info.isSecondaryTouch = g_primaryTouchSeen;
+                g_primaryTouchSeen = true;
+            }
+            g_virtualInputFds[pfd[0]] = info;
+        }
+        return pfd[0];
+    }
+    return -2;
+}
+#endif
 
 } // namespace
 
@@ -1798,6 +2293,13 @@ extern "C" int open(const char *pathname, int flags, ...) {
             return -1;
         }
     }
+#if !(defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND)
+    if (!t_inGuardHook) {
+        GuardHookScope scope;
+        int vfd = openVirtualSidecarDevice(pathname, flags);
+        if (vfd != -2) return vfd;
+    }
+#endif
     return hasMode ? orig(pathname, flags, mode) : orig(pathname, flags);
 }
 
@@ -1829,6 +2331,13 @@ extern "C" int open64(const char *pathname, int flags, ...) {
             return -1;
         }
     }
+#if !(defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND)
+    if (!t_inGuardHook) {
+        GuardHookScope scope;
+        int vfd = openVirtualSidecarDevice(pathname, flags);
+        if (vfd != -2) return vfd;
+    }
+#endif
     return hasMode ? orig(pathname, flags, mode) : orig(pathname, flags);
 }
 
@@ -1857,8 +2366,43 @@ extern "C" int openat(int dirfd, const char *pathname, int flags, ...) {
             return -1;
         }
     }
+#if !(defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND)
+    if (!t_inGuardHook && (dirfd == AT_FDCWD || (pathname && pathname[0] == '/'))) {
+        GuardHookScope scope;
+        int vfd = openVirtualSidecarDevice(pathname, flags);
+        if (vfd != -2) return vfd;
+    }
+#endif
     return hasMode ? orig(dirfd, pathname, flags, mode) : orig(dirfd, pathname, flags);
 }
+
+#if !(defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND)
+extern "C" int close(int fd) {
+    static auto orig = reinterpret_cast<CloseFn>(::dlsym(RTLD_NEXT, "close"));
+    if (!orig) {
+        errno = ENOSYS;
+        return -1;
+    }
+    int writeFdToClose = -1;
+    if (isSidecarOwner() && fd >= 0) {
+        std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+        if (g_vfbFds.erase(fd) > 0) {
+            if (g_primaryVfbFd == fd) g_primaryVfbFd = -1;
+            g_secondaryVfbFds.erase(fd);
+        }
+        auto it = g_virtualInputFds.find(fd);
+        if (it != g_virtualInputFds.end()) {
+            writeFdToClose = it->second.writeFd;
+            g_virtualInputFds.erase(it);
+        }
+    }
+    int rc = orig(fd);
+    if (writeFdToClose >= 0) {
+        (void)orig(writeFdToClose);
+    }
+    return rc;
+}
+#endif
 
 extern "C" int system(const char *command) {
     static auto orig = reinterpret_cast<SystemFn>(::dlsym(RTLD_NEXT, "system"));
@@ -2000,27 +2544,133 @@ extern "C" int ioctl(int fd, unsigned long request, ...) {
     void *argPtr = va_arg(ap, void *);
     va_end(ap);
 
-    if (!t_inGuardHook && isSidecarOwner() &&
-        (request == static_cast<unsigned long>(EVIOCGRAB) ||
-         request == static_cast<unsigned long>(DRM_IOCTL_SET_MASTER))) {
-        GuardHookScope scope;
-        EffectiveSidecarPolicy eff = querySidecarPolicy();
-        if (!eff.presetOnlyOpenFalconGuard && eff.mode != 0) {
-            if (request == static_cast<unsigned long>(EVIOCGRAB) &&
-                argPtr != nullptr &&
-                (eff.flags & kGuardProtectInputGrab) != 0) {
-                const bool enforcing = (eff.mode == 2);
-                reportSidecarGuardrail(eff.appId, enforcing ? 1 : 2, "input_grab", "ioctl",
-                                       "EVIOCGRAB", "Neutralized exclusive evdev grab inside Stock Sidecar");
-                if (enforcing) return 0;
-            } else if (request == static_cast<unsigned long>(DRM_IOCTL_SET_MASTER) &&
-                       (eff.flags & kGuardProtectDisplayHijack) != 0) {
-                const bool enforcing = (eff.mode == 2);
-                reportSidecarGuardrail(eff.appId, enforcing ? 0 : 2, "drm_hijack", "ioctl",
-                                       "DRM_IOCTL_SET_MASTER", "Denied DRM master takeover inside Stock Sidecar");
-                if (enforcing) {
-                    errno = EACCES;
-                    return -1;
+    if (!t_inGuardHook && isSidecarOwner()) {
+#if !(defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND)
+        bool isVfb = false;
+        bool isVirtIn = false;
+        bool isTouchIn = false;
+        {
+            std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+            isVfb = (g_vfbFds.count(fd) > 0);
+            auto itIn = g_virtualInputFds.find(fd);
+            if (itIn != g_virtualInputFds.end()) {
+                isVirtIn = true;
+                isTouchIn = itIn->second.isTouch;
+            }
+        }
+        if (isVfb) {
+            switch (request) {
+                case FBIOGET_FSCREENINFO:
+                    if (argPtr) {
+                        std::memcpy(argPtr, &g_vfbFix, sizeof(g_vfbFix));
+                    }
+                    return 0;
+                case FBIOGET_VSCREENINFO:
+                    if (argPtr) {
+                        std::memcpy(argPtr, &g_vfbVar, sizeof(g_vfbVar));
+                    }
+                    return 0;
+                case FBIOPUT_VSCREENINFO:
+                    if (argPtr) {
+                        const auto *reqVar = static_cast<const struct fb_var_screeninfo *>(argPtr);
+                        uint32_t maxY = (g_vfbVar.yres_virtual > g_vfbVar.yres)
+                                            ? (g_vfbVar.yres_virtual - g_vfbVar.yres)
+                                            : 0;
+                        g_vfbVar.yoffset = std::min(reqVar->yoffset, maxY);
+                        presentVirtualFbToHostShm();
+                    }
+                    return 0;
+                case FBIOPAN_DISPLAY:
+                    if (argPtr) {
+                        const auto *reqVar = static_cast<const struct fb_var_screeninfo *>(argPtr);
+                        uint32_t maxY = (g_vfbVar.yres_virtual > g_vfbVar.yres)
+                                            ? (g_vfbVar.yres_virtual - g_vfbVar.yres)
+                                            : 0;
+                        g_vfbVar.yoffset = std::min(reqVar->yoffset, maxY);
+                        presentVirtualFbToHostShm();
+                    }
+                    return 0;
+                case FBIO_WAITFORVSYNC:
+                    ::usleep(__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) ? 8000 : 25000);
+                    return 0;
+                case FBIOBLANK:
+                    return 0;
+                default:
+                    return 0;
+            }
+        }
+        if (isVirtIn && _IOC_TYPE(request) == 'E') {
+            if (request != static_cast<unsigned long>(EVIOCGRAB)) {
+                const unsigned long nr = _IOC_NR(request);
+                const unsigned long sz = _IOC_SIZE(request);
+                if (nr == 0x01 && argPtr) { // EVIOCGVERSION
+                    *static_cast<int *>(argPtr) = 0x010001;
+                    return 0;
+                }
+                if (nr == 0x02 && argPtr && isTouchIn && g_cachedTouchCaps.valid) { // EVIOCGID
+                    std::memcpy(argPtr, &g_cachedTouchCaps.id,
+                                std::min<size_t>(sz, sizeof(g_cachedTouchCaps.id)));
+                    return 0;
+                }
+                if (nr == 0x06 && argPtr && sz > 0) { // EVIOCGNAME
+                    const char *nm = (isTouchIn && g_cachedTouchCaps.valid)
+                                         ? g_cachedTouchCaps.name
+                                         : "OpenFalcon Virtual Input";
+                    std::snprintf(static_cast<char *>(argPtr), sz, "%s", nm);
+                    return static_cast<int>(std::min<size_t>(sz, std::strlen(static_cast<char *>(argPtr)) + 1));
+                }
+                if (nr >= 0x20 && nr < 0x40 && argPtr && sz > 0) { // EVIOCGBIT
+                    std::memset(argPtr, 0, sz);
+                    if (isTouchIn && g_cachedTouchCaps.valid) {
+                        const unsigned long ev = nr - 0x20;
+                        if (ev == 0) {
+                            std::memcpy(argPtr, g_cachedTouchCaps.evBits,
+                                        std::min<size_t>(sz, sizeof(g_cachedTouchCaps.evBits)));
+                        } else if (ev == EV_KEY) {
+                            std::memcpy(argPtr, g_cachedTouchCaps.keyBits,
+                                        std::min<size_t>(sz, sizeof(g_cachedTouchCaps.keyBits)));
+                        } else if (ev == EV_ABS) {
+                            std::memcpy(argPtr, g_cachedTouchCaps.absBits,
+                                        std::min<size_t>(sz, sizeof(g_cachedTouchCaps.absBits)));
+                        }
+                    }
+                    return static_cast<int>(sz);
+                }
+                if (nr >= 0x40 && nr < 0x80 && argPtr) { // EVIOCGABS
+                    const unsigned long code = nr - 0x40;
+                    if (isTouchIn && g_cachedTouchCaps.valid && code < ABS_CNT) {
+                        std::memcpy(argPtr, &g_cachedTouchCaps.absInfo[code],
+                                    sizeof(struct input_absinfo));
+                    } else {
+                        std::memset(argPtr, 0, sizeof(struct input_absinfo));
+                    }
+                    return 0;
+                }
+                return 0;
+            }
+        }
+#endif
+        if (request == static_cast<unsigned long>(EVIOCGRAB) ||
+            request == static_cast<unsigned long>(DRM_IOCTL_SET_MASTER)) {
+            GuardHookScope scope;
+            EffectiveSidecarPolicy eff = querySidecarPolicy();
+            if (!eff.presetOnlyOpenFalconGuard && eff.mode != 0) {
+                if (request == static_cast<unsigned long>(EVIOCGRAB) &&
+                    argPtr != nullptr &&
+                    (eff.flags & kGuardProtectInputGrab) != 0) {
+                    const bool enforcing = (eff.mode == 2);
+                    reportSidecarGuardrail(eff.appId, enforcing ? 1 : 2, "input_grab", "ioctl",
+                                           "EVIOCGRAB", "Neutralized exclusive evdev grab inside Stock Sidecar");
+                    if (enforcing) return 0;
+                } else if (request == static_cast<unsigned long>(DRM_IOCTL_SET_MASTER) &&
+                           (eff.flags & kGuardProtectDisplayHijack) != 0) {
+                    const bool enforcing = (eff.mode == 2);
+                    reportSidecarGuardrail(eff.appId, enforcing ? 0 : 2, "drm_hijack", "ioctl",
+                                           "DRM_IOCTL_SET_MASTER", "Denied DRM master takeover inside Stock Sidecar");
+                    if (enforcing) {
+                        errno = EACCES;
+                        return -1;
+                    }
                 }
             }
         }
@@ -2254,6 +2904,36 @@ extern "C" void _ZN7YDALAPI8Internal20YRecordCenterPrivate17onTextMsgReceivedEPc
         ::dlsym(RTLD_NEXT, "_ZN7YDALAPI8Internal20YRecordCenterPrivate17onTextMsgReceivedEPcmPv"));
     if (orig) orig(self, data, len, ud);
 }
+
+extern "C" void _ZN7YDALAPI8Internal20YRecordCenterPrivate17onTextMsgReceivedEPcjPv(
+    void *self, char *data, unsigned int len, void *ud) {
+    if (isSidecarOwner()) {
+        openfalcon::StockOcrVoiceBridge::instance().handlePreloadTextMsg(
+            self, data, static_cast<size_t>(len), ud);
+        return;
+    }
+    using Fn = void (*)(void *, char *, unsigned int, void *);
+    static auto orig = reinterpret_cast<Fn>(
+        ::dlsym(RTLD_NEXT, "_ZN7YDALAPI8Internal20YRecordCenterPrivate17onTextMsgReceivedEPcjPv"));
+    if (orig) orig(self, data, len, ud);
+}
+
+#if !(defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND)
+extern "C" int _ZN7greenui7post_fbEPvRKNS_4RectEii(void *src, const void *dirty, int w, int h) {
+    using Fn = int (*)(void *, const void *, int, int);
+    static auto orig = reinterpret_cast<Fn>(
+        ::dlsym(RTLD_NEXT, "_ZN7greenui7post_fbEPvRKNS_4RectEii"));
+    const uint32_t beforeSeq = g_vfbPresentedSeq.load(std::memory_order_acquire);
+    int rc = 0;
+    if (orig) {
+        rc = orig(src, dirty, w, h);
+    }
+    if (isSidecarOwner() && g_vfbPresentedSeq.load(std::memory_order_acquire) == beforeSeq) {
+        presentVirtualFbToHostShm();
+    }
+    return rc;
+}
+#endif
 
 extern "C" void _ZN7YDALAPI8Internal25YButtonEventModulePrivate22onPowerButtonLongPressEv(void *self) {
     if (isSidecarOwner()) return;
