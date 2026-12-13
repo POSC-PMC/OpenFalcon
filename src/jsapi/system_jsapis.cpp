@@ -565,6 +565,13 @@ JSValue buildGripConfigJsObject(JSContext *ctx, PenGripHand hand) {
     JS_SetPropertyStr(ctx, obj, "handMode", JS_NewString(ctx, handStr));
     JS_SetPropertyStr(ctx, obj, "screenRotation", JS_NewInt32(ctx, rotDeg));
     JS_SetPropertyStr(ctx, obj, "supportsLeftHandMode", JS_NewBool(ctx, prof.supportsLeftHandMode));
+    const std::string homeId = g_hooks.getHomeAppId ? g_hooks.getHomeAppId() : prof.defaultHomeAppId;
+    const std::string panelId = g_hooks.getTopPanelAppId ? g_hooks.getTopPanelAppId() : prof.topPanelAppId;
+    const std::string stockSetId = g_hooks.getStockSettingsAppId ? g_hooks.getStockSettingsAppId() : std::string("8080272425914438");
+    JS_SetPropertyStr(ctx, obj, "homeAppId", JS_NewString(ctx, homeId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "topPanelAppId", JS_NewString(ctx, panelId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "stockHomeAppId", JS_NewString(ctx, prof.stockHomeAppId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "stockSettingsAppId", JS_NewString(ctx, stockSetId.c_str()));
     JS_SetPropertyStr(ctx, obj, "ocrStitchDirection", JS_NewString(ctx, ocrDir));
     JS_SetPropertyStr(ctx, obj, "ocrScanAxisSign", JS_NewInt32(ctx, axisSign));
     JS_SetPropertyStr(ctx, obj, "ocrSensorFlip180", JS_NewBool(ctx, isOcrSensorRotated180(hand, prof.gripRightRotates180, prof.supportsLeftHandMode)));
@@ -5688,6 +5695,13 @@ JSValue js_openfalcon_getRuntimeInfo(JSContext *ctx, JSValueConst, int argc, JSV
     JS_SetPropertyStr(ctx, obj, "screenHeight", JS_NewInt32(ctx, scrH));
     JS_SetPropertyStr(ctx, obj, "displayBpp", JS_NewInt32(ctx, prof.display.drmBpp));
     JS_SetPropertyStr(ctx, obj, "supportsLeftHandMode", JS_NewBool(ctx, prof.supportsLeftHandMode));
+    const std::string homeId = g_hooks.getHomeAppId ? g_hooks.getHomeAppId() : prof.defaultHomeAppId;
+    const std::string panelId = g_hooks.getTopPanelAppId ? g_hooks.getTopPanelAppId() : prof.topPanelAppId;
+    const std::string stockSetId = g_hooks.getStockSettingsAppId ? g_hooks.getStockSettingsAppId() : std::string("8080272425914438");
+    JS_SetPropertyStr(ctx, obj, "homeAppId", JS_NewString(ctx, homeId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "topPanelAppId", JS_NewString(ctx, panelId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "stockHomeAppId", JS_NewString(ctx, prof.stockHomeAppId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "stockSettingsAppId", JS_NewString(ctx, stockSetId.c_str()));
     JS_SetPropertyStr(ctx, obj, "gpuAccelerated", JS_NewBool(ctx, gpuOk));
     JS_SetPropertyStr(ctx, obj, "renderer", JS_NewString(ctx, g_win ? g_win->rendererName().c_str() : "Cairo-SHM"));
     JS_SetPropertyStr(ctx, obj, "maxIdleBackgroundApps",
@@ -5827,6 +5841,13 @@ JSValue js_openfalcon_getSystemSnapshot(JSContext *ctx, JSValueConst, int argc, 
     const bool sidecarAvail = g_hooks.isStockSidecarAvailable
                                   ? g_hooks.isStockSidecarAvailable()
                                   : prof.quirks.useStockFalconSidecar;
+    const std::string homeId = g_hooks.getHomeAppId ? g_hooks.getHomeAppId() : prof.defaultHomeAppId;
+    const std::string panelId = g_hooks.getTopPanelAppId ? g_hooks.getTopPanelAppId() : prof.topPanelAppId;
+    const std::string stockSetId = g_hooks.getStockSettingsAppId ? g_hooks.getStockSettingsAppId() : std::string("8080272425914438");
+    JS_SetPropertyStr(ctx, obj, "homeAppId", JS_NewString(ctx, homeId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "topPanelAppId", JS_NewString(ctx, panelId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "stockHomeAppId", JS_NewString(ctx, prof.stockHomeAppId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "stockSettingsAppId", JS_NewString(ctx, stockSetId.c_str()));
     JS_SetPropertyStr(ctx, obj, "shellMode", JS_NewString(ctx, mode.c_str()));
     JS_SetPropertyStr(ctx, obj, "stockShellAvailable", JS_NewBool(ctx, !prof.stockHomeAppId.empty()));
     JS_SetPropertyStr(ctx, obj, "stockSidecarAvailable", JS_NewBool(ctx, sidecarAvail));
@@ -6047,6 +6068,40 @@ JSValue js_openfalcon_openControlShade(JSContext *ctx, JSValueConst, int, JSValu
 
 JSValue js_openfalcon_closeControlShade(JSContext *ctx, JSValueConst, int, JSValueConst *) {
     return JS_NewBool(ctx, g_hooks.closeControlShade && g_hooks.closeControlShade());
+}
+
+JSValue js_openfalcon_goHome(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    return JS_NewBool(ctx, g_hooks.goHome && g_hooks.goHome());
+}
+
+JSValue js_openfalcon_openMultitasking(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    return JS_NewBool(ctx, g_hooks.openMultitasking && g_hooks.openMultitasking());
+}
+
+JSValue js_openfalcon_openSystemSettings(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string tab;
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        const char *cs = JS_ToCString(ctx, argv[0]);
+        if (cs) {
+            tab = cs;
+            JS_FreeCString(ctx, cs);
+        }
+    }
+    return JS_NewBool(ctx, g_hooks.openSystemSettings && g_hooks.openSystemSettings(tab));
+}
+
+JSValue js_openfalcon_openStockSettings(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string page = "index";
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        const char *cs = JS_ToCString(ctx, argv[0]);
+        if (cs) {
+            page = cs;
+            JS_FreeCString(ctx, cs);
+        }
+    }
+    if (page.empty() || page == "main") page = "index";
+    else if (page == "bluetooth") page = "bt";
+    return JS_NewBool(ctx, g_hooks.openStockSettings && g_hooks.openStockSettings(page));
 }
 
 JSValue js_openfalcon_getShellMode(JSContext *ctx, JSValueConst, int, JSValueConst *) {
@@ -6417,6 +6472,10 @@ JSModuleDef *loadOpenFalconModule(JSContext *ctx, const char *name) {
         {"markNotificationsRead", js_openfalcon_markNotificationsRead, 0},
         {"openControlShade", js_openfalcon_openControlShade, 0},
         {"closeControlShade", js_openfalcon_closeControlShade, 0},
+        {"goHome", js_openfalcon_goHome, 0},
+        {"openMultitasking", js_openfalcon_openMultitasking, 0},
+        {"openSystemSettings", js_openfalcon_openSystemSettings, 1},
+        {"openStockSettings", js_openfalcon_openStockSettings, 1},
         {"getShellMode", js_openfalcon_getShellMode, 0},
         {"setShellMode", js_openfalcon_setShellMode, 1},
         {"listAppsWithVisibility", js_openfalcon_listAppsWithVisibility, 0},

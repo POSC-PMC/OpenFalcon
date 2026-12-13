@@ -2121,6 +2121,7 @@ public:
                 default:
                     break;
             }
+            if (outNavRequested) break;
         }
         if (mPid > 0 && !mExited) {
             int st = 0;
@@ -3028,9 +3029,24 @@ public:
         launchApp(mHomeAppId, "index", /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
     }
 
+    std::string resolveStockSettingsAppId() {
+        std::string resolved = resolveAppAlias("SETTING");
+        if (!resolved.empty() && resolved != "SETTING") return resolved;
+        return "8080272425914438";
+    }
+
     std::string resolveAppAlias(const std::string &idOrAlias) {
         if (idOrAlias.empty()) return idOrAlias;
         if (idOrAlias == "HOME" || idOrAlias == "home") return mHomeAppId;
+        if (idOrAlias == "SYSTEM_UI" || idOrAlias == "TOP_PANEL" || idOrAlias == "sysui") {
+            return !mProfile.topPanelAppId.empty() ? mProfile.topPanelAppId : std::string("openfalcon-sysui");
+        }
+        if (idOrAlias == "STOCK_HOME") {
+            return !mProfile.stockHomeAppId.empty() ? mProfile.stockHomeAppId : std::string("8080222437664451");
+        }
+        if (idOrAlias == "STOCK_SETTINGS") {
+            return resolveStockSettingsAppId();
+        }
         if (mMainThreadId != 0 && jquick_thread_get_current() != mMainThreadId) {
             std::lock_guard<std::mutex> lk(mControlMutex);
             if (idOrAlias == mHomeAppId) return idOrAlias;
@@ -3213,6 +3229,14 @@ public:
                    bool forceCloseCurrent = false, bool recordBackStack = true) {
         const int64_t launchT0Ms = monotonicNowMs();
         std::string appId = resolveAppAlias(rawAppId);
+        size_t qPos = entryPage.find('?');
+        std::string basePage = (qPos == std::string::npos) ? entryPage : entryPage.substr(0, qPos);
+        while (!basePage.empty() && basePage[0] == '/') basePage.erase(0, 1);
+        if (basePage.empty()) basePage = "index";
+        if (appId == "openpen-home" && (basePage == "settings" || basePage == "tasks") &&
+            !mProfile.topPanelAppId.empty()) {
+            appId = mProfile.topPanelAppId;
+        }
         if (mPanelSlide.active && appId != mCurrentAppId) {
             cancelPanelSlide(/*hideBackgroundPanelIfNotified=*/appId != mProfile.topPanelAppId);
         }
@@ -3226,10 +3250,6 @@ public:
                 mAppBackStack.push_back(mCurrentAppId);
             }
         }
-        size_t qPos = entryPage.find('?');
-        std::string basePage = (qPos == std::string::npos) ? entryPage : entryPage.substr(0, qPos);
-        while (!basePage.empty() && basePage[0] == '/') basePage.erase(0, 1);
-        if (basePage.empty()) basePage = "index";
         std::string bp = jsonEscapeStr(basePage);
         std::string ep = jsonEscapeStr(entryPage.empty() ? "index" : entryPage);
 
@@ -3281,7 +3301,9 @@ public:
                     " if ('" + bp + "' === 'index') {"
                     "   while ($falcon.getCurrentPages().length > 1) $falcon.finish();"
                     "   var rem = $falcon.getCurrentPages();"
-                    "   if (!rem.length || rem[rem.length-1].pageName !== 'index') $falcon.redirectTo('" + ep + "');"
+                    "   if (!rem.length || rem[rem.length-1].pageName !== 'index' || rem[rem.length-1]._aborted) $falcon.redirectTo('" + ep + "');"
+                    " } else if (" + std::string((appId == "openfalcon-sysui" || (!mProfile.topPanelAppId.empty() && appId == mProfile.topPanelAppId)) ? "true" : "false") + ") {"
+                    "   $falcon.redirectTo('" + ep + "');"
                     " } else {"
                     "   $falcon.navTo('" + ep + "');"
                     " }"
@@ -3452,20 +3474,24 @@ public:
                 }
 
                 if (mCtx) {
+                    const bool isSysUiApp =
+                        (appId == "openfalcon-sysui" ||
+                         (!mProfile.topPanelAppId.empty() && appId == mProfile.topPanelAppId));
                     std::string navCall;
-                    if (appId == mHomeAppId && basePage == "index") {
+                    if ((appId == mHomeAppId || isSysUiApp) && basePage == "index") {
                         navCall =
                             "(function(){ while ($falcon.getCurrentPages().length > 1) $falcon.finish();"
                             " var rem = $falcon.getCurrentPages();"
-                            " if (!rem.length || rem[rem.length-1].pageName !== 'index') $falcon.redirectTo('" + ep + "');"
+                            " if (!rem.length || rem[rem.length-1].pageName !== 'index' || rem[rem.length-1]._aborted) $falcon.redirectTo('" + ep + "');"
                             "})();";
                     } else if (basePage != "index") {
+                        const char *openFn = isSysUiApp ? "$falcon.redirectTo" : "$falcon.navTo";
                         navCall =
                             "(function(){ var ps = $falcon.getCurrentPages();"
                             " if (!ps.length) { $falcon.redirectTo('" + ep + "'); return; }"
                             " var topP = ps[ps.length-1];"
                             " var top = topP ? topP.pageName : '';"
-                            " if (top !== '" + bp + "') { $falcon.navTo('" + ep + "'); }"
+                            " if (top !== '" + bp + "' || topP._aborted) { " + std::string(openFn) + "('" + ep + "'); }"
                             " else if ('" + ep + "'.indexOf('?') >= 0 && topP) {"
                             "   var _dec = function(s){ try { return decodeURIComponent(s); } catch(_){ try { return decodeURIComponent(String(s).replace(/%(?![0-9A-Fa-f]{2})[0-9A-Fa-f]?/g, '%25')); } catch(__){ return s; } } };"
                             "   var q = {}; '" + ep + "'.split('?')[1].split('&').forEach(function(kv){"
@@ -4339,19 +4365,39 @@ public:
                         mWindow.showToast(toastMsg, 2400);
                     }
                     if (navReq) {
-                        if (mBackend && mBackend->isScreenOff()) {
-                            mBackend->setScreenOff(false);
-                        }
-                        if (navPage == "__stock_resumed__") {
-                            if (!navApp.empty() && !(mSession && mSession->isStockSidecarProxy && mCurrentAppId == navApp)) {
-                                launchApp(navApp, "__stock_resumed__",
-                                          /*forceCloseCurrent=*/false,
-                                          /*recordBackStack=*/(mCurrentAppId == mHomeAppId));
+                        if (navPage == "__stock_destroyed__") {
+                            if (!navApp.empty() && navApp != mProfile.stockHomeAppId) {
+                                eraseFromBackStack(navApp);
+                                for (size_t i = 0; i < mBackgroundSessions.size(); ++i) {
+                                    if (mBackgroundSessions[i] &&
+                                        mBackgroundSessions[i]->isStockSidecarProxy &&
+                                        mBackgroundSessions[i]->appId == navApp) {
+                                        auto deadBg = std::move(mBackgroundSessions[i]);
+                                        mBackgroundSessions.erase(
+                                            mBackgroundSessions.begin() + static_cast<std::ptrdiff_t>(i));
+                                        destroySession(std::move(deadBg), /*skipRemoteClose=*/true);
+                                        break;
+                                    }
+                                }
+                                if (mSession && mSession->isStockSidecarProxy && mSession->appId == navApp) {
+                                    mSession->stockSidecarDestroyed = true;
+                                }
                             }
                         } else {
-                            std::string target = navApp.empty() ? mHomeAppId : navApp;
-                            std::string pg = navPage.empty() ? std::string("index") : navPage;
-                            launchApp(target, pg, /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
+                            if (mBackend && mBackend->isScreenOff()) {
+                                mBackend->setScreenOff(false);
+                            }
+                            if (navPage == "__stock_resumed__") {
+                                if (!navApp.empty() && !(mSession && mSession->isStockSidecarProxy && mCurrentAppId == navApp)) {
+                                    launchApp(navApp, "__stock_resumed__",
+                                              /*forceCloseCurrent=*/false,
+                                              /*recordBackStack=*/(mCurrentAppId == mHomeAppId));
+                                }
+                            } else {
+                                std::string target = navApp.empty() ? popPreviousAppOrHome() : navApp;
+                                std::string pg = navPage.empty() ? std::string("index") : navPage;
+                                launchApp(target, pg, /*forceCloseCurrent=*/navForce, /*recordBackStack=*/!navForce);
+                            }
                         }
                     } else if (mStockSidecar->hasExited()) {
                         fprintf(stderr, "[OpenFalcon] StockFalcon sidecar exited unexpectedly (status=%d)\n",
@@ -4394,6 +4440,7 @@ private:
         bool bootFailed = false;
         bool hasActiveServices = false;
         bool isStockSidecarProxy = false;
+        bool stockSidecarDestroyed = false;
         int stockCanvasNodeId = 0;
         std::set<std::string> activeServices;
         std::vector<std::string> loadedPlugins;
@@ -4455,6 +4502,18 @@ private:
     bool isProtectedResidentApp(const std::string &appId) const {
         if (appId.empty()) return false;
         if (appId == mHomeAppId) return true;
+        return mProfile.isProtectedResidentApp(appId);
+    }
+
+    bool isShellOrOverlayApp(const std::string &appId) const {
+        if (appId.empty()) return true;
+        if (appId == mHomeAppId || appId == "openpen-home" || appId == "openfalcon-sysui" ||
+            (!mProfile.stockHomeAppId.empty() && appId == mProfile.stockHomeAppId) ||
+            (!mProfile.stockTopPanelAppId.empty() && appId == mProfile.stockTopPanelAppId) ||
+            appId == "8080222437664451" || appId == "8080222501178405" ||
+            appId == "8080282888534774" || appId == "8001666679481944") {
+            return true;
+        }
         return mProfile.isProtectedResidentApp(appId);
     }
 
@@ -4535,12 +4594,12 @@ private:
         openfalcon::SystemSessionHooks hooks;
         hooks.listRunningApps = [this]() {
             std::vector<openfalcon::RunningAppStatus> out;
-            if (mSession && !mSession->appId.empty() && !isProtectedResidentApp(mSession->appId)) {
+            if (mSession && !mSession->appId.empty() && !isShellOrOverlayApp(mSession->appId)) {
                 out.push_back({mSession->appId, true, isAppPlayingAudio(mSession->appId)});
             }
             for (auto it = mBackgroundSessions.rbegin(); it != mBackgroundSessions.rend(); ++it) {
                 const auto &bg = *it;
-                if (!bg || bg->appId.empty() || isProtectedResidentApp(bg->appId)) continue;
+                if (!bg || bg->appId.empty() || isShellOrOverlayApp(bg->appId)) continue;
                 if (!bg->domBridge || !bg->domBridge->activeRoot()) continue;
                 out.push_back({bg->appId, false, isAppPlayingAudio(bg->appId)});
             }
@@ -4645,6 +4704,57 @@ private:
         hooks.closeControlShade = [this]() {
             if (mProfile.topPanelAppId.empty()) return false;
             postMainCallback([this]() { startAutoCloseTopPanel(); });
+            return true;
+        };
+        hooks.getHomeAppId = [this]() {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            return mHomeAppId;
+        };
+        hooks.getTopPanelAppId = [this]() {
+            return mProfile.topPanelAppId;
+        };
+        hooks.getStockSettingsAppId = [this]() {
+            return resolveStockSettingsAppId();
+        };
+        hooks.goHome = [this]() {
+            postMainCallback([this]() {
+                std::string homeTarget;
+                {
+                    std::lock_guard<std::mutex> lk(mControlMutex);
+                    homeTarget = mHomeAppId;
+                }
+                if (homeTarget.empty()) homeTarget = "openpen-home";
+                launchApp(homeTarget, "index", /*forceCloseCurrent=*/false, /*recordBackStack=*/false);
+            });
+            return true;
+        };
+        hooks.openMultitasking = [this]() {
+            postMainCallback([this]() {
+                std::string sysUiId = !resolveBuiltinAppDir("openfalcon-sysui").empty()
+                    ? std::string("openfalcon-sysui")
+                    : (!mProfile.topPanelAppId.empty() ? mProfile.topPanelAppId : std::string("openfalcon-sysui"));
+                launchApp(sysUiId, "tasks", /*forceCloseCurrent=*/false, /*recordBackStack=*/true);
+            });
+            return true;
+        };
+        hooks.openSystemSettings = [this](const std::string &tab) {
+            std::string page = tab.empty() ? std::string("settings") : (std::string("settings?tab=") + tab);
+            postMainCallback([this, page]() {
+                std::string sysUiId = !resolveBuiltinAppDir("openfalcon-sysui").empty()
+                    ? std::string("openfalcon-sysui")
+                    : (!mProfile.topPanelAppId.empty() ? mProfile.topPanelAppId : std::string("openfalcon-sysui"));
+                launchApp(sysUiId, page, /*forceCloseCurrent=*/false, /*recordBackStack=*/true);
+            });
+            return true;
+        };
+        hooks.openStockSettings = [this](const std::string &page) {
+            std::string normPage = (page.empty() || page == "index") ? std::string("index?explicit=1") : page;
+            postMainCallback([this, normPage]() {
+                std::string sid = resolveStockSettingsAppId();
+                if (!sid.empty()) {
+                    launchApp(sid, normPage, /*forceCloseCurrent=*/false, /*recordBackStack=*/true);
+                }
+            });
             return true;
         };
         hooks.isStockSidecarAvailable = [this]() {
@@ -6029,6 +6139,7 @@ private:
             }
             if (!mCurrentAppId.empty() && mCurrentAppId != mHomeAppId) {
                 if (!mProfile.topPanelAppId.empty() && mCurrentAppId == mProfile.topPanelAppId &&
+                    (!activeDom() || activeDom()->activePageName().empty() || activeDom()->activePageName() == "index") &&
                     !(mBackend && mBackend->isScreenOff())) {
                     startAutoCloseTopPanel();
                     return;
@@ -6155,6 +6266,12 @@ private:
                 mActiveSubEnginePid = 0;
                 mActiveSubEngineSockPath.clear();
             }
+            if (mSession->stockSidecarDestroyed) {
+                destroySession(std::move(mSession), /*skipRemoteClose=*/true);
+                mRt = nullptr;
+                mCtx = nullptr;
+                return;
+            }
             mSession->lastActiveMs = monotonicNowMs();
             mBackgroundSessions.push_back(std::move(mSession));
             mRt = nullptr;
@@ -6217,6 +6334,15 @@ private:
         if (mWindow.isImeActive()) mWindow.closeIme("", false);
         if (mBackend) mBackend->onSessionClosing(mSession->domBridge.get(), mSession->appId);
         if (mSession->domBridge && !keepServiceOnly) {
+            if (!mProfile.topPanelAppId.empty() && mSession->appId == mProfile.topPanelAppId &&
+                mSession->ctx && mSession->domBridge->activePageName() != "index") {
+                withSessionLooperScope(mSession.get(), [&]() {
+                    const char *resetJs = "$falcon.redirectTo('index');";
+                    JSValue r = JS_Eval(mSession->ctx, resetJs, strlen(resetJs), "<reset_sysui>", JS_EVAL_TYPE_GLOBAL);
+                    JS_FreeValue(mSession->ctx, r);
+                    drainRuntimeJobs(mSession->rt);
+                });
+            }
             mSession->domBridge->clearActivePressImmediate();
             mSession->domBridge->setForeground(false);
             mSession->domBridge->dispatchLifecycleAppShow(false);
@@ -6291,7 +6417,7 @@ private:
         }
     }
 
-    void destroySession(std::unique_ptr<JsSession> s) {
+    void destroySession(std::unique_ptr<JsSession> s, bool skipRemoteClose = false) {
         if (!s) return;
         setCrashBreadcrumb(s->appId.c_str(), "destroy");
         if (mBackend) mBackend->onSessionClosing(s->domBridge.get(), s->appId);
@@ -6323,7 +6449,7 @@ private:
                     mActiveSubEngineSockPath.clear();
                 }
             }
-            if (mStockSidecar && !s->appId.empty() && s->appId != mProfile.stockHomeAppId) {
+            if (!skipRemoteClose && mStockSidecar && !s->appId.empty() && s->appId != mProfile.stockHomeAppId) {
                 mStockSidecar->sendCloseStockApp(s->appId, true);
             }
         }

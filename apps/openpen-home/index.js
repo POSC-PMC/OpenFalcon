@@ -83,7 +83,12 @@ export default {
         if (Array.isArray(rlist)) {
           for (let i = 0; i < rlist.length; i++) {
             const it = rlist[i];
-            if (it && it.appid && it.appid !== "openpen-home" && it.appid !== "openfalcon-sysui") {
+            if (it && it.appid &&
+                it.appid !== "openpen-home" &&
+                it.appid !== "openfalcon-sysui" &&
+                it.appid !== (this.snap && this.snap.homeAppId) &&
+                it.appid !== (this.snap && this.snap.topPanelAppId) &&
+                it.appid !== (this.snap && this.snap.stockHomeAppId)) {
               map[it.appid] = {
                 playingAudio: !!it.playingAudio,
                 foreground: !!it.foreground
@@ -189,10 +194,18 @@ export default {
       try { ofMod.openControlShade(); } catch (_) {}
     },
     openSettings(tab) {
-      $falcon.navigateTo(tab ? ("settings?tab=" + tab) : "settings");
+      if (ofMod.openSystemSettings) {
+        ofMod.openSystemSettings(tab || "");
+      } else {
+        pm.startApp("SYSTEM_UI", tab ? ("settings?tab=" + tab) : "settings");
+      }
     },
     openTasks() {
-      $falcon.navigateTo("tasks");
+      if (ofMod.openMultitasking) {
+        ofMod.openMultitasking();
+      } else {
+        pm.startApp("SYSTEM_UI", "tasks");
+      }
     },
     switchToStockShell() {
       try { ofMod.setShellMode("stock"); } catch (_) {}

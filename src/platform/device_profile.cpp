@@ -1161,14 +1161,18 @@ bool EdgeGestureRecognizer::onTouch(const RuntimePlatformProfile &profile,
         const float vh = static_cast<float>(window->logicalHeight());
         const float xCornerMargin = std::max(44.0f, vw * 0.05f);
 
-        if (!panelId.empty() && currentAppId == panelId && ly >= vh - 30.0f &&
+        const bool onTopPanelOverlay =
+            !panelId.empty() && currentAppId == panelId &&
+            (!dom || dom->activePageName().empty() || dom->activePageName() == "index");
+
+        if (onTopPanelOverlay && ly >= vh - 30.0f &&
             lx >= xCornerMargin && lx <= vw - xCornerMargin) {
             mKind = Kind::BottomClosePanel;
         } else if (!panelId.empty() && currentAppId != panelId && ly <= 26.0f &&
                    lx >= xCornerMargin && lx <= vw - xCornerMargin) {
             mKind = Kind::TopOpenPanel;
         } else if (allowLeftSwipeBack && lx <= 22.0f && currentAppId != homeAppId &&
-                   (panelId.empty() || currentAppId != panelId) &&
+                   !onTopPanelOverlay &&
                    (!dom || !dom->canHorizontalScrollRightAt(lx, ly))) {
             mKind = Kind::LeftSwipeBack;
         }

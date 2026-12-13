@@ -10,9 +10,7 @@ HomeApp.meta = {
   version: "1.0.0",
   isSingleJsBundle: false,
   pages: {
-    index: "index",
-    settings: "settings",
-    tasks: "tasks"
+    index: "index"
   }
 };
 

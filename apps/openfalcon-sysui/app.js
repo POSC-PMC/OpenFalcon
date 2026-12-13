@@ -10,7 +10,9 @@ OpenFalconSysUiApp.meta = {
   version: "1.0.0",
   isSingleJsBundle: false,
   pages: {
-    index: "index"
+    index: "index",
+    tasks: "tasks",
+    settings: "settings"
   }
 };
 

@@ -2,8 +2,23 @@
 import * as ofMod from "openfalcon";
 import * as pm from "pm";
 
+function isSystemShellId(appid, snap) {
+  if (!appid) return true;
+  if (appid === "openpen-home" || appid === "openfalcon-sysui" ||
+      appid === "8080222437664451" || appid === "8080222501178405" ||
+      appid === "8080282888534774" || appid === "8001666679481944") {
+    return true;
+  }
+  if (snap) {
+    if (appid === snap.homeAppId || appid === snap.topPanelAppId || appid === snap.stockHomeAppId) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export default {
-  name: "OpenPenTasks",
+  name: "OpenFalconTasks",
   data() {
     return {
       items: [],
@@ -23,14 +38,25 @@ export default {
   methods: {
     onShow() {
       this.reload();
+      if (!this.pollTimer) {
+        this.pollTimer = setInterval(() => this.reload(), 2500);
+      }
+    },
+    onHide() {
+      if (this.pollTimer) {
+        clearInterval(this.pollTimer);
+        this.pollTimer = 0;
+      }
     },
     reload() {
       let running = [];
       let installed = [];
       let ms = null;
+      let snap = null;
       try { running = (pm.getRunningApps && pm.getRunningApps()) || []; } catch (_) {}
       try { installed = (pm.getInstalledPackages && pm.getInstalledPackages()) || []; } catch (_) {}
       try { ms = ofMod.getMediaSession ? ofMod.getMediaSession() : null; } catch (_) {}
+      try { snap = ofMod.getSystemSnapshot ? ofMod.getSystemSnapshot() : null; } catch (_) {}
 
       const metaMap = {};
       if (Array.isArray(installed)) {
@@ -55,7 +81,7 @@ export default {
       if (Array.isArray(running)) {
         for (let i = 0; i < running.length; i++) {
           const r = running[i];
-          if (!r || !r.appid || r.appid === "openpen-home" || r.appid === "openfalcon-sysui") continue;
+          if (!r || isSystemShellId(r.appid, snap)) continue;
           const meta = metaMap[r.appid] || {};
           const isAudioPlaying = !!(r.playingAudio || (ms && ms.active && ms.playing && ms.appId === r.appid));
           const isAudioPaused = !isAudioPlaying && !!(ms && ms.active && ms.paused && ms.appId === r.appid);
@@ -78,11 +104,7 @@ export default {
       this.items = list;
     },
     goBack() {
-      if ($falcon.getCurrentPages().length > 1) {
-        $falcon.finish();
-      } else {
-        $falcon.redirectTo("index");
-      }
+      $falcon.finish();
     },
     switchTo(item) {
       if (!item || !item.appid) return;
@@ -118,98 +140,96 @@ export default {
     root: {
       width: "100vw",
       height: "100vh",
-      backgroundColor: "#0c0f16",
+      backgroundColor: "#08090d",
       flexDirection: "column"
     },
     header: {
       width: "100%",
-      height: "42px",
+      height: "44px",
       flexShrink: "0",
       flexDirection: "row",
       alignItems: "center",
       justifyContent: "space-between",
-      paddingLeft: "12px",
-      paddingRight: "12px",
-      borderBottomWidth: "1px",
-      borderColor: "#1f2533"
+      paddingLeft: "14px",
+      paddingRight: "14px"
     },
     hdrTitle: {
       fontSize: "16px",
       fontWeight: "bold",
-      color: "#eff2fb"
+      color: "#f2f4f8"
     },
     hdrActions: {
       flexDirection: "row",
       alignItems: "center"
     },
     btnTonal: {
-      height: "28px",
-      paddingLeft: "12px",
-      paddingRight: "12px",
-      borderRadius: "14px",
-      backgroundColor: "#232a38",
+      height: "34px",
+      paddingLeft: "14px",
+      paddingRight: "14px",
+      borderRadius: "17px",
+      backgroundColor: "#1c1e26",
       alignItems: "center",
       justifyContent: "center",
-      marginLeft: "8px"
+      marginLeft: "8px",
+      "opacity:active": "0.75"
     },
     btnDanger: {
-      height: "28px",
-      paddingLeft: "12px",
-      paddingRight: "12px",
-      borderRadius: "14px",
-      backgroundColor: "#4a2428",
+      height: "34px",
+      paddingLeft: "14px",
+      paddingRight: "14px",
+      borderRadius: "17px",
+      backgroundColor: "#3d1e23",
       alignItems: "center",
       justifyContent: "center",
-      marginLeft: "8px"
+      marginLeft: "8px",
+      "opacity:active": "0.75"
     },
     btnTxt: {
-      fontSize: "12px",
+      fontSize: "13px",
       fontWeight: "bold",
-      color: "#e2e6f2"
+      color: "#e6ebf5"
     },
     btnDangerTxt: {
-      fontSize: "12px",
+      fontSize: "13px",
       fontWeight: "bold",
-      color: "#ffb4ab"
+      color: "#ff9d96"
     },
     scroller: {
       flex: "1",
       width: "100%",
-      paddingTop: "10px",
-      paddingLeft: "12px",
-      paddingRight: "12px"
+      paddingTop: "6px",
+      paddingLeft: "14px",
+      paddingRight: "14px"
     },
     card: {
-      width: "194px",
-      height: "192px",
+      width: "198px",
+      height: "194px",
       flexShrink: "0",
-      borderRadius: "20px",
-      backgroundColor: "#171c26",
-      borderWidth: "1px",
-      borderColor: "#2a3244",
-      paddingTop: "12px",
-      paddingBottom: "12px",
-      paddingLeft: "12px",
-      paddingRight: "12px",
+      borderRadius: "22px",
+      backgroundColor: "#1c1e26",
+      paddingTop: "14px",
+      paddingBottom: "14px",
+      paddingLeft: "14px",
+      paddingRight: "14px",
       marginRight: "10px",
       flexDirection: "column",
-      justifyContent: "space-between"
+      justifyContent: "space-between",
+      "opacity:active": "0.85"
     },
     cardPlaying: {
-      width: "194px",
-      height: "192px",
+      width: "198px",
+      height: "194px",
       flexShrink: "0",
-      borderRadius: "20px",
-      backgroundColor: "#142921",
-      borderWidth: "1px",
-      borderColor: "#36b877",
-      paddingTop: "12px",
-      paddingBottom: "12px",
-      paddingLeft: "12px",
-      paddingRight: "12px",
+      borderRadius: "22px",
+      backgroundColor: "#162921",
+      paddingTop: "14px",
+      paddingBottom: "14px",
+      paddingLeft: "14px",
+      paddingRight: "14px",
       marginRight: "10px",
       flexDirection: "column",
-      justifyContent: "space-between"
+      justifyContent: "space-between",
+      "opacity:active": "0.85"
     },
     cardTop: {
       flexDirection: "row",
@@ -219,21 +239,21 @@ export default {
       width: "48px",
       height: "48px",
       borderRadius: "14px",
-      backgroundColor: "#232a3a",
+      backgroundColor: "#282b36",
       alignItems: "center",
       justifyContent: "center",
       marginRight: "10px",
       flexShrink: "0"
     },
     iconImg: {
-      width: "40px",
-      height: "40px",
+      width: "38px",
+      height: "38px",
       borderRadius: "10px"
     },
     iconGlyph: {
       fontSize: "20px",
       fontWeight: "bold",
-      color: "#a8c7fa"
+      color: "#0a84ff"
     },
     cardTitles: {
       flex: "1",
@@ -242,19 +262,19 @@ export default {
     appName: {
       fontSize: "15px",
       fontWeight: "bold",
-      color: "#f0f3fc",
+      color: "#f2f4f8",
       maxLines: "1"
     },
     statusSub: {
       fontSize: "12px",
-      color: "#9aa4b8",
+      color: "#8e95a8",
       marginTop: "2px",
       maxLines: "1"
     },
     statusSubPlaying: {
       fontSize: "12px",
       fontWeight: "bold",
-      color: "#7ee89d",
+      color: "#34c759",
       marginTop: "2px",
       maxLines: "1"
     },
@@ -265,25 +285,27 @@ export default {
     },
     primaryBtn: {
       flex: "1",
-      height: "34px",
-      borderRadius: "12px",
-      backgroundColor: "#a8c7fa",
+      height: "36px",
+      borderRadius: "14px",
+      backgroundColor: "#0a84ff",
       alignItems: "center",
       justifyContent: "center",
-      marginRight: "8px"
+      marginRight: "8px",
+      "opacity:active": "0.75"
     },
     primaryTxt: {
       fontSize: "13px",
       fontWeight: "bold",
-      color: "#092140"
+      color: "#ffffff"
     },
     closeBtn: {
       width: "62px",
-      height: "34px",
-      borderRadius: "12px",
-      backgroundColor: "#472227",
+      height: "36px",
+      borderRadius: "14px",
+      backgroundColor: "#3d1e23",
       alignItems: "center",
-      justifyContent: "center"
+      justifyContent: "center",
+      "opacity:active": "0.75"
     },
     emptyBox: {
       flex: "1",
@@ -291,15 +313,15 @@ export default {
       justifyContent: "center"
     },
     emptyTxt: {
-      fontSize: "15px",
-      color: "#8892a8"
+      fontSize: "14px",
+      color: "#6e7588"
     }
   },
   render(h) {
     const cards = this.items.map((item) => {
       const cardCls = item.playingAudio ? "cardPlaying" : "card";
       const subCls = item.playingAudio ? "statusSubPlaying" : "statusSub";
-      const subTxt = item.playingAudio ? "正在播放" : (item.pausedAudio ? "媒体已暂停" : ("后台常驻 · v" + item.version));
+      const subTxt = item.playingAudio ? "正在播放" : (item.pausedAudio ? "媒体已暂停" : ("v" + item.version));
       return h("div", {
         key: item.appid,
         staticClass: [cardCls],
@@ -320,10 +342,10 @@ export default {
           h("div", {
             staticClass: ["primaryBtn"],
             on: { click: (e) => { if (e && e.stopPropagation) e.stopPropagation(); this.switchTo(item); } }
-          }, [h("text", { staticClass: ["primaryTxt"] }, ["切换进入"])]),
+          }, [h("text", { staticClass: ["primaryTxt"] }, ["切换"])]),
           (item.playingAudio || item.pausedAudio) ? h("div", {
             staticClass: ["btnTonal"],
-            style: { marginLeft: "0px", marginRight: "6px", height: "34px", paddingLeft: "10px", paddingRight: "10px" },
+            style: { marginLeft: "0px", marginRight: "6px", height: "36px", paddingLeft: "10px", paddingRight: "10px", backgroundColor: "#282b36" },
             on: { click: (e) => this.toggleAudio(e) }
           }, [h("text", { staticClass: ["btnTxt"] }, [item.playingAudio ? "暂停" : "播放"])]) : null,
           h("div", {
@@ -336,7 +358,7 @@ export default {
 
     return h("div", { staticClass: ["root"] }, [
       h("div", { staticClass: ["header"] }, [
-        h("text", { staticClass: ["hdrTitle"] }, ["后台任务管理 (" + this.items.length + ")"]),
+        h("text", { staticClass: ["hdrTitle"] }, ["后台任务 (" + this.items.length + ")"]),
         h("div", { staticClass: ["hdrActions"] }, [
           this.items.length > 0 ? h("div", { staticClass: ["btnDanger"], on: { click: () => this.closeAll() } }, [
             h("text", { staticClass: ["btnDangerTxt"] }, ["全部清理"])

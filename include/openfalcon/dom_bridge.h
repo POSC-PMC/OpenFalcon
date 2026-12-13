@@ -60,6 +60,8 @@ public:
 
     DomNode *activeRoot() const { return mActiveRoot; }
     void setActiveRoot(int nodeId);
+    void setActivePageName(std::string name) { mActivePageName = std::move(name); }
+    const std::string &activePageName() const { return mActivePageName; }
 
     DomNode *getNode(int id) const;
     int createNode(const std::string &tag);
@@ -168,6 +170,7 @@ private:
     bool mHasActiveServices = false;
     bool mHasPendingNavFlags = false;
     std::string mAppId;
+    std::string mActivePageName = "index";
     std::string mWorkspaceDir;
     std::string mDataDir;
 

@@ -2110,14 +2110,14 @@ static const char *const kPostVueBootstrapJs = R"JS(
         }
       }
       if (prev && prev._rootContainer && pageStack[pageStack.length - 1] === prev) {
-        __of_set_active_root(prev._rootContainer._nid);
+        __of_set_active_root(prev._rootContainer._nid, prev.pageName || "");
         callPageShow(prev);
       }
       return;
     }
 
     if (pageStack[pageStack.length - 1] === pageInst) {
-      __of_set_active_root(rootWrap._nid);
+      __of_set_active_root(rootWrap._nid, pageInst.pageName || "");
       callPageShow(pageInst);
     }
     try { pageInst.onReady(); } catch (e) { g.console.error("page.onReady err:", e); }
@@ -2290,7 +2290,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
     if (isTop && pageStack.length) {
       var prev = pageStack[pageStack.length - 1];
       if (prev && prev._rootContainer) {
-        __of_set_active_root(prev._rootContainer._nid);
+        __of_set_active_root(prev._rootContainer._nid, prev.pageName || "");
         callPageShow(prev);
       }
     }
@@ -2306,7 +2306,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
       callPageUnload(p);
       teardownPageInstance(p);
     }
-    __of_set_active_root(0);
+    __of_set_active_root(0, "");
   };
 
   var platStr = g.__of_platform || "x3s_platform";
@@ -2569,7 +2569,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
 
         var prev = pageStack[pageStack.length - 1];
         if (prev && prev._rootContainer) {
-          __of_set_active_root(prev._rootContainer._nid);
+          __of_set_active_root(prev._rootContainer._nid, prev.pageName || "");
           callPageShow(prev, res);
         }
         return;
@@ -2804,7 +2804,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
       guardPage.pageName = "__guard__";
       guardPage._rootContainer = rootWrap;
       pageStack.push(guardPage);
-      __of_set_active_root(rootWrap._nid);
+      __of_set_active_root(rootWrap._nid, "__guard__");
       return true;
     } catch (e) {
       g.console.error("[OpenFalcon] Guard page mount error:", e);

@@ -2,7 +2,7 @@
 import * as ofMod from "openfalcon";
 
 export default {
-  name: "OpenPenSettings",
+  name: "OpenFalconSettings",
   data() {
     return {
       activeTab: "display",
@@ -42,11 +42,10 @@ export default {
     };
   },
   onLoad(query) {
-    if (query && query.tab) {
-      if (query.tab === "net" || query.tab === "desktop" || query.tab === "guard" || query.tab === "about") {
-        this.activeTab = query.tab;
-      }
-    }
+    this.applyTabQuery(query);
+  },
+  onNewOptions(query) {
+    this.applyTabQuery(query);
   },
   mounted() {
     this.reload();
@@ -59,8 +58,24 @@ export default {
     }
   },
   methods: {
+    applyTabQuery(query) {
+      if (query && query.tab) {
+        if (query.tab === "display" || query.tab === "net" || query.tab === "desktop" || query.tab === "guard" || query.tab === "about") {
+          this.activeTab = query.tab;
+        }
+      }
+    },
     onShow() {
       this.reload();
+      if (!this.pollTimer) {
+        this.pollTimer = setInterval(() => this.reloadSnapshotOnly(), 2500);
+      }
+    },
+    onHide() {
+      if (this.pollTimer) {
+        clearInterval(this.pollTimer);
+        this.pollTimer = 0;
+      }
     },
     reload() {
       this.reloadSnapshotOnly();
@@ -94,10 +109,11 @@ export default {
       if (k === "desktop" || k === "guard") this.reload();
     },
     goBack() {
-      if ($falcon.getCurrentPages().length > 1) {
-        $falcon.finish();
-      } else {
-        $falcon.redirectTo("index");
+      $falcon.finish();
+    },
+    openStockSettingsPage(page) {
+      if (ofMod.openStockSettings) {
+        ofMod.openStockSettings(page || "index");
       }
     },
     setVol(pct) {
@@ -193,8 +209,8 @@ export default {
       ofMod.postNotification({
         appName: "系统测试",
         tag: "test_pill",
-        title: "OpenFalcon Material Design 3",
-        body: "顶部悬浮提示与三栏通知中心联动正常",
+        title: "OpenFalcon 通知测试",
+        body: "顶部悬浮提示与控制栏通知中心联动正常",
         priority: 2
       });
       $falcon.toast("已发送顶部通知横幅");
@@ -214,7 +230,7 @@ export default {
     toggleVis(app, side) {
       if (side === "stock") {
         if (app.lockedOnStock) {
-          $falcon.toast("OpenFalcon Hub 在原厂锁定显示");
+          $falcon.toast("OpenFalcon Hub 在原厂桌面保持显示");
           return;
         }
         if (!app.canToggleStock) {
@@ -232,20 +248,18 @@ export default {
     root: {
       width: "100vw",
       height: "100vh",
-      backgroundColor: "#0c0f16",
+      backgroundColor: "#08090d",
       flexDirection: "row",
       paddingTop: "8px",
       paddingBottom: "8px",
-      paddingLeft: "8px",
+      paddingLeft: "10px",
       paddingRight: "10px"
     },
     rail: {
       width: "122px",
       flexShrink: "0",
-      backgroundColor: "#141821",
-      borderRadius: "18px",
-      borderWidth: "1px",
-      borderColor: "#242b3a",
+      backgroundColor: "#14161d",
+      borderRadius: "20px",
       paddingTop: "8px",
       paddingBottom: "8px",
       paddingLeft: "6px",
@@ -258,57 +272,58 @@ export default {
       flexDirection: "column"
     },
     railBtn: {
-      height: "33px",
-      borderRadius: "11px",
+      height: "34px",
+      borderRadius: "12px",
       justifyContent: "center",
       paddingLeft: "10px",
       marginBottom: "3px",
-      backgroundColor: "transparent"
+      backgroundColor: "transparent",
+      "opacity:active": "0.75"
     },
     railBtnActive: {
-      height: "33px",
-      borderRadius: "11px",
+      height: "34px",
+      borderRadius: "12px",
       justifyContent: "center",
       paddingLeft: "10px",
       marginBottom: "3px",
-      backgroundColor: "#263854"
+      backgroundColor: "#0a84ff",
+      "opacity:active": "0.8"
     },
     railTxt: {
       fontSize: "13px",
-      color: "#9aa4b8",
+      color: "#8e95a8",
       maxLines: "1"
     },
     railTxtActive: {
       fontSize: "13px",
       fontWeight: "bold",
-      color: "#c8deff",
+      color: "#ffffff",
       maxLines: "1"
     },
     backBtn: {
-      height: "32px",
-      borderRadius: "11px",
-      backgroundColor: "#232a38",
+      height: "36px",
+      borderRadius: "12px",
+      backgroundColor: "#222632",
       alignItems: "center",
-      justifyContent: "center"
+      justifyContent: "center",
+      "opacity:active": "0.75"
     },
     backTxt: {
       fontSize: "13px",
       fontWeight: "bold",
-      color: "#e2e6f2"
+      color: "#e6ebf5"
     },
     pane: {
       flex: "1",
       height: "100%"
     },
     card: {
-      borderRadius: "16px",
-      backgroundColor: "#171c26",
-      borderWidth: "1px",
-      borderColor: "#262e3e",
-      paddingTop: "10px",
-      paddingBottom: "10px",
-      paddingLeft: "12px",
-      paddingRight: "12px",
+      borderRadius: "18px",
+      backgroundColor: "#1c1e26",
+      paddingTop: "11px",
+      paddingBottom: "11px",
+      paddingLeft: "14px",
+      paddingRight: "14px",
       marginBottom: "8px",
       flexDirection: "column"
     },
@@ -325,12 +340,12 @@ export default {
     title: {
       fontSize: "15px",
       fontWeight: "bold",
-      color: "#eff2fb",
+      color: "#f2f4f8",
       maxLines: "1"
     },
     sub: {
       fontSize: "12px",
-      color: "#9aa4b8",
+      color: "#8e95a8",
       maxLines: "2",
       marginTop: "2px"
     },
@@ -339,49 +354,52 @@ export default {
       alignItems: "center"
     },
     chip: {
-      height: "30px",
-      paddingLeft: "10px",
-      paddingRight: "10px",
-      borderRadius: "11px",
-      backgroundColor: "#232a38",
+      height: "32px",
+      paddingLeft: "11px",
+      paddingRight: "11px",
+      borderRadius: "12px",
+      backgroundColor: "#282b36",
       alignItems: "center",
       justifyContent: "center",
-      marginLeft: "6px"
+      marginLeft: "6px",
+      "opacity:active": "0.75"
     },
     chipActive: {
-      height: "30px",
-      paddingLeft: "10px",
-      paddingRight: "10px",
-      borderRadius: "11px",
-      backgroundColor: "#a8c7fa",
+      height: "32px",
+      paddingLeft: "11px",
+      paddingRight: "11px",
+      borderRadius: "12px",
+      backgroundColor: "#0a84ff",
       alignItems: "center",
       justifyContent: "center",
-      marginLeft: "6px"
+      marginLeft: "6px",
+      "opacity:active": "0.75"
     },
     chipWarn: {
-      height: "30px",
-      paddingLeft: "10px",
-      paddingRight: "10px",
-      borderRadius: "11px",
-      backgroundColor: "#4a2428",
+      height: "32px",
+      paddingLeft: "11px",
+      paddingRight: "11px",
+      borderRadius: "12px",
+      backgroundColor: "#3d1e23",
       alignItems: "center",
       justifyContent: "center",
-      marginLeft: "6px"
+      marginLeft: "6px",
+      "opacity:active": "0.75"
     },
     chipTxt: {
       fontSize: "12px",
       fontWeight: "bold",
-      color: "#dce3f5"
+      color: "#dce3f2"
     },
     chipTxtDark: {
       fontSize: "12px",
       fontWeight: "bold",
-      color: "#092140"
+      color: "#ffffff"
     },
     chipTxtWarn: {
       fontSize: "12px",
       fontWeight: "bold",
-      color: "#ffb4ab"
+      color: "#ff9d96"
     }
   },
   render(h) {
@@ -470,12 +488,18 @@ export default {
           h("div", { staticClass: ["rowBetween"] }, [
             h("div", { staticClass: ["colText"] }, [
               h("text", { staticClass: ["title"] }, ["Wi-Fi · " + (wifiObj.connected ? (wifiObj.ssid || "已连接") : "未连接")]),
-              h("text", { staticClass: ["sub"] }, [wifiObj.ip ? ("IP: " + wifiObj.ip) : "请至原厂设置或系统网络配置热点"])
+              h("text", { staticClass: ["sub"] }, [wifiObj.ip ? ("IP: " + wifiObj.ip) : "可在原厂网络设置中配网与切换热点"])
             ]),
-            h("div", {
-              staticClass: [wifiObj.enabled ? "chipActive" : "chip"],
-              on: { click: () => this.toggleWifi() }
-            }, [h("text", { staticClass: [wifiObj.enabled ? "chipTxtDark" : "chipTxt"] }, [wifiObj.enabled ? "已开启" : "已关闭"])])
+            h("div", { staticClass: ["btnRow"] }, [
+              s.stockShellAvailable ? h("div", {
+                staticClass: ["chip"],
+                on: { click: () => this.openStockSettingsPage("wifi") }
+              }, [h("text", { staticClass: ["chipTxt"] }, ["原厂配网"])]) : null,
+              h("div", {
+                staticClass: [wifiObj.enabled ? "chipActive" : "chip"],
+                on: { click: () => this.toggleWifi() }
+              }, [h("text", { staticClass: [wifiObj.enabled ? "chipTxtDark" : "chipTxt"] }, [wifiObj.enabled ? "已开启" : "已关闭"])])
+            ])
           ])
         ]),
         h("div", { key: "bt", staticClass: ["card"] }, [
@@ -484,17 +508,23 @@ export default {
               h("text", { staticClass: ["title"] }, ["蓝牙 · " + (btObj.connected ? (btObj.deviceName || "已连接") : (btObj.enabled ? "已开启" : "已关闭"))]),
               h("text", { staticClass: ["sub"] }, [btObj.deviceMac ? ("MAC: " + btObj.deviceMac) : "连接蓝牙耳机后所有音频将自动路由至 A2DP"])
             ]),
-            h("div", {
-              staticClass: [btObj.enabled ? "chipActive" : "chip"],
-              on: { click: () => this.toggleBt() }
-            }, [h("text", { staticClass: [btObj.enabled ? "chipTxtDark" : "chipTxt"] }, [btObj.enabled ? "开启" : "关闭"])])
+            h("div", { staticClass: ["btnRow"] }, [
+              s.stockShellAvailable ? h("div", {
+                staticClass: ["chip"],
+                on: { click: () => this.openStockSettingsPage("bt") }
+              }, [h("text", { staticClass: ["chipTxt"] }, ["原厂配对"])]) : null,
+              h("div", {
+                staticClass: [btObj.enabled ? "chipActive" : "chip"],
+                on: { click: () => this.toggleBt() }
+              }, [h("text", { staticClass: [btObj.enabled ? "chipTxtDark" : "chipTxt"] }, [btObj.enabled ? "开启" : "关闭"])])
+            ])
           ])
         ]),
         h("div", { key: "notif_test", staticClass: ["card"] }, [
           h("div", { staticClass: ["rowBetween"] }, [
             h("div", { staticClass: ["colText"] }, [
               h("text", { staticClass: ["title"] }, ["通知与顶部悬浮横幅"]),
-              h("text", { staticClass: ["sub"] }, ["发送一条测试通知以预览 Material 3 顶部胶囊横幅与控制栏通知中心"])
+              h("text", { staticClass: ["sub"] }, ["发送一条测试通知以预览顶部胶囊横幅与控制栏通知中心"])
             ]),
             h("div", { staticClass: ["chipActive"], on: { click: () => this.sendTestNotification() } }, [
               h("text", { staticClass: ["chipTxtDark"] }, ["发送测试通知"])
@@ -508,7 +538,7 @@ export default {
           h("div", { staticClass: ["rowBetween"] }, [
             h("div", { staticClass: ["colText"] }, [
               h("text", { staticClass: ["title"] }, ["默认桌面与运行环境"]),
-              h("text", { staticClass: ["sub"] }, ["支持 OpenFalcon Material 3 桌面与原厂桌面秒切；也可在原厂桌面隐藏 OpenFalcon 专属应用"])
+              h("text", { staticClass: ["sub"] }, ["支持 OpenFalcon 桌面与原厂桌面秒切；也可在原厂桌面隐藏 OpenFalcon 专属应用"])
             ]),
             h("div", { staticClass: ["btnRow"] }, [
               s.stockShellAvailable ? h("div", {
@@ -738,7 +768,18 @@ export default {
           h("text", { staticClass: ["sub"] }, [
             "支持 Sidecar 跨 glibc 共享内存混音、BlueALSA 蓝牙路由热切换、媒体会话联动与顶部通知横幅"
           ])
-        ])
+        ]),
+        s.stockShellAvailable ? h("div", { key: "about_stock_set", staticClass: ["card"] }, [
+          h("div", { staticClass: ["rowBetween"] }, [
+            h("div", { staticClass: ["colText"] }, [
+              h("text", { staticClass: ["title"] }, ["原厂系统设置"]),
+              h("text", { staticClass: ["sub"] }, ["管理原厂网络、蓝牙配对、词典与笔端系统参数"])
+            ]),
+            h("div", { staticClass: ["chipActive"], on: { click: () => this.openStockSettingsPage("index") } }, [
+              h("text", { staticClass: ["chipTxtDark"] }, ["打开原厂设置"])
+            ])
+          ])
+        ]) : null
       );
     }
 
@@ -756,7 +797,7 @@ export default {
           )
         ),
         h("div", { staticClass: ["backBtn"], on: { click: () => this.goBack() } }, [
-          h("text", { staticClass: ["backTxt"] }, ["返回桌面"])
+          h("text", { staticClass: ["backTxt"] }, ["返回"])
         ])
       ]),
       h("scroller", { staticClass: ["pane"], attrs: { scrollDirection: "vertical" } }, contentCards)

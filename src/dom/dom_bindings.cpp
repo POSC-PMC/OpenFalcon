@@ -992,11 +992,20 @@ JSValue js_of_reload_image(JSContext *ctx, JSValueConst, int argc, JSValueConst 
     return JS_UNDEFINED;
 }
 
-JSValue js_of_set_active_root(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+JSValue js_of_set_active_root(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     int32_t id = 0;
     JS_ToInt32(ctx, &id, argv[0]);
     if (DomBridge *bridge = DomBridge::fromContext(ctx)) {
         bridge->setActiveRoot(id);
+        if (id == 0) {
+            bridge->setActivePageName("");
+        } else if (argc >= 2 && JS_IsString(argv[1])) {
+            const char *pn = JS_ToCString(ctx, argv[1]);
+            if (pn) {
+                bridge->setActivePageName(pn);
+                JS_FreeCString(ctx, pn);
+            }
+        }
     }
     return JS_UNDEFINED;
 }
@@ -2175,7 +2184,7 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     regFn("__of_apply_cached_style", js_of_apply_cached_style, 2);
     regFn("__of_set_event_flag", js_of_set_event_flag, 3);
     regFn("__of_get_rect", js_of_get_rect, 1);
-    regFn("__of_set_active_root", js_of_set_active_root, 1);
+    regFn("__of_set_active_root", js_of_set_active_root, 2);
     regFn("__of_scroll_to_node", js_of_scroll_to_node, 2);
     regFn("__of_canvas_cmd", js_of_canvas_cmd, 8);
     regFn("__of_canvas_get_image_data", js_of_canvas_get_image_data, 5);
@@ -2485,6 +2494,7 @@ void DomBridge::destroyAllNodes() {
         mVideoPlayers.clear();
     }
     mActiveRoot = nullptr;
+    mActivePageName = "index";
     mAppearNodes.clear();
     mImageFrameNodes.clear();
     mNodes.clear();

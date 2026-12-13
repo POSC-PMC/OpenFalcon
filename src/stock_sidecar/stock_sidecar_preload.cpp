@@ -89,6 +89,7 @@ struct GuardHookScope {
 struct SidecarRuntimeState {
     std::mutex mutex;
     std::string currentStockApp;
+    std::string currentStockPage = "index";
     std::string hostTrackedApp;
     bool hasPendingLaunch = false;
     std::string pendingApp;
@@ -720,8 +721,9 @@ bool onStockStartAppIntercept(const std::string &appId,
             auto &rs = runtimeState();
             std::lock_guard<std::mutex> lk(rs.mutex);
             rs.hostTrackedApp.clear();
+            rs.currentStockPage = "index";
         }
-        sendHostMsg(openfalcon::OfSubMsgType::NavRequest, 1u, 0u, "openpen-home", "index");
+        sendHostMsg(openfalcon::OfSubMsgType::NavRequest, 1u, 0u, "", "index");
         return true;
     }
     if (!isOpenFalconOwnedApp(appId)) {
@@ -1286,6 +1288,14 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
                 }
                 __atomic_store_n(&g_visible, true, __ATOMIC_RELEASE);
 
+                std::string cleanPage = targetPage;
+                bool explicitPageNav = false;
+                if (cleanPage == "index?explicit=1") {
+                    cleanPage = "index";
+                    explicitPageNav = true;
+                } else if (!cleanPage.empty() && cleanPage != "index" && cleanPage != "__stock_resumed__") {
+                    explicitPageNav = true;
+                }
                 bool needLaunchNow = false;
                 {
                     auto &rs = runtimeState();
@@ -1294,13 +1304,15 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
                     if (!__atomic_load_n(&g_bootCompleted, __ATOMIC_ACQUIRE)) {
                         rs.hasPendingLaunch = true;
                         rs.pendingApp = targetApp;
-                        rs.pendingPage = targetPage;
-                    } else if (rs.currentStockApp != targetApp || targetPage != "index") {
+                        rs.pendingPage = cleanPage;
+                    } else if (rs.currentStockApp != targetApp ||
+                               (targetApp != g_stockHomeId && explicitPageNav)) {
                         needLaunchNow = true;
+                        rs.currentStockPage = cleanPage;
                     }
                 }
                 if (needLaunchNow) {
-                    callStockStartApp(targetApp, targetPage);
+                    callStockStartApp(targetApp, cleanPage);
                 }
                 break;
             }
@@ -2070,7 +2082,27 @@ extern "C" void _ZN6JQuick18notifyAppLifecycleENS_14LifecycleStateERKNSt7__cxx11
     if (orig) {
         orig(state, appId);
     }
-    if (!isSidecarOwner() || state != 2 || appId.empty()) {
+    if (!isSidecarOwner() || appId.empty()) {
+        return;
+    }
+    if (state == 4) {
+        if (appId != g_stockHomeId && appId != g_stockPanelId && !isOpenFalconOwnedApp(appId)) {
+            {
+                auto &rs = runtimeState();
+                std::lock_guard<std::mutex> lk(rs.mutex);
+                if (rs.currentStockApp == appId) {
+                    rs.currentStockApp.clear();
+                    rs.currentStockPage = "index";
+                }
+                if (rs.hostTrackedApp == appId) {
+                    rs.hostTrackedApp.clear();
+                }
+            }
+            sendHostMsg(openfalcon::OfSubMsgType::NavRequest, 0u, 0u, appId, "__stock_destroyed__");
+        }
+        return;
+    }
+    if (state != 2) {
         return;
     }
     {
@@ -2089,14 +2121,22 @@ extern "C" void _ZN6JQuick18notifyAppLifecycleENS_14LifecycleStateERKNSt7__cxx11
     {
         auto &rs = runtimeState();
         std::lock_guard<std::mutex> lk(rs.mutex);
+        if (rs.currentStockApp != appId) {
+            rs.currentStockPage = "index";
+        }
         rs.currentStockApp = appId;
         if (appId == g_stockHomeId) {
             const bool hadBootHome = __atomic_exchange_n(&g_bootHomeSeen, true, __ATOMIC_ACQ_REL);
-            if (hadBootHome && __atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) &&
-                !__atomic_load_n(&g_allowStockHome, __ATOMIC_ACQUIRE)) {
-                __atomic_store_n(&g_visible, false, __ATOMIC_RELEASE);
-                rs.hostTrackedApp.clear();
-                hideToHostHome = true;
+            if (hadBootHome && __atomic_load_n(&g_visible, __ATOMIC_ACQUIRE)) {
+                if (!__atomic_load_n(&g_allowStockHome, __ATOMIC_ACQUIRE)) {
+                    __atomic_store_n(&g_visible, false, __ATOMIC_RELEASE);
+                    rs.hostTrackedApp.clear();
+                    hideToHostHome = true;
+                } else if (rs.hostTrackedApp != appId) {
+                    rs.hostTrackedApp = appId;
+                    notifyApp = appId;
+                    notifyPage = "__stock_resumed__";
+                }
             }
         } else if (appId != g_stockPanelId && !isOpenFalconOwnedApp(appId)) {
             if (!__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) &&
@@ -2116,7 +2156,7 @@ extern "C" void _ZN6JQuick18notifyAppLifecycleENS_14LifecycleStateERKNSt7__cxx11
     if (hideToHostHome) {
         std::fprintf(stderr, "[StockSidecar] Stock returned to stock home '%s'; returning to OpenFalcon home\n",
                      appId.c_str());
-        sendHostMsg(openfalcon::OfSubMsgType::NavRequest, 1u, 0u, "openpen-home", "index");
+        sendHostMsg(openfalcon::OfSubMsgType::NavRequest, 1u, 0u, "", "index");
     } else if (!notifyApp.empty()) {
         std::fprintf(stderr, "[StockSidecar] Stock resumed '%s'; syncing foreground to OpenFalcon Host\n",
                      notifyApp.c_str());

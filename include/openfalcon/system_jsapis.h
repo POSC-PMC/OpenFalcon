@@ -48,6 +48,13 @@ struct SystemSessionHooks {
     std::function<bool(const std::string &mode)> setShellMode;
     std::function<bool()> openControlShade;
     std::function<bool()> closeControlShade;
+    std::function<std::string()> getHomeAppId;
+    std::function<std::string()> getTopPanelAppId;
+    std::function<std::string()> getStockSettingsAppId;
+    std::function<bool()> goHome;
+    std::function<bool()> openMultitasking;
+    std::function<bool(const std::string &tab)> openSystemSettings;
+    std::function<bool(const std::string &page)> openStockSettings;
     std::function<bool()> isStockSidecarAvailable;
     std::function<void(const std::string &appId)> onAppRuntimePolicyChanged;
 };
