@@ -452,6 +452,18 @@ JSValue js_global_startTextEdit(JSContext *ctx, JSValueConst, int argc, JSValueC
     snprintf(uuidBuf, sizeof(uuidBuf), "a56a98a0-0000-4000-8000-%012llx",
              static_cast<unsigned long long>(g_imeSeq++));
     std::string uuid(uuidBuf);
+    if (argc > 1 && JS_IsFunction(ctx, argv[1])) {
+        JSValue gObj = JS_GetGlobalObject(ctx);
+        JSValue cbMap = JS_GetPropertyStr(ctx, gObj, "__of_ime_once_cb");
+        if (!JS_IsObject(cbMap)) {
+            JS_FreeValue(ctx, cbMap);
+            cbMap = JS_NewObject(ctx);
+            JS_SetPropertyStr(ctx, gObj, "__of_ime_once_cb", JS_DupValue(ctx, cbMap));
+        }
+        JS_SetPropertyStr(ctx, cbMap, uuid.c_str(), JS_DupValue(ctx, argv[1]));
+        JS_FreeValue(ctx, cbMap);
+        JS_FreeValue(ctx, gObj);
+    }
     g_win->openIme(uuid, initText, placeholder, maxLen,
         [ctx, ctxGen](const std::string &id, const std::string &finalText, bool confirmed) {
             DomBridge *dom = DomBridge::fromContext(ctx);
@@ -463,6 +475,29 @@ JSValue js_global_startTextEdit(JSContext *ctx, JSValueConst, int argc, JSValueC
                 ",\"cursorIndex\":" + std::to_string(utf8CodepointCount(finalText)) + "}";
 
             JSValue global = JS_GetGlobalObject(ctx);
+            JSValue onceMap = JS_GetPropertyStr(ctx, global, "__of_ime_once_cb");
+            if (JS_IsObject(onceMap)) {
+                JSValue onceFn = JS_GetPropertyStr(ctx, onceMap, id.c_str());
+                if (JS_IsFunction(ctx, onceFn)) {
+                    JSValue cbArgs[2] = {
+                        JS_NewString(ctx, id.c_str()),
+                        JS_NewString(ctx, jsonPayload.c_str())
+                    };
+                    JSValue r = JS_Call(ctx, onceFn, global, 2, cbArgs);
+                    if (JS_IsException(r)) {
+                        JS_FreeValue(ctx, JS_GetException(ctx));
+                    } else {
+                        JS_FreeValue(ctx, r);
+                    }
+                    JS_FreeValue(ctx, cbArgs[0]);
+                    JS_FreeValue(ctx, cbArgs[1]);
+                }
+                JS_FreeValue(ctx, onceFn);
+                JSAtom idAtom = JS_NewAtom(ctx, id.c_str());
+                JS_DeleteProperty(ctx, onceMap, idAtom, 0);
+                JS_FreeAtom(ctx, idAtom);
+            }
+            JS_FreeValue(ctx, onceMap);
             JSValue map = JS_GetPropertyStr(ctx, global, "__of_global_evmap");
             if (JS_IsObject(map)) {
                 JSValue arr = JS_GetPropertyStr(ctx, map, "textEditFinished");
@@ -4087,23 +4122,25 @@ struct ModSpec {
 static std::unordered_map<std::string, ModSpec> g_modSpecs;
 
 std::vector<const char *> moduleSignalNames(const std::string &modNameStr) {
-    if (modNameStr == "global") {
+    if (modNameStr == "global" || modNameStr == "Global") {
         return {"textEditFinished", "gripHandChanged", "topPanelShowingStatusChanged"};
     }
-    if (modNameStr == "soundPlayer" || modNameStr == "sound_player" ||
-        modNameStr == "audioPlayer" || modNameStr == "mediaPlayer") {
+    if (modNameStr == "soundPlayer" || modNameStr == "SoundPlayer" ||
+        modNameStr == "sound_player" ||
+        modNameStr == "audioPlayer" || modNameStr == "AudioPlayer" ||
+        modNameStr == "mediaPlayer" || modNameStr == "MediaPlayer") {
         return {"playFinished", "playError", "playStarted", "playStopped"};
     }
-    if (modNameStr == "brightness") {
+    if (modNameStr == "brightness" || modNameStr == "Brightness") {
         return {"brightnessChanged"};
     }
-    if (modNameStr == "bluetooth") {
+    if (modNameStr == "bluetooth" || modNameStr == "Bluetooth") {
         return {"statusChanged", "connectStatusChanged"};
     }
-    if (modNameStr == "headSetInfo") {
+    if (modNameStr == "headSetInfo" || modNameStr == "HeadSetInfo") {
         return {"connectStatusChanged"};
     }
-    if (modNameStr == "buttonEvent") {
+    if (modNameStr == "buttonEvent" || modNameStr == "ButtonEvent") {
         return {"buttonEvent"};
     }
     if (modNameStr == "updater" || modNameStr == "ota") {

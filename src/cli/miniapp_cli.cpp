@@ -99,7 +99,8 @@ void printUsage() {
         "  pkg-diag                  Inspect package registry, flags (0x4000), and JQuick bridge state\n"
         "  pkg-reload                Reload packages.json from disk and notify Stock HOME live\n"
         "  mod-diag                  Inspect loaded native .so plugins, C modules, shims, and JS logs\n"
-        "  net-diag                  Inspect runtime/sub-engine network libs, DNS/TLS, sockets, threads & JS errors\n");
+        "  net-diag                  Inspect runtime/sub-engine network libs, DNS/TLS, sockets, threads & JS errors\n"
+        "  ime-diag [status|voice-toggle|voice-start|voice-stop|voice-cancel|test-ocr <text>] Inspect/drive IME OCR & voice\n");
 }
 
 bool extractJsonStringValue(const std::string &json, const std::string &key, std::string &out) {
@@ -412,6 +413,14 @@ int main(int argc, char **argv) {
         method = "GET";
         uri = "/net-diag";
         body.clear();
+    } else if (cmd == "ime-diag" || cmd == "imeDiag") {
+        method = "POST";
+        uri = "/ime-diag";
+        std::string sub = (argStart + 1 < argc && argv[argStart + 1][0] != '-') ? argv[argStart + 1] : "status";
+        std::string txt = (argStart + 2 < argc) ? argv[argStart + 2] : "";
+        body = "{\"action\":\"" + jsonEsc(sub) + "\"";
+        if (!txt.empty()) body += ",\"text\":\"" + jsonEsc(txt) + "\"";
+        body += "}";
     } else if (cmd == "-h" || cmd == "--help" || cmd == "help") {
         printUsage();
         return 0;

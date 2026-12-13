@@ -65,6 +65,7 @@ class ImeController {
 public:
     using FinishCallback = std::function<void(const std::string &uuid, const std::string &text, bool confirmed)>;
     using VoiceCallback = std::function<void(bool cancelOnly)>;
+    using ActiveChangedCallback = std::function<void(bool active)>;
 
     ImeController();
     ~ImeController() = default;
@@ -81,9 +82,14 @@ public:
     bool isVoiceRecording() const { return mVoiceRecording; }
 
     void setVoiceCallback(VoiceCallback cb) { mVoiceCb = std::move(cb); }
+    void setActiveChangedCallback(ActiveChangedCallback cb) { mActiveChangedCb = std::move(cb); }
     void setScanState(bool scanning);
     void setVoiceState(bool recording, bool transcribing);
     void appendExternalText(const std::string &str);
+    void updateVoicePartialText(const std::string &str);
+    void commitVoiceFinalText(const std::string &str);
+    void cancelVoicePartialText();
+    bool hasNonEmptyVoiceSpan() const { return mHasVoiceSpan && mVoiceSpanLen > 0; }
 
     // Touch phases: 0=Down, 1=Move, 2=Up, 3=Cancel
     bool handleTouch(int phase, float lx, float ly, int64_t nowMs = -1);
@@ -134,6 +140,7 @@ private:
     size_t snapToUtf8Boundary(size_t pos) const;
 
     void handleKeyAction(const std::string &act, int64_t nowMs);
+    void detachVoiceSpan();
     void select26Candidate(size_t idx);
     void selectT9Candidate(size_t idx);
     void selectT9Filter(const std::string &syl);
@@ -146,9 +153,13 @@ private:
     int64_t currentNowMs() const;
 
     bool mActive = false;
+    bool mSuppressActiveChangedNotify = false;
     bool mScanning = false;
     bool mVoiceRecording = false;
     bool mVoiceTranscribing = false;
+    bool mHasVoiceSpan = false;
+    size_t mVoiceSpanStart = 0;
+    size_t mVoiceSpanLen = 0;
     uint64_t mOpenSeq = 0;
     uint64_t mGeneration = 1;
 
@@ -230,6 +241,7 @@ private:
 
     FinishCallback mFinishCb;
     VoiceCallback mVoiceCb;
+    ActiveChangedCallback mActiveChangedCb;
 };
 
 } // namespace ime

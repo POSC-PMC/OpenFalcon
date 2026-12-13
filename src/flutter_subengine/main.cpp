@@ -3,6 +3,10 @@
 // Compile-time deps: ONLY libc / libstdc++ / dl / pthread / m + single header flutter_embedder.h.
 // Graphics & Flutter engine symbols are loaded dynamically at startup via dlopen().
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "flutter_embedder.h"
 #include "openfalcon/subengine_ipc.h"
 
@@ -16,6 +20,7 @@
 #include <cstring>
 #include <ctime>
 #include <dlfcn.h>
+#include <elf.h>
 #include <fcntl.h>
 #include <map>
 #include <mutex>
@@ -73,6 +78,7 @@ constexpr OfEglInt kEglExtensions = 0x3055;
 constexpr OfEglInt kEglContextClientVersion = 0x3098;
 constexpr OfEglInt kEglNone = 0x3038;
 constexpr OfEglEnum kEglPlatformGbmKhr = 0x31D7u;
+constexpr OfEglEnum kEglPlatformWaylandKhr = 0x31D8u;
 constexpr OfEglEnum kEglPlatformSurfacelessMesa = 0x31DDu;
 
 constexpr OfGlEnum kGlFramebuffer = 0x8D40u;
@@ -504,6 +510,112 @@ void bootstrapFontconfig() {
     ::setenv("FONTCONFIG_FILE", kConfPath, 1);
 }
 
+bool preadExact(int fd, void *buf, size_t count, off_t offset) {
+    uint8_t *dst = static_cast<uint8_t *>(buf);
+    size_t done = 0;
+    while (done < count) {
+        ssize_t r = ::pread(fd, dst + done, count - done, offset + static_cast<off_t>(done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        done += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+// Inspect the on-disk ELF DT_STRTAB of the specific shared object owning `symAddr`
+// (without walking DT_NEEDED into libdrm.so.2) to check for symbol imports like drmSetInterfaceVersion.
+bool elfModuleReferencesSymbol(void *symAddr, const char *targetSym) {
+    if (!symAddr || !targetSym || !targetSym[0]) return false;
+    Dl_info dlInfo{};
+    if (::dladdr(symAddr, &dlInfo) == 0 || !dlInfo.dli_fname || !dlInfo.dli_fname[0]) {
+        return false;
+    }
+    int fd = ::open(dlInfo.dli_fname, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+
+    Elf64_Ehdr ehdr{};
+    if (!preadExact(fd, &ehdr, sizeof(ehdr), 0) ||
+        std::memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
+        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_phentsize != sizeof(Elf64_Phdr) ||
+        ehdr.e_phnum == 0 || ehdr.e_phnum > 64) {
+        ::close(fd);
+        return false;
+    }
+
+    std::vector<Elf64_Phdr> phdrs(ehdr.e_phnum);
+    if (!preadExact(fd, phdrs.data(), phdrs.size() * sizeof(Elf64_Phdr),
+                    static_cast<off_t>(ehdr.e_phoff))) {
+        ::close(fd);
+        return false;
+    }
+
+    uint64_t dynOff = 0;
+    uint64_t dynSz = 0;
+    for (const auto &ph : phdrs) {
+        if (ph.p_type == PT_DYNAMIC) {
+            dynOff = ph.p_offset;
+            dynSz = ph.p_filesz;
+            break;
+        }
+    }
+    if (dynSz == 0 || dynSz > (1024ULL * 1024ULL) || (dynSz % sizeof(Elf64_Dyn)) != 0) {
+        ::close(fd);
+        return false;
+    }
+
+    std::vector<Elf64_Dyn> dyns(static_cast<size_t>(dynSz / sizeof(Elf64_Dyn)));
+    if (!preadExact(fd, dyns.data(), dyns.size() * sizeof(Elf64_Dyn), static_cast<off_t>(dynOff))) {
+        ::close(fd);
+        return false;
+    }
+
+    uint64_t strtabVa = 0;
+    uint64_t strtabSz = 0;
+    for (const auto &dyn : dyns) {
+        if (dyn.d_tag == DT_NULL) break;
+        if (dyn.d_tag == DT_STRTAB) strtabVa = dyn.d_un.d_ptr;
+        else if (dyn.d_tag == DT_STRSZ) strtabSz = dyn.d_un.d_val;
+    }
+    if (strtabVa == 0 || strtabSz == 0 || strtabSz > (8ULL * 1024ULL * 1024ULL)) {
+        ::close(fd);
+        return false;
+    }
+
+    uint64_t strtabOff = 0;
+    bool mapped = false;
+    for (const auto &ph : phdrs) {
+        if (ph.p_type != PT_LOAD || ph.p_filesz == 0) continue;
+        if (strtabVa >= ph.p_vaddr && (strtabVa - ph.p_vaddr) < ph.p_filesz) {
+            uint64_t inSeg = strtabVa - ph.p_vaddr;
+            if (strtabSz <= ph.p_filesz - inSeg) {
+                strtabOff = ph.p_offset + inSeg;
+                mapped = true;
+                break;
+            }
+        }
+    }
+    if (!mapped) {
+        ::close(fd);
+        return false;
+    }
+
+    std::vector<char> strtab(static_cast<size_t>(strtabSz));
+    bool readOk = preadExact(fd, strtab.data(), strtab.size(), static_cast<off_t>(strtabOff));
+    ::close(fd);
+    if (!readOk) return false;
+
+    std::string needle;
+    needle.reserve(std::strlen(targetSym) + 2);
+    needle.push_back('\0');
+    needle.append(targetSym);
+    needle.push_back('\0');
+    return std::search(strtab.begin(), strtab.end(), needle.begin(), needle.end()) != strtab.end();
+}
+
 struct ScheduledTask {
     uint64_t targetTimeNanos = 0;
     uint64_t seq = 0;
@@ -872,7 +984,10 @@ private:
     }
 
     bool initHeadlessEgl() {
-        // Avoid libmali picking Wayland display inside the headless Flutter subengine.
+        // Save WAYLAND_DISPLAY, then clear it temporarily so GBM / Surfaceless can initialize
+        // without Wayland on targets like X6 Pro / X7 Pro / x86_64 host, and restore it if needed
+        // for Wayland-winsys Mali drivers (e.g., P5/X3S r25p0-wayland).
+        const std::string savedWaylandDisplay = getEnvStr("WAYLAND_DISPLAY");
         ::unsetenv("WAYLAND_DISPLAY");
         const char *eglCands[] = {"libEGL.so.1", "/usr/lib/libEGL.so.1", "/usr/lib/libmali.so.1", "libEGL.so"};
         const char *glesCands[] = {"libGLESv2.so.2", "/usr/lib/libGLESv2.so.2", "/usr/lib/libmali.so.1", "libGLESv2.so"};
@@ -950,6 +1065,7 @@ private:
         };
 
         auto initGbmDisplay = [&]() -> bool {
+            if (getEnvStr("OPENFALCON_FLUTTER_DISABLE_GBM") == "1") return false;
             const char *gbmCands[] = {"libgbm.so.1", "/usr/lib/libgbm.so.1", "/usr/lib/libmali.so.1", "libgbm.so"};
             mGbmHandle = openFirstLib(gbmCands, sizeof(gbmCands) / sizeof(gbmCands[0]));
             if (!mGbmHandle) return false;
@@ -959,9 +1075,38 @@ private:
             mGbmDestroyDevice = reinterpret_cast<DestroyDevFn>(::dlsym(mGbmHandle, "gbm_device_destroy"));
             if (!createDev) return false;
 
-            const char *drmNodes[] = {"/dev/dri/renderD128", "/dev/dri/renderD129", "/dev/dri/card0", "/dev/dri/card1"};
-            for (const char *node : drmNodes) {
-                int fd = ::open(node, O_RDWR | O_CLOEXEC);
+            void *gbmWinsysSym = ::dlsym(mEglHandle, "egl_winsys_get_implementation_gbm");
+            if (!gbmWinsysSym && mGbmHandle) {
+                gbmWinsysSym = ::dlsym(mGbmHandle, "egl_winsys_get_implementation_gbm");
+            }
+            if (elfModuleReferencesSymbol(reinterpret_cast<void *>(mEgl.getDisplay), "drmSetInterfaceVersion") ||
+                elfModuleReferencesSymbol(reinterpret_cast<void *>(createDev), "drmSetInterfaceVersion") ||
+                (gbmWinsysSym && elfModuleReferencesSymbol(gbmWinsysSym, "drmSetInterfaceVersion"))) {
+                std::fprintf(stderr,
+                             "[OpenFalcon/Flutter] Skipping headless GBM probe: driver imports drmSetInterfaceVersion (master-only GBM)\n");
+                return false;
+            }
+
+            auto isGpuRenderNode = [](const char *baseName) -> bool {
+                std::string drvLink = std::string("/sys/class/drm/") + baseName + "/device/driver";
+                char buf[256] = {};
+                ssize_t len = ::readlink(drvLink.c_str(), buf, sizeof(buf) - 1);
+                if (len <= 0) return true;
+                buf[len] = '\0';
+                std::string drvPath(buf);
+                size_t sl = drvPath.rfind('/');
+                std::string drvName = (sl != std::string::npos) ? drvPath.substr(sl + 1) : drvPath;
+                for (char &ch : drvName) {
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                }
+                return drvName.find("npu") == std::string::npos;
+            };
+
+            const char *renderBases[] = {"renderD128", "renderD129", "renderD130", "renderD131"};
+            for (const char *base : renderBases) {
+                if (!isGpuRenderNode(base)) continue;
+                std::string node = std::string("/dev/dri/") + base;
+                int fd = ::open(node.c_str(), O_RDWR | O_CLOEXEC);
                 if (fd < 0) continue;
                 void *dev = createDev(fd);
                 if (!dev) {
@@ -975,7 +1120,7 @@ private:
                 if (!ok && mEgl.getPlatformDisplay) {
                     ok = tryInitDisplay(mEgl.getPlatformDisplay(kEglPlatformGbmKhr, dev, nullptr));
                 }
-                if (!ok && mEgl.getDisplay) {
+                if (!ok && !mEgl.getPlatformDisplayExt && !mEgl.getPlatformDisplay && mEgl.getDisplay) {
                     ok = tryInitDisplay(mEgl.getDisplay(reinterpret_cast<OfEglNativeDisplay>(dev)));
                 }
                 if (ok) {
@@ -989,12 +1134,25 @@ private:
             return false;
         };
 
-        if (!initGbmDisplay() && !tryInitDisplay(mEgl.getDisplay(kEglDefaultDisplay))) {
-            if (mEgl.getPlatformDisplay) {
-                tryInitDisplay(mEgl.getPlatformDisplay(kEglPlatformSurfacelessMesa, nullptr, nullptr));
+        (void)initGbmDisplay();
+        if (mEglDpy == kEglNoDisplay && mEgl.getPlatformDisplay) {
+            (void)tryInitDisplay(mEgl.getPlatformDisplay(kEglPlatformSurfacelessMesa, nullptr, nullptr));
+        }
+        if (mEglDpy == kEglNoDisplay && mEgl.getPlatformDisplayExt) {
+            (void)tryInitDisplay(mEgl.getPlatformDisplayExt(kEglPlatformSurfacelessMesa, nullptr, nullptr));
+        }
+        if (mEglDpy == kEglNoDisplay) {
+            if (!savedWaylandDisplay.empty()) {
+                ::setenv("WAYLAND_DISPLAY", savedWaylandDisplay.c_str(), 1);
             }
-            if (mEglDpy == kEglNoDisplay && mEgl.getPlatformDisplayExt) {
-                tryInitDisplay(mEgl.getPlatformDisplayExt(kEglPlatformSurfacelessMesa, nullptr, nullptr));
+            (void)tryInitDisplay(mEgl.getDisplay(kEglDefaultDisplay));
+            if (mEglDpy == kEglNoDisplay && !savedWaylandDisplay.empty()) {
+                if (mEgl.getPlatformDisplayExt) {
+                    (void)tryInitDisplay(mEgl.getPlatformDisplayExt(kEglPlatformWaylandKhr, nullptr, nullptr));
+                }
+                if (mEglDpy == kEglNoDisplay && mEgl.getPlatformDisplay) {
+                    (void)tryInitDisplay(mEgl.getPlatformDisplay(kEglPlatformWaylandKhr, nullptr, nullptr));
+                }
             }
         }
         if (mEglDpy == kEglNoDisplay) {
@@ -1411,6 +1569,18 @@ private:
                 mTextHint = jsonExtractStr(body, "hintText");
                 if (mTextHint.empty()) mTextHint = jsonExtractStr(body, "labelText");
                 mTextMaxLen = std::max(1, jsonExtractInt(body, "maxLength", 256));
+                std::string act = jsonExtractStr(body, "inputAction");
+                mTextInputAction = act.empty() ? "TextInputAction.done" : act;
+                if (body.find("TextInputType.number") != std::string::npos ||
+                    body.find("TextInputType.phone") != std::string::npos) {
+                    mTextInitialPage = 2;
+                } else if (body.find("TextInputType.emailAddress") != std::string::npos ||
+                           body.find("TextInputType.url") != std::string::npos ||
+                           body.find("TextInputType.visiblePassword") != std::string::npos) {
+                    mTextInitialPage = 3;
+                } else {
+                    mTextInitialPage = 0;
+                }
                 replyPlatformMessage(msg, "[null]");
                 return;
             }
@@ -1424,7 +1594,7 @@ private:
                 openfalcon::OfSubEngineMsg req{};
                 req.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::ImeOpenRequest);
                 req.param0 = static_cast<uint32_t>(mTextMaxLen);
-                req.param1 = 0;
+                req.param1 = static_cast<uint32_t>(mTextInitialPage);
                 std::snprintf(req.appId, sizeof(req.appId), "%s", mImeUuid.c_str());
                 std::string jsonArgs = "{\"text\":\"" + jsonEscape(mEditingText) +
                                        "\",\"placeholder\":\"" + jsonEscape(mTextHint) + "\"}";
@@ -1445,6 +1615,8 @@ private:
                     mTextClientId = 0;
                     mEditingText.clear();
                     mTextHint.clear();
+                    mTextInputAction = "TextInputAction.done";
+                    mTextInitialPage = 0;
                 }
                 replyPlatformMessage(msg, "[null]");
                 return;
@@ -1674,7 +1846,9 @@ private:
                         sendJsonToFlutter("flutter/textinput", updatePayload);
                         std::string actionPayload =
                             "{\"method\":\"TextInputClient.performAction\",\"args\":[" +
-                            std::to_string(mTextClientId) + ",\"TextInputAction.done\"]}";
+                            std::to_string(mTextClientId) + ",\"" +
+                            jsonEscape(mTextInputAction.empty() ? "TextInputAction.done" : mTextInputAction) +
+                            "\"]}";
                         sendJsonToFlutter("flutter/textinput", actionPayload);
                     }
                     break;
@@ -1698,6 +1872,29 @@ private:
                     std::string evType(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
                     std::string rawJson(msg.text, strnlen(msg.text, sizeof(msg.text)));
                     if (rawJson.empty()) rawJson = "{}";
+                    if ((evType == "scan_result" || evType == "asr_result") && mTextClientId > 0) {
+                        const bool ok = (rawJson.find("\"ok\":true") != std::string::npos ||
+                                         rawJson.find("\"ok\": true") != std::string::npos);
+                        std::string addTxt = jsonExtractStr(rawJson, "text");
+                        if (ok && !addTxt.empty()) {
+                            mEditingText += addTxt;
+                            if (mTextMaxLen > 0 && static_cast<int>(mEditingText.size()) > mTextMaxLen) {
+                                size_t cut = static_cast<size_t>(mTextMaxLen);
+                                while (cut > 0 && (static_cast<unsigned char>(mEditingText[cut]) & 0xC0) == 0x80) {
+                                    --cut;
+                                }
+                                mEditingText.resize(cut);
+                            }
+                            int u16Len = utf16LengthOfUtf8(mEditingText);
+                            std::string updatePayload =
+                                "{\"method\":\"TextInputClient.updateEditingState\",\"args\":[" +
+                                std::to_string(mTextClientId) + ",{\"text\":\"" + jsonEscape(mEditingText) +
+                                "\",\"selectionBase\":" + std::to_string(u16Len) +
+                                ",\"selectionExtent\":" + std::to_string(u16Len) +
+                                ",\"composingBase\":-1,\"composingExtent\":-1}]}";
+                            sendJsonToFlutter("flutter/textinput", updatePayload);
+                        }
+                    }
                     std::string payload =
                         "{\"method\":\"onAidEvent\",\"args\":{\"type\":\"" +
                         jsonEscape(evType) + "\",\"data\":" + rawJson + "}}";
@@ -1879,6 +2076,8 @@ private:
     std::string mEditingText;
     std::string mTextHint;
     int mTextMaxLen = 256;
+    int mTextInitialPage = 0;
+    std::string mTextInputAction = "TextInputAction.done";
     uint64_t mImeSeq = 0;
     std::string mImeUuid;
 

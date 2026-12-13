@@ -159,11 +159,20 @@ void ImeController::clearHitGeometry() {
     mPredItems.clear();
 }
 
+void ImeController::detachVoiceSpan() {
+    mHasVoiceSpan = false;
+    mVoiceSpanStart = 0;
+    mVoiceSpanLen = 0;
+}
+
 void ImeController::open(const std::string &uuid, const std::string &initialText,
                          const std::string &placeholder, int maxLen, FinishCallback cb,
                          int initialPage) {
+    const bool wasActive = mActive;
     if (mActive) {
+        mSuppressActiveChangedNotify = true;
         close("", /*invokeCancel=*/true);
+        mSuppressActiveChangedNotify = false;
     }
     loadPreferences();
     mActive = true;
@@ -171,6 +180,7 @@ void ImeController::open(const std::string &uuid, const std::string &initialText
     mScanning = false;
     mVoiceRecording = false;
     mVoiceTranscribing = false;
+    detachVoiceSpan();
     clearHitGeometry();
     mUuid = uuid;
     mInitialText = initialText;
@@ -242,6 +252,9 @@ void ImeController::open(const std::string &uuid, const std::string &initialText
 
     mFinishCb = std::move(cb);
     bumpGeneration();
+    if (!wasActive && mActiveChangedCb) {
+        mActiveChangedCb(true);
+    }
 }
 
 void ImeController::close(const std::string &uuid, bool invokeCancel) {
@@ -258,6 +271,7 @@ void ImeController::close(const std::string &uuid, bool invokeCancel) {
     mScanning = false;
     mVoiceRecording = false;
     mVoiceTranscribing = false;
+    detachVoiceSpan();
     mBackspaceRepeatDueMs = -1;
     mPressedAction.clear();
     clearHitGeometry();
@@ -269,6 +283,9 @@ void ImeController::close(const std::string &uuid, bool invokeCancel) {
 
     if (invokeCancel && cb) {
         cb(id, initTxt, false);
+    }
+    if (!mSuppressActiveChangedNotify && mActiveChangedCb) {
+        mActiveChangedCb(false);
     }
 }
 
@@ -318,6 +335,7 @@ void ImeController::eraseBeforeCursor() {
 
 void ImeController::moveCursorCodepoints(int delta) {
     if (delta == 0 || mText.empty()) return;
+    detachVoiceSpan();
     mCursorBytePos = snapToUtf8Boundary(mCursorBytePos);
     if (delta < 0) {
         for (int s = 0; s < -delta && mCursorBytePos > 0; ++s) {
@@ -362,6 +380,83 @@ void ImeController::appendExternalText(const std::string &str) {
         }
     }
     insertUtf8AtCursor(add);
+    detachVoiceSpan();
+    refreshPredictions();
+    bumpGeneration();
+}
+
+void ImeController::updateVoicePartialText(const std::string &str) {
+    if (!mActive) return;
+    if (!mHasVoiceSpan) {
+        if (!mPreedit.empty()) {
+            commitPendingComposingAsRaw();
+        }
+        mCursorBytePos = snapToUtf8Boundary(mCursorBytePos);
+        mHasVoiceSpan = true;
+        mVoiceSpanStart = mCursorBytePos;
+        mVoiceSpanLen = 0;
+    }
+
+    std::string clean = str;
+    for (char &c : clean) {
+        if (c == '\r' || c == '\n') c = ' ';
+    }
+
+    if (mVoiceSpanStart > mText.size()) mVoiceSpanStart = mText.size();
+    mVoiceSpanStart = snapToUtf8Boundary(mVoiceSpanStart);
+    size_t maxSpan = mText.size() - mVoiceSpanStart;
+    if (mVoiceSpanLen > maxSpan) mVoiceSpanLen = maxSpan;
+    if (mVoiceSpanLen > 0) {
+        size_t endPos = snapToUtf8Boundary(mVoiceSpanStart + mVoiceSpanLen);
+        mVoiceSpanLen = (endPos >= mVoiceSpanStart) ? (endPos - mVoiceSpanStart) : 0;
+    }
+
+    std::string clipped = clean;
+    if (mMaxLen > 0) {
+        size_t baseBytes = mText.size() - mVoiceSpanLen;
+        int avail = mMaxLen - static_cast<int>(baseBytes);
+        if (avail < 0) avail = 0;
+        if (static_cast<int>(clipped.size()) > avail) {
+            int cut = avail;
+            while (cut > 0 && (static_cast<unsigned char>(clipped[cut]) & 0xC0) == 0x80) {
+                --cut;
+            }
+            clipped.resize(static_cast<size_t>(cut));
+        }
+    }
+
+    mText.replace(mVoiceSpanStart, mVoiceSpanLen, clipped);
+    mVoiceSpanLen = clipped.size();
+    mCursorBytePos = mVoiceSpanStart + mVoiceSpanLen;
+    mHasUndo = false;
+    bumpGeneration();
+}
+
+void ImeController::commitVoiceFinalText(const std::string &str) {
+    if (!mActive) return;
+    if (mHasVoiceSpan) {
+        if (!str.empty()) {
+            updateVoicePartialText(str);
+        }
+        detachVoiceSpan();
+        refreshPredictions();
+        bumpGeneration();
+    } else if (!str.empty()) {
+        appendExternalText(str);
+    }
+}
+
+void ImeController::cancelVoicePartialText() {
+    if (!mActive || !mHasVoiceSpan) return;
+    if (mVoiceSpanStart > mText.size()) mVoiceSpanStart = mText.size();
+    mVoiceSpanStart = snapToUtf8Boundary(mVoiceSpanStart);
+    size_t maxSpan = mText.size() - mVoiceSpanStart;
+    if (mVoiceSpanLen > maxSpan) mVoiceSpanLen = maxSpan;
+    if (mVoiceSpanLen > 0) {
+        mText.erase(mVoiceSpanStart, mVoiceSpanLen);
+    }
+    mCursorBytePos = mVoiceSpanStart;
+    detachVoiceSpan();
     refreshPredictions();
     bumpGeneration();
 }
@@ -454,6 +549,7 @@ void ImeController::commitTopOrRaw() {
 
 void ImeController::select26Candidate(size_t idx) {
     if (idx >= mCandidates.size()) return;
+    detachVoiceSpan();
     const PinyinCandidate chosen = mCandidates[idx];
     PinyinEngine &eng = PinyinEngine::instance();
 
@@ -492,6 +588,7 @@ void ImeController::select26Candidate(size_t idx) {
 
 void ImeController::selectT9Candidate(size_t idx) {
     if (idx >= mCandidates.size()) return;
+    detachVoiceSpan();
     const PinyinCandidate chosen = mCandidates[idx];
     PinyinEngine &eng = PinyinEngine::instance();
 
@@ -531,6 +628,7 @@ void ImeController::selectT9Filter(const std::string &syl) {
 
 void ImeController::selectPrediction(size_t idx) {
     if (idx >= mPredictions.size()) return;
+    detachVoiceSpan();
     insertUtf8AtCursor(mPredictions[idx]);
     refreshPredictions();
     bumpGeneration();
@@ -551,6 +649,7 @@ void ImeController::finishIme(bool confirmed) {
     mScanning = false;
     mVoiceRecording = false;
     mVoiceTranscribing = false;
+    detachVoiceSpan();
     mBackspaceRepeatDueMs = -1;
     mPressedAction.clear();
     clearHitGeometry();
@@ -560,10 +659,16 @@ void ImeController::finishIme(bool confirmed) {
     PinyinEngine::instance().reset26();
     bumpGeneration();
     if (cb) cb(id, outTxt, confirmed);
+    if (!mSuppressActiveChangedNotify && mActiveChangedCb) {
+        mActiveChangedCb(false);
+    }
 }
 
 void ImeController::handleKeyAction(const std::string &act, int64_t nowMs) {
     if (act.empty()) return;
+    if (act != "__VOICE_TOGGLE__") {
+        detachVoiceSpan();
+    }
 
     if (act == "__CANCEL__") {
         finishIme(false);
@@ -1131,6 +1236,7 @@ bool ImeController::handleTouch(int phase, float lx, float ly, int64_t nowMs) {
                     }
                 }
                 mCursorBytePos = snapToUtf8Boundary(bestByte);
+                detachVoiceSpan();
                 refreshPredictions();
                 bumpGeneration();
             }

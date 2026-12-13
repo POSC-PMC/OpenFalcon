@@ -89,6 +89,7 @@ public:
     using PreTouchCallback = std::function<bool(TouchPhase phase)>;
     using ImeFinishCallback = std::function<void(const std::string &uuid, const std::string &text, bool confirmed)>;
     using ImeVoiceCallback = std::function<void(bool cancelOnly)>;
+    using ImeActiveChangedCallback = std::function<void(bool active)>;
     using PowerActionCallback = std::function<void(PowerAction action)>;
     using AsyncWakeCallback = std::function<void()>;
 
@@ -151,10 +152,17 @@ public:
     void *imeOwnerTag() const { return isImeActive() ? mImeOwnerTag : nullptr; }
     std::string activeImeUuid() const;
     void setImeVoiceCallback(ImeVoiceCallback cb);
+    void triggerImeVoiceToggle();
+    void setImeActiveChangedCallback(ImeActiveChangedCallback cb);
     void setImeScanState(bool scanning);
     void setImeVoiceState(bool recording, bool transcribing);
     void appendImeText(const std::string &str);
+    void updateImeVoicePartialText(const std::string &str);
+    void commitImeVoiceFinalText(const std::string &str);
+    void cancelImeVoicePartialText();
+    bool hasImeVoicePartialSpan() const;
     bool isImeVoiceRecording() const;
+    std::string imeText() const;
 
     // Pure-black Hardware Power Menu
     void openPowerMenu(PowerActionCallback cb);
@@ -389,6 +397,7 @@ private:
     PreTouchCallback mPreTouchCb;
     TouchCallback mTouchCb;
     ImeVoiceCallback mImeVoiceCb;
+    ImeActiveChangedCallback mImeActiveChangedCb;
     AsyncWakeCallback mAsyncWakeCb;
 
     struct ToastState {

@@ -103,6 +103,7 @@ public:
     void setPowerMenuHandler(std::function<void()> cb);
     void triggerPowerMenu();
     void setHomeKeyHandler(std::function<void()> cb);
+    void setHomeLongPressHandler(std::function<void()> cb);
     void setMediaKeyHandler(std::function<void(const char *action)> cb);
     void setPowerShortPressHandler(std::function<void()> cb);
     void setScreenWakeHandler(std::function<void()> cb);
@@ -171,6 +172,7 @@ private:
     std::function<void()> mPowerShortPressHandler;
     std::function<void()> mScreenWakeHandler;
     std::function<void()> mHomeKeyHandler;
+    std::function<void()> mHomeLongPressHandler;
     std::function<void(const char *)> mMediaKeyHandler;
 };
 

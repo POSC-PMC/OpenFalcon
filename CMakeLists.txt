@@ -207,7 +207,7 @@ set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${OF_LD_FLAGS_STR}")
 set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} ${OF_LD_FLAGS_STR}")
 
 if(OF_PLATFORM STREQUAL "youdao_stock")
-    add_compile_definitions(OF_PLATFORM_YOUDAO_STOCK=1)
+    add_compile_definitions(OF_PLATFORM_YOUDAO_STOCK=1 OF_WITH_BUILTIN_HW_JSAPIS=1)
 elseif(OF_PLATFORM STREQUAL "host")
     add_compile_definitions(OF_PLATFORM_HOST=1 OF_WITH_BUILTIN_HW_JSAPIS=1)
 else()
@@ -380,6 +380,8 @@ set(OF_RUNTIME_SRCS
     src/runtime/guardrail.cpp
     src/runtime/media_session.cpp
     src/runtime/notification_center.cpp
+    src/runtime/power_manager.cpp
+    src/runtime/aid_client.cpp
     src/runtime/vhal.cpp
     src/runtime/main.cpp
     ${OF_COMPAT_SRCS}
@@ -460,12 +462,11 @@ set(OF_PLATFORM_LIBS "")
 if(OF_PLATFORM STREQUAL "youdao_stock")
     list(APPEND OF_RUNTIME_SRCS
         src/platform/stock_platform.cpp
+        src/platform/stock_ocr_voice.cpp
     )
 else()
     list(APPEND OF_RUNTIME_SRCS
         src/platform/openpenos_platform.cpp
-        src/runtime/power_manager.cpp
-        src/runtime/aid_client.cpp
     )
 endif()
 
@@ -498,9 +499,23 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
     )
     target_link_libraries(miniapp PRIVATE falcon dl pthread)
 
-    if(OF_PLATFORM STREQUAL "youdao_stock" AND OF_DISPLAY STREQUAL "wayland")
+    set(OF_HAS_WAYLAND_SERVER FALSE)
+    if(OF_SYSROOT)
+        if(EXISTS "${OF_SYSROOT}/usr/lib/libwayland-server.so" OR
+           EXISTS "${OF_SYSROOT}/usr/lib/${OF_MULTIARCH}/libwayland-server.so" OR
+           EXISTS "${OF_SYSROOT}/lib/libwayland-server.so" OR
+           EXISTS "${OF_SYSROOT}/lib/${OF_MULTIARCH}/libwayland-server.so" OR
+           (OF_DEPS_DIR AND EXISTS "${OF_DEPS_DIR}/lib/libwayland-server.so"))
+            set(OF_HAS_WAYLAND_SERVER TRUE)
+        endif()
+    else()
+        set(OF_HAS_WAYLAND_SERVER TRUE)
+    endif()
+
+    if(OF_PLATFORM STREQUAL "youdao_stock" AND OF_DISPLAY STREQUAL "wayland" AND OF_HAS_WAYLAND_SERVER)
         add_library(of_stock_sidecar SHARED
             src/stock_sidecar/stock_sidecar_preload.cpp
+            src/platform/stock_ocr_voice.cpp
             ${OF_COMPAT_SRCS}
         )
         set_target_properties(of_stock_sidecar PROPERTIES
@@ -512,8 +527,20 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
         target_link_libraries(of_stock_sidecar PRIVATE wayland-server dl pthread)
     endif()
 
-    if(OF_PLATFORM STREQUAL "youdao_stock" AND OF_USE_ASOUND AND
-       (EXISTS "${OF_SYSROOT}/usr/include/alsa/pcm_ioplug.h" OR EXISTS "/usr/include/alsa/pcm_ioplug.h"))
+    set(OF_HAS_SYSROOT_ASOUND FALSE)
+    if(OF_SYSROOT)
+        if(EXISTS "${OF_SYSROOT}/usr/include/alsa/pcm_ioplug.h" AND
+           (EXISTS "${OF_SYSROOT}/usr/lib/libasound.so" OR
+            EXISTS "${OF_SYSROOT}/usr/lib/${OF_MULTIARCH}/libasound.so" OR
+            EXISTS "${OF_SYSROOT}/lib/libasound.so" OR
+            EXISTS "${OF_SYSROOT}/lib/${OF_MULTIARCH}/libasound.so"))
+            set(OF_HAS_SYSROOT_ASOUND TRUE)
+        endif()
+    elseif(EXISTS "/usr/include/alsa/pcm_ioplug.h")
+        set(OF_HAS_SYSROOT_ASOUND TRUE)
+    endif()
+
+    if(OF_PLATFORM STREQUAL "youdao_stock" AND OF_USE_ASOUND AND OF_HAS_SYSROOT_ASOUND)
         add_library(asound_module_pcm_ofshm SHARED
             src/hal/alsa_pcm_ofshm.c
         )

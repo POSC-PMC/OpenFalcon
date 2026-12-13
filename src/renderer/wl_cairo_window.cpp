@@ -3677,6 +3677,7 @@ void WlCairoWindow::openIme(const std::string &uuid, const std::string &initialT
     mImeOwnerTag = ownerTag;
     mIme->setViewportHint(mLogicalW, mLogicalH);
     mIme->setVoiceCallback(mImeVoiceCb);
+    mIme->setActiveChangedCallback(mImeActiveChangedCb);
     mIme->open(uuid, initialText, placeholder, maxLen, std::move(cb), initialPage);
     if (!mIme->isActive()) mImeOwnerTag = nullptr;
     mDirty = true;
@@ -3702,6 +3703,18 @@ void WlCairoWindow::setImeVoiceCallback(ImeVoiceCallback cb) {
     if (mIme) mIme->setVoiceCallback(mImeVoiceCb);
 }
 
+void WlCairoWindow::triggerImeVoiceToggle() {
+    if (!mIme || !mIme->isActive() || !mImeVoiceCb) return;
+    if (mIme->executeActionForTest("__VOICE_TOGGLE__")) {
+        mDirty = true;
+    }
+}
+
+void WlCairoWindow::setImeActiveChangedCallback(ImeActiveChangedCallback cb) {
+    mImeActiveChangedCb = std::move(cb);
+    if (mIme) mIme->setActiveChangedCallback(mImeActiveChangedCb);
+}
+
 void WlCairoWindow::setImeScanState(bool scanning) {
     if (!mIme) return;
     bool wasActive = mIme->isActive();
@@ -3725,8 +3738,37 @@ void WlCairoWindow::appendImeText(const std::string &str) {
     if (mIme->modalSignature() != before) mDirty = true;
 }
 
+void WlCairoWindow::updateImeVoicePartialText(const std::string &str) {
+    if (!mIme || !mIme->isActive()) return;
+    std::string before = mIme->modalSignature();
+    mIme->updateVoicePartialText(str);
+    if (mIme->modalSignature() != before) mDirty = true;
+}
+
+void WlCairoWindow::commitImeVoiceFinalText(const std::string &str) {
+    if (!mIme || !mIme->isActive()) return;
+    std::string before = mIme->modalSignature();
+    mIme->commitVoiceFinalText(str);
+    if (mIme->modalSignature() != before) mDirty = true;
+}
+
+void WlCairoWindow::cancelImeVoicePartialText() {
+    if (!mIme || !mIme->isActive()) return;
+    std::string before = mIme->modalSignature();
+    mIme->cancelVoicePartialText();
+    if (mIme->modalSignature() != before) mDirty = true;
+}
+
+bool WlCairoWindow::hasImeVoicePartialSpan() const {
+    return mIme && mIme->hasNonEmptyVoiceSpan();
+}
+
 bool WlCairoWindow::isImeVoiceRecording() const {
     return mIme && mIme->isVoiceRecording();
+}
+
+std::string WlCairoWindow::imeText() const {
+    return (mIme && mIme->isActive()) ? mIme->text() : std::string();
 }
 
 void WlCairoWindow::paintImeOverlay(cairo_t *cr) {

@@ -89,6 +89,7 @@ public:
 
     virtual void onActiveDomChanged(DomBridge *dom) = 0;
     virtual void onSessionClosing(DomBridge *dom, const std::string &appId) = 0;
+    virtual void onImeActiveChanged(bool /*active*/) {}
 
     virtual void registerSessionJsapis(WlCairoWindow *window,
                                        PackageManager *pkgMgr,

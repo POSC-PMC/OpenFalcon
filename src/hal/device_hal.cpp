@@ -608,6 +608,8 @@ void DeviceHalHub::processPollEvents(const std::vector<struct pollfd> &pfds, siz
 
 int64_t DeviceHalHub::checkTimers(int64_t nowMs) {
     bool triggerPwr = false;
+    bool triggerHomeLong = false;
+    std::function<void()> homeLongCb;
     int64_t nextMs = -1;
     const int64_t now = (nowMs > 0) ? nowMs : halNowMs();
     auto mergeMs = [&](int64_t t) {
@@ -622,6 +624,8 @@ int64_t DeviceHalHub::checkTimers(int64_t nowMs) {
             int64_t elapsed = std::max<int64_t>(0, now - mHomeDownMs);
             if (elapsed >= 480) {
                 mHomeHoldConsumed = true;
+                triggerHomeLong = true;
+                homeLongCb = mHomeLongPressHandler;
             } else {
                 mergeMs(480 - elapsed);
             }
@@ -635,6 +639,9 @@ int64_t DeviceHalHub::checkTimers(int64_t nowMs) {
                 mergeMs(750 - elapsed);
             }
         }
+    }
+    if (triggerHomeLong && homeLongCb) {
+        homeLongCb();
     }
     if (triggerPwr) {
         triggerPowerMenu();
@@ -1192,6 +1199,11 @@ void DeviceHalHub::triggerPowerMenu() {
 void DeviceHalHub::setHomeKeyHandler(std::function<void()> cb) {
     std::lock_guard<std::mutex> lk(mMutex);
     mHomeKeyHandler = std::move(cb);
+}
+
+void DeviceHalHub::setHomeLongPressHandler(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(mMutex);
+    mHomeLongPressHandler = std::move(cb);
 }
 
 void DeviceHalHub::setMediaKeyHandler(std::function<void(const char *action)> cb) {

@@ -356,6 +356,83 @@ int main() {
         cairo_surface_destroy(surf);
     }
 
+    // 10. ActiveChangedCallback, streaming voice partial/commit/cancel, maxLen UTF-8 clipping & OCR append
+    {
+        ImeController ctrl;
+        ctrl.setViewportHint(800, 254);
+
+        std::vector<bool> activeEvents;
+        ctrl.setActiveChangedCallback([&](bool a) { activeEvents.push_back(a); });
+
+        std::string finishedText;
+        bool finishedConfirmed = false;
+        ctrl.open("u10", "", "", -1, [&](const std::string &, const std::string &t, bool ok) {
+            finishedText = t;
+            finishedConfirmed = ok;
+        }, 5);
+        CHECK(activeEvents.size() == 1 && activeEvents[0] == true);
+
+        // Replacement open while active should NOT emit redundant false/true churn
+        ctrl.open("u10b", "前后", "", -1, [&](const std::string &, const std::string &t, bool ok) {
+            finishedText = t;
+            finishedConfirmed = ok;
+        }, 5);
+        CHECK(activeEvents.size() == 1);
+
+        // Move cursor between "前" (3 bytes) and "后" (3 bytes) via space slide left on painted surface
+        cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 800, 254);
+        cairo_t *cr = cairo_create(surf);
+        ctrl.paint(cr, 800, 254);
+        int spIdx = -1;
+        for (size_t i = 0; i < ctrl.keys().size(); ++i) {
+            if (ctrl.keys()[i].action == "__SPACE__") {
+                spIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        CHECK(spIdx >= 0);
+        float sx = ctrl.keys()[static_cast<size_t>(spIdx)].x + ctrl.keys()[static_cast<size_t>(spIdx)].w * 0.5f;
+        float sy = ctrl.keys()[static_cast<size_t>(spIdx)].y + ctrl.keys()[static_cast<size_t>(spIdx)].h * 0.5f;
+        ctrl.handleTouch(0, sx, sy, 1000);
+        ctrl.handleTouch(1, sx - 20.0f, sy, 1040);
+        ctrl.handleTouch(2, sx - 20.0f, sy, 1080);
+
+        ctrl.updateVoicePartialText("今天");
+        CHECK(ctrl.text() == "前今天后");
+        CHECK(ctrl.hasNonEmptyVoiceSpan());
+        ctrl.updateVoicePartialText("今天天气真好");
+        CHECK(ctrl.text() == "前今天天气真好后");
+        ctrl.commitVoiceFinalText("今天天气真好。");
+        CHECK(ctrl.text() == "前今天天气真好。后");
+        CHECK(!ctrl.hasNonEmptyVoiceSpan());
+
+        // Partial then cancel removes only uncommitted voice span
+        ctrl.updateVoicePartialText("临时");
+        CHECK(ctrl.text() == "前今天天气真好。临时后");
+        ctrl.cancelVoicePartialText();
+        CHECK(ctrl.text() == "前今天天气真好。后");
+        CHECK(!ctrl.hasNonEmptyVoiceSpan());
+
+        // OCR append
+        ctrl.appendExternalText("ABC");
+        CHECK(ctrl.text() == "前今天天气真好。ABC后");
+
+        ctrl.executeActionForTest("__CONFIRM__");
+        CHECK(finishedConfirmed && finishedText == "前今天天气真好。ABC后");
+        CHECK(activeEvents.size() == 2 && activeEvents[1] == false);
+
+        // MaxLen UTF-8 clipping during partial voice update
+        ctrl.open("u11", "A", "", 7, nullptr, 5); // "A" + max 6 bytes = two 3-byte CJK chars
+        ctrl.updateVoicePartialText("一二三四");
+        CHECK(ctrl.text() == "A一二");
+        ctrl.close("u11", false);
+        CHECK(activeEvents.size() == 4 && activeEvents[2] == true && activeEvents[3] == false);
+
+        cairo_destroy(cr);
+        cairo_surface_destroy(surf);
+        std::printf("[PASS] ActiveChangedCallback, voice streaming partial/commit/cancel, maxLen & OCR append\n");
+    }
+
     std::printf("ALL IME TESTS PASSED\n");
     return 0;
 }

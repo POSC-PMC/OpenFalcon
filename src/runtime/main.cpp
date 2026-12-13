@@ -17,6 +17,9 @@
 #if defined(OF_DISPLAY_SHM_PROXY)
 #include "openfalcon/shm_proxy_display.h"
 #endif
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+#include "openfalcon/stock_ocr_voice.h"
+#endif
 #include "openfalcon/subengine_ipc.h"
 #include "openfalcon/system_jsapis.h"
 #include "openfalcon/vhal.h"
@@ -1915,9 +1918,11 @@ public:
             ::unlink(mSockPath.c_str());
             mSockPath.clear();
         }
+        mHasActiveTextClient = false;
     }
 
     SubEngineKind kind() const { return mKind; }
+    bool hasActiveTextClient() const { return mHasActiveTextClient && !mExited; }
     int ipcFd() const { return mIpcFd; }
     pid_t pid() const { return mPid; }
     const std::string &sockPath() const { return mSockPath; }
@@ -2018,6 +2023,31 @@ public:
         (void)::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL);
     }
 
+    void sendSetImeCapture(bool active) {
+        if (mIpcFd < 0 || mExited) return;
+        openfalcon::OfSubEngineMsg msg{};
+        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::SetImeCapture);
+        msg.param0 = active ? 1u : 0u;
+        (void)::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL);
+    }
+
+    void sendVoiceControl(uint32_t action, const std::string &text = "") {
+        if (mIpcFd < 0 || mExited) return;
+        openfalcon::OfSubEngineMsg msg{};
+        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::VoiceControl);
+        msg.param0 = action;
+        if (!text.empty()) {
+            std::snprintf(msg.text, sizeof(msg.text), "%s", text.c_str());
+        }
+        (void)::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL);
+    }
+
+    std::vector<std::pair<std::string, std::string>> takePendingAidEvents() {
+        std::vector<std::pair<std::string, std::string>> out;
+        out.swap(mPendingAidEvents);
+        return out;
+    }
+
     std::vector<ImeOpenReq> takePendingImeOpens() {
         std::vector<ImeOpenReq> out;
         out.swap(mPendingImeOpens);
@@ -2080,6 +2110,7 @@ public:
                     req.placeholder = jsonExtractFieldStr(payload, "placeholder");
                     req.maxLen = std::max(1, static_cast<int>(msg.param0));
                     req.initialPage = static_cast<int>(msg.param1);
+                    mHasActiveTextClient = true;
                     mPendingImeOpens.push_back(std::move(req));
                     break;
                 }
@@ -2087,6 +2118,9 @@ public:
                     ImeCloseReq req;
                     req.uuid = std::string(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
                     req.invokeCancel = (msg.param0 != 0);
+                    if (req.invokeCancel) {
+                        mHasActiveTextClient = false;
+                    }
                     mPendingImeCloses.push_back(std::move(req));
                     break;
                 }
@@ -2096,6 +2130,12 @@ public:
                     item.method = std::string(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
                     item.argsJson = std::string(msg.text, strnlen(msg.text, sizeof(msg.text)));
                     mPendingRpcs.push_back(std::move(item));
+                    break;
+                }
+                case openfalcon::OfSubMsgType::AidEvent: {
+                    std::string evType(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
+                    std::string rawJson(msg.text, strnlen(msg.text, sizeof(msg.text)));
+                    mPendingAidEvents.emplace_back(std::move(evType), std::move(rawJson));
                     break;
                 }
                 case openfalcon::OfSubMsgType::GuardrailEvent: {
@@ -2163,6 +2203,7 @@ private:
     std::string mAppId;
     bool mLastRotate180 = false;
     bool mExited = false;
+    bool mHasActiveTextClient = false;
     bool mRequestedNavExit = false;
     bool mFrameAckPending = false;
     int mLastExitStatus = 0;
@@ -2170,6 +2211,7 @@ private:
     std::vector<ImeOpenReq> mPendingImeOpens;
     std::vector<ImeCloseReq> mPendingImeCloses;
     std::vector<ChannelRpcReqItem> mPendingRpcs;
+    std::vector<std::pair<std::string, std::string>> mPendingAidEvents;
 };
 #endif
 
@@ -2589,6 +2631,24 @@ public:
         if (mBackend) {
             mBackend->init(mProfile, &mWindow, &mPkgMgr, hostCbs);
         }
+        mWindow.setImeActiveChangedCallback([this](bool /*active*/) {
+            syncImeCaptureState();
+        });
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+        if (!mIsSubEngine && mProfile.quirks.useStockFalconSidecar) {
+            mWindow.setImeVoiceCallback([this](bool cancelOnly) {
+                if (cancelOnly) {
+                    if (mStockSidecar) mStockSidecar->sendVoiceControl(3u /*Cancel*/);
+                } else {
+                    if ((mStockSidecar || ensureStockSidecarAlive(/*waitFirstFrame=*/false)) && mStockSidecar) {
+                        mStockSidecar->sendVoiceControl(0u /*Toggle*/);
+                    } else {
+                        mWindow.showToast("原厂语音子引擎未就绪", 1800);
+                    }
+                }
+            });
+        }
+#endif
         if (!mIsSubEngine) {
             auto &hal = openfalcon::DeviceHalHub::instance();
 #if defined(OF_PLATFORM_YOUDAO_STOCK)
@@ -2598,10 +2658,21 @@ public:
 #endif
             hal.init(mProfile, &mWindow, kEnableHalKeyMonitor);
             if (kEnableHalKeyMonitor) {
+                hal.setHomeLongPressHandler([this]() {
+                    postMainCallback([this]() {
+                        if (mWindow.isImeActive()) {
+                            mWindow.triggerImeVoiceToggle();
+                        }
+                    });
+                });
                 hal.setHomeKeyHandler([this]() {
                     postMainCallback([this]() {
                         if (mWindow.isPowerMenuActive()) {
                             mWindow.closePowerMenu();
+                            return;
+                        }
+                        if (mWindow.isImeActive() && mWindow.isImeVoiceRecording()) {
+                            mWindow.triggerImeVoiceToggle();
                             return;
                         }
                         if (mWindow.isImeActive()) {
@@ -2886,6 +2957,9 @@ public:
         } else {
             openfalcon::reloadStockPackageBridge(outSummary);
         }
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+        syncGuardrailPolicyToSidecar();
+#endif
         mWindow.markDirty();
     }
 
@@ -3188,6 +3262,8 @@ public:
             mBootstrapLooper = JQuick::sp<JQuick::Looper>();
         }
         if (!mIsSubEngine) {
+            mWindow.setImeActiveChangedCallback(nullptr);
+            mWindow.setImeVoiceCallback(nullptr);
             mWindow.setHeadsUpActionCallback(nullptr);
             openfalcon::NotificationCenter::instance().setHeadsUpCallback(nullptr);
             openfalcon::NotificationCenter::instance().setChangeCallback(nullptr);
@@ -3229,8 +3305,9 @@ public:
                    bool forceCloseCurrent = false, bool recordBackStack = true) {
         const int64_t launchT0Ms = monotonicNowMs();
         std::string appId = resolveAppAlias(rawAppId);
-        size_t qPos = entryPage.find('?');
-        std::string basePage = (qPos == std::string::npos) ? entryPage : entryPage.substr(0, qPos);
+        std::string effectiveEntryPage = entryPage;
+        size_t qPos = effectiveEntryPage.find('?');
+        std::string basePage = (qPos == std::string::npos) ? effectiveEntryPage : effectiveEntryPage.substr(0, qPos);
         while (!basePage.empty() && basePage[0] == '/') basePage.erase(0, 1);
         if (basePage.empty()) basePage = "index";
         if (appId == "openpen-home" && (basePage == "settings" || basePage == "tasks") &&
@@ -3684,6 +3761,7 @@ public:
                         "[OpenFalcon] Routed '%s' to StockFalcon sidecar (pid=%d) in %lld ms\n",
                         appId.c_str(), static_cast<int>(mStockSidecar->pid()),
                         static_cast<long long>(monotonicNowMs() - launchT0Ms));
+                syncImeCaptureState();
                 return true;
             }
             mWindow.showToast("原厂子引擎启动失败", 2200);
@@ -3691,6 +3769,10 @@ public:
                 launchApp(popPreviousAppOrHome(), "index", false, false);
             }
             return false;
+        }
+        if (effectiveEntryPage == "__stock_resumed__") {
+            effectiveEntryPage = "index";
+            basePage = "index";
         }
         {
             SubEngineCandidate subCand = detectSubEngineForApp(workspaceDir, ofManifest, appNameForUi, mProfile);
@@ -3712,7 +3794,7 @@ public:
 
                 auto subCtrl = std::make_unique<SubEngineHostController>();
                 std::string startupToast;
-                if (subCtrl->start(subCand, appId, workspaceDir, dataDir, entryPage, mActiveProfilePath,
+                if (subCtrl->start(subCand, appId, workspaceDir, dataDir, effectiveEntryPage, mActiveProfilePath,
                                    ofManifest, mProfile,
                                    mSession->domBridge.get(),
                                    mWindow.logicalWidth(), mWindow.logicalHeight(),
@@ -3750,6 +3832,7 @@ public:
                             appId.c_str(), subCand.libcKind.c_str(),
                             static_cast<int>(mSession->subEngine->pid()),
                             static_cast<long long>(monotonicNowMs() - launchT0Ms));
+                    syncImeCaptureState();
                     return true;
                 }
                 // Sub-engine failed immediately before rendering Frame 0: clean up & restore previous app/home
@@ -3915,19 +3998,21 @@ public:
             }
             updateLastLaunchSnapshot();
             std::string guardCall =
-                "__of_mount_guard_page('" + jsonEscapeStr(guardTitle) + "', '" +
-                jsonEscapeStr(guardDetail) + "', '返回桌面');";
+                "__of_mount_guard_page(\"" + jsonEscapeStr(guardTitle) + "\", \"" +
+                jsonEscapeStr(guardDetail) + "\", \"返回桌面\");";
             JSValue gr = JS_Eval(mCtx, guardCall.c_str(), guardCall.size(), "<guard>", JS_EVAL_TYPE_GLOBAL);
             JS_FreeValue(mCtx, gr);
             drainAllLoopersAndJobs();
             mWindow.markDirty();
+            syncImeCaptureState();
             return true;
         }
 
         // Boot app entry
-        setCrashBreadcrumb(appId.c_str(), "boot_js", entryPage.c_str());
+        setCrashBreadcrumb(appId.c_str(), "boot_js", effectiveEntryPage.c_str());
         bool bootExc = false;
-        std::string bootCall = "__of_boot_app('" + jsonEscapeStr(entryPage.empty() ? "index" : entryPage) + "');";
+        std::string bootCall =
+            "__of_boot_app(\"" + jsonEscapeStr(effectiveEntryPage.empty() ? "index" : effectiveEntryPage) + "\");";
         JSValue r = JS_Eval(mCtx, bootCall.c_str(), bootCall.size(), "<boot>", JS_EVAL_TYPE_GLOBAL);
         if (JS_IsException(r)) {
             bootExc = true;
@@ -3972,8 +4057,8 @@ public:
             fprintf(stderr, "[OpenFalcon] Mounting boot-failure guard for '%s': %s — %s\n",
                     appId.c_str(), fbTitle.c_str(), fbDetail.c_str());
             std::string guardCall =
-                "__of_mount_guard_page('" + jsonEscapeStr(fbTitle) + "', '" +
-                jsonEscapeStr(fbDetail) + "', '返回桌面');";
+                "__of_mount_guard_page(\"" + jsonEscapeStr(fbTitle) + "\", \"" +
+                jsonEscapeStr(fbDetail) + "\", \"返回桌面\");";
             JSValue gr = JS_Eval(mCtx, guardCall.c_str(), guardCall.size(), "<guard_boot>", JS_EVAL_TYPE_GLOBAL);
             JS_FreeValue(mCtx, gr);
             drainAllLoopersAndJobs();
@@ -3995,6 +4080,7 @@ public:
             checkPendingServicesAndCommands();
             drainAllLoopersAndJobs();
         }
+        syncImeCaptureState();
         fprintf(stderr, "[OpenFalcon] Launched '%s' (page='%s') in %lld ms from %s\n",
                 appId.c_str(), entryPage.c_str(),
                 static_cast<long long>(monotonicNowMs() - launchT0Ms), workspaceDir.c_str());
@@ -4323,6 +4409,9 @@ public:
                         for (const auto &creq : imeCloses) {
                             mWindow.closeIme(creq.uuid, creq.invokeCancel);
                         }
+                        if (!imeOpens.empty() || !imeCloses.empty()) {
+                            syncImeCaptureState();
+                        }
                     }
 
                     if (mSession && mSession->subEngine.get() == activeSub) {
@@ -4357,6 +4446,16 @@ public:
                     bool dirty = false, navReq = false, navForce = false;
                     std::string toastMsg, navApp, navPage;
                     mStockSidecar->pollEvents(dirty, toastMsg, navReq, navApp, navPage, navForce);
+                    auto aidEvs = mStockSidecar->takePendingAidEvents();
+                    if (!aidEvs.empty()) {
+                        {
+                            std::lock_guard<std::mutex> lk(mControlMutex);
+                            for (auto &it : aidEvs) {
+                                mPendingAidEvents.push_back(std::move(it));
+                            }
+                        }
+                        wakeMainLooper();
+                    }
                     if (dirty && mSession && mSession->isStockSidecarProxy) {
                         syncStockSidecarCanvas();
                         mWindow.markDirty();
@@ -4388,10 +4487,35 @@ public:
                                 mBackend->setScreenOff(false);
                             }
                             if (navPage == "__stock_resumed__") {
-                                if (!navApp.empty() && !(mSession && mSession->isStockSidecarProxy && mCurrentAppId == navApp)) {
-                                    launchApp(navApp, "__stock_resumed__",
-                                              /*forceCloseCurrent=*/false,
-                                              /*recordBackStack=*/(mCurrentAppId == mHomeAppId));
+                                if (!navApp.empty() && shouldCaptureImeOcr()) {
+                                    if (mStockSidecar) {
+                                        mStockSidecar->sendLifecycleShow(false);
+                                        mStockSidecar->sendSetImeCapture(true);
+                                    }
+                                } else if (!navApp.empty() &&
+                                           !(mSession && mSession->isStockSidecarProxy && mCurrentAppId == navApp)) {
+                                    bool wantStock = false;
+                                    openfalcon::MiniAppInfo inf;
+                                    if (findAppFast(navApp, inf) && !inf.pkgDir.empty()) {
+                                        wantStock = shouldRouteAppToStockSidecar(
+                                            navApp, inf.pkgDir, openfalcon::parseAppOpenFalconManifest(inf.pkgDir));
+                                    } else {
+                                        wantStock = shouldRouteAppToStockSidecar(
+                                            navApp, "", openfalcon::AppOpenFalconManifest{});
+                                    }
+                                    if (!wantStock) {
+                                        if (mStockSidecar) {
+                                            mStockSidecar->sendCloseStockApp(navApp, true);
+                                            mStockSidecar->sendLifecycleShow(false);
+                                        }
+                                        launchApp(navApp, "index",
+                                                  /*forceCloseCurrent=*/false,
+                                                  /*recordBackStack=*/(mCurrentAppId == mHomeAppId));
+                                    } else {
+                                        launchApp(navApp, "__stock_resumed__",
+                                                  /*forceCloseCurrent=*/false,
+                                                  /*recordBackStack=*/(mCurrentAppId == mHomeAppId));
+                                    }
                                 }
                             } else {
                                 std::string target = navApp.empty() ? popPreviousAppOrHome() : navApp;
@@ -5974,6 +6098,17 @@ private:
                 continue;
             }
 
+            if (ev == "asr_partial") {
+                if (mBackend) mBackend->notifyUserActivity();
+                std::string text = jsonExtractFieldStr(raw, "text");
+                if (mWindow.isImeActive() && !text.empty()) {
+                    mWindow.updateImeVoicePartialText(text);
+                } else if (!mWindow.isImeActive() && !forwardAidToFlutter(ev, raw) && mCtx && mBackend) {
+                    mBackend->dispatchAidEvent(mCtx, ev, raw);
+                }
+                continue;
+            }
+
             if (ev == "asr_stop") {
                 mWindow.setImeVoiceState(false, true);
                 if (!mWindow.isImeActive() && !forwardAidToFlutter(ev, raw)) {
@@ -5987,7 +6122,9 @@ private:
 
             if (ev == "asr_cancel") {
                 mWindow.setImeVoiceState(false, false);
-                if (!mWindow.isImeActive() && !forwardAidToFlutter(ev, raw) && mCtx && mBackend) {
+                if (mWindow.isImeActive()) {
+                    mWindow.cancelImeVoicePartialText();
+                } else if (!forwardAidToFlutter(ev, raw) && mCtx && mBackend) {
                     mBackend->dispatchAidEvent(mCtx, ev, raw);
                 }
                 continue;
@@ -6001,8 +6138,11 @@ private:
 
                 if (mWindow.isImeActive()) {
                     if (ok && !text.empty()) {
-                        mWindow.appendImeText(text);
+                        mWindow.commitImeVoiceFinalText(text);
+                    } else if (ok && mWindow.hasImeVoicePartialSpan()) {
+                        mWindow.commitImeVoiceFinalText("");
                     } else {
+                        mWindow.cancelImeVoicePartialText();
                         mWindow.showToast(ok ? "未识别到语音" : ("语音错误: " + err), 1600);
                     }
                 } else if (!forwardAidToFlutter(ev, raw)) {
@@ -6308,6 +6448,7 @@ private:
                     destroySession(std::move(mSession));
                     mRt = nullptr;
                     mCtx = nullptr;
+                    syncImeCaptureState();
                     scheduleDeferredLaunchCleanup();
                     return;
                 }
@@ -6316,6 +6457,7 @@ private:
             mBackgroundSessions.push_back(std::move(mSession));
             mRt = nullptr;
             mCtx = nullptr;
+            syncImeCaptureState();
             pruneBackgroundSessions();
             scheduleDeferredLaunchCleanup();
             return;
@@ -8279,6 +8421,58 @@ private:
             return out;
         }
 
+        if (uri == "/ime-diag") {
+            std::string act = parseField("action");
+            if (act.empty()) act = "status";
+            std::string txt = parseField("text");
+            std::string resp;
+            bool ran = runOnMainThreadTimed([&]() {
+                if (act == "voice-toggle") {
+                    mWindow.triggerImeVoiceToggle();
+                } else if (act == "voice-start" || act == "voice-stop" || act == "voice-cancel") {
+                    uint32_t code = (act == "voice-start") ? 1u : ((act == "voice-stop") ? 2u : 3u);
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+                    if (mProfile.quirks.useStockFalconSidecar) {
+                        if (ensureStockSidecarAlive(/*waitFirstFrame=*/false) && mStockSidecar) {
+                            mStockSidecar->sendVoiceControl(code);
+                        }
+                        mWindow.setImeVoiceState(code == 1u, code == 2u);
+                    } else
+#endif
+                    {
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+                        openfalcon::StockOcrVoiceBridge::instance().controlVoice(
+                            static_cast<openfalcon::StockVoiceAction>(code));
+                        mWindow.setImeVoiceState(
+                            openfalcon::StockOcrVoiceBridge::instance().isVoiceRecording(), false);
+#endif
+                    }
+                } else if (act == "test-ocr") {
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+                    if (mProfile.quirks.useStockFalconSidecar) {
+                        if (ensureStockSidecarAlive(/*waitFirstFrame=*/false) && mStockSidecar) {
+                            mStockSidecar->sendVoiceControl(99u, txt);
+                        }
+                    } else
+#endif
+                    {
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+                        openfalcon::StockOcrVoiceBridge::instance().injectSyntheticOcrForTest(txt);
+#endif
+                    }
+                }
+                resp = "{\"ret\":0,\"code\":0,\"imeActive\":" +
+                       std::string(mWindow.isImeActive() ? "true" : "false") +
+                       ",\"voiceRecording\":" +
+                       std::string(mWindow.isImeVoiceRecording() ? "true" : "false") +
+                       ",\"hasVoiceSpan\":" +
+                       std::string(mWindow.hasImeVoicePartialSpan() ? "true" : "false") +
+                       ",\"imeText\":\"" + jsonEscapeStr(mWindow.imeText()) + "\"}";
+            });
+            if (!ran) return buildBusyMainThreadJson(uri);
+            return resp;
+        }
+
         return "{\"ret\":-1,\"code\":-1,\"message\":\"unknown endpoint\"}";
     }
 
@@ -9071,6 +9265,35 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
         return true;
     }
 
+    bool shouldCaptureImeOcr() const {
+        if (mWindow.isImeActive()) return true;
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+        if (mSession && mSession->subEngine &&
+            mSession->subEngine->kind() == SubEngineKind::FlutterV1 &&
+            mSession->subEngine->hasActiveTextClient()) {
+            return true;
+        }
+#endif
+        return false;
+    }
+
+    void syncImeCaptureState() {
+        const bool want = shouldCaptureImeOcr();
+        if (mBackend) {
+            mBackend->onImeActiveChanged(want);
+        }
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+        if (mProfile.quirks.useStockFalconSidecar) {
+            if (want) {
+                (void)ensureStockSidecarAlive(/*waitFirstFrame=*/false);
+            }
+            if (mStockSidecar) {
+                mStockSidecar->sendSetImeCapture(want);
+            }
+        }
+#endif
+    }
+
     PanelSlideState mPanelSlide;
     bool mTopPanelPrewarmPending = false;
     int64_t mTopPanelPrewarmDueMs = 0;
@@ -9094,6 +9317,9 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
         }
         mStockSidecar = std::move(ctrl);
         syncGuardrailPolicyToSidecar();
+        if (shouldCaptureImeOcr()) {
+            mStockSidecar->sendSetImeCapture(true);
+        }
         return true;
     }
 
@@ -9129,6 +9355,19 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
             firstP = false;
             json += "\"" + jsonEscapeStr(a.appid) + "\"";
         }
+        json += "],\"ofApps\":[";
+        bool firstOf = true;
+        for (const auto &a : allApps) {
+            if (a.isSystemPreset || a.isSystem || a.appid.empty()) continue;
+            auto ofm = openfalcon::parseAppOpenFalconManifest(a.pkgDir);
+            if (!shouldRouteAppToStockSidecar(a.appid, a.pkgDir, ofm)) {
+                std::string entry = (firstOf ? std::string("") : std::string(",")) +
+                                    "\"" + jsonEscapeStr(a.appid) + "\"";
+                if (json.size() + entry.size() > 1800) break;
+                json += entry;
+                firstOf = false;
+            }
+        }
         json += "],\"overrides\":{";
         bool firstO = true;
         for (const auto &kv : pol.perApp) {
@@ -9136,9 +9375,11 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
             int mv = 2;
             if (kv.second.guardrail == openfalcon::AppGuardrailChoice::Off) mv = 0;
             else if (kv.second.guardrail == openfalcon::AppGuardrailChoice::Warn) mv = 1;
-            if (!firstO) json += ",";
+            std::string entry = (firstO ? std::string("") : std::string(",")) +
+                                "\"" + jsonEscapeStr(kv.first) + "\":" + std::to_string(mv);
+            if (json.size() + entry.size() > 1920) break;
+            json += entry;
             firstO = false;
-            json += "\"" + jsonEscapeStr(kv.first) + "\":" + std::to_string(mv);
         }
         json += "}}";
         (void)mStockSidecar->sendSetGuardrailPolicy(

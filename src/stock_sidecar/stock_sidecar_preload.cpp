@@ -8,6 +8,7 @@
 #define _FORTIFY_SOURCE 0
 
 #include "openfalcon/subengine_ipc.h"
+#include "openfalcon/stock_ocr_voice.h"
 
 #include <wayland-server-core.h>
 #include <wayland-server-protocol.h>
@@ -65,6 +66,7 @@ struct SidecarGuardrailState {
     int globalMode = 2; // 0=Off, 1=Warn, 2=Enforce
     uint32_t categoryFlags = kGuardProtectAllDefault;
     std::unordered_set<std::string> presetApps;
+    std::unordered_set<std::string> ofOwnedApps;
     std::unordered_map<std::string, int> appOverrides;
     std::string activeAppId;
     bool activeIsPreset = false;
@@ -136,6 +138,7 @@ bool g_visible = false;
 bool g_allowStockHome = false;
 bool g_bootCompleted = false;
 bool g_bootHomeSeen = false;
+std::atomic<bool> g_hostImeCaptureWanted{false};
 
 using BindFn = int (*)(int, const struct sockaddr *, socklen_t);
 using ConnectFn = int (*)(int, const struct sockaddr *, socklen_t);
@@ -171,6 +174,12 @@ uint32_t monotonicMs32() {
         static_cast<uint64_t>(ts.tv_sec) * 1000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL);
 }
 
+int64_t monotonicMs64() {
+    struct timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
+}
+
 int parseEnvInt(const char *name, int fallback) {
     const char *v = std::getenv(name);
     if (!v || !v[0]) return fallback;
@@ -185,8 +194,18 @@ bool dirOrFileExists(const std::string &p) {
     return !p.empty() && ::lstat(p.c_str(), &st) == 0;
 }
 
+bool isHostImeOrOcrCapturing() {
+    return g_hostImeCaptureWanted.load(std::memory_order_acquire) ||
+           openfalcon::StockOcrVoiceBridge::instance().isOcrCaptureBusy();
+}
+
 bool isOpenFalconOwnedApp(const std::string &appId) {
     if (appId.empty()) return false;
+    {
+        auto &gs = guardState();
+        std::lock_guard<std::mutex> lk(gs.mutex);
+        if (gs.ofOwnedApps.count(appId) > 0) return true;
+    }
     if (appId == "openpen-home" || appId == "openfalcon-sysui" || appId == "8080261207849201") {
         return true;
     }
@@ -303,9 +322,11 @@ std::string sidecarResolvePath(const char *rawPath, int dirfd = AT_FDCWD) {
 
 void sidecarParsePolicyJson(const std::string &json,
                             std::unordered_set<std::string> &outPresets,
-                            std::unordered_map<std::string, int> &outOverrides) {
+                            std::unordered_map<std::string, int> &outOverrides,
+                            std::unordered_set<std::string> *outOfApps = nullptr) {
     outPresets.clear();
     outOverrides.clear();
+    if (outOfApps) outOfApps->clear();
     if (json.empty()) return;
 
     auto extractQuoted = [](const std::string &s, size_t pos, size_t &nextPos) -> std::string {
@@ -322,24 +343,26 @@ void sidecarParsePolicyJson(const std::string &json,
         return val;
     };
 
-    size_t pPos = json.find("\"presets\"");
-    if (pPos != std::string::npos) {
-        size_t lb = json.find('[', pPos);
+    auto parseStrArray = [&](const char *key, std::unordered_set<std::string> &dst) {
+        size_t kPos = json.find(std::string("\"") + key + "\"");
+        if (kPos == std::string::npos) return;
+        size_t lb = json.find('[', kPos);
         size_t rb = (lb != std::string::npos) ? json.find(']', lb) : std::string::npos;
-        if (lb != std::string::npos && rb != std::string::npos) {
-            size_t i = lb + 1;
-            while (i < rb) {
-                if (json[i] == '"') {
-                    size_t np = i;
-                    std::string id = extractQuoted(json, i, np);
-                    if (!id.empty()) outPresets.insert(id);
-                    i = np;
-                } else {
-                    ++i;
-                }
+        if (lb == std::string::npos || rb == std::string::npos) return;
+        size_t i = lb + 1;
+        while (i < rb) {
+            if (json[i] == '"') {
+                size_t np = i;
+                std::string id = extractQuoted(json, i, np);
+                if (!id.empty()) dst.insert(id);
+                i = np;
+            } else {
+                ++i;
             }
         }
-    }
+    };
+    parseStrArray("presets", outPresets);
+    if (outOfApps) parseStrArray("ofApps", *outOfApps);
 
     size_t oPos = json.find("\"overrides\"");
     if (oPos != std::string::npos) {
@@ -705,6 +728,11 @@ bool onStockStartAppIntercept(const std::string &appId,
                               const std::string &page,
                               const std::map<std::string, std::string> & /*params*/) {
     if (!g_sidecarEnabled) return false;
+    if (isHostImeOrOcrCapturing() && !isOpenFalconOwnedApp(appId)) {
+        std::fprintf(stderr, "[StockSidecar] Suppressed stock startApp('%s') while Host IME/OCR capture is active\n",
+                     appId.c_str());
+        return true;
+    }
     if (appId == g_stockPanelId) {
         std::fprintf(stderr, "[StockSidecar] Intercepted stock SettingPanel '%s'; opening OpenFalcon Control Shade\n",
                      appId.c_str());
@@ -1320,13 +1348,15 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
             case openfalcon::OfSubMsgType::SetGuardrailPolicy: {
                 std::string jsonTxt(msg.text, strnlen(msg.text, sizeof(msg.text)));
                 std::unordered_set<std::string> presets;
+                std::unordered_set<std::string> ofApps;
                 std::unordered_map<std::string, int> overrides;
-                sidecarParsePolicyJson(jsonTxt, presets, overrides);
+                sidecarParsePolicyJson(jsonTxt, presets, overrides, &ofApps);
                 auto &gs = guardState();
                 std::lock_guard<std::mutex> lk(gs.mutex);
                 gs.globalMode = static_cast<int>(std::min<uint32_t>(msg.param0, 2u));
                 gs.categoryFlags = msg.param1 & kGuardProtectAllDefault;
                 gs.presetApps.swap(presets);
+                gs.ofOwnedApps.swap(ofApps);
                 gs.appOverrides.swap(overrides);
                 gs.activeIsPreset = (!gs.activeAppId.empty() && gs.presetApps.count(gs.activeAppId) > 0);
                 auto it = gs.appOverrides.find(gs.activeAppId);
@@ -1337,6 +1367,25 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
 
             case openfalcon::OfSubMsgType::SetShellMode:
                 __atomic_store_n(&g_allowStockHome, msg.param0 != 0, __ATOMIC_RELEASE);
+                break;
+
+            case openfalcon::OfSubMsgType::SetImeCapture: {
+                const bool want = (msg.param0 != 0);
+                g_hostImeCaptureWanted.store(want, std::memory_order_release);
+                if (!want) {
+                    openfalcon::StockOcrVoiceBridge::instance().onImeClosed();
+                }
+                break;
+            }
+
+            case openfalcon::OfSubMsgType::VoiceControl:
+                if (msg.param0 == 99u) {
+                    std::string synText(msg.text, strnlen(msg.text, sizeof(msg.text)));
+                    openfalcon::StockOcrVoiceBridge::instance().injectSyntheticOcrForTest(synText);
+                } else {
+                    openfalcon::StockOcrVoiceBridge::instance().controlVoice(
+                        static_cast<openfalcon::StockVoiceAction>(msg.param0));
+                }
                 break;
 
             case openfalcon::OfSubMsgType::CloseStockApp: {
@@ -1377,6 +1426,7 @@ void *waylandServerThread(void * /*arg*/) {
         } else {
             ::usleep(20000);
         }
+        openfalcon::StockOcrVoiceBridge::instance().tick(monotonicMs64());
     }
     return nullptr;
 }
@@ -1991,6 +2041,29 @@ extern "C" void _ZN7YDALAPI8Internal25YButtonEventModulePrivate17onHomeDoubleCli
     if (orig) orig(self);
 }
 
+extern "C" void _ZN7YDALAPI8Internal25YButtonEventModulePrivate21onHomeButtonLongPressEv(void *self) {
+    if (isSidecarOwner() && g_hostImeCaptureWanted.load(std::memory_order_acquire)) {
+        return;
+    }
+    using Fn = void (*)(void *);
+    static auto orig = reinterpret_cast<Fn>(
+        ::dlsym(RTLD_NEXT, "_ZN7YDALAPI8Internal25YButtonEventModulePrivate21onHomeButtonLongPressEv"));
+    if (orig) orig(self);
+}
+
+extern "C" void _ZN7YDALAPI8Internal20YRecordCenterPrivate17onTextMsgReceivedEPcmPv(
+    void *self, char *data, unsigned long len, void *ud) {
+    if (isSidecarOwner()) {
+        openfalcon::StockOcrVoiceBridge::instance().handlePreloadTextMsg(
+            self, data, static_cast<size_t>(len), ud);
+        return;
+    }
+    using Fn = void (*)(void *, char *, unsigned long, void *);
+    static auto orig = reinterpret_cast<Fn>(
+        ::dlsym(RTLD_NEXT, "_ZN7YDALAPI8Internal20YRecordCenterPrivate17onTextMsgReceivedEPcmPv"));
+    if (orig) orig(self, data, len, ud);
+}
+
 extern "C" void _ZN7YDALAPI8Internal25YButtonEventModulePrivate22onPowerButtonLongPressEv(void *self) {
     if (isSidecarOwner()) return;
     using Fn = void (*)(void *);
@@ -2053,6 +2126,18 @@ extern "C" void _ZN7greenui12NativeWindow12bootCompleteEv(void *self) {
         }
     }
 
+    {
+        openfalcon::StockOcrVoiceCallbacks cbs;
+        cbs.emitAidEvent = [](const std::string &evType, const std::string &rawJson) {
+            sendHostMsg(openfalcon::OfSubMsgType::AidEvent, 0u, 0u, evType, rawJson);
+        };
+        cbs.isOcrCaptureActive = []() {
+            return g_hostImeCaptureWanted.load(std::memory_order_acquire);
+        };
+        openfalcon::StockOcrVoiceBridge::instance().init("almond_platform", /*preloadMode=*/true, cbs);
+        openfalcon::StockOcrVoiceBridge::instance().installHooks();
+    }
+
     std::string pendingApp, pendingPage;
     bool hasPending = false;
     {
@@ -2103,6 +2188,9 @@ extern "C" void _ZN6JQuick18notifyAppLifecycleENS_14LifecycleStateERKNSt7__cxx11
         return;
     }
     if (state != 2) {
+        return;
+    }
+    if (isHostImeOrOcrCapturing() && !isOpenFalconOwnedApp(appId)) {
         return;
     }
     {

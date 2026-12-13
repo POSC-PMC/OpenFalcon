@@ -5,6 +5,8 @@
 #include "openfalcon/dom_node.h"
 #include "openfalcon/font_manager.h"
 #include "openfalcon/media_session.h"
+#include "openfalcon/renderer.h"
+#include "openfalcon/stock_ocr_voice.h"
 #include "jquick/jquick_pkg_bridge.h"
 
 #include <cstdio>
@@ -222,6 +224,25 @@ public:
             }
             ensureStockScreenAwake(exportHandle);
             ensureButtonEventSingleton(exportHandle);
+
+            StockOcrVoiceCallbacks cbs;
+            cbs.emitAidEvent = [this](const std::string &evType, const std::string &rawJson) {
+                if (mHostCbs.enqueueAidEvent) {
+                    mHostCbs.enqueueAidEvent(evType, rawJson);
+                }
+            };
+            cbs.isOcrCaptureActive = [this]() {
+                return mWindow && mWindow->isImeActive();
+            };
+            StockOcrVoiceBridge::instance().init(mProfile.platformId, /*preloadMode=*/false, cbs);
+            StockOcrVoiceBridge::instance().installHooks();
+            if (mWindow) {
+                mWindow->setImeVoiceCallback([this](bool cancelOnly) {
+                    StockOcrVoiceBridge::instance().controlVoice(
+                        cancelOnly ? StockVoiceAction::Cancel : StockVoiceAction::Toggle);
+                    if (mHostCbs.wakeMainLooper) mHostCbs.wakeMainLooper();
+                });
+            }
         }
 
         if (secondaryReadyNow) {
@@ -249,6 +270,10 @@ public:
     }
 
     void shutdown() override {
+        if (mWindow && mProfile.quirks.useStockJsapiExport && !mProfile.quirks.useStockFalconSidecar) {
+            mWindow->setImeVoiceCallback(nullptr);
+            StockOcrVoiceBridge::instance().shutdown();
+        }
         if (g_stockWin) {
             g_stockWin->setPreTouchCallback(nullptr);
         }
@@ -264,13 +289,22 @@ public:
 
     void onActiveDomChanged(DomBridge * /*dom*/) override {}
     void onSessionClosing(DomBridge * /*dom*/, const std::string & /*appId*/) override {}
+    void onImeActiveChanged(bool active) override {
+        if (!mProfile.quirks.useStockFalconSidecar && mProfile.quirks.useStockJsapiExport) {
+            if (!active) {
+                StockOcrVoiceBridge::instance().onImeClosed();
+            }
+        }
+    }
 
     void registerSessionJsapis(WlCairoWindow *window,
                                PackageManager *pkgMgr,
                                const SystemSessionHooks &hooks) override {
-        registerCoreSystemJsapis(window, pkgMgr, hooks);
         if (!mSystemLoaders.empty()) {
+            registerCoreSystemJsapis(window, pkgMgr, hooks);
             JQuick::restoreCModuleLoaders(mSystemLoaders);
+        } else {
+            registerAllSystemJsapis(window, pkgMgr, nullptr, hooks);
         }
     }
 
@@ -291,11 +325,20 @@ public:
     }
 
     int64_t checkTimers(int64_t nowMs) override {
+        int64_t nextBridgeMs = -1;
+        if (mProfile.quirks.useStockJsapiExport && !mProfile.quirks.useStockFalconSidecar) {
+            nextBridgeMs = StockOcrVoiceBridge::instance().tick(nowMs);
+        }
+        auto mergeNext = [&](int64_t cand) -> int64_t {
+            if (cand < 0) return nextBridgeMs;
+            if (nextBridgeMs < 0) return cand;
+            return std::min(nextBridgeMs, cand);
+        };
 #if defined(OF_DISPLAY_WAYLAND)
         const int64_t spinIntervalMs = 1000;
 #else
         if (mSecondaryInitialized) {
-            return -1;
+            return nextBridgeMs;
         }
 #endif
         const int64_t pollIntervalMs = mSecondaryInitialized
@@ -305,9 +348,9 @@ public:
                                            ? -1
 #endif
                                            : 100;
-        if (pollIntervalMs < 0) return -1;
+        if (pollIntervalMs < 0) return nextBridgeMs;
         if (mLastPollCheckMs > 0 && (nowMs - mLastPollCheckMs) < pollIntervalMs) {
-            return pollIntervalMs - (nowMs - mLastPollCheckMs);
+            return mergeNext(pollIntervalMs - (nowMs - mLastPollCheckMs));
         }
         mLastPollCheckMs = nowMs;
 
@@ -320,11 +363,11 @@ public:
         }
 #endif
 
-        if (!mSecondaryInitialized) return 100;
+        if (!mSecondaryInitialized) return mergeNext(100);
 #if defined(OF_DISPLAY_WAYLAND)
-        if (mProfile.supportsLeftHandMode) return spinIntervalMs;
+        if (mProfile.supportsLeftHandMode) return mergeNext(spinIntervalMs);
 #endif
-        return -1;
+        return nextBridgeMs;
     }
 
     bool isScreenOff() const override { return DeviceHalHub::instance().isScreenOff(); }
@@ -366,9 +409,12 @@ public:
         out.rate = st.rate;
         return out;
     }
-    int dispatchAidEvent(JSContext * /*ctx*/,
-                         const std::string & /*evType*/,
-                         const std::string & /*rawJson*/) override {
+    int dispatchAidEvent(JSContext *ctx,
+                         const std::string &evType,
+                         const std::string &rawJson) override {
+        if (mSystemLoaders.empty()) {
+            return dispatchAidEventToJs(ctx, evType, rawJson);
+        }
         return 0;
     }
 
@@ -466,6 +512,9 @@ private:
 
         ensureButtonEventSingleton(secondaryExportHandle);
         syncInitialHandedness(secondaryExportHandle);
+        if (mProfile.quirks.useStockJsapiExport && !mProfile.quirks.useStockFalconSidecar) {
+            StockOcrVoiceBridge::instance().installHooks();
+        }
 
         reloadFontManager();
         clearLayoutFontCaches();

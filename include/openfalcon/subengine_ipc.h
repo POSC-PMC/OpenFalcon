@@ -52,6 +52,8 @@ enum class OfSubMsgType : uint32_t {
     CloseStockApp   = 110, // param0=force(0/1), appId=targetAppId
     SetShellMode    = 111, // param0=1 for stock home mode, 0 for openfalcon MD3 home mode
     SetGuardrailPolicy = 112, // param0=globalMode(0..2), param1=categoryFlags, text=json({"presets":[...],"overrides":{...}})
+    SetImeCapture   = 113, // param0=active(0/1)
+    VoiceControl    = 114, // param0=StockVoiceAction(0=Toggle,1=Start,2=Stop,3=Cancel)
 };
 
 struct alignas(8) OfSubEngineMsg {
