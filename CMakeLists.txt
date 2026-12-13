@@ -397,7 +397,7 @@ if(OF_DISPLAY STREQUAL "wayland")
         src/renderer/wl_cairo_window.cpp
     )
     if(OF_STATIC_CAIRO AND OF_DEPS_DIR)
-        set(OF_FALCON_RPATH "\$ORIGIN:\$ORIGIN/../gpu-runtime/mali/lib:\$ORIGIN/../gpu-runtime/lib:/userdisk/openfalcon/gpu-runtime/mali/lib:/userdisk/openfalcon/gpu-runtime/lib")
+        set(OF_FALCON_RPATH "\$ORIGIN:/usr/lib:\$ORIGIN/../gpu-runtime/lib:/userdisk/openfalcon/gpu-runtime/lib:\$ORIGIN/../gpu-runtime/mali/lib:/userdisk/openfalcon/gpu-runtime/mali/lib")
         list(APPEND OF_DISPLAY_LIBS
             wayland-egl EGL GLESv2 wayland-client
             "${OF_DEPS_DIR}/lib/libcairo.a"
@@ -525,6 +525,9 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
         )
         target_link_options(of_stock_sidecar PRIVATE "-Wl,--disable-new-dtags")
         if(OF_DISPLAY STREQUAL "wayland" AND OF_HAS_WAYLAND_SERVER)
+            set_target_properties(of_stock_sidecar PROPERTIES
+                INSTALL_RPATH "\$ORIGIN:/usr/lib:\$ORIGIN/../gpu-runtime/lib:/userdisk/openfalcon/gpu-runtime/lib"
+            )
             target_compile_definitions(of_stock_sidecar PRIVATE OF_SIDECAR_HAS_WAYLAND=1)
             target_link_libraries(of_stock_sidecar PRIVATE wayland-server dl pthread)
         else()

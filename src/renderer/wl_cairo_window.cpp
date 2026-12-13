@@ -1251,7 +1251,7 @@ void WlCairoWindow::onSurfaceInput(TouchPhase phase, double sx, double sy, int64
         else if (phase == TouchPhase::Up || phase == TouchPhase::Cancel) mPointerDown = false;
     }
 #if defined(OF_DISPLAY_WAYLAND)
-    if (phase == TouchPhase::Move && sx > -9000.0 && g_touch.activeId == -1 && !mPointerDown) {
+    if (phase == TouchPhase::Move && sx > -9000.0 && g_touch.activeId == -1 && !mPointerDown && !mWlTouchDown) {
         return; // hover without button/touch held
     }
 #endif
@@ -1671,9 +1671,27 @@ bool WlCairoWindow::bootstrapSelfManagedWeston(int bufW, int bufH) {
             if (logFd > STDERR_FILENO) close(logFd);
         }
 
-        const std::string ldPreload =
-            gpuRoot + "/mali/lib/libpen-mali-gbm-compat.so:" + gpuRoot + "/mali/lib/libmali.so.1";
-        const std::string ldLibPath = gpuRoot + "/mali/lib:" + gpuRoot + "/lib:/usr/lib:/lib";
+        const bool useFirmwareMali =
+            ::access("/usr/lib/libmali.so.1", R_OK) == 0 &&
+            ::access("/sys/module/pen_gpu_platform", F_OK) != 0;
+        std::string ldPreload = gpuRoot + "/mali/lib/libpen-mali-gbm-compat.so:";
+        std::string ldLibPath;
+        if (useFirmwareMali) {
+            if (::access("/usr/lib/libmali_hook.so.1", R_OK) == 0) {
+                ldPreload += "/usr/lib/libmali_hook.so.1:";
+            }
+            ldPreload += "/usr/lib/libmali.so.1";
+            for (const char* fwLib : {"/usr/lib/libgbm.so.1", "/usr/lib/libEGL.so.1", "/usr/lib/libGLESv2.so.2"}) {
+                if (::access(fwLib, R_OK) == 0) {
+                    ldPreload += ":";
+                    ldPreload += fwLib;
+                }
+            }
+            ldLibPath = gpuRoot + "/lib:/usr/lib:/lib";
+        } else {
+            ldPreload += gpuRoot + "/mali/lib/libmali.so.1";
+            ldLibPath = gpuRoot + "/mali/lib:" + gpuRoot + "/lib:/usr/lib:/lib";
+        }
         const std::string modMap =
             "drm-backend.so=" + gpuRoot + "/weston-modules/drm-backend.so;"
             "gl-renderer.so=" + gpuRoot + "/weston-modules/gl-renderer.so;"
@@ -1814,6 +1832,24 @@ void WlCairoWindow::initWaylandEvdevFallback() {
     mWlEvdevHasCoords = false;
     mWlEvdevSyntheticFrame = false;
 
+    auto scaleInitAxis = [](int val, int minV, int maxV, int span, int tpOffset) -> int {
+        if (maxV <= minV || span <= 1) return val;
+        if (minV == 0 && (maxV == span || maxV + 1 == span)) return val;
+        if (minV == 0 && tpOffset > 0 && (maxV + 1 >= span + tpOffset) &&
+            (maxV + 1 <= span + tpOffset * 2 + 32)) {
+            return val;
+        }
+        double norm = static_cast<double>(val - minV) / static_cast<double>(maxV - minV);
+        return static_cast<int>(norm * static_cast<double>(span - 1) + 0.5);
+    };
+    const int xInitSpan = (mWlTpDirection == 90 || mWlTpDirection == 270) ? mBufH : mBufW;
+    const int yInitSpan = (mWlTpDirection == 90 || mWlTpDirection == 270) ? mBufW : mBufH;
+
+    struct input_absinfo absSlot{};
+    if (ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &absSlot) == 0 && absSlot.value >= 0) {
+        mWlEvdevSlot = absSlot.value;
+    }
+
     struct input_absinfo absX{}, absY{};
     if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &absX) == 0 &&
         ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &absY) == 0 &&
@@ -1822,6 +1858,8 @@ void WlCairoWindow::initWaylandEvdevFallback() {
         mWlEvdevMaxX = absX.maximum;
         mWlEvdevMinY = absY.minimum;
         mWlEvdevMaxY = absY.maximum;
+        mWlLastRawX = scaleInitAxis(absX.value, mWlEvdevMinX, mWlEvdevMaxX, xInitSpan, mWlTpXOffset);
+        mWlLastRawY = scaleInitAxis(absY.value, mWlEvdevMinY, mWlEvdevMaxY, yInitSpan, mWlTpYOffset);
     } else if (ioctl(fd, EVIOCGABS(ABS_X), &absX) == 0 &&
                ioctl(fd, EVIOCGABS(ABS_Y), &absY) == 0 &&
                absX.maximum > absX.minimum && absY.maximum > absY.minimum) {
@@ -1829,6 +1867,8 @@ void WlCairoWindow::initWaylandEvdevFallback() {
         mWlEvdevMaxX = absX.maximum;
         mWlEvdevMinY = absY.minimum;
         mWlEvdevMaxY = absY.maximum;
+        mWlLastRawX = scaleInitAxis(absX.value, mWlEvdevMinX, mWlEvdevMaxX, xInitSpan, mWlTpXOffset);
+        mWlLastRawY = scaleInitAxis(absY.value, mWlEvdevMinY, mWlEvdevMaxY, yInitSpan, mWlTpYOffset);
     }
     fprintf(stderr, "[OpenFalcon/Wayland] Direct evdev touch enabled: %s (fd=%d, tpDir=%d, range=[%d..%d]x[%d..%d])\n",
             dev.c_str(), mWlEvdevFd, mWlTpDirection, mWlEvdevMinX, mWlEvdevMaxX, mWlEvdevMinY, mWlEvdevMaxY);
@@ -1886,7 +1926,9 @@ void WlCairoWindow::drainWaylandEvdevEvents() {
     };
 
     bool syncPendingDown = false;
+    bool explicitBtnTouchDown = false;
     bool syncPendingUp = false;
+    bool frameHasSyntheticCoord = false;
     bool havePendingMove = false;
     int pendingMoveX = mWlLastRawX;
     int pendingMoveY = mWlLastRawY;
@@ -1895,7 +1937,14 @@ void WlCairoWindow::drainWaylandEvdevEvents() {
     struct input_event ev[64];
     for (;;) {
         ssize_t n = read(mWlEvdevFd, ev, sizeof(ev));
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == ENODEV) {
+                closeWaylandEvdevFallback();
+                return;
+            }
+            break;
+        }
+        if (n == 0) break;
         size_t count = static_cast<size_t>(n) / sizeof(struct input_event);
         for (size_t i = 0; i < count; ++i) {
             const auto &e = ev[i];
@@ -1904,6 +1953,7 @@ void WlCairoWindow::drainWaylandEvdevEvents() {
                     mWlEvdevSlot = e.value;
                 } else if (mWlEvdevSlot == 0 && (e.code == ABS_MT_POSITION_X || e.code == ABS_X)) {
                     if (isSyntheticTapCoord(e.value, mWlEvdevMaxX, xTargetSpan)) {
+                        frameHasSyntheticCoord = true;
                         mWlEvdevSyntheticFrame = true;
                     } else {
                         mWlLastRawX = scaleAxis(e.value, mWlEvdevMinX, mWlEvdevMaxX, xTargetSpan, mWlTpXOffset);
@@ -1911,6 +1961,7 @@ void WlCairoWindow::drainWaylandEvdevEvents() {
                     }
                 } else if (mWlEvdevSlot == 0 && (e.code == ABS_MT_POSITION_Y || e.code == ABS_Y)) {
                     if (isSyntheticTapCoord(e.value, mWlEvdevMaxY, yTargetSpan)) {
+                        frameHasSyntheticCoord = true;
                         mWlEvdevSyntheticFrame = true;
                     } else {
                         mWlLastRawY = scaleAxis(e.value, mWlEvdevMinY, mWlEvdevMaxY, yTargetSpan, mWlTpYOffset);
@@ -1921,24 +1972,45 @@ void WlCairoWindow::drainWaylandEvdevEvents() {
                     else syncPendingUp = true;
                 }
             } else if (e.type == EV_KEY && e.code == BTN_TOUCH) {
-                if (e.value != 0) syncPendingDown = true;
-                else syncPendingUp = true;
+                if (e.value != 0) {
+                    syncPendingDown = true;
+                    explicitBtnTouchDown = true;
+                } else {
+                    syncPendingUp = true;
+                }
             } else if (e.type == EV_SYN && e.code == SYN_REPORT) {
+                if (!frameHasSyntheticCoord && mWlEvdevHasCoords) {
+                    mWlEvdevSyntheticFrame = false;
+                }
                 if (mWlEvdevSyntheticFrame) {
+                    if (syncPendingUp && mWlTouchDown) {
+                        mWlTouchDown = false;
+                        havePendingMove = false;
+                        emitMappedWaylandEvdevTouch(TouchPhase::Up, mWlLastRawX, mWlLastRawY, monotonicMs());
+                    }
                     if (syncPendingUp && !mWlTouchDown) mWlEvdevSyntheticFrame = false;
                     else if (!syncPendingDown) mWlEvdevSyntheticFrame = false;
+                    frameHasSyntheticCoord = false;
                     mWlEvdevHasCoords = false;
                     syncPendingDown = false;
+                    explicitBtnTouchDown = false;
                     syncPendingUp = false;
                     continue;
                 }
                 int64_t evMs = monotonicMs();
+                if (syncPendingDown && mWlTouchDown && (explicitBtnTouchDown || !syncPendingUp)) {
+                    // Recover if an interrupted prior touch or slot transition left mWlTouchDown asserted.
+                    mWlTouchDown = false;
+                    havePendingMove = false;
+                    emitMappedWaylandEvdevTouch(TouchPhase::Cancel, mWlLastRawX, mWlLastRawY, evMs);
+                }
                 if (syncPendingDown && !mWlTouchDown) {
                     mWlTouchDown = true;
                     syncPendingDown = false;
                     havePendingMove = false;
                     emitMappedWaylandEvdevTouch(TouchPhase::Down, mWlLastRawX, mWlLastRawY, evMs);
-                } else if (syncPendingUp && mWlTouchDown) {
+                }
+                if (syncPendingUp && mWlTouchDown) {
                     if (havePendingMove) {
                         emitMappedWaylandEvdevTouch(TouchPhase::Move, pendingMoveX, pendingMoveY, pendingMoveMs);
                         havePendingMove = false;
@@ -1946,14 +2018,16 @@ void WlCairoWindow::drainWaylandEvdevEvents() {
                     mWlTouchDown = false;
                     syncPendingUp = false;
                     emitMappedWaylandEvdevTouch(TouchPhase::Up, mWlLastRawX, mWlLastRawY, evMs);
-                } else if (mWlTouchDown && mWlEvdevHasCoords) {
+                } else if (!syncPendingDown && !syncPendingUp && mWlTouchDown && mWlEvdevHasCoords) {
                     havePendingMove = true;
                     pendingMoveX = mWlLastRawX;
                     pendingMoveY = mWlLastRawY;
                     pendingMoveMs = evMs;
                 }
+                frameHasSyntheticCoord = false;
                 mWlEvdevHasCoords = false;
                 syncPendingDown = false;
+                explicitBtnTouchDown = false;
                 syncPendingUp = false;
             }
         }
@@ -2267,7 +2341,8 @@ void WlCairoWindow::processPollEvents(const std::vector<struct pollfd> &pfds, si
 #elif defined(OF_DISPLAY_SHM_PROXY)
     if (mShmProxy) mShmProxy->processPollEvents(pfds, startIdx);
 #elif defined(OF_DISPLAY_WAYLAND)
-    if (mWlEvdevFd >= 0 && startIdx < pfds.size() && (pfds[startIdx].revents & POLLIN)) {
+    if (mWlEvdevFd >= 0 && startIdx < pfds.size() &&
+        (pfds[startIdx].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
         drainWaylandEvdevEvents();
     }
 #else
@@ -2280,16 +2355,16 @@ void WlCairoWindow::setScreenPower(bool on) {
 #if defined(OF_DISPLAY_KMS)
     if (mKms) mKms->setScreenPower(on);
 #elif defined(OF_DISPLAY_WAYLAND)
-    if (on && mWlScreenPowerOff) {
-        if (access("/usr/bin/hal-screen", X_OK) == 0) {
-            (void)system("/usr/bin/hal-screen on >/dev/null 2>&1");
-        }
-        mWlScreenPowerOff = false;
-    } else if (!on && !mWlScreenPowerOff) {
-        if (access("/usr/bin/hal-screen", X_OK) == 0) {
-            (void)system("/usr/bin/hal-screen off >/dev/null 2>&1");
-        }
-        mWlScreenPowerOff = true;
+    // Hardware /usr/bin/hal-screen transitions are owned by DeviceHalHub::setScreenOff to avoid racing duplicate calls.
+    if (!on && mWlTouchDown) {
+        mWlTouchDown = false;
+        mWlEvdevHasCoords = false;
+        mWlEvdevSyntheticFrame = false;
+        emitMappedWaylandEvdevTouch(TouchPhase::Cancel, mWlLastRawX, mWlLastRawY, monotonicMs());
+    }
+    mWlScreenPowerOff = !on;
+    if (on) {
+        mDirty = true;
     }
 #else
     (void)on;

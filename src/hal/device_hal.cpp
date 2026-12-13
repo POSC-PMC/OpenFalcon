@@ -304,6 +304,23 @@ void syncWestonSpinConf(PenGripHand hand, const RuntimePlatformProfile &prof, bo
 #endif
 }
 
+void resumeKnownTouchscreenNodes() {
+    static const char *const kTouchSuspendNodes[] = {
+        "/sys/devices/platform/ff220000.spi/spi_master/spi0/spi0.0/sitronix_ts_spi.0/ts_suspend",
+        "/sys/devices/platform/4190000.spi1/spi_master/spi1/spi1.0/sitronix_ts_spi.0/ts_suspend",
+        "/sys/kernel/touchscreen/tp_suspend",
+        "/sys/kernel/debug/touchscreen/suspend",
+    };
+    for (const char *path : kTouchSuspendNodes) {
+        if (::access(path, W_OK) == 0) {
+            const std::string cur = readSmallText(path);
+            if (cur != "0" && cur != "false") {
+                writeSmallText(path, "0\n");
+            }
+        }
+    }
+}
+
 } // namespace
 
 const char *audioOutputKindToString(AudioOutputKind kind) {
@@ -354,6 +371,15 @@ void DeviceHalHub::init(const RuntimePlatformProfile &profile, WlCairoWindow *wi
         syncWestonSpinConf(window->gripHand(), profile, /*forceCreate=*/true);
     } else if (hasSavedGripHandPref() && window && profile.supportsLeftHandMode) {
         syncWestonSpinConf(window->gripHand(), profile, /*forceCreate=*/false);
+    }
+    if (mEnableKeyMonitor || (::access("/usr/bin/hal-screen", X_OK) == 0)) {
+        // Recover touch input if a prior hal-screen session left ts_suspend asserted (e.g. RK3562 Y02-1),
+        // only when panel backlight is powered so an unpowered TDDI IC is not poked over SPI.
+        const std::string bootBl = readSmallText(resolveBacklightBrightnessPath());
+        const int bootBlVal = !bootBl.empty() ? std::atoi(bootBl.c_str()) : 1;
+        if (bootBlVal > 0 || (::access("/usr/bin/hal-screen", X_OK) != 0)) {
+            resumeKnownTouchscreenNodes();
+        }
     }
     refreshAudioRoute(/*triggerCallbacks=*/false);
     std::fprintf(stderr, "[OpenFalcon/HAL] Initialized audio route: kind=%s pcm='%s' dev='%s' keyMon=%d\n",
@@ -1361,9 +1387,11 @@ bool DeviceHalHub::isScreenOff() const {
         return false;
     }
 
-    const bool hasHalScreen = (::access("/usr/bin/hal-screen", X_OK) == 0);
-    const bool hasScreenOnoff = (::access("/usr/bin/screen_onoff", X_OK) == 0);
-    if (!hasHalScreen && !hasScreenOnoff && !blBright.empty() && std::atoi(blBright.c_str()) > 0) {
+    // Some platforms (e.g. RK3562 Y02-1 X7 Pro) have /usr/bin/hal-screen using modetest DPMS
+    // without writing /tmp/.weston_drm.conf. If bl_power is active (0 or absent) and brightness > 0
+    // outside the brief transition guard, the display is physically on (including external wakes).
+    if ((blPower.empty() || std::atoi(blPower.c_str()) == 0) &&
+        !blBright.empty() && std::atoi(blBright.c_str()) > 0) {
         mLogicalScreenOff.store(false, std::memory_order_release);
         return false;
     }
@@ -1420,25 +1448,56 @@ bool DeviceHalHub::setScreenOff(bool off) {
         return true;
     }
 
-    // Immediate panel wake for minimal power-key wake latency, then restore brightness & Wi-Fi/BT state.
-    writeSmallText(resolveBacklightPowerPath(), "0\n");
+    // Never write to sitronix_ts_spi.0/ts_suspend before /usr/bin/hal-screen on powers the MIPI-DSI bridge,
+    // or TDDI SPI firmware download fails (`sitronix_spi_hdl_fw fail`).
+    if (!hasHalScreen) {
+        resumeKnownTouchscreenNodes();
+        writeSmallText(resolveBacklightPowerPath(), "0\n");
+    }
     if (hasWestonConf) {
         writeSmallText("/tmp/.weston_drm.conf", "compositor:state:on\n");
     }
-    const std::string wakeBlTxt = readSmallText(resolveBacklightBrightnessPath());
-    const int wakeBlRaw = !wakeBlTxt.empty() ? std::atoi(wakeBlTxt.c_str()) : -1;
-    if ((!hasHalScreen && !hasScreenOnoff) || wakeBlRaw == 0) {
-        int restoreRaw = mSavedPreOffBrightnessRaw.load(std::memory_order_acquire);
-        if (restoreRaw <= 0) restoreRaw = std::max(12, mCachedBrightnessRaw);
-        writeSmallText(resolveBacklightBrightnessPath(), (std::to_string(restoreRaw) + "\n").c_str());
+    int restoreRaw = mSavedPreOffBrightnessRaw.load(std::memory_order_acquire);
+    if (restoreRaw <= 0) restoreRaw = std::max(12, mCachedBrightnessRaw);
+    const std::string blPath = resolveBacklightBrightnessPath();
+    if (!hasHalScreen && !hasScreenOnoff) {
+        const std::string wakeBlTxt = readSmallText(blPath);
+        const int wakeBlRaw = !wakeBlTxt.empty() ? std::atoi(wakeBlTxt.c_str()) : -1;
+        if (wakeBlRaw <= 0) {
+            writeSmallText(blPath, (std::to_string(restoreRaw) + "\n").c_str());
+        }
     }
     if (hasHalScreen) {
-        spawnDetachedShell(
+        std::string cmd =
             "/usr/bin/hal-screen on; "
+            "for p in "
+            "/sys/devices/platform/ff220000.spi/spi_master/spi0/spi0.0/sitronix_ts_spi.0/ts_suspend "
+            "/sys/devices/platform/4190000.spi1/spi_master/spi1/spi1.0/sitronix_ts_spi.0/ts_suspend "
+            "/sys/kernel/touchscreen/tp_suspend "
+            "/sys/kernel/debug/touchscreen/suspend; do "
+            "if [ -w \"$p\" ]; then "
+            "for _i in 1 2 3 4 5; do "
+            "cur=$(cat \"$p\" 2>/dev/null); "
+            "case \"$cur\" in 0|false) break ;; esac; "
+            "usleep 20000 2>/dev/null || sleep 1; "
+            "done; "
+            "cur=$(cat \"$p\" 2>/dev/null); "
+            "case \"$cur\" in 0|false) ;; *) echo 0 > \"$p\" ;; esac; fi; done; ";
+        if (!blPath.empty()) {
+            cmd += "b=$(cat '" + blPath + "' 2>/dev/null || echo 0); "
+                   "[ \"${b:-0}\" -le 0 ] 2>/dev/null && echo " + std::to_string(restoreRaw) + " > '" + blPath + "'; ";
+        }
+        cmd +=
             "if [ -e /tmp/.bes2600_suspended ] || [ -e /tmp/wifi_status ]; then /usr/bin/system_post_wakeup; fi; "
-            "if [ -x /usr/bin/hal-gsensor ]; then /usr/bin/hal-gsensor wakeup 0; fi");
+            "if [ -x /usr/bin/hal-gsensor ]; then /usr/bin/hal-gsensor wakeup 0; fi";
+        spawnDetachedShell(cmd.c_str());
     } else if (hasScreenOnoff) {
-        spawnDetachedShell("/usr/bin/screen_onoff on");
+        std::string cmd = "/usr/bin/screen_onoff on";
+        if (!blPath.empty()) {
+            cmd += "; b=$(cat '" + blPath + "' 2>/dev/null || echo 0); "
+                   "[ \"${b:-0}\" -le 0 ] 2>/dev/null && echo " + std::to_string(restoreRaw) + " > '" + blPath + "'";
+        }
+        spawnDetachedShell(cmd.c_str());
     }
 
     std::function<void()> wakeCb;

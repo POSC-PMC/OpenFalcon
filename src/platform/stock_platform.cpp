@@ -172,7 +172,10 @@ public:
 
         JQuick::registerInjectKeyEventFunc([](JQuick::KeyAction action, KeyCode /*code*/, int /*flags*/) -> bool {
             if (action == JQuick::KeyDown && g_stockWin) {
-                // Ensure fresh frame is presented immediately when Power button wakes DSI/DPI panel from DPMS Off
+                // Ensure fresh frame and hardware wake when a key wakes DSI/DPI panel from DPMS Off
+                if (DeviceHalHub::instance().isScreenOff()) {
+                    DeviceHalHub::instance().setScreenOff(false);
+                }
                 g_stockWin->setScreenPower(true);
                 g_stockWin->markDirty();
             }

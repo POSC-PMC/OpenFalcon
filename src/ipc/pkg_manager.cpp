@@ -122,7 +122,10 @@ bool evaluateDesktopVisibility(JSContext *ctx, JSValueConst propsObj) {
     } else if (JS_IsObject(addDesk)) {
         const auto &prof = activeDeviceProfile();
         std::string activePlat = prof.platformId;
-        JQuick::getEnv(activePlat);
+        std::string envPlat;
+        if (JQuick::getEnv(envPlat) == 0 && !envPlat.empty()) {
+            activePlat = envPlat;
+        }
         JSValue pv = JS_GetPropertyStr(ctx, addDesk, activePlat.c_str());
         if (JS_IsBool(pv)) {
             vis = JS_ToBool(ctx, pv) != 0;
@@ -393,9 +396,17 @@ bool isSystemShellOrOverlayAppId(const std::string &appId) {
 bool evalAddDesktopJsonForPlatform(const JQuick::Json &ad, const std::string &platformId, bool defVal = true) {
     if (ad.is_bool()) return ad.bool_value();
     if (ad.is_string()) return ad.string_value() != "false";
-    if (ad.is_object() && !platformId.empty()) {
-        const JQuick::Json &pv = ad[platformId];
-        if (pv.is_bool()) return pv.bool_value();
+    if (ad.is_object()) {
+        if (!platformId.empty()) {
+            const JQuick::Json &pv = ad[platformId];
+            if (pv.is_bool()) return pv.bool_value();
+        }
+        const auto &prof = activeDeviceProfile();
+        for (const auto &fbPlat : prof.desktopFallbackPlatforms) {
+            if (fbPlat.empty() || fbPlat == platformId) continue;
+            const JQuick::Json &fbv = ad[fbPlat];
+            if (fbv.is_bool()) return fbv.bool_value();
+        }
     }
     return defVal;
 }

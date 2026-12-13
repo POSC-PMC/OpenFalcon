@@ -105,12 +105,15 @@
     "alsaCard": 0,
     "alsaVolumeControl": "Master",
     "alsaFallbackControl": "DAC Playback Volume",
+    "alsaCapturePcm": "softvol_cap",
+    "batteryPaths": ["/sys/class/power_supply/battery"],
     "volumeCurve": "linear_percent",
     "powerKeyCode": 116,
     "homeKeyCodes": [102]
   },
   "quirks": {
     "readOnlyStockFs": true,
+    "useStockFalconSidecar": true,
     "useStockJsapiExport": true,
     "useStockPackageBridge": true,
     "resolveHomeAliasFromRegistry": true,

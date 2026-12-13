@@ -1295,6 +1295,31 @@ public:
             if (::access("/usr/lib", F_OK) == 0) {
                 libDirs.push_back("/usr/lib");
             }
+            if (::access("/usr/lib/libEGL.so.1", R_OK) != 0) {
+                const char* gpuRuntimeEnv = std::getenv("OPENFALCON_GPU_RUNTIME");
+                const std::string hostBinDir = executableDir();
+                std::vector<std::string> gpuCandidates;
+                if (gpuRuntimeEnv && *gpuRuntimeEnv) {
+                    gpuCandidates.emplace_back(gpuRuntimeEnv);
+                }
+                if (!hostBinDir.empty()) {
+                    gpuCandidates.push_back(hostBinDir + "/../gpu-runtime");
+                    gpuCandidates.push_back(hostBinDir + "/gpu-runtime");
+                }
+                gpuCandidates.emplace_back("/userdisk/openfalcon/gpu-runtime");
+                gpuCandidates.emplace_back("/userdata/openfalcon/gpu-runtime");
+                for (const auto& gpuRoot : gpuCandidates) {
+                    const std::string maliDir = gpuRoot + "/mali/lib";
+                    if (::access(maliDir.c_str(), F_OK) == 0) {
+                        libDirs.push_back(maliDir);
+                        const std::string gpuLibDir = gpuRoot + "/lib";
+                        if (::access(gpuLibDir.c_str(), F_OK) == 0) {
+                            libDirs.push_back(gpuLibDir);
+                        }
+                        break;
+                    }
+                }
+            }
             if (!mediaMpvDir.empty()) {
                 std::string mpvFallback = mediaMpvDir + "/lib/fallback";
                 if (::access(mpvFallback.c_str(), F_OK) == 0) {
@@ -2408,6 +2433,9 @@ public:
 
         mWindow.setTouchCallback([this](openfalcon::TouchPhase phase, float lx, float ly, int64_t eventTimeMs) {
             if (mBackend && mBackend->isScreenOff()) {
+                if (mPanelSlide.active) {
+                    cancelPanelSlide();
+                }
                 return;
             }
             if (phase == openfalcon::TouchPhase::Down && mPanelSlide.active && mPanelSlide.settling) {
@@ -2717,6 +2745,7 @@ public:
                     postMainCallback([this]() {
                         if (mWindow.isPowerMenuActive()) {
                             mWindow.closePowerMenu();
+                            mWindow.markDirty();
                             return;
                         }
                         if (mWindow.isImeActive() && mWindow.isImeVoiceRecording()) {
@@ -2759,6 +2788,9 @@ public:
                             mWindow.markDirty();
                             return;
                         }
+                        if (mPanelSlide.active) {
+                            cancelPanelSlide();
+                        }
                         if (mBackend) {
                             mBackend->setScreenOff(true);
                         } else {
@@ -2773,6 +2805,9 @@ public:
                         mWindow.openPowerMenu([this](openfalcon::PowerAction act) {
                             switch (act) {
                                 case openfalcon::PowerAction::ScreenOff:
+                                    if (mPanelSlide.active) {
+                                        cancelPanelSlide();
+                                    }
                                     if (mBackend) {
                                         mBackend->setScreenOff(true);
                                     } else {
@@ -4168,6 +4203,9 @@ public:
             int64_t nextPowerMs = mBackend ? mBackend->checkTimers(now) : -1;
             drainCustomEnvUpdates();
             const bool screenOff = mBackend && mBackend->isScreenOff();
+            if (screenOff && mPanelSlide.active) {
+                cancelPanelSlide();
+            }
 
             openfalcon::DomBridge *fgDom = activeDom();
             int64_t nextPanelSlideMs = (!screenOff) ? tickPanelSlide(now) : -1;
@@ -4540,7 +4578,17 @@ public:
                                 mBackend->setScreenOff(false);
                             }
                             if (navPage == "__stock_resumed__") {
-                                if (!navApp.empty() && shouldCaptureImeOcr()) {
+                                const bool isBgStockDaemon =
+                                    (navApp == "8001671616562847" ||
+                                     navApp == "8080282263329158" ||
+                                     navApp == "8080282888534774" ||
+                                     navApp == "8001666679481944");
+                                if (isBgStockDaemon &&
+                                    !(mSession && mSession->isStockSidecarProxy && mCurrentAppId == navApp)) {
+                                    if (!(mSession && mSession->isStockSidecarProxy) && mStockSidecar) {
+                                        mStockSidecar->sendLifecycleShow(false);
+                                    }
+                                } else if (!navApp.empty() && shouldCaptureImeOcr()) {
                                     if (mStockSidecar) {
                                         mStockSidecar->sendLifecycleShow(false);
                                         mStockSidecar->sendSetImeCapture(true);
@@ -4573,7 +4621,17 @@ public:
                             } else {
                                 std::string target = navApp.empty() ? popPreviousAppOrHome() : navApp;
                                 std::string pg = navPage.empty() ? std::string("index") : navPage;
-                                launchApp(target, pg, /*forceCloseCurrent=*/navForce, /*recordBackStack=*/!navForce);
+                                const bool isSysUiTarget =
+                                    (target == "openfalcon-sysui" ||
+                                     (!mProfile.topPanelAppId.empty() && target == mProfile.topPanelAppId));
+                                const bool stockInFg = (mSession && mSession->isStockSidecarProxy);
+                                if (isSysUiTarget && !stockInFg) {
+                                    fprintf(stderr,
+                                            "[OpenFalcon] Ignored unsolicited stock sidecar panel nav '%s' while '%s' is foreground\n",
+                                            target.c_str(), mCurrentAppId.c_str());
+                                } else {
+                                    launchApp(target, pg, /*forceCloseCurrent=*/navForce, /*recordBackStack=*/!navForce);
+                                }
                             }
                         }
                     } else if (mStockSidecar->hasExited()) {
@@ -4679,6 +4737,7 @@ private:
     bool isProtectedResidentApp(const std::string &appId) const {
         if (appId.empty()) return false;
         if (appId == mHomeAppId) return true;
+        if (appId == "openpen-home" && !mHomeAppDir.empty()) return true;
         return mProfile.isProtectedResidentApp(appId);
     }
 

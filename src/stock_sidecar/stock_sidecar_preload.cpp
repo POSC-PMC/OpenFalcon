@@ -10,13 +10,12 @@
 #include "openfalcon/subengine_ipc.h"
 #include "openfalcon/stock_ocr_voice.h"
 
-#if defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND
-#include <wayland-server-core.h>
-#include <wayland-server-protocol.h>
-#else
 #include <linux/fb.h>
 #include <linux/input.h>
 #include <poll.h>
+#if defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND
+#include <wayland-server-core.h>
+#include <wayland-server-protocol.h>
 #endif
 
 #include <algorithm>
@@ -129,6 +128,14 @@ int g_yOffset = 107;
 int g_surfaceW = 960;
 int g_surfaceH = 480;
 
+enum class SidecarDisplayMode {
+    Wayland,
+    FbdevEvdev,
+    DrmEvdev,
+};
+
+SidecarDisplayMode g_displayMode = SidecarDisplayMode::FbdevEvdev;
+
 #if defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND
 struct wl_display *g_wlDisplay = nullptr;
 struct wl_event_loop *g_wlLoop = nullptr;
@@ -139,7 +146,196 @@ bool g_wlThreadStarted = false;
 struct wl_resource *g_mainSurface = nullptr;
 struct wl_resource *g_touchResources[kMaxTouchResources] = {};
 size_t g_touchResourceCount = 0;
-#else
+#endif
+
+// --- Shared fbdev / drm + evdev headless sidecar state ---
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+#ifndef DRM_IOCTL_BASE
+#define DRM_IOCTL_BASE 'd'
+#endif
+#ifndef DRM_IO
+#define DRM_IO(nr) _IO(DRM_IOCTL_BASE, nr)
+#endif
+#ifndef DRM_IOR
+#define DRM_IOR(nr, type) _IOR(DRM_IOCTL_BASE, nr, type)
+#endif
+#ifndef DRM_IOW
+#define DRM_IOW(nr, type) _IOW(DRM_IOCTL_BASE, nr, type)
+#endif
+#ifndef DRM_IOWR
+#define DRM_IOWR(nr, type) _IOWR(DRM_IOCTL_BASE, nr, type)
+#endif
+
+struct OfDrmGetCap {
+    uint64_t capability;
+    uint64_t value;
+};
+struct OfDrmSetClientCap {
+    uint64_t capability;
+    uint64_t value;
+};
+struct OfDrmModeCreateDumb {
+    uint32_t height;
+    uint32_t width;
+    uint32_t bpp;
+    uint32_t flags;
+    uint32_t handle;
+    uint32_t pitch;
+    uint64_t size;
+};
+struct OfDrmModeMapDumb {
+    uint32_t handle;
+    uint32_t pad;
+    uint64_t offset;
+};
+struct OfDrmModeDestroyDumb {
+    uint32_t handle;
+};
+struct OfDrmVersion {
+    int version_major;
+    int version_minor;
+    int version_patchlevel;
+    size_t name_len;
+    char *name;
+    size_t date_len;
+    char *date;
+    size_t desc_len;
+    char *desc;
+};
+struct OfDrmUnique {
+    size_t unique_len;
+    char *unique;
+};
+struct OfDrmGemClose {
+    uint32_t handle;
+    uint32_t pad;
+};
+
+static_assert(sizeof(OfDrmModeCreateDumb) == 32, "OfDrmModeCreateDumb size");
+static_assert(sizeof(OfDrmModeMapDumb) == 16, "OfDrmModeMapDumb size");
+
+struct OfDrmModeInfo {
+    uint32_t clock;
+    uint16_t hdisplay, hsync_start, hsync_end, htotal, hskew;
+    uint16_t vdisplay, vsync_start, vsync_end, vtotal, vscan;
+    uint32_t vrefresh;
+    uint32_t flags;
+    uint32_t type;
+    char name[32];
+};
+static_assert(sizeof(OfDrmModeInfo) == 68, "OfDrmModeInfo size");
+
+struct OfDrmModeRes {
+    int count_fbs;
+    uint32_t *fbs;
+    int count_crtcs;
+    uint32_t *crtcs;
+    int count_connectors;
+    uint32_t *connectors;
+    int count_encoders;
+    uint32_t *encoders;
+    uint32_t min_width, max_width;
+    uint32_t min_height, max_height;
+};
+
+struct OfDrmModeConnector {
+    uint32_t connector_id;
+    uint32_t encoder_id;
+    uint32_t connector_type;
+    uint32_t connector_type_id;
+    int connection;
+    uint32_t mmWidth, mmHeight;
+    int subpixel;
+    int count_modes;
+    OfDrmModeInfo *modes;
+    int count_props;
+    uint32_t *props;
+    uint64_t *prop_values;
+    int count_encoders;
+    uint32_t *encoders;
+};
+
+struct OfDrmModeEncoder {
+    uint32_t encoder_id;
+    uint32_t encoder_type;
+    uint32_t crtc_id;
+    uint32_t possible_crtcs;
+    uint32_t possible_clones;
+};
+
+struct OfDrmModeCrtc {
+    uint32_t crtc_id;
+    uint32_t buffer_id;
+    uint32_t x, y, width, height;
+    int mode_valid;
+    OfDrmModeInfo mode;
+    int gamma_size;
+};
+
+struct OfDrmModePlaneRes {
+    uint32_t count_planes;
+    uint32_t *planes;
+};
+
+struct OfDrmModePlane {
+    uint32_t count_formats;
+    uint32_t *formats;
+    uint32_t plane_id;
+    uint32_t crtc_id;
+    uint32_t fb_id;
+    uint32_t crtc_x, crtc_y;
+    uint32_t x, y;
+    uint32_t possible_crtcs;
+    uint32_t gamma_size;
+};
+
+struct OfDrmModeObjectProperties {
+    uint32_t count_props;
+    uint32_t *props;
+    uint64_t *prop_values;
+};
+
+struct OfDrmModePropertyRes {
+    uint32_t prop_id;
+    uint32_t flags;
+    char name[32];
+    int count_values;
+    uint64_t *values;
+    int count_enums;
+    void *enums;
+    int count_blobs;
+    uint32_t *blob_ids;
+};
+
+struct VirtualDrmDumbBuf {
+    uint32_t handle = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t bpp = 32;
+    uint32_t pitch = 0;
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    uint8_t *map = nullptr;
+};
+
+struct VirtualDrmFb {
+    uint32_t fbId = 0;
+    uint32_t handle = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t pitch = 0;
+    uint32_t fourcc = 0x34325241u; // AR24
+};
+
+constexpr uint32_t kVirtDrmConnId = 70;
+constexpr uint32_t kVirtDrmEncId = 71;
+constexpr uint32_t kVirtDrmCrtcId = 50;
+constexpr uint32_t kVirtDrmPlaneId = 40;
+constexpr uint32_t kVirtDrmPropZposId = 30;
+constexpr uint32_t kVirtDrmPropTypeId = 31;
+
 int g_fbRotation = 270;
 int g_tpDirection = 270;
 int g_tpXOffset = 113;
@@ -152,6 +348,21 @@ uint8_t *g_vfbMap = nullptr;
 size_t g_vfbSize = 0;
 struct fb_fix_screeninfo g_vfbFix{};
 struct fb_var_screeninfo g_vfbVar{};
+
+int g_vdrmMemfd = -1;
+char g_drmDevPath[256] = "/dev/dri/card0";
+char g_drmRealPath[256] = "";
+uint32_t g_vdrmPhysW = 280;
+uint32_t g_vdrmPhysH = 936;
+uint64_t g_vdrmNextOffset = 0;
+uint32_t g_vdrmNextHandle = 1;
+uint32_t g_vdrmNextFbId = 101;
+uint32_t g_vdrmCurrentFbId = 0;
+std::unordered_set<int> g_vdrmFds;
+std::unordered_map<uint32_t, VirtualDrmDumbBuf> g_vdrmDumbBufs;
+std::unordered_map<uint32_t, VirtualDrmFb> g_vdrmFbs;
+std::unordered_set<void *> g_virtualDrmAllocs;
+std::atomic<bool> g_vdrmPlaneActive{false};
 
 struct VirtualInputFdInfo {
     int writeFd = -1;
@@ -179,7 +390,6 @@ std::unordered_map<int, VirtualInputFdInfo> g_virtualInputFds;
 std::atomic<uint32_t> g_vfbPresentedSeq{0};
 pthread_t g_fbThread{};
 bool g_fbThreadStarted = false;
-#endif
 bool g_running = false;
 bool g_touchActive = false;
 
@@ -1344,11 +1554,7 @@ void emitTouchEventToWayland(uint32_t phase, float lx, float ly, int64_t tsMs) {
     wl_display_flush_clients(g_wlDisplay);
 }
 
-void emitTouchEventToSidecar(uint32_t phase, float lx, float ly, int64_t tsMs) {
-    emitTouchEventToWayland(phase, lx, ly, tsMs);
-}
-
-void emitSyntheticBackSwipe() {
+void emitSyntheticBackSwipeToWayland() {
     if (!g_wlDisplay || !g_mainSurface || g_touchResourceCount == 0) return;
     const float midY = (g_hdr && g_hdr->height > 0) ? (static_cast<float>(g_hdr->height) * 0.5f) : 133.0f;
     const int64_t t0 = monotonicMs32();
@@ -1357,12 +1563,139 @@ void emitSyntheticBackSwipe() {
     emitTouchEventToWayland(1, 72.0f, midY, t0 + 24);
     emitTouchEventToWayland(2, 72.0f, midY, t0 + 36);
 }
-#else
-// --- Direct fbdev + evdev Headless Sidecar Backend (e.g. Youdao X5 CV1826) ---
+#endif // OF_SIDECAR_HAS_WAYLAND
+
+// --- Direct fbdev / DRM + evdev Headless Sidecar Backends (e.g. X5 CV1826, X7P RK3562) ---
 
 #ifndef FBIO_WAITFORVSYNC
 #define FBIO_WAITFORVSYNC _IOW('F', 0x20, __u32)
 #endif
+
+void presentRotatedOrLinearBufferToHostShm(const uint8_t *srcBase,
+                                           uint32_t physW,
+                                           uint32_t physH,
+                                           uint32_t lineLen,
+                                           bool is16bppRgb565) {
+    if (!g_shmMap || !g_hdr || !srcBase || lineLen < 2 || physW == 0 || physH == 0) return;
+
+    const int lw = static_cast<int>(g_hdr->width);
+    const int lh = static_cast<int>(g_hdr->height);
+    const int dstStride32 = static_cast<int>(g_hdr->stride / 4);
+    if (lw <= 0 || lh <= 0 || dstStride32 < lw) return;
+
+    const int nextSlot = g_curSlot ^ 1;
+    uint32_t *dst32 = reinterpret_cast<uint32_t *>(g_shmMap + g_hdr->uiOffset[nextSlot]);
+    const int rot = ((g_fbRotation % 360) + 360) % 360;
+
+    auto rgb565ToXrgb8888 = [](uint16_t p) -> uint32_t {
+        uint32_t r = ((p >> 11) & 0x1Fu);
+        uint32_t g = ((p >> 5) & 0x3Fu);
+        uint32_t b = (p & 0x1Fu);
+        r = (r << 3) | (r >> 2);
+        g = (g << 2) | (g >> 4);
+        b = (b << 3) | (b >> 2);
+        return 0xFF000000u | (r << 16) | (g << 8) | b;
+    };
+
+    if (is16bppRgb565) {
+        const uint16_t *src16 = reinterpret_cast<const uint16_t *>(srcBase);
+        const int srcStride16 = static_cast<int>(lineLen / 2);
+        if (rot == 270 && static_cast<int>(physW) >= lh && static_cast<int>(physH) >= lw) {
+            for (int ly = 0; ly < lh; ++ly) {
+                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+                for (int lx = 0; lx < lw; ++lx) {
+                    drow[lx] = rgb565ToXrgb8888(src16[static_cast<size_t>(lw - 1 - lx) * static_cast<size_t>(srcStride16) + ly]);
+                }
+            }
+        } else if (rot == 90 && static_cast<int>(physW) >= lh && static_cast<int>(physH) >= lw) {
+            for (int ly = 0; ly < lh; ++ly) {
+                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+                for (int lx = 0; lx < lw; ++lx) {
+                    drow[lx] = rgb565ToXrgb8888(src16[static_cast<size_t>(lx) * static_cast<size_t>(srcStride16) + (lh - 1 - ly)]);
+                }
+            }
+        } else if (rot == 180 && static_cast<int>(physW) >= lw && static_cast<int>(physH) >= lh) {
+            for (int ly = 0; ly < lh; ++ly) {
+                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+                const uint16_t *srow = src16 + static_cast<size_t>(lh - 1 - ly) * static_cast<size_t>(srcStride16);
+                for (int lx = 0; lx < lw; ++lx) {
+                    drow[lx] = rgb565ToXrgb8888(srow[lw - 1 - lx]);
+                }
+            }
+        } else {
+            const int copyW = std::min<int>(lw, static_cast<int>(physW));
+            const int copyH = std::min<int>(lh, static_cast<int>(physH));
+            for (int ly = 0; ly < copyH; ++ly) {
+                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+                const uint16_t *srow = src16 + static_cast<size_t>(ly) * static_cast<size_t>(srcStride16);
+                for (int lx = 0; lx < copyW; ++lx) {
+                    drow[lx] = rgb565ToXrgb8888(srow[lx]);
+                }
+                for (int lx = copyW; lx < lw; ++lx) {
+                    drow[lx] = 0xFF000000u;
+                }
+            }
+            for (int ly = copyH; ly < lh; ++ly) {
+                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+                for (int lx = 0; lx < lw; ++lx) {
+                    drow[lx] = 0xFF000000u;
+                }
+            }
+        }
+    } else {
+        const uint32_t *src32 = reinterpret_cast<const uint32_t *>(srcBase);
+        const int vfbStride32 = static_cast<int>(lineLen / 4);
+        if (rot == 270 && static_cast<int>(physW) >= lh && static_cast<int>(physH) >= lw) {
+            for (int ly = 0; ly < lh; ++ly) {
+                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+                for (int lx = 0; lx < lw; ++lx) {
+                    drow[lx] = src32[static_cast<size_t>(lw - 1 - lx) * static_cast<size_t>(vfbStride32) + ly] | 0xFF000000u;
+                }
+            }
+        } else if (rot == 90 && static_cast<int>(physW) >= lh && static_cast<int>(physH) >= lw) {
+            for (int ly = 0; ly < lh; ++ly) {
+                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+                for (int lx = 0; lx < lw; ++lx) {
+                    drow[lx] = src32[static_cast<size_t>(lx) * static_cast<size_t>(vfbStride32) + (lh - 1 - ly)] | 0xFF000000u;
+                }
+            }
+        } else if (rot == 180 && static_cast<int>(physW) >= lw && static_cast<int>(physH) >= lh) {
+            for (int ly = 0; ly < lh; ++ly) {
+                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+                const uint32_t *srow = src32 + static_cast<size_t>(lh - 1 - ly) * static_cast<size_t>(vfbStride32);
+                for (int lx = 0; lx < lw; ++lx) {
+                    drow[lx] = srow[lw - 1 - lx] | 0xFF000000u;
+                }
+            }
+        } else {
+            const int copyW = std::min<int>(lw, static_cast<int>(physW));
+            const int copyH = std::min<int>(lh, static_cast<int>(physH));
+            for (int ly = 0; ly < copyH; ++ly) {
+                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+                const uint32_t *srow = src32 + static_cast<size_t>(ly) * static_cast<size_t>(vfbStride32);
+                for (int lx = 0; lx < copyW; ++lx) {
+                    drow[lx] = srow[lx] | 0xFF000000u;
+                }
+                for (int lx = copyW; lx < lw; ++lx) {
+                    drow[lx] = 0xFF000000u;
+                }
+            }
+            for (int ly = copyH; ly < lh; ++ly) {
+                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+                for (int lx = 0; lx < lw; ++lx) {
+                    drow[lx] = 0xFF000000u;
+                }
+            }
+        }
+    }
+
+    g_curSlot = nextSlot;
+    __atomic_store_n(&g_hdr->uiReadySlot, static_cast<uint32_t>(nextSlot), __ATOMIC_RELEASE);
+    const uint32_t seq = __atomic_add_fetch(&g_hdr->uiFrameSeq, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&g_hdr->bootDone, 1u, __ATOMIC_RELEASE);
+    g_vfbPresentedSeq.fetch_add(1u, std::memory_order_release);
+    sendHostMsg(openfalcon::OfSubMsgType::FramePresented, seq, static_cast<uint32_t>(nextSlot));
+}
 
 void presentVirtualFbToHostShm() {
     if (!g_shmMap || !g_hdr || !g_vfbMap || g_vfbSize == 0) return;
@@ -1376,72 +1709,204 @@ void presentVirtualFbToHostShm() {
         yOff = 0;
     }
 
-    const uint32_t *src32 = reinterpret_cast<const uint32_t *>(
-        g_vfbMap + static_cast<size_t>(yOff) * static_cast<size_t>(lineLen));
-    const int vfbStride32 = static_cast<int>(lineLen / 4);
-    const int lw = static_cast<int>(g_hdr->width);
-    const int lh = static_cast<int>(g_hdr->height);
-    const int dstStride32 = static_cast<int>(g_hdr->stride / 4);
-    if (lw <= 0 || lh <= 0 || dstStride32 < lw) return;
+    const uint8_t *srcBase = g_vfbMap + static_cast<size_t>(yOff) * static_cast<size_t>(lineLen);
+    presentRotatedOrLinearBufferToHostShm(srcBase, physW, physH, lineLen, g_vfbVar.bits_per_pixel == 16);
+}
 
-    const int nextSlot = g_curSlot ^ 1;
-    uint32_t *dst32 = reinterpret_cast<uint32_t *>(g_shmMap + g_hdr->uiOffset[nextSlot]);
-    const int rot = ((g_fbRotation % 360) + 360) % 360;
-
-    if (rot == 270 && static_cast<int>(physW) >= lh && static_cast<int>(physH) >= lw) {
-        for (int ly = 0; ly < lh; ++ly) {
-            uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
-            for (int lx = 0; lx < lw; ++lx) {
-                drow[lx] = src32[static_cast<size_t>(lw - 1 - lx) * static_cast<size_t>(vfbStride32) + ly] | 0xFF000000u;
-            }
-        }
-    } else if (rot == 90 && static_cast<int>(physW) >= lh && static_cast<int>(physH) >= lw) {
-        for (int ly = 0; ly < lh; ++ly) {
-            uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
-            for (int lx = 0; lx < lw; ++lx) {
-                drow[lx] = src32[static_cast<size_t>(lx) * static_cast<size_t>(vfbStride32) + (lh - 1 - ly)] | 0xFF000000u;
-            }
-        }
-    } else if (rot == 180 && static_cast<int>(physW) >= lw && static_cast<int>(physH) >= lh) {
-        for (int ly = 0; ly < lh; ++ly) {
-            uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
-            const uint32_t *srow = src32 + static_cast<size_t>(lh - 1 - ly) * static_cast<size_t>(vfbStride32);
-            for (int lx = 0; lx < lw; ++lx) {
-                drow[lx] = srow[lw - 1 - lx] | 0xFF000000u;
-            }
-        }
-    } else {
-        const int copyW = std::min<int>(lw, static_cast<int>(physW));
-        const int copyH = std::min<int>(lh, static_cast<int>(physH));
-        for (int ly = 0; ly < copyH; ++ly) {
-            uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
-            const uint32_t *srow = src32 + static_cast<size_t>(ly) * static_cast<size_t>(vfbStride32);
-            for (int lx = 0; lx < copyW; ++lx) {
-                drow[lx] = srow[lx] | 0xFF000000u;
-            }
-            for (int lx = copyW; lx < lw; ++lx) {
-                drow[lx] = 0xFF000000u;
-            }
-        }
-        for (int ly = copyH; ly < lh; ++ly) {
-            uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
-            for (int lx = 0; lx < lw; ++lx) {
-                drow[lx] = 0xFF000000u;
-            }
-        }
+void presentVirtualDrmFbToHostShm(uint32_t fbId) {
+    if (fbId == 0) return;
+    const uint8_t *srcMap = nullptr;
+    uint32_t w = 0, h = 0, pitch = 0, fourcc = 0;
+    uint64_t mapSize = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+        auto fit = g_vdrmFbs.find(fbId);
+        if (fit == g_vdrmFbs.end()) return;
+        auto dit = g_vdrmDumbBufs.find(fit->second.handle);
+        if (dit == g_vdrmDumbBufs.end() || !dit->second.map) return;
+        g_vdrmCurrentFbId = fbId;
+        srcMap = dit->second.map;
+        mapSize = dit->second.size;
+        w = fit->second.width ? fit->second.width : dit->second.width;
+        h = fit->second.height ? fit->second.height : dit->second.height;
+        pitch = fit->second.pitch ? fit->second.pitch : dit->second.pitch;
+        fourcc = fit->second.fourcc;
     }
-
-    g_curSlot = nextSlot;
-    __atomic_store_n(&g_hdr->uiReadySlot, static_cast<uint32_t>(nextSlot), __ATOMIC_RELEASE);
-    const uint32_t seq = __atomic_add_fetch(&g_hdr->uiFrameSeq, 1u, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&g_hdr->bootDone, 1u, __ATOMIC_RELEASE);
-    g_vfbPresentedSeq.fetch_add(1u, std::memory_order_release);
-    sendHostMsg(openfalcon::OfSubMsgType::FramePresented, seq, static_cast<uint32_t>(nextSlot));
+    if (!srcMap || w == 0 || h == 0 || pitch == 0) return;
+    if (static_cast<uint64_t>(pitch) * static_cast<uint64_t>(h) > mapSize) return;
+    const bool is16 = (fourcc == 0x36314752u); // RG16 / RGB565
+    presentRotatedOrLinearBufferToHostShm(srcMap, w, h, pitch, is16);
 }
 
 bool isVirtualFbPath(const char *path) {
     if (!path || !path[0]) return false;
     return std::strcmp(path, "/dev/fb0") == 0 || std::strcmp(path, "/dev/graphics/fb0") == 0;
+}
+
+bool isVirtualDrmPath(const char *path) {
+    if (!path || !path[0]) return false;
+    if (std::strcmp(path, g_drmDevPath) == 0) return true;
+    if (g_drmRealPath[0] && std::strcmp(path, g_drmRealPath) == 0) return true;
+    char resolved[PATH_MAX] = {};
+    if (::realpath(path, resolved)) {
+        if (std::strcmp(resolved, g_drmDevPath) == 0) return true;
+        if (g_drmRealPath[0] && std::strcmp(resolved, g_drmRealPath) == 0) return true;
+    }
+    return false;
+}
+
+bool isVirtualDrmFd(int fd) {
+    if (fd < 0) return false;
+    std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+    return g_vdrmFds.count(fd) > 0;
+}
+
+void registerVirtualDrmAlloc(void *p) {
+    if (!p) return;
+    std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+    g_virtualDrmAllocs.insert(p);
+}
+
+bool takeVirtualDrmAlloc(void *p) {
+    if (!p) return false;
+    std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+    return g_virtualDrmAllocs.erase(p) > 0;
+}
+
+void fillVirtualModeInfo(OfDrmModeInfo &m) {
+    std::memset(&m, 0, sizeof(m));
+    const uint16_t w = static_cast<uint16_t>(g_vdrmPhysW);
+    const uint16_t h = static_cast<uint16_t>(g_vdrmPhysH);
+    m.clock = 18000;
+    m.hdisplay = w;
+    m.hsync_start = static_cast<uint16_t>(w + 10);
+    m.hsync_end = static_cast<uint16_t>(w + 20);
+    m.htotal = static_cast<uint16_t>(w + 40);
+    m.vdisplay = h;
+    m.vsync_start = static_cast<uint16_t>(h + 4);
+    m.vsync_end = static_cast<uint16_t>(h + 8);
+    m.vtotal = static_cast<uint16_t>(h + 16);
+    m.vrefresh = 60;
+    m.flags = 0;
+    m.type = 0x48; // DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED
+    std::snprintf(m.name, sizeof(m.name), "%ux%u", g_vdrmPhysW, g_vdrmPhysH);
+}
+
+int handleVirtualDrmIoctl(unsigned long request, void *argPtr) {
+    const unsigned long req32 = request & 0xFFFFFFFFUL;
+    const unsigned long cmdVersion = static_cast<unsigned long>(DRM_IOWR(0x00, OfDrmVersion)) & 0xFFFFFFFFUL;
+    const unsigned long cmdGetUnique = static_cast<unsigned long>(DRM_IOWR(0x01, OfDrmUnique)) & 0xFFFFFFFFUL;
+    const unsigned long cmdGemClose = static_cast<unsigned long>(DRM_IOW(0x09, OfDrmGemClose)) & 0xFFFFFFFFUL;
+    const unsigned long cmdGetCap = static_cast<unsigned long>(DRM_IOWR(0x0C, OfDrmGetCap)) & 0xFFFFFFFFUL;
+    const unsigned long cmdSetClientCap = static_cast<unsigned long>(DRM_IOW(0x0D, OfDrmSetClientCap)) & 0xFFFFFFFFUL;
+    const unsigned long cmdCreateDumb = static_cast<unsigned long>(DRM_IOWR(0xB2, OfDrmModeCreateDumb)) & 0xFFFFFFFFUL;
+    const unsigned long cmdMapDumb = static_cast<unsigned long>(DRM_IOWR(0xB3, OfDrmModeMapDumb)) & 0xFFFFFFFFUL;
+    const unsigned long cmdDestroyDumb = static_cast<unsigned long>(DRM_IOWR(0xB4, OfDrmModeDestroyDumb)) & 0xFFFFFFFFUL;
+
+    auto copyDrmField = [](char *dst, size_t &dstLen, const char *src) {
+        const size_t slen = std::strlen(src);
+        if (dst && dstLen > 0) {
+            const size_t n = std::min(dstLen, slen);
+            if (n > 0) std::memcpy(dst, src, n);
+            if (dstLen > n) dst[n] = '\0';
+        }
+        dstLen = slen;
+    };
+
+    if (req32 == cmdVersion && argPtr) {
+        auto *v = static_cast<OfDrmVersion *>(argPtr);
+        v->version_major = 1;
+        v->version_minor = 0;
+        v->version_patchlevel = 0;
+        copyDrmField(v->name, v->name_len, "rockchip");
+        copyDrmField(v->date, v->date_len, "20140818");
+        copyDrmField(v->desc, v->desc_len, "OpenFalcon Virtual Rockchip DRM");
+        return 0;
+    }
+    if (req32 == cmdGetUnique && argPtr) {
+        auto *u = static_cast<OfDrmUnique *>(argPtr);
+        copyDrmField(u->unique, u->unique_len, "platform:display-subsystem");
+        return 0;
+    }
+    if (req32 == cmdGemClose) {
+        return 0;
+    }
+
+    if (req32 == cmdGetCap && argPtr) {
+        auto *cap = static_cast<OfDrmGetCap *>(argPtr);
+        cap->value = 1;
+        return 0;
+    }
+    if (req32 == cmdSetClientCap) {
+        return 0;
+    }
+    if (req32 == cmdCreateDumb && argPtr && g_vdrmMemfd >= 0) {
+        auto *cd = static_cast<OfDrmModeCreateDumb *>(argPtr);
+        const uint32_t bpp = cd->bpp ? cd->bpp : 32u;
+        const uint32_t bytesPerPx = (bpp + 7u) / 8u;
+        const uint32_t pitch = cd->width * bytesPerPx;
+        const uint64_t rawSize = static_cast<uint64_t>(pitch) * static_cast<uint64_t>(cd->height);
+        const uint64_t alignedSize = (rawSize + 4095ULL) & ~4095ULL;
+        if (alignedSize == 0) {
+            errno = EINVAL;
+            return -1;
+        }
+        std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+        const uint64_t offset = g_vdrmNextOffset;
+        if (::ftruncate(g_vdrmMemfd, static_cast<off_t>(offset + alignedSize)) != 0) {
+            return -1;
+        }
+        void *mapped = ::mmap(nullptr, static_cast<size_t>(alignedSize),
+                              PROT_READ | PROT_WRITE, MAP_SHARED, g_vdrmMemfd,
+                              static_cast<off_t>(offset));
+        if (mapped == MAP_FAILED) {
+            return -1;
+        }
+        std::memset(mapped, 0, static_cast<size_t>(alignedSize));
+        const uint32_t handle = g_vdrmNextHandle++;
+        g_vdrmNextOffset = offset + alignedSize;
+
+        VirtualDrmDumbBuf db;
+        db.handle = handle;
+        db.width = cd->width;
+        db.height = cd->height;
+        db.bpp = bpp;
+        db.pitch = pitch;
+        db.offset = offset;
+        db.size = alignedSize;
+        db.map = static_cast<uint8_t *>(mapped);
+        g_vdrmDumbBufs[handle] = db;
+
+        cd->handle = handle;
+        cd->pitch = pitch;
+        cd->size = rawSize;
+        return 0;
+    }
+    if (req32 == cmdMapDumb && argPtr) {
+        auto *md = static_cast<OfDrmModeMapDumb *>(argPtr);
+        std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+        auto it = g_vdrmDumbBufs.find(md->handle);
+        if (it == g_vdrmDumbBufs.end()) {
+            errno = ENOENT;
+            return -1;
+        }
+        md->pad = 0;
+        md->offset = it->second.offset;
+        return 0;
+    }
+    if (req32 == cmdDestroyDumb && argPtr) {
+        auto *dd = static_cast<OfDrmModeDestroyDumb *>(argPtr);
+        std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+        auto it = g_vdrmDumbBufs.find(dd->handle);
+        if (it != g_vdrmDumbBufs.end()) {
+            if (it->second.map && it->second.size > 0) {
+                ::munmap(it->second.map, static_cast<size_t>(it->second.size));
+            }
+            g_vdrmDumbBufs.erase(it);
+        }
+        return 0;
+    }
+    return 0;
 }
 
 bool isVirtualInputPath(const char *path) {
@@ -1458,7 +1923,10 @@ bool isTouchscreenPath(const char *path) {
         if (g_touchRealPath[0] && std::strcmp(resolved, g_touchRealPath) == 0) return true;
         if (g_touchDevPath[0] && std::strcmp(resolved, g_touchDevPath) == 0) return true;
     }
-    return std::strstr(path, "i2c-event") != nullptr || std::strstr(path, "touch") != nullptr;
+    return std::strstr(path, "i2c-event") != nullptr ||
+           std::strstr(path, "touch") != nullptr ||
+           std::strstr(path, "sitronix") != nullptr ||
+           std::strstr(path, "ts_spi") != nullptr;
 }
 
 bool hasSecondaryVfbOpen() {
@@ -1553,20 +2021,39 @@ void writeSecondaryEvdevTouch(uint32_t phase, float lx, float ly, int64_t tsMs) 
 }
 
 void emitTouchEventToSidecar(uint32_t phase, float lx, float ly, int64_t tsMs) {
-    using MotionCtorFn = void (*)(void *, const int *, float, float, int64_t, int);
+#if defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND
+    if (g_displayMode == SidecarDisplayMode::Wayland) {
+        emitTouchEventToWayland(phase, lx, ly, tsMs);
+        return;
+    }
+#endif
+    using MotionCtor64Fn = void (*)(void *, const int *, float, float, long, int);
+    using MotionCtor32Fn = void (*)(void *, const int *, float, float, int64_t, int);
     using InputTouchFn = int (*)(void *, const void *);
 
     static auto pWin = reinterpret_cast<void **>(::dlsym(RTLD_DEFAULT, "_ZN7greenui7_windowE"));
-    static auto fnCtor = reinterpret_cast<MotionCtorFn>(
+    static auto fnCtor64 = reinterpret_cast<MotionCtor64Fn>(
+        ::dlsym(RTLD_DEFAULT, "_ZN7greenui11MotionEventC1ERK6Actionffli"));
+    static auto fnCtor32 = reinterpret_cast<MotionCtor32Fn>(
         ::dlsym(RTLD_DEFAULT, "_ZN7greenui11MotionEventC1ERK6Actionffxi"));
-    static auto fnInput = reinterpret_cast<InputTouchFn>(
+    static auto fnInputFb = reinterpret_cast<InputTouchFn>(
         ::dlsym(RTLD_DEFAULT, "_ZN7greenui14FBNativeWindow15inputTouchEventERKNS_11MotionEventE"));
+    static auto fnInputDrm = reinterpret_cast<InputTouchFn>(
+        ::dlsym(RTLD_DEFAULT, "_ZN7greenui15DRMNativeWindow15inputTouchEventERKNS_11MotionEventE"));
 
-    if (pWin && *pWin && fnCtor && fnInput) {
+    InputTouchFn fnInput = (g_displayMode == SidecarDisplayMode::DrmEvdev)
+                               ? (fnInputDrm ? fnInputDrm : fnInputFb)
+                               : (fnInputFb ? fnInputFb : fnInputDrm);
+
+    if (pWin && *pWin && (fnCtor64 || fnCtor32) && fnInput) {
         const int action = (phase == 0) ? 1 : (phase == 1) ? 3 : (phase == 2) ? 2 : 4;
         const int64_t effTs = (tsMs > 0) ? tsMs : monotonicMs64();
-        alignas(8) uint8_t evBuf[64] = {};
-        fnCtor(evBuf, &action, lx, ly, effTs, 0);
+        alignas(16) uint8_t evBuf[96] = {};
+        if (fnCtor64) {
+            fnCtor64(evBuf, &action, lx, ly, static_cast<long>(effTs), 0);
+        } else {
+            fnCtor32(evBuf, &action, lx, ly, effTs, 0);
+        }
         fnInput(*pWin, evBuf);
         void *vecBegin = *reinterpret_cast<void **>(evBuf + sizeof(void *));
         if (vecBegin) {
@@ -1579,6 +2066,12 @@ void emitTouchEventToSidecar(uint32_t phase, float lx, float ly, int64_t tsMs) {
 }
 
 void emitSyntheticBackSwipe() {
+#if defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND
+    if (g_displayMode == SidecarDisplayMode::Wayland) {
+        emitSyntheticBackSwipeToWayland();
+        return;
+    }
+#endif
     const float midY = (g_hdr && g_hdr->height > 0) ? (static_cast<float>(g_hdr->height) * 0.5f) : 127.0f;
     const int64_t t0 = monotonicMs64();
     emitTouchEventToSidecar(0, 6.0f, midY, t0);
@@ -1586,20 +2079,22 @@ void emitSyntheticBackSwipe() {
     emitTouchEventToSidecar(1, 72.0f, midY, t0 + 24);
     emitTouchEventToSidecar(2, 72.0f, midY, t0 + 36);
 }
-#endif // OF_SIDECAR_HAS_WAYLAND
 
 int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
 #if defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND
-    if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) {
-        __atomic_store_n(&g_running, false, __ATOMIC_RELEASE);
-        return 0;
-    }
-#else
-    if (mask & (POLLHUP | POLLERR)) {
-        __atomic_store_n(&g_running, false, __ATOMIC_RELEASE);
-        return 0;
-    }
+    if (g_displayMode == SidecarDisplayMode::Wayland) {
+        if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) {
+            __atomic_store_n(&g_running, false, __ATOMIC_RELEASE);
+            return 0;
+        }
+    } else
 #endif
+    {
+        if (mask & (POLLHUP | POLLERR)) {
+            __atomic_store_n(&g_running, false, __ATOMIC_RELEASE);
+            return 0;
+        }
+    }
     for (;;) {
         openfalcon::OfSubEngineMsg msg{};
         ssize_t n = ::recv(fd, &msg, sizeof(msg), MSG_DONTWAIT);
@@ -1757,7 +2252,8 @@ void *waylandServerThread(void * /*arg*/) {
     }
     return nullptr;
 }
-#else
+#endif
+
 void *fbdevSidecarLoopThread(void * /*arg*/) {
     uint64_t lastHash = 0;
     bool hasHash = false;
@@ -1768,7 +2264,8 @@ void *fbdevSidecarLoopThread(void * /*arg*/) {
             onHostIpcReadable(g_ipcFd, static_cast<uint32_t>(pfd.revents), nullptr);
         }
         openfalcon::StockOcrVoiceBridge::instance().tick(monotonicMs64());
-        if (__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) && hasSecondaryVfbOpen()) {
+        if (g_displayMode == SidecarDisplayMode::FbdevEvdev &&
+            __atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) && hasSecondaryVfbOpen()) {
             uint64_t h = sampleVfbPageHash();
             if (!hasHash || h != lastHash) {
                 lastHash = h;
@@ -1779,7 +2276,6 @@ void *fbdevSidecarLoopThread(void * /*arg*/) {
     }
     return nullptr;
 }
-#endif
 
 bool isSidecarOwner() {
     return g_sidecarEnabled && g_ownerPid > 0 && ::getpid() == g_ownerPid;
@@ -1840,6 +2336,72 @@ void stripSelfFromLdPreload() {
     } else {
         ::setenv("LD_PRELOAD", kept.c_str(), 1);
     }
+}
+
+bool containsAsciiBytes(const uint8_t *hay, size_t hayLen, const char *needle) {
+    if (!hay || !needle) return false;
+    const size_t nlen = std::strlen(needle);
+    if (nlen == 0 || hayLen < nlen) return false;
+    const uint8_t first = static_cast<uint8_t>(needle[0]);
+    for (size_t i = 0; i + nlen <= hayLen; ++i) {
+        if (hay[i] == first && std::memcmp(hay + i, needle, nlen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+SidecarDisplayMode detectStockDisplayMode() {
+    if (const char *m = std::getenv("OPENFALCON_STOCK_SIDECAR_MODE"); m && m[0]) {
+#if defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND
+        if (std::strcmp(m, "wayland") == 0) return SidecarDisplayMode::Wayland;
+#endif
+        if (std::strcmp(m, "drm") == 0) return SidecarDisplayMode::DrmEvdev;
+        if (std::strcmp(m, "fbdev") == 0) return SidecarDisplayMode::FbdevEvdev;
+    }
+
+    const int fd = static_cast<int>(::syscall(SYS_openat, AT_FDCWD, "/usr/lib/libfalcon.so", O_RDONLY | O_CLOEXEC, 0));
+    if (fd >= 0) {
+        struct stat st{};
+        if (::fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size <= (64LL * 1024LL * 1024LL)) {
+            const size_t sz = static_cast<size_t>(st.st_size);
+            void *map = ::mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (map != MAP_FAILED) {
+                const uint8_t *bytes = static_cast<const uint8_t *>(map);
+                const bool hasWl = containsAsciiBytes(bytes, sz, "_ZN7greenui14WLNativeWindow");
+                const bool hasDrm = containsAsciiBytes(bytes, sz, "_ZN7greenui15DRMNativeWindow");
+                const bool hasFb = containsAsciiBytes(bytes, sz, "_ZN7greenui14FBNativeWindow");
+                ::munmap(map, sz);
+                ::close(fd);
+#if defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND
+                if (hasWl) return SidecarDisplayMode::Wayland;
+#else
+                (void)hasWl;
+#endif
+                if (hasDrm) return SidecarDisplayMode::DrmEvdev;
+                if (hasFb) return SidecarDisplayMode::FbdevEvdev;
+            } else {
+                ::close(fd);
+            }
+        } else {
+            ::close(fd);
+        }
+    }
+
+#if defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND
+    if (::access("/var/run/wayland-0", F_OK) == 0 || ::access("/usr/bin/weston", X_OK) == 0) {
+        return SidecarDisplayMode::Wayland;
+    }
+    if (::access("/dev/dri/card0", F_OK) == 0 && ::access("/dev/fb0", F_OK) != 0) {
+        return SidecarDisplayMode::DrmEvdev;
+    }
+    return SidecarDisplayMode::Wayland;
+#else
+    if (::access("/dev/dri/card0", F_OK) == 0 && ::access("/dev/fb0", F_OK) != 0) {
+        return SidecarDisplayMode::DrmEvdev;
+    }
+    return SidecarDisplayMode::FbdevEvdev;
+#endif
 }
 
 __attribute__((constructor)) void initStockSidecar() {
@@ -1918,54 +2480,72 @@ __attribute__((constructor)) void initStockSidecar() {
     int fl = ::fcntl(g_ipcFd, F_GETFL, 0);
     if (fl >= 0) (void)::fcntl(g_ipcFd, F_SETFL, fl | O_NONBLOCK);
 
+    g_displayMode = detectStockDisplayMode();
+
 #if defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND
-    g_wlDisplay = wl_display_create();
-    if (!g_wlDisplay) {
-        std::fprintf(stderr, "[StockSidecar] wl_display_create failed\n");
+    if (g_displayMode == SidecarDisplayMode::Wayland) {
+        g_wlDisplay = wl_display_create();
+        if (!g_wlDisplay) {
+            std::fprintf(stderr, "[StockSidecar] wl_display_create failed\n");
+            return;
+        }
+
+        std::snprintf(g_stockWlSockName, sizeof(g_stockWlSockName), "of-stock-wl-%d", static_cast<int>(g_ownerPid));
+
+        // Force embedded Wayland server socket into /tmp so we never clash with Weston's /var/run/wayland-0.
+        ::setenv("XDG_RUNTIME_DIR", "/tmp", 1);
+        std::string fullWlSock = std::string("/tmp/") + g_stockWlSockName;
+        ::unlink(fullWlSock.c_str());
+        if (wl_display_add_socket(g_wlDisplay, g_stockWlSockName) != 0) {
+            std::fprintf(stderr, "[StockSidecar] wl_display_add_socket('%s') failed\n", g_stockWlSockName);
+            wl_display_destroy(g_wlDisplay);
+            g_wlDisplay = nullptr;
+            return;
+        }
+        ::setenv("WAYLAND_DISPLAY", g_stockWlSockName, 1);
+
+        wl_display_init_shm(g_wlDisplay);
+        wl_global_create(g_wlDisplay, &wl_compositor_interface, 4, nullptr, bindCompositor);
+        wl_global_create(g_wlDisplay, &wl_subcompositor_interface, 1, nullptr, bindSubcompositor);
+        wl_global_create(g_wlDisplay, &wl_shell_interface, 1, nullptr, bindShell);
+        wl_global_create(g_wlDisplay, &wl_seat_interface, 3, nullptr, bindSeat);
+
+        g_wlLoop = wl_display_get_event_loop(g_wlDisplay);
+        if (g_wlLoop) {
+            g_ipcEvSrc = wl_event_loop_add_fd(g_wlLoop, g_ipcFd, WL_EVENT_READABLE, onHostIpcReadable, nullptr);
+        }
+
+        g_sidecarEnabled = true;
+        __atomic_store_n(&g_running, true, __ATOMIC_RELEASE);
+        if (::pthread_create(&g_wlThread, nullptr, waylandServerThread, nullptr) == 0) {
+            __atomic_store_n(&g_wlThreadStarted, true, __ATOMIC_RELEASE);
+            ::pthread_setname_np(g_wlThread, "of_stock_wl");
+        }
+        std::fprintf(stderr,
+                     "[StockSidecar] Embedded Wayland server '%s' ready (%dx%d surface, offset=%d,%d, dbg=%s)\n",
+                     fullWlSock.c_str(), g_surfaceW, g_surfaceH, g_xOffset, g_yOffset, g_stockDbgSockPath);
         return;
     }
+#endif
 
-    std::snprintf(g_stockWlSockName, sizeof(g_stockWlSockName), "of-stock-wl-%d", static_cast<int>(g_ownerPid));
-
-    // Force embedded Wayland server socket into /tmp so we never clash with Weston's /var/run/wayland-0.
-    ::setenv("XDG_RUNTIME_DIR", "/tmp", 1);
-    std::string fullWlSock = std::string("/tmp/") + g_stockWlSockName;
-    ::unlink(fullWlSock.c_str());
-    if (wl_display_add_socket(g_wlDisplay, g_stockWlSockName) != 0) {
-        std::fprintf(stderr, "[StockSidecar] wl_display_add_socket('%s') failed\n", g_stockWlSockName);
-        wl_display_destroy(g_wlDisplay);
-        g_wlDisplay = nullptr;
-        return;
-    }
-    ::setenv("WAYLAND_DISPLAY", g_stockWlSockName, 1);
-
-    wl_display_init_shm(g_wlDisplay);
-    wl_global_create(g_wlDisplay, &wl_compositor_interface, 4, nullptr, bindCompositor);
-    wl_global_create(g_wlDisplay, &wl_subcompositor_interface, 1, nullptr, bindSubcompositor);
-    wl_global_create(g_wlDisplay, &wl_shell_interface, 1, nullptr, bindShell);
-    wl_global_create(g_wlDisplay, &wl_seat_interface, 3, nullptr, bindSeat);
-
-    g_wlLoop = wl_display_get_event_loop(g_wlDisplay);
-    if (g_wlLoop) {
-        g_ipcEvSrc = wl_event_loop_add_fd(g_wlLoop, g_ipcFd, WL_EVENT_READABLE, onHostIpcReadable, nullptr);
-    }
-
-    g_sidecarEnabled = true;
-    __atomic_store_n(&g_running, true, __ATOMIC_RELEASE);
-    if (::pthread_create(&g_wlThread, nullptr, waylandServerThread, nullptr) == 0) {
-        __atomic_store_n(&g_wlThreadStarted, true, __ATOMIC_RELEASE);
-        ::pthread_setname_np(g_wlThread, "of_stock_wl");
-    }
-    std::fprintf(stderr,
-                 "[StockSidecar] Embedded Wayland server '%s' ready (%dx%d surface, offset=%d,%d, dbg=%s)\n",
-                 fullWlSock.c_str(), g_surfaceW, g_surfaceH, g_xOffset, g_yOffset, g_stockDbgSockPath);
-#else
     g_fbRotation = parseEnvInt("OPENFALCON_STOCK_ROTATION", 270);
     g_tpDirection = parseEnvInt("OPENFALCON_STOCK_TP_DIRECTION", 270);
-    g_tpXOffset = parseEnvInt("OPENFALCON_STOCK_TP_XOFFSET", 113);
+    g_tpXOffset = parseEnvInt("OPENFALCON_STOCK_TP_XOFFSET",
+                              (g_displayMode == SidecarDisplayMode::DrmEvdev) ? 0 : 113);
     g_tpYOffset = parseEnvInt("OPENFALCON_STOCK_TP_YOFFSET", 0);
     if (const char *tdEnv = std::getenv("OPENFALCON_STOCK_TOUCH_DEV"); tdEnv && tdEnv[0]) {
         std::snprintf(g_touchDevPath, sizeof(g_touchDevPath), "%s", tdEnv);
+    } else if (g_displayMode == SidecarDisplayMode::DrmEvdev) {
+        std::snprintf(g_touchDevPath, sizeof(g_touchDevPath), "%s", "/dev/input/by-path/sitronix_ts_spi");
+    }
+    if (const char *ddEnv = std::getenv("OPENFALCON_STOCK_DRM_DEV"); ddEnv && ddEnv[0]) {
+        std::snprintf(g_drmDevPath, sizeof(g_drmDevPath), "%s", ddEnv);
+    }
+    {
+        char resolved[PATH_MAX] = {};
+        if (::realpath(g_drmDevPath, resolved)) {
+            std::snprintf(g_drmRealPath, sizeof(g_drmRealPath), "%s", resolved);
+        }
     }
     if (g_touchDevPath[0]) {
         char resolved[PATH_MAX] = {};
@@ -1974,67 +2554,81 @@ __attribute__((constructor)) void initStockSidecar() {
         }
     }
 
-    // Probe real /dev/fb0 once BEFORE activating hooks so geometry matches hardware/cfg.json
-    std::memset(&g_vfbFix, 0, sizeof(g_vfbFix));
-    std::memset(&g_vfbVar, 0, sizeof(g_vfbVar));
-    bool probedFb = false;
-    {
-        int rfd = ::open("/dev/fb0", O_RDONLY | O_CLOEXEC);
-        if (rfd >= 0) {
-            if (::ioctl(rfd, FBIOGET_FSCREENINFO, &g_vfbFix) == 0 &&
-                ::ioctl(rfd, FBIOGET_VSCREENINFO, &g_vfbVar) == 0 &&
-                g_vfbVar.xres > 0 && g_vfbVar.yres > 0) {
-                probedFb = true;
-            }
-            ::close(rfd);
+    if (g_displayMode == SidecarDisplayMode::DrmEvdev) {
+        const uint32_t lw = (g_hdr->width > 0) ? g_hdr->width : 936u;
+        const uint32_t lh = (g_hdr->height > 0) ? g_hdr->height : 280u;
+        const int rot = ((g_fbRotation % 360) + 360) % 360;
+        const bool swapped = (rot == 90 || rot == 270);
+        g_vdrmPhysW = swapped ? lh : lw;
+        g_vdrmPhysH = swapped ? lw : lh;
+        g_vdrmMemfd = static_cast<int>(::syscall(SYS_memfd_create, "of-sidecar-vdrm0", MFD_CLOEXEC));
+        if (g_vdrmMemfd < 0) {
+            std::fprintf(stderr, "[StockSidecar] Failed to allocate virtual drm memfd (%s)\n", std::strerror(errno));
+            return;
         }
-    }
-    if (!probedFb) {
-        const uint32_t lw = (g_hdr->width > 0) ? g_hdr->width : 800u;
-        const uint32_t lh = (g_hdr->height > 0) ? g_hdr->height : 254u;
-        const bool swapped = (g_fbRotation == 90 || g_fbRotation == 270);
-        const uint32_t physW = swapped ? lh : lw;
-        const uint32_t physH = swapped ? lw : lh;
-        std::snprintf(g_vfbFix.id, sizeof(g_vfbFix.id), "of-sidecar-vfb");
-        g_vfbFix.type = FB_TYPE_PACKED_PIXELS;
-        g_vfbFix.visual = FB_VISUAL_TRUECOLOR;
-        g_vfbFix.ypanstep = 1;
-        g_vfbFix.line_length = ((physW * 4u + 63u) & ~63u);
-        if (g_vfbFix.line_length < physW * 4u) g_vfbFix.line_length = physW * 4u;
-        g_vfbVar.xres = physW;
-        g_vfbVar.yres = physH;
-        g_vfbVar.xres_virtual = g_vfbFix.line_length / 4u;
-        g_vfbVar.yres_virtual = physH * 2u;
-        g_vfbVar.bits_per_pixel = 32;
-        g_vfbVar.red = {16, 8, 0};
-        g_vfbVar.green = {8, 8, 0};
-        g_vfbVar.blue = {0, 8, 0};
-        g_vfbVar.transp = {24, 8, 0};
-        g_vfbFix.smem_len = g_vfbFix.line_length * g_vfbVar.yres_virtual;
-    }
-    if (g_vfbVar.yres_virtual < g_vfbVar.yres) g_vfbVar.yres_virtual = g_vfbVar.yres;
-    if (g_vfbFix.line_length < g_vfbVar.xres * 4u) g_vfbFix.line_length = g_vfbVar.xres * 4u;
-    const size_t minVfbBytes = static_cast<size_t>(g_vfbFix.line_length) * static_cast<size_t>(g_vfbVar.yres_virtual);
-    if (g_vfbFix.smem_len < minVfbBytes) {
-        g_vfbFix.smem_len = static_cast<__u32>(minVfbBytes);
-    }
+    } else {
+        // Probe real /dev/fb0 once BEFORE activating hooks so geometry matches hardware/cfg.json
+        std::memset(&g_vfbFix, 0, sizeof(g_vfbFix));
+        std::memset(&g_vfbVar, 0, sizeof(g_vfbVar));
+        bool probedFb = false;
+        {
+            int rfd = ::open("/dev/fb0", O_RDONLY | O_CLOEXEC);
+            if (rfd >= 0) {
+                if (::ioctl(rfd, FBIOGET_FSCREENINFO, &g_vfbFix) == 0 &&
+                    ::ioctl(rfd, FBIOGET_VSCREENINFO, &g_vfbVar) == 0 &&
+                    g_vfbVar.xres > 0 && g_vfbVar.yres > 0) {
+                    probedFb = true;
+                }
+                ::close(rfd);
+            }
+        }
+        if (!probedFb) {
+            const uint32_t lw = (g_hdr->width > 0) ? g_hdr->width : 800u;
+            const uint32_t lh = (g_hdr->height > 0) ? g_hdr->height : 254u;
+            const bool swapped = (g_fbRotation == 90 || g_fbRotation == 270);
+            const uint32_t physW = swapped ? lh : lw;
+            const uint32_t physH = swapped ? lw : lh;
+            std::snprintf(g_vfbFix.id, sizeof(g_vfbFix.id), "of-sidecar-vfb");
+            g_vfbFix.type = FB_TYPE_PACKED_PIXELS;
+            g_vfbFix.visual = FB_VISUAL_TRUECOLOR;
+            g_vfbFix.ypanstep = 1;
+            g_vfbFix.line_length = ((physW * 4u + 63u) & ~63u);
+            if (g_vfbFix.line_length < physW * 4u) g_vfbFix.line_length = physW * 4u;
+            g_vfbVar.xres = physW;
+            g_vfbVar.yres = physH;
+            g_vfbVar.xres_virtual = g_vfbFix.line_length / 4u;
+            g_vfbVar.yres_virtual = physH * 2u;
+            g_vfbVar.bits_per_pixel = 32;
+            g_vfbVar.red = {16, 8, 0};
+            g_vfbVar.green = {8, 8, 0};
+            g_vfbVar.blue = {0, 8, 0};
+            g_vfbVar.transp = {24, 8, 0};
+            g_vfbFix.smem_len = g_vfbFix.line_length * g_vfbVar.yres_virtual;
+        }
+        if (g_vfbVar.yres_virtual < g_vfbVar.yres) g_vfbVar.yres_virtual = g_vfbVar.yres;
+        if (g_vfbFix.line_length < g_vfbVar.xres * 4u) g_vfbFix.line_length = g_vfbVar.xres * 4u;
+        const size_t minVfbBytes = static_cast<size_t>(g_vfbFix.line_length) * static_cast<size_t>(g_vfbVar.yres_virtual);
+        if (g_vfbFix.smem_len < minVfbBytes) {
+            g_vfbFix.smem_len = static_cast<__u32>(minVfbBytes);
+        }
 
-    g_vfbSize = static_cast<size_t>(g_vfbFix.smem_len);
-    g_vfbMemfd = static_cast<int>(::syscall(SYS_memfd_create, "of-sidecar-vfb0", MFD_CLOEXEC));
-    if (g_vfbMemfd < 0 || ::ftruncate(g_vfbMemfd, static_cast<off_t>(g_vfbSize)) != 0) {
-        std::fprintf(stderr, "[StockSidecar] Failed to allocate virtual fb memfd (%s)\n", std::strerror(errno));
-        if (g_vfbMemfd >= 0) { ::close(g_vfbMemfd); g_vfbMemfd = -1; }
-        return;
+        g_vfbSize = static_cast<size_t>(g_vfbFix.smem_len);
+        g_vfbMemfd = static_cast<int>(::syscall(SYS_memfd_create, "of-sidecar-vfb0", MFD_CLOEXEC));
+        if (g_vfbMemfd < 0 || ::ftruncate(g_vfbMemfd, static_cast<off_t>(g_vfbSize)) != 0) {
+            std::fprintf(stderr, "[StockSidecar] Failed to allocate virtual fb memfd (%s)\n", std::strerror(errno));
+            if (g_vfbMemfd >= 0) { ::close(g_vfbMemfd); g_vfbMemfd = -1; }
+            return;
+        }
+        void *vfbMapped = ::mmap(nullptr, g_vfbSize, PROT_READ | PROT_WRITE, MAP_SHARED, g_vfbMemfd, 0);
+        if (vfbMapped == MAP_FAILED) {
+            std::fprintf(stderr, "[StockSidecar] Failed to mmap virtual fb (%s)\n", std::strerror(errno));
+            ::close(g_vfbMemfd);
+            g_vfbMemfd = -1;
+            return;
+        }
+        g_vfbMap = static_cast<uint8_t *>(vfbMapped);
+        std::memset(g_vfbMap, 0, g_vfbSize);
     }
-    void *vfbMapped = ::mmap(nullptr, g_vfbSize, PROT_READ | PROT_WRITE, MAP_SHARED, g_vfbMemfd, 0);
-    if (vfbMapped == MAP_FAILED) {
-        std::fprintf(stderr, "[StockSidecar] Failed to mmap virtual fb (%s)\n", std::strerror(errno));
-        ::close(g_vfbMemfd);
-        g_vfbMemfd = -1;
-        return;
-    }
-    g_vfbMap = static_cast<uint8_t *>(vfbMapped);
-    std::memset(g_vfbMap, 0, g_vfbSize);
 
     // Probe real touchscreen evdev caps once BEFORE activating /dev/input/* isolation
     {
@@ -2060,12 +2654,18 @@ __attribute__((constructor)) void initStockSidecar() {
     __atomic_store_n(&g_running, true, __ATOMIC_RELEASE);
     if (::pthread_create(&g_fbThread, nullptr, fbdevSidecarLoopThread, nullptr) == 0) {
         __atomic_store_n(&g_fbThreadStarted, true, __ATOMIC_RELEASE);
-        ::pthread_setname_np(g_fbThread, "of_stock_fb");
+        ::pthread_setname_np(g_fbThread,
+                             (g_displayMode == SidecarDisplayMode::DrmEvdev) ? "of_stock_drm" : "of_stock_fb");
     }
-    std::fprintf(stderr,
-                 "[StockSidecar] Embedded fbdev+evdev sidecar ready (%ux%u rot=%d tp=%s dbg=%s)\n",
-                 g_vfbVar.xres, g_vfbVar.yres, g_fbRotation, g_touchDevPath, g_stockDbgSockPath);
-#endif
+    if (g_displayMode == SidecarDisplayMode::DrmEvdev) {
+        std::fprintf(stderr,
+                     "[StockSidecar] Embedded drm+evdev sidecar ready (%ux%u rot=%d tp=%s dbg=%s)\n",
+                     g_vdrmPhysW, g_vdrmPhysH, g_fbRotation, g_touchDevPath, g_stockDbgSockPath);
+    } else {
+        std::fprintf(stderr,
+                     "[StockSidecar] Embedded fbdev+evdev sidecar ready (%ux%u rot=%d tp=%s dbg=%s)\n",
+                     g_vfbVar.xres, g_vfbVar.yres, g_fbRotation, g_touchDevPath, g_stockDbgSockPath);
+    }
 }
 
 __attribute__((destructor)) void finiStockSidecar() {
@@ -2074,55 +2674,76 @@ __attribute__((destructor)) void finiStockSidecar() {
     }
     __atomic_store_n(&g_running, false, __ATOMIC_RELEASE);
 #if defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND
-    if (__atomic_load_n(&g_wlThreadStarted, __ATOMIC_ACQUIRE)) {
-        ::pthread_join(g_wlThread, nullptr);
-        __atomic_store_n(&g_wlThreadStarted, false, __ATOMIC_RELEASE);
-    }
-    if (g_ipcEvSrc) {
-        wl_event_source_remove(g_ipcEvSrc);
-        g_ipcEvSrc = nullptr;
-    }
-    if (g_wlDisplay) {
-        wl_display_destroy(g_wlDisplay);
-        g_wlDisplay = nullptr;
-    }
-    if (g_stockWlSockName[0]) {
-        std::string fullWl = std::string("/tmp/") + g_stockWlSockName;
-        ::unlink(fullWl.c_str());
-    }
-#else
-    if (__atomic_load_n(&g_fbThreadStarted, __ATOMIC_ACQUIRE)) {
-        ::pthread_join(g_fbThread, nullptr);
-        __atomic_store_n(&g_fbThreadStarted, false, __ATOMIC_RELEASE);
-    }
-    {
-        std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
-        for (auto &kv : g_virtualInputFds) {
-            if (kv.second.writeFd >= 0) ::close(kv.second.writeFd);
+    if (g_displayMode == SidecarDisplayMode::Wayland) {
+        if (__atomic_load_n(&g_wlThreadStarted, __ATOMIC_ACQUIRE)) {
+            ::pthread_join(g_wlThread, nullptr);
+            __atomic_store_n(&g_wlThreadStarted, false, __ATOMIC_RELEASE);
         }
-        g_virtualInputFds.clear();
-        g_vfbFds.clear();
-        g_secondaryVfbFds.clear();
-    }
-    if (g_vfbMap && g_vfbSize > 0) {
-        ::munmap(g_vfbMap, g_vfbSize);
-        g_vfbMap = nullptr;
-        g_vfbSize = 0;
-    }
-    if (g_vfbMemfd >= 0) {
-        ::close(g_vfbMemfd);
-        g_vfbMemfd = -1;
+        if (g_ipcEvSrc) {
+            wl_event_source_remove(g_ipcEvSrc);
+            g_ipcEvSrc = nullptr;
+        }
+        if (g_wlDisplay) {
+            wl_display_destroy(g_wlDisplay);
+            g_wlDisplay = nullptr;
+        }
+        if (g_stockWlSockName[0]) {
+            std::string fullWl = std::string("/tmp/") + g_stockWlSockName;
+            ::unlink(fullWl.c_str());
+        }
     }
 #endif
+    if (g_displayMode != SidecarDisplayMode::Wayland) {
+        if (__atomic_load_n(&g_fbThreadStarted, __ATOMIC_ACQUIRE)) {
+            ::pthread_join(g_fbThread, nullptr);
+            __atomic_store_n(&g_fbThreadStarted, false, __ATOMIC_RELEASE);
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+            for (auto &kv : g_virtualInputFds) {
+                if (kv.second.writeFd >= 0) ::close(kv.second.writeFd);
+            }
+            g_virtualInputFds.clear();
+            g_vfbFds.clear();
+            g_secondaryVfbFds.clear();
+            g_vdrmFds.clear();
+            for (auto &kv : g_vdrmDumbBufs) {
+                if (kv.second.map && kv.second.size > 0) {
+                    ::munmap(kv.second.map, static_cast<size_t>(kv.second.size));
+                }
+            }
+            g_vdrmDumbBufs.clear();
+            g_vdrmFbs.clear();
+        }
+        if (g_vdrmMemfd >= 0) {
+            ::close(g_vdrmMemfd);
+            g_vdrmMemfd = -1;
+        }
+        if (g_vfbMap && g_vfbSize > 0) {
+            ::munmap(g_vfbMap, g_vfbSize);
+            g_vfbMap = nullptr;
+            g_vfbSize = 0;
+        }
+        if (g_vfbMemfd >= 0) {
+            ::close(g_vfbMemfd);
+            g_vfbMemfd = -1;
+        }
+    }
     if (g_stockDbgSockPath[0] && std::strcmp(g_stockDbgSockPath, kDefaultRealDbgSocket) != 0) {
         ::unlink(g_stockDbgSockPath);
     }
 }
 
-#if !(defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND)
 int openVirtualSidecarDevice(const char *pathname, int flags) {
-    if (!pathname || !pathname[0] || !isSidecarOwner()) return -2;
-    if (isVirtualFbPath(pathname) && g_vfbMemfd >= 0) {
+    if (!pathname || !pathname[0] || !isSidecarOwner() || g_displayMode == SidecarDisplayMode::Wayland) return -2;
+    if (g_displayMode == SidecarDisplayMode::DrmEvdev && isVirtualDrmPath(pathname) && g_vdrmMemfd >= 0) {
+        int dupFd = ::fcntl(g_vdrmMemfd, (flags & O_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD, 3);
+        if (dupFd < 0) return -1;
+        std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+        g_vdrmFds.insert(dupFd);
+        return dupFd;
+    }
+    if (g_displayMode == SidecarDisplayMode::FbdevEvdev && isVirtualFbPath(pathname) && g_vfbMemfd >= 0) {
         int dupFd = ::fcntl(g_vfbMemfd, (flags & O_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD, 3);
         if (dupFd < 0) return -1;
         std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
@@ -2164,7 +2785,6 @@ int openVirtualSidecarDevice(const char *pathname, int flags) {
     }
     return -2;
 }
-#endif
 
 } // namespace
 
@@ -2293,13 +2913,11 @@ extern "C" int open(const char *pathname, int flags, ...) {
             return -1;
         }
     }
-#if !(defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND)
-    if (!t_inGuardHook) {
+    if (!t_inGuardHook && g_displayMode != SidecarDisplayMode::Wayland) {
         GuardHookScope scope;
         int vfd = openVirtualSidecarDevice(pathname, flags);
         if (vfd != -2) return vfd;
     }
-#endif
     return hasMode ? orig(pathname, flags, mode) : orig(pathname, flags);
 }
 
@@ -2331,13 +2949,11 @@ extern "C" int open64(const char *pathname, int flags, ...) {
             return -1;
         }
     }
-#if !(defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND)
-    if (!t_inGuardHook) {
+    if (!t_inGuardHook && g_displayMode != SidecarDisplayMode::Wayland) {
         GuardHookScope scope;
         int vfd = openVirtualSidecarDevice(pathname, flags);
         if (vfd != -2) return vfd;
     }
-#endif
     return hasMode ? orig(pathname, flags, mode) : orig(pathname, flags);
 }
 
@@ -2366,17 +2982,15 @@ extern "C" int openat(int dirfd, const char *pathname, int flags, ...) {
             return -1;
         }
     }
-#if !(defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND)
-    if (!t_inGuardHook && (dirfd == AT_FDCWD || (pathname && pathname[0] == '/'))) {
+    if (!t_inGuardHook && g_displayMode != SidecarDisplayMode::Wayland &&
+        (dirfd == AT_FDCWD || (pathname && pathname[0] == '/'))) {
         GuardHookScope scope;
         int vfd = openVirtualSidecarDevice(pathname, flags);
         if (vfd != -2) return vfd;
     }
-#endif
     return hasMode ? orig(dirfd, pathname, flags, mode) : orig(dirfd, pathname, flags);
 }
 
-#if !(defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND)
 extern "C" int close(int fd) {
     static auto orig = reinterpret_cast<CloseFn>(::dlsym(RTLD_NEXT, "close"));
     if (!orig) {
@@ -2384,8 +2998,9 @@ extern "C" int close(int fd) {
         return -1;
     }
     int writeFdToClose = -1;
-    if (isSidecarOwner() && fd >= 0) {
+    if (isSidecarOwner() && g_displayMode != SidecarDisplayMode::Wayland && fd >= 0) {
         std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+        g_vdrmFds.erase(fd);
         if (g_vfbFds.erase(fd) > 0) {
             if (g_primaryVfbFd == fd) g_primaryVfbFd = -1;
             g_secondaryVfbFds.erase(fd);
@@ -2402,7 +3017,6 @@ extern "C" int close(int fd) {
     }
     return rc;
 }
-#endif
 
 extern "C" int system(const char *command) {
     static auto orig = reinterpret_cast<SystemFn>(::dlsym(RTLD_NEXT, "system"));
@@ -2545,111 +3159,116 @@ extern "C" int ioctl(int fd, unsigned long request, ...) {
     va_end(ap);
 
     if (!t_inGuardHook && isSidecarOwner()) {
-#if !(defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND)
-        bool isVfb = false;
-        bool isVirtIn = false;
-        bool isTouchIn = false;
-        {
-            std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
-            isVfb = (g_vfbFds.count(fd) > 0);
-            auto itIn = g_virtualInputFds.find(fd);
-            if (itIn != g_virtualInputFds.end()) {
-                isVirtIn = true;
-                isTouchIn = itIn->second.isTouch;
+        if (g_displayMode != SidecarDisplayMode::Wayland) {
+            bool isVfb = false;
+            bool isVdrm = false;
+            bool isVirtIn = false;
+            bool isTouchIn = false;
+            {
+                std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+                isVfb = (g_vfbFds.count(fd) > 0);
+                isVdrm = (g_vdrmFds.count(fd) > 0);
+                auto itIn = g_virtualInputFds.find(fd);
+                if (itIn != g_virtualInputFds.end()) {
+                    isVirtIn = true;
+                    isTouchIn = itIn->second.isTouch;
+                }
             }
-        }
-        if (isVfb) {
-            switch (request) {
-                case FBIOGET_FSCREENINFO:
-                    if (argPtr) {
-                        std::memcpy(argPtr, &g_vfbFix, sizeof(g_vfbFix));
-                    }
-                    return 0;
-                case FBIOGET_VSCREENINFO:
-                    if (argPtr) {
-                        std::memcpy(argPtr, &g_vfbVar, sizeof(g_vfbVar));
-                    }
-                    return 0;
-                case FBIOPUT_VSCREENINFO:
-                    if (argPtr) {
-                        const auto *reqVar = static_cast<const struct fb_var_screeninfo *>(argPtr);
-                        uint32_t maxY = (g_vfbVar.yres_virtual > g_vfbVar.yres)
-                                            ? (g_vfbVar.yres_virtual - g_vfbVar.yres)
-                                            : 0;
-                        g_vfbVar.yoffset = std::min(reqVar->yoffset, maxY);
-                        presentVirtualFbToHostShm();
-                    }
-                    return 0;
-                case FBIOPAN_DISPLAY:
-                    if (argPtr) {
-                        const auto *reqVar = static_cast<const struct fb_var_screeninfo *>(argPtr);
-                        uint32_t maxY = (g_vfbVar.yres_virtual > g_vfbVar.yres)
-                                            ? (g_vfbVar.yres_virtual - g_vfbVar.yres)
-                                            : 0;
-                        g_vfbVar.yoffset = std::min(reqVar->yoffset, maxY);
-                        presentVirtualFbToHostShm();
-                    }
-                    return 0;
-                case FBIO_WAITFORVSYNC:
-                    ::usleep(__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) ? 8000 : 25000);
-                    return 0;
-                case FBIOBLANK:
-                    return 0;
-                default:
-                    return 0;
+            if (isVdrm) {
+                return handleVirtualDrmIoctl(request, argPtr);
             }
-        }
-        if (isVirtIn && _IOC_TYPE(request) == 'E') {
-            if (request != static_cast<unsigned long>(EVIOCGRAB)) {
-                const unsigned long nr = _IOC_NR(request);
-                const unsigned long sz = _IOC_SIZE(request);
-                if (nr == 0x01 && argPtr) { // EVIOCGVERSION
-                    *static_cast<int *>(argPtr) = 0x010001;
-                    return 0;
-                }
-                if (nr == 0x02 && argPtr && isTouchIn && g_cachedTouchCaps.valid) { // EVIOCGID
-                    std::memcpy(argPtr, &g_cachedTouchCaps.id,
-                                std::min<size_t>(sz, sizeof(g_cachedTouchCaps.id)));
-                    return 0;
-                }
-                if (nr == 0x06 && argPtr && sz > 0) { // EVIOCGNAME
-                    const char *nm = (isTouchIn && g_cachedTouchCaps.valid)
-                                         ? g_cachedTouchCaps.name
-                                         : "OpenFalcon Virtual Input";
-                    std::snprintf(static_cast<char *>(argPtr), sz, "%s", nm);
-                    return static_cast<int>(std::min<size_t>(sz, std::strlen(static_cast<char *>(argPtr)) + 1));
-                }
-                if (nr >= 0x20 && nr < 0x40 && argPtr && sz > 0) { // EVIOCGBIT
-                    std::memset(argPtr, 0, sz);
-                    if (isTouchIn && g_cachedTouchCaps.valid) {
-                        const unsigned long ev = nr - 0x20;
-                        if (ev == 0) {
-                            std::memcpy(argPtr, g_cachedTouchCaps.evBits,
-                                        std::min<size_t>(sz, sizeof(g_cachedTouchCaps.evBits)));
-                        } else if (ev == EV_KEY) {
-                            std::memcpy(argPtr, g_cachedTouchCaps.keyBits,
-                                        std::min<size_t>(sz, sizeof(g_cachedTouchCaps.keyBits)));
-                        } else if (ev == EV_ABS) {
-                            std::memcpy(argPtr, g_cachedTouchCaps.absBits,
-                                        std::min<size_t>(sz, sizeof(g_cachedTouchCaps.absBits)));
+            if (isVfb) {
+                switch (request) {
+                    case FBIOGET_FSCREENINFO:
+                        if (argPtr) {
+                            std::memcpy(argPtr, &g_vfbFix, sizeof(g_vfbFix));
                         }
-                    }
-                    return static_cast<int>(sz);
+                        return 0;
+                    case FBIOGET_VSCREENINFO:
+                        if (argPtr) {
+                            std::memcpy(argPtr, &g_vfbVar, sizeof(g_vfbVar));
+                        }
+                        return 0;
+                    case FBIOPUT_VSCREENINFO:
+                        if (argPtr) {
+                            const auto *reqVar = static_cast<const struct fb_var_screeninfo *>(argPtr);
+                            uint32_t maxY = (g_vfbVar.yres_virtual > g_vfbVar.yres)
+                                                ? (g_vfbVar.yres_virtual - g_vfbVar.yres)
+                                                : 0;
+                            g_vfbVar.yoffset = std::min(reqVar->yoffset, maxY);
+                            presentVirtualFbToHostShm();
+                        }
+                        return 0;
+                    case FBIOPAN_DISPLAY:
+                        if (argPtr) {
+                            const auto *reqVar = static_cast<const struct fb_var_screeninfo *>(argPtr);
+                            uint32_t maxY = (g_vfbVar.yres_virtual > g_vfbVar.yres)
+                                                ? (g_vfbVar.yres_virtual - g_vfbVar.yres)
+                                                : 0;
+                            g_vfbVar.yoffset = std::min(reqVar->yoffset, maxY);
+                            presentVirtualFbToHostShm();
+                        }
+                        return 0;
+                    case FBIO_WAITFORVSYNC:
+                        ::usleep(__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) ? 8000 : 25000);
+                        return 0;
+                    case FBIOBLANK:
+                        return 0;
+                    default:
+                        return 0;
                 }
-                if (nr >= 0x40 && nr < 0x80 && argPtr) { // EVIOCGABS
-                    const unsigned long code = nr - 0x40;
-                    if (isTouchIn && g_cachedTouchCaps.valid && code < ABS_CNT) {
-                        std::memcpy(argPtr, &g_cachedTouchCaps.absInfo[code],
-                                    sizeof(struct input_absinfo));
-                    } else {
-                        std::memset(argPtr, 0, sizeof(struct input_absinfo));
+            }
+            if (isVirtIn && _IOC_TYPE(request) == 'E') {
+                if (request != static_cast<unsigned long>(EVIOCGRAB)) {
+                    const unsigned long nr = _IOC_NR(request);
+                    const unsigned long sz = _IOC_SIZE(request);
+                    if (nr == 0x01 && argPtr) { // EVIOCGVERSION
+                        *static_cast<int *>(argPtr) = 0x010001;
+                        return 0;
+                    }
+                    if (nr == 0x02 && argPtr && isTouchIn && g_cachedTouchCaps.valid) { // EVIOCGID
+                        std::memcpy(argPtr, &g_cachedTouchCaps.id,
+                                    std::min<size_t>(sz, sizeof(g_cachedTouchCaps.id)));
+                        return 0;
+                    }
+                    if (nr == 0x06 && argPtr && sz > 0) { // EVIOCGNAME
+                        const char *nm = (isTouchIn && g_cachedTouchCaps.valid)
+                                             ? g_cachedTouchCaps.name
+                                             : "OpenFalcon Virtual Input";
+                        std::snprintf(static_cast<char *>(argPtr), sz, "%s", nm);
+                        return static_cast<int>(std::min<size_t>(sz, std::strlen(static_cast<char *>(argPtr)) + 1));
+                    }
+                    if (nr >= 0x20 && nr < 0x40 && argPtr && sz > 0) { // EVIOCGBIT
+                        std::memset(argPtr, 0, sz);
+                        if (isTouchIn && g_cachedTouchCaps.valid) {
+                            const unsigned long ev = nr - 0x20;
+                            if (ev == 0) {
+                                std::memcpy(argPtr, g_cachedTouchCaps.evBits,
+                                            std::min<size_t>(sz, sizeof(g_cachedTouchCaps.evBits)));
+                            } else if (ev == EV_KEY) {
+                                std::memcpy(argPtr, g_cachedTouchCaps.keyBits,
+                                            std::min<size_t>(sz, sizeof(g_cachedTouchCaps.keyBits)));
+                            } else if (ev == EV_ABS) {
+                                std::memcpy(argPtr, g_cachedTouchCaps.absBits,
+                                            std::min<size_t>(sz, sizeof(g_cachedTouchCaps.absBits)));
+                            }
+                        }
+                        return static_cast<int>(sz);
+                    }
+                    if (nr >= 0x40 && nr < 0x80 && argPtr) { // EVIOCGABS
+                        const unsigned long code = nr - 0x40;
+                        if (isTouchIn && g_cachedTouchCaps.valid && code < ABS_CNT) {
+                            std::memcpy(argPtr, &g_cachedTouchCaps.absInfo[code],
+                                        sizeof(struct input_absinfo));
+                        } else {
+                            std::memset(argPtr, 0, sizeof(struct input_absinfo));
+                        }
+                        return 0;
                     }
                     return 0;
                 }
-                return 0;
             }
         }
-#endif
         if (request == static_cast<unsigned long>(EVIOCGRAB) ||
             request == static_cast<unsigned long>(DRM_IOCTL_SET_MASTER)) {
             GuardHookScope scope;
@@ -2918,7 +3537,6 @@ extern "C" void _ZN7YDALAPI8Internal20YRecordCenterPrivate17onTextMsgReceivedEPc
     if (orig) orig(self, data, len, ud);
 }
 
-#if !(defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND)
 extern "C" int _ZN7greenui7post_fbEPvRKNS_4RectEii(void *src, const void *dirty, int w, int h) {
     using Fn = int (*)(void *, const void *, int, int);
     static auto orig = reinterpret_cast<Fn>(
@@ -2928,12 +3546,12 @@ extern "C" int _ZN7greenui7post_fbEPvRKNS_4RectEii(void *src, const void *dirty,
     if (orig) {
         rc = orig(src, dirty, w, h);
     }
-    if (isSidecarOwner() && g_vfbPresentedSeq.load(std::memory_order_acquire) == beforeSeq) {
+    if (isSidecarOwner() && g_displayMode == SidecarDisplayMode::FbdevEvdev &&
+        g_vfbPresentedSeq.load(std::memory_order_acquire) == beforeSeq) {
         presentVirtualFbToHostShm();
     }
     return rc;
 }
-#endif
 
 extern "C" void _ZN7YDALAPI8Internal25YButtonEventModulePrivate22onPowerButtonLongPressEv(void *self) {
     if (isSidecarOwner()) return;
@@ -3100,16 +3718,23 @@ extern "C" void _ZN6JQuick18notifyAppLifecycleENS_14LifecycleStateERKNSt7__cxx11
                 }
             }
         } else if (appId != g_stockPanelId && !isOpenFalconOwnedApp(appId)) {
-            if (!__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) &&
-                __atomic_load_n(&g_bootCompleted, __ATOMIC_ACQUIRE)) {
-                __atomic_store_n(&g_visible, true, __ATOMIC_RELEASE);
-                rs.hostTrackedApp = appId;
-                notifyApp = appId;
-                notifyPage = "__stock_resumed__";
-            } else if (__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) && appId != rs.hostTrackedApp) {
-                rs.hostTrackedApp = appId;
-                notifyApp = appId;
-                notifyPage = "__stock_resumed__";
+            const bool isBgStockDaemon =
+                (appId == "8001671616562847" || // PARENTCONTROL usage timer daemon
+                 appId == "8080282263329158" || // userCenter background daemon
+                 appId == "8080282888534774" || // stock power overlay
+                 appId == "8001666679481944");  // stock guide overlay
+            if (!isBgStockDaemon) {
+                if (!__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) &&
+                    __atomic_load_n(&g_bootCompleted, __ATOMIC_ACQUIRE)) {
+                    __atomic_store_n(&g_visible, true, __ATOMIC_RELEASE);
+                    rs.hostTrackedApp = appId;
+                    notifyApp = appId;
+                    notifyPage = "__stock_resumed__";
+                } else if (__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) && appId != rs.hostTrackedApp) {
+                    rs.hostTrackedApp = appId;
+                    notifyApp = appId;
+                    notifyPage = "__stock_resumed__";
+                }
             }
         }
     }
@@ -3123,4 +3748,566 @@ extern "C" void _ZN6JQuick18notifyAppLifecycleENS_14LifecycleStateERKNSt7__cxx11
                      notifyApp.c_str());
         sendHostMsg(openfalcon::OfSubMsgType::NavRequest, 0u, 0u, notifyApp, notifyPage);
     }
+}
+
+// --- Virtual DRM (KMS Dumb Buffer) Interpositions for DRMNativeWindow (e.g. X7P) ---
+
+namespace {
+
+bool shouldInterposeDrm(int fd) {
+    return isSidecarOwner() && g_displayMode == SidecarDisplayMode::DrmEvdev && isVirtualDrmFd(fd);
+}
+
+template <typename T>
+T *allocZeroed(size_t count = 1) {
+    return static_cast<T *>(std::calloc(count, sizeof(T)));
+}
+
+} // namespace
+
+extern "C" int drmIoctl(int fd, unsigned long request, void *arg) {
+    if (shouldInterposeDrm(fd)) {
+        return handleVirtualDrmIoctl(request, arg);
+    }
+    using Fn = int (*)(int, unsigned long, void *);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmIoctl"));
+    if (orig) return orig(fd, request, arg);
+    errno = ENOSYS;
+    return -1;
+}
+
+extern "C" int drmGetCap(int fd, uint64_t capability, uint64_t *value) {
+    if (shouldInterposeDrm(fd)) {
+        (void)capability;
+        if (value) *value = 1;
+        return 0;
+    }
+    using Fn = int (*)(int, uint64_t, uint64_t *);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmGetCap"));
+    if (orig) return orig(fd, capability, value);
+    errno = ENOSYS;
+    return -1;
+}
+
+extern "C" int drmSetClientCap(int fd, uint64_t capability, uint64_t value) {
+    if (shouldInterposeDrm(fd)) {
+        (void)capability;
+        (void)value;
+        return 0;
+    }
+    using Fn = int (*)(int, uint64_t, uint64_t);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmSetClientCap"));
+    if (orig) return orig(fd, capability, value);
+    errno = ENOSYS;
+    return -1;
+}
+
+extern "C" OfDrmModeRes *drmModeGetResources(int fd) {
+    if (shouldInterposeDrm(fd)) {
+        auto *res = allocZeroed<OfDrmModeRes>();
+        if (!res) return nullptr;
+        res->count_crtcs = 1;
+        res->crtcs = allocZeroed<uint32_t>(1);
+        res->crtcs[0] = kVirtDrmCrtcId;
+        res->count_connectors = 1;
+        res->connectors = allocZeroed<uint32_t>(1);
+        res->connectors[0] = kVirtDrmConnId;
+        res->count_encoders = 1;
+        res->encoders = allocZeroed<uint32_t>(1);
+        res->encoders[0] = kVirtDrmEncId;
+        res->min_width = 0;
+        res->max_width = 4096;
+        res->min_height = 0;
+        res->max_height = 4096;
+        registerVirtualDrmAlloc(res);
+        return res;
+    }
+    using Fn = OfDrmModeRes *(*)(int);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeGetResources"));
+    return orig ? orig(fd) : nullptr;
+}
+
+extern "C" void drmModeFreeResources(OfDrmModeRes *ptr) {
+    if (!ptr) return;
+    if (takeVirtualDrmAlloc(ptr)) {
+        std::free(ptr->fbs);
+        std::free(ptr->crtcs);
+        std::free(ptr->connectors);
+        std::free(ptr->encoders);
+        std::free(ptr);
+        return;
+    }
+    using Fn = void (*)(OfDrmModeRes *);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeFreeResources"));
+    if (orig) orig(ptr);
+}
+
+extern "C" OfDrmModeConnector *drmModeGetConnector(int fd, uint32_t connectorId) {
+    if (shouldInterposeDrm(fd)) {
+        (void)connectorId;
+        auto *conn = allocZeroed<OfDrmModeConnector>();
+        if (!conn) return nullptr;
+        conn->connector_id = kVirtDrmConnId;
+        conn->encoder_id = kVirtDrmEncId;
+        conn->connector_type = 16; // DRM_MODE_CONNECTOR_DSI
+        conn->connector_type_id = 1;
+        conn->connection = 1; // DRM_MODE_CONNECTED
+        conn->mmWidth = 30;
+        conn->mmHeight = 100;
+        conn->subpixel = 1;
+        conn->count_modes = 1;
+        conn->modes = allocZeroed<OfDrmModeInfo>(1);
+        fillVirtualModeInfo(conn->modes[0]);
+        conn->count_encoders = 1;
+        conn->encoders = allocZeroed<uint32_t>(1);
+        conn->encoders[0] = kVirtDrmEncId;
+        registerVirtualDrmAlloc(conn);
+        return conn;
+    }
+    using Fn = OfDrmModeConnector *(*)(int, uint32_t);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeGetConnector"));
+    return orig ? orig(fd, connectorId) : nullptr;
+}
+
+extern "C" void drmModeFreeConnector(OfDrmModeConnector *ptr) {
+    if (!ptr) return;
+    if (takeVirtualDrmAlloc(ptr)) {
+        std::free(ptr->modes);
+        std::free(ptr->props);
+        std::free(ptr->prop_values);
+        std::free(ptr->encoders);
+        std::free(ptr);
+        return;
+    }
+    using Fn = void (*)(OfDrmModeConnector *);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeFreeConnector"));
+    if (orig) orig(ptr);
+}
+
+extern "C" OfDrmModeEncoder *drmModeGetEncoder(int fd, uint32_t encoder_id) {
+    if (shouldInterposeDrm(fd)) {
+        (void)encoder_id;
+        auto *enc = allocZeroed<OfDrmModeEncoder>();
+        if (!enc) return nullptr;
+        enc->encoder_id = kVirtDrmEncId;
+        enc->encoder_type = 5; // DRM_MODE_ENCODER_DSI
+        enc->crtc_id = kVirtDrmCrtcId;
+        enc->possible_crtcs = 1;
+        enc->possible_clones = 1;
+        registerVirtualDrmAlloc(enc);
+        return enc;
+    }
+    using Fn = OfDrmModeEncoder *(*)(int, uint32_t);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeGetEncoder"));
+    return orig ? orig(fd, encoder_id) : nullptr;
+}
+
+extern "C" void drmModeFreeEncoder(OfDrmModeEncoder *ptr) {
+    if (!ptr) return;
+    if (takeVirtualDrmAlloc(ptr)) {
+        std::free(ptr);
+        return;
+    }
+    using Fn = void (*)(OfDrmModeEncoder *);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeFreeEncoder"));
+    if (orig) orig(ptr);
+}
+
+extern "C" OfDrmModeCrtc *drmModeGetCrtc(int fd, uint32_t crtcId) {
+    if (shouldInterposeDrm(fd)) {
+        (void)crtcId;
+        auto *crtc = allocZeroed<OfDrmModeCrtc>();
+        if (!crtc) return nullptr;
+        crtc->crtc_id = kVirtDrmCrtcId;
+        {
+            std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+            crtc->buffer_id = g_vdrmCurrentFbId;
+        }
+        crtc->width = g_vdrmPhysW;
+        crtc->height = g_vdrmPhysH;
+        crtc->mode_valid = 1;
+        fillVirtualModeInfo(crtc->mode);
+        registerVirtualDrmAlloc(crtc);
+        return crtc;
+    }
+    using Fn = OfDrmModeCrtc *(*)(int, uint32_t);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeGetCrtc"));
+    return orig ? orig(fd, crtcId) : nullptr;
+}
+
+extern "C" void drmModeFreeCrtc(OfDrmModeCrtc *ptr) {
+    if (!ptr) return;
+    if (takeVirtualDrmAlloc(ptr)) {
+        std::free(ptr);
+        return;
+    }
+    using Fn = void (*)(OfDrmModeCrtc *);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeFreeCrtc"));
+    if (orig) orig(ptr);
+}
+
+extern "C" OfDrmModePlaneRes *drmModeGetPlaneResources(int fd) {
+    if (shouldInterposeDrm(fd)) {
+        auto *pr = allocZeroed<OfDrmModePlaneRes>();
+        if (!pr) return nullptr;
+        pr->count_planes = 1;
+        pr->planes = allocZeroed<uint32_t>(1);
+        pr->planes[0] = kVirtDrmPlaneId;
+        registerVirtualDrmAlloc(pr);
+        return pr;
+    }
+    using Fn = OfDrmModePlaneRes *(*)(int);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeGetPlaneResources"));
+    return orig ? orig(fd) : nullptr;
+}
+
+extern "C" void drmModeFreePlaneResources(OfDrmModePlaneRes *ptr) {
+    if (!ptr) return;
+    if (takeVirtualDrmAlloc(ptr)) {
+        std::free(ptr->planes);
+        std::free(ptr);
+        return;
+    }
+    using Fn = void (*)(OfDrmModePlaneRes *);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeFreePlaneResources"));
+    if (orig) orig(ptr);
+}
+
+extern "C" OfDrmModePlane *drmModeGetPlane(int fd, uint32_t plane_id) {
+    if (shouldInterposeDrm(fd)) {
+        (void)plane_id;
+        auto *pl = allocZeroed<OfDrmModePlane>();
+        if (!pl) return nullptr;
+        pl->count_formats = 2;
+        pl->formats = allocZeroed<uint32_t>(2);
+        pl->formats[0] = 0x34325241u; // AR24
+        pl->formats[1] = 0x36314752u; // RG16
+        pl->plane_id = kVirtDrmPlaneId;
+        pl->crtc_id = kVirtDrmCrtcId;
+        pl->possible_crtcs = 1;
+        registerVirtualDrmAlloc(pl);
+        return pl;
+    }
+    using Fn = OfDrmModePlane *(*)(int, uint32_t);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeGetPlane"));
+    return orig ? orig(fd, plane_id) : nullptr;
+}
+
+extern "C" void drmModeFreePlane(OfDrmModePlane *ptr) {
+    if (!ptr) return;
+    if (takeVirtualDrmAlloc(ptr)) {
+        std::free(ptr->formats);
+        std::free(ptr);
+        return;
+    }
+    using Fn = void (*)(OfDrmModePlane *);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeFreePlane"));
+    if (orig) orig(ptr);
+}
+
+extern "C" OfDrmModeObjectProperties *drmModeObjectGetProperties(int fd,
+                                                                 uint32_t object_id,
+                                                                 uint32_t object_type) {
+    if (shouldInterposeDrm(fd)) {
+        (void)object_id;
+        (void)object_type;
+        auto *ops = allocZeroed<OfDrmModeObjectProperties>();
+        if (!ops) return nullptr;
+        ops->count_props = 2;
+        ops->props = allocZeroed<uint32_t>(2);
+        ops->prop_values = allocZeroed<uint64_t>(2);
+        ops->props[0] = kVirtDrmPropTypeId;
+        ops->prop_values[0] = 1; // DRM_PLANE_TYPE_PRIMARY
+        ops->props[1] = kVirtDrmPropZposId;
+        ops->prop_values[1] = 1;
+        registerVirtualDrmAlloc(ops);
+        return ops;
+    }
+    using Fn = OfDrmModeObjectProperties *(*)(int, uint32_t, uint32_t);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeObjectGetProperties"));
+    return orig ? orig(fd, object_id, object_type) : nullptr;
+}
+
+extern "C" void drmModeFreeObjectProperties(OfDrmModeObjectProperties *ptr) {
+    if (!ptr) return;
+    if (takeVirtualDrmAlloc(ptr)) {
+        std::free(ptr->props);
+        std::free(ptr->prop_values);
+        std::free(ptr);
+        return;
+    }
+    using Fn = void (*)(OfDrmModeObjectProperties *);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeFreeObjectProperties"));
+    if (orig) orig(ptr);
+}
+
+extern "C" OfDrmModePropertyRes *drmModeGetProperty(int fd, uint32_t propertyId) {
+    if (shouldInterposeDrm(fd)) {
+        auto *prop = allocZeroed<OfDrmModePropertyRes>();
+        if (!prop) return nullptr;
+        prop->prop_id = propertyId;
+        prop->flags = 2; // DRM_MODE_PROP_RANGE
+        if (propertyId == kVirtDrmPropTypeId) {
+            std::snprintf(prop->name, sizeof(prop->name), "type");
+        } else {
+            std::snprintf(prop->name, sizeof(prop->name), "zpos");
+        }
+        prop->count_values = 2;
+        prop->values = allocZeroed<uint64_t>(2);
+        prop->values[0] = 0;
+        prop->values[1] = 7;
+        registerVirtualDrmAlloc(prop);
+        return prop;
+    }
+    using Fn = OfDrmModePropertyRes *(*)(int, uint32_t);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeGetProperty"));
+    return orig ? orig(fd, propertyId) : nullptr;
+}
+
+extern "C" void drmModeFreeProperty(OfDrmModePropertyRes *ptr) {
+    if (!ptr) return;
+    if (takeVirtualDrmAlloc(ptr)) {
+        std::free(ptr->values);
+        std::free(ptr->enums);
+        std::free(ptr->blob_ids);
+        std::free(ptr);
+        return;
+    }
+    using Fn = void (*)(OfDrmModePropertyRes *);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeFreeProperty"));
+    if (orig) orig(ptr);
+}
+
+extern "C" void drmModeFreeModeInfo(OfDrmModeInfo *ptr) {
+    if (!ptr) return;
+    if (takeVirtualDrmAlloc(ptr)) {
+        std::free(ptr);
+        return;
+    }
+    using Fn = void (*)(OfDrmModeInfo *);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeFreeModeInfo"));
+    if (orig) orig(ptr);
+}
+
+extern "C" int drmModeObjectSetProperty(int fd,
+                                        uint32_t object_id,
+                                        uint32_t object_type,
+                                        uint32_t property_id,
+                                        uint64_t value) {
+    if (shouldInterposeDrm(fd)) {
+        (void)object_id;
+        (void)object_type;
+        (void)property_id;
+        (void)value;
+        return 0;
+    }
+    using Fn = int (*)(int, uint32_t, uint32_t, uint32_t, uint64_t);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeObjectSetProperty"));
+    if (orig) return orig(fd, object_id, object_type, property_id, value);
+    errno = ENOSYS;
+    return -1;
+}
+
+extern "C" int drmModeCreatePropertyBlob(int fd, const void *data, size_t size, uint32_t *id) {
+    if (shouldInterposeDrm(fd)) {
+        (void)data;
+        (void)size;
+        if (id) *id = 1;
+        return 0;
+    }
+    using Fn = int (*)(int, const void *, size_t, uint32_t *);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeCreatePropertyBlob"));
+    if (orig) return orig(fd, data, size, id);
+    errno = ENOSYS;
+    return -1;
+}
+
+extern "C" int drmModeDestroyPropertyBlob(int fd, uint32_t id) {
+    if (shouldInterposeDrm(fd)) {
+        (void)id;
+        return 0;
+    }
+    using Fn = int (*)(int, uint32_t);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeDestroyPropertyBlob"));
+    if (orig) return orig(fd, id);
+    errno = ENOSYS;
+    return -1;
+}
+
+extern "C" int drmModeAddFB(int fd,
+                            uint32_t width,
+                            uint32_t height,
+                            uint8_t depth,
+                            uint8_t bpp,
+                            uint32_t pitch,
+                            uint32_t bo_handle,
+                            uint32_t *buf_id) {
+    if (shouldInterposeDrm(fd)) {
+        (void)depth;
+        std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+        const uint32_t fbId = g_vdrmNextFbId++;
+        VirtualDrmFb fb;
+        fb.fbId = fbId;
+        fb.handle = bo_handle;
+        fb.width = width;
+        fb.height = height;
+        fb.pitch = pitch;
+        fb.fourcc = (bpp == 16) ? 0x36314752u : 0x34325241u;
+        g_vdrmFbs[fbId] = fb;
+        if (buf_id) *buf_id = fbId;
+        return 0;
+    }
+    using Fn = int (*)(int, uint32_t, uint32_t, uint8_t, uint8_t, uint32_t, uint32_t, uint32_t *);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeAddFB"));
+    if (orig) return orig(fd, width, height, depth, bpp, pitch, bo_handle, buf_id);
+    errno = ENOSYS;
+    return -1;
+}
+
+extern "C" int drmModeAddFB2(int fd,
+                             uint32_t width,
+                             uint32_t height,
+                             uint32_t pixel_format,
+                             const uint32_t bo_handles[4],
+                             const uint32_t pitches[4],
+                             const uint32_t offsets[4],
+                             uint32_t *buf_id,
+                             uint32_t flags) {
+    if (shouldInterposeDrm(fd)) {
+        (void)offsets;
+        (void)flags;
+        std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+        const uint32_t fbId = g_vdrmNextFbId++;
+        VirtualDrmFb fb;
+        fb.fbId = fbId;
+        fb.handle = bo_handles ? bo_handles[0] : 0;
+        fb.width = width;
+        fb.height = height;
+        fb.pitch = pitches ? pitches[0] : 0;
+        fb.fourcc = pixel_format;
+        g_vdrmFbs[fbId] = fb;
+        if (buf_id) *buf_id = fbId;
+        return 0;
+    }
+    using Fn = int (*)(int, uint32_t, uint32_t, uint32_t, const uint32_t[4],
+                       const uint32_t[4], const uint32_t[4], uint32_t *, uint32_t);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeAddFB2"));
+    if (orig) return orig(fd, width, height, pixel_format, bo_handles, pitches, offsets, buf_id, flags);
+    errno = ENOSYS;
+    return -1;
+}
+
+extern "C" int drmModeRmFB(int fd, uint32_t bufferId) {
+    if (shouldInterposeDrm(fd)) {
+        std::lock_guard<std::mutex> lk(g_fbEvdevMutex);
+        g_vdrmFbs.erase(bufferId);
+        return 0;
+    }
+    using Fn = int (*)(int, uint32_t);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeRmFB"));
+    if (orig) return orig(fd, bufferId);
+    errno = ENOSYS;
+    return -1;
+}
+
+extern "C" int drmModeSetCrtc(int fd,
+                              uint32_t crtcId,
+                              uint32_t bufferId,
+                              uint32_t x,
+                              uint32_t y,
+                              uint32_t *connectors,
+                              int count,
+                              void *mode) {
+    if (shouldInterposeDrm(fd)) {
+        (void)crtcId;
+        (void)x;
+        (void)y;
+        (void)connectors;
+        (void)count;
+        (void)mode;
+        if (bufferId != 0 && !g_vdrmPlaneActive.load(std::memory_order_acquire)) {
+            presentVirtualDrmFbToHostShm(bufferId);
+        }
+        return 0;
+    }
+    using Fn = int (*)(int, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *, int, void *);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeSetCrtc"));
+    if (orig) return orig(fd, crtcId, bufferId, x, y, connectors, count, mode);
+    errno = ENOSYS;
+    return -1;
+}
+
+extern "C" int drmModeSetPlane(int fd,
+                               uint32_t plane_id,
+                               uint32_t crtc_id,
+                               uint32_t fb_id,
+                               uint32_t flags,
+                               int32_t crtc_x,
+                               int32_t crtc_y,
+                               uint32_t crtc_w,
+                               uint32_t crtc_h,
+                               uint32_t src_x,
+                               uint32_t src_y,
+                               uint32_t src_w,
+                               uint32_t src_h) {
+    if (shouldInterposeDrm(fd)) {
+        (void)plane_id;
+        (void)crtc_id;
+        (void)flags;
+        (void)crtc_x;
+        (void)crtc_y;
+        (void)crtc_w;
+        (void)crtc_h;
+        (void)src_x;
+        (void)src_y;
+        (void)src_w;
+        (void)src_h;
+        if (fb_id != 0) {
+            g_vdrmPlaneActive.store(true, std::memory_order_release);
+            presentVirtualDrmFbToHostShm(fb_id);
+        }
+        return 0;
+    }
+    using Fn = int (*)(int, uint32_t, uint32_t, uint32_t, uint32_t,
+                       int32_t, int32_t, uint32_t, uint32_t,
+                       uint32_t, uint32_t, uint32_t, uint32_t);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeSetPlane"));
+    if (orig) return orig(fd, plane_id, crtc_id, fb_id, flags,
+                          crtc_x, crtc_y, crtc_w, crtc_h,
+                          src_x, src_y, src_w, src_h);
+    errno = ENOSYS;
+    return -1;
+}
+
+extern "C" int drmModePageFlip(int fd, uint32_t crtc_id, uint32_t fb_id, uint32_t flags, void *user_data) {
+    if (shouldInterposeDrm(fd)) {
+        (void)crtc_id;
+        (void)flags;
+        (void)user_data;
+        if (fb_id != 0) {
+            presentVirtualDrmFbToHostShm(fb_id);
+        }
+        return 0;
+    }
+    using Fn = int (*)(int, uint32_t, uint32_t, uint32_t, void *);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModePageFlip"));
+    if (orig) return orig(fd, crtc_id, fb_id, flags, user_data);
+    errno = ENOSYS;
+    return -1;
+}
+
+extern "C" int drmModeDirtyFB(int fd, uint32_t bufferId, void *clips, uint32_t num_clips) {
+    if (shouldInterposeDrm(fd)) {
+        (void)clips;
+        (void)num_clips;
+        if (bufferId != 0) {
+            presentVirtualDrmFbToHostShm(bufferId);
+        }
+        return 0;
+    }
+    using Fn = int (*)(int, uint32_t, void *, uint32_t);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "drmModeDirtyFB"));
+    if (orig) return orig(fd, bufferId, clips, num_clips);
+    errno = ENOSYS;
+    return -1;
 }

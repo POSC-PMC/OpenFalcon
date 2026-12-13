@@ -15,8 +15,8 @@
   "stockTopPanelAppId": "8080222501178405",
   "protectedResidentAppIds": ["openfalcon-sysui", "8080222501178405"],
   "bootServices": ["falcon://8080252464522508/lookup", "falcon://8080282263329158/userCenter"],
-  "desktopFallbackPlatforms": ["x3s_platform", "cherry3566_platform", "almond_platform", "coco_platform"],
-  "iconFallbackKeys": ["x3s_platform", "theme-x3s", "cherry3566_platform", "theme-cherry3566", "almond_platform", "theme-coco", "default"],
+  "desktopFallbackPlatforms": ["x3s_platform", "cherry_platform", "cherry3566_platform", "almond_platform", "coco_platform"],
+  "iconFallbackKeys": ["x3s_platform", "theme-x3s", "cherry_platform", "cherry3566_platform", "theme-cherry3566", "almond_platform", "theme-coco", "default"],
   "screen": {
     "width": 800,
     "height": 254,
@@ -28,14 +28,29 @@
     "supportsLeftHandMode": true,
     "gripRightRotates180": false
   },
+  "display": {
+    "drmDevice": "/dev/dri/card0",
+    "fbDevice": "/dev/fb0",
+    "drmConnectorId": -1,
+    "bpp": 32,
+    "rotation": 270,
+    "useTslib": false,
+    "touchDevice": "/dev/input/by-path/platform-fe5a0000.i2c-event",
+    "tpDirection": 270,
+    "tpXOffset": 113,
+    "tpYOffset": 0
+  },
   "storage": {
     "tempDir": "/tmp",
     "fontsXmlPath": "/etc/miniapp/resources/fonts/fonts.xml",
     "packageRegistryFiles": [
       "/etc/miniapp/resources/local_packages.json",
+      "/etc/miniapp/resources/local_packages_thirdparty.json",
+      "/userdata/miniapp/data/mini_app/pkg/packages.json",
       "/userdisk/miniapp/data/mini_app/pkg/packages.json"
     ],
     "packageSearchRoots": [
+      "/userdata/miniapp/data/mini_app/pkg",
       "/userdisk/miniapp/data/mini_app/pkg"
     ],
     "presetPackageDirs": [
@@ -57,7 +72,9 @@
     "wifiIface": "wlan0",
     "alsaCard": 0,
     "alsaVolumeControl": "Master",
-    "alsaFallbackControl": "DAC Playback Volume",
+    "alsaFallbackControl": "Master APlayback",
+    "alsaCapturePcm": "softvol_cap",
+    "batteryPaths": ["/sys/class/power_supply/battery"],
     "volumeCurve": "linear_percent",
     "powerKeyCode": 116,
     "homeKeyCodes": [102, 115],
@@ -65,6 +82,7 @@
   },
   "quirks": {
     "readOnlyStockFs": true,
+    "useStockFalconSidecar": true,
     "useStockJsapiExport": true,
     "useStockPackageBridge": true,
     "resolveHomeAliasFromRegistry": true,
