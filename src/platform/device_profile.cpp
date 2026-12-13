@@ -177,6 +177,10 @@ void inferModelFromSkuAndScreen(const std::string &sku, RuntimePlatformProfile &
 #endif
         } else if (dtLower.find("plum") != std::string::npos) {
             dtToken = "S6";
+        } else if (dtLower.find("y02-1") != std::string::npos) {
+            dtToken = "Y02-1";
+        } else if (dtLower.find("y02") != std::string::npos) {
+            dtToken = "Y02";
         } else if (dtLower.find("cv182") != std::string::npos ||
                    dtLower.find("youdao cherry") != std::string::npos) {
             dtToken = "X5";
@@ -230,6 +234,33 @@ void readJsonIntArray(const JQuick::Json &arr, std::vector<int> &out) {
     }
 }
 
+bool isSameBoardSiblingPlatform(const std::string &boardId,
+                                const std::string &detectedPlat,
+                                const std::string &jsonPlat) {
+    if (boardId.empty() || detectedPlat.empty() || jsonPlat.empty() || detectedPlat == jsonPlat) {
+        return false;
+    }
+    if (boardId == "youdao-x7pro") {
+        return (detectedPlat == "y02_1_platform" && jsonPlat == "popcorn_platform") ||
+               (detectedPlat == "popcorn_platform" && jsonPlat == "y02_1_platform");
+    }
+    if (boardId == "youdao-x3s") {
+        return (detectedPlat == "cherry3566_platform" && jsonPlat == "x3s_platform") ||
+               (detectedPlat == "x3s_platform" && jsonPlat == "cherry3566_platform");
+    }
+    if (boardId == "youdao-x6pro") {
+        return (detectedPlat == "melon_pro_platform" && jsonPlat == "melon_platform") ||
+               (detectedPlat == "melon_platform" && jsonPlat == "melon_pro_platform");
+    }
+    return false;
+}
+
+void promoteFrontUnique(std::vector<std::string> &vec, const std::string &val) {
+    if (val.empty()) return;
+    vec.erase(std::remove(vec.begin(), vec.end(), val), vec.end());
+    vec.insert(vec.begin(), val);
+}
+
 bool applyDeviceProfileJsonText(const std::string &txt, RuntimePlatformProfile &prof) {
     if (txt.empty()) return false;
     std::string err;
@@ -248,6 +279,9 @@ bool applyDeviceProfileJsonText(const std::string &txt, RuntimePlatformProfile &
     auto boolField = [&](const char *k, bool &dst) {
         if (j[k].is_bool()) dst = j[k].bool_value();
     };
+
+    const std::string prevBoardId = prof.boardId;
+    const std::string prevPlatformId = prof.platformId;
 
     strField("boardId", prof.boardId);
     strField("platformId", prof.platformId);
@@ -285,6 +319,19 @@ bool applyDeviceProfileJsonText(const std::string &txt, RuntimePlatformProfile &
     readJsonStringArray(j["bootServices"], prof.bootServices);
     readJsonStringArray(j["desktopFallbackPlatforms"], prof.desktopFallbackPlatforms);
     readJsonStringArray(j["iconFallbackKeys"], prof.iconFallbackKeys);
+
+    if (!prevBoardId.empty() && prevBoardId == prof.boardId &&
+        isSameBoardSiblingPlatform(prof.boardId, prevPlatformId, prof.platformId)) {
+        prof.platformId = prevPlatformId;
+        prof.theme = deriveThemeFromPlatformId(prof.platformId);
+        explicitTheme = true;
+        if (prof.platformId == "y02_1_platform" && prof.fallbackSku == "OVERHEAD_Y02_SKU_CHN_PLUS") {
+            prof.fallbackSku = "OVERHEAD_Y02-1_SKU_CHN_PLUS";
+        }
+        promoteFrontUnique(prof.desktopFallbackPlatforms, prof.platformId);
+        promoteFrontUnique(prof.iconFallbackKeys, prof.theme);
+        promoteFrontUnique(prof.iconFallbackKeys, prof.platformId);
+    }
 
     const JQuick::Json &scr = j["screen"];
     if (scr.is_object()) {
