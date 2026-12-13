@@ -4,7 +4,9 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
+#include <vector>
 
 extern "C" {
 #include "quickjs.h"
@@ -18,6 +20,58 @@ enum class GuardrailMode : uint8_t {
     Enforce = 2,
 };
 
+enum class AppEngineChoice : uint8_t {
+    Auto = 0,
+    OpenFalcon = 1,
+    StockSidecar = 2,
+};
+
+enum class AppGuardrailChoice : uint8_t {
+    Inherit = 0,
+    Enforce = 1,
+    Warn = 2,
+    Off = 3,
+};
+
+enum GuardrailCategoryFlags : uint32_t {
+    kGuardProtectInputGrab     = 1u << 0,
+    kGuardProtectSystemFs      = 1u << 1,
+    kGuardProtectCoreDaemons   = 1u << 2,
+    kGuardProtectDisplayHijack = 1u << 3,
+    kGuardProtectAllDefault    = 0x0Fu,
+};
+
+struct AppRuntimeOverride {
+    AppEngineChoice engine = AppEngineChoice::Auto;
+    AppGuardrailChoice guardrail = AppGuardrailChoice::Inherit;
+};
+
+struct RuntimeGuardrailPolicy {
+    GuardrailMode globalMode = GuardrailMode::Enforce;
+    uint32_t categoryFlags = kGuardProtectAllDefault;
+    AppEngineChoice thirdPartyPreferEngine = AppEngineChoice::StockSidecar;
+    std::map<std::string, AppRuntimeOverride> perApp;
+};
+
+struct GuardrailEventRecord {
+    uint64_t seq = 0;
+    int64_t timestampMs = 0;
+    std::string appId;
+    std::string engine;   // "openfalcon" | "stock"
+    std::string action;   // "blocked" | "sanitized" | "warned"
+    std::string category;
+    std::string api;
+    std::string target;
+    std::string detail;
+};
+
+struct GuardrailStats {
+    uint64_t blockedCount = 0;
+    uint64_t sanitizedCount = 0;
+    uint64_t warnedCount = 0;
+    uint64_t reapedGrabCount = 0;
+};
+
 struct GuardrailVerdict {
     bool blocked = false;
     bool neutralizeSuccess = false; // Return code=0 empty output instead of failure (e.g. dualkey auto-launch)
@@ -28,9 +82,14 @@ struct GuardrailVerdict {
 
 extern std::atomic<uint8_t> g_guardrailMode;
 extern std::atomic<bool> g_cmodTraceEnabled;
+extern std::atomic<uint32_t> g_guardrailCategoryFlags;
 
 inline GuardrailMode guardrailMode() {
     return static_cast<GuardrailMode>(g_guardrailMode.load(std::memory_order_relaxed));
+}
+
+inline uint32_t guardrailCategoryFlags() {
+    return g_guardrailCategoryFlags.load(std::memory_order_relaxed);
 }
 
 inline bool isGuardrailEnabled() {
@@ -49,6 +108,37 @@ void initGuardrailFromEnv();
 void setGuardrailMode(GuardrailMode mode);
 GuardrailMode parseGuardrailModeStr(const std::string &s);
 const char *guardrailModeName(GuardrailMode mode);
+
+const char *appEngineChoiceName(AppEngineChoice c);
+AppEngineChoice parseAppEngineChoiceStr(const std::string &s, AppEngineChoice fallback = AppEngineChoice::Auto);
+const char *appGuardrailChoiceName(AppGuardrailChoice c);
+AppGuardrailChoice parseAppGuardrailChoiceStr(const std::string &s, AppGuardrailChoice fallback = AppGuardrailChoice::Inherit);
+
+std::string runtimeGuardrailPolicyPath();
+bool reloadRuntimeGuardrailPolicyFromDisk(bool force = false);
+RuntimeGuardrailPolicy getRuntimeGuardrailPolicy();
+bool saveRuntimeGuardrailPolicy(const RuntimeGuardrailPolicy &policy);
+bool updateGlobalGuardrailPolicy(const GuardrailMode *globalMode,
+                                 const uint32_t *categoryFlags,
+                                 const AppEngineChoice *thirdPartyPreferEngine);
+bool setAppRuntimePolicyOverride(const std::string &appId,
+                                 const AppEngineChoice *engine,
+                                 const AppGuardrailChoice *guardrail);
+AppRuntimeOverride getAppRuntimePolicyOverride(const std::string &appId);
+
+AppEngineChoice resolveEffectiveEngine(const std::string &appId,
+                                       bool isSystemPreset,
+                                       bool isOfExclusive,
+                                       bool requires32BitCompat,
+                                       bool stockSidecarAvailable);
+GuardrailMode resolveEffectiveGuardrailMode(const std::string &appId);
+void setActiveGuardrailAppContext(const std::string &appId,
+                                  GuardrailMode effectiveMode,
+                                  uint32_t categoryFlags);
+
+GuardrailStats getGuardrailStats();
+std::vector<GuardrailEventRecord> getRecentGuardrailEvents(size_t maxCount = 16);
+void clearGuardrailEvents();
 
 void setCModuleTraceEnabled(bool enabled);
 
@@ -69,6 +159,10 @@ std::string rewriteGstPipelineForDevice(const std::string &desc);
 
 // Classifies a shell command string (and any referenced script file on disk) for hazardous operations.
 GuardrailVerdict classifyShellCommand(const std::string &cmd, const std::string &appId = "");
+GuardrailVerdict classifyShellCommandForPolicy(const std::string &cmd,
+                                               uint32_t categoryFlags,
+                                               const std::string &appId = "");
+bool isProtectedSystemMutationPath(const std::string &rawPath, std::string *reasonOut = nullptr);
 
 // Checks whether a filesystem mutation (write/mkdir/rm/unlink/rename) is confined outside protected system/runtime paths.
 bool checkFsMutationAllowed(const std::string &appId,
@@ -84,7 +178,8 @@ void recordGuardrailEvent(const std::string &appId,
                           const std::string &api,
                           const std::string &action,
                           const std::string &target,
-                          const std::string &reason);
+                          const std::string &reason,
+                          const std::string &engine = "openfalcon");
 
 // Reaps stray background `evtest --grab` / `shota_dualkey` / `loli_dualkey` daemons so physical keys stay responsive.
 int reapStrayInputGrabs(const std::string &callerReason = "startup");

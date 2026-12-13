@@ -539,8 +539,9 @@ export default {
       if (!this.snap.supportsLeftHandMode) return;
       const next = this.snap.gripHand === "right" ? "left" : "right";
       ofMod.setGripHand(next);
-      $falcon.toast(next === "right" ? "右手握持 (180°)" : "左手握持");
       this.refresh();
+      const rot = (this.snap && this.snap.screenRotation) || 0;
+      $falcon.toast((next === "right" ? "右手握持" : "左手握持") + (rot === 180 ? " (180°)" : ""));
     },
     switchShell() {
       if (this.snap && this.snap.shellMode === "stock") {
@@ -591,8 +592,8 @@ export default {
     openTasks() {
       pm.startApp("openpen-home", "tasks");
     },
-    openSettings() {
-      pm.startApp("openpen-home", "settings");
+    openSettings(tab) {
+      pm.startApp("openpen-home", tab ? ("settings?tab=" + tab) : "settings");
     },
     closeShade() {
       try {
@@ -1304,7 +1305,9 @@ export default {
                 active: gripRight,
                 iconRef: "ic_grip",
                 title: "握持方向",
-                sub: gripRight ? "右手 180°" : "左手默认",
+                sub: gripRight
+                  ? (s.screenRotation === 180 ? "右手 · 180°" : "右手握持")
+                  : (s.screenRotation === 180 ? "左手 · 180°" : "左手握持"),
                 onClick: () => this.toggleGripHand()
               }),
               renderQuickTile({
@@ -1404,8 +1407,14 @@ export default {
                 tone: "neutral",
                 iconRef: "ic_settings",
                 title: "设置",
-                sub: "系统偏好",
-                onClick: () => this.openSettings()
+                sub: s.guardrailMode === "off"
+                  ? "⚠ 护栏已关"
+                  : (s.guardrailMode === "warn"
+                      ? "护栏:仅告警"
+                      : (s.guardrailInterceptCount > 0
+                          ? ("护栏已拦 " + s.guardrailInterceptCount)
+                          : "系统与护栏")),
+                onClick: () => this.openSettings("")
               }),
               renderActionTile({
                 tone: mediaNotifTone,

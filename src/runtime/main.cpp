@@ -1362,6 +1362,12 @@ public:
             ::setenv("CURL_CA_BUNDLE", "/etc/ssl/certs/ca-certificates.crt", 1);
             ::setenv("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt", 1);
             ::setenv("OPENFALCON_SOCKET", mSockPath.c_str(), 1);
+            {
+                const std::string polPath = openfalcon::runtimeGuardrailPolicyPath();
+                const auto gMode = openfalcon::resolveEffectiveGuardrailMode(appId);
+                ::setenv("OPENFALCON_POLICY_PATH", polPath.c_str(), 1);
+                ::setenv("OPENFALCON_GUARDRAIL", openfalcon::guardrailModeName(gMode), 1);
+            }
 
             if (mKind == SubEngineKind::FlutterV1) {
                 ::setenv("OPENFALCON_COMPAT_DIR", cand.compatBaseDir.c_str(), 1);
@@ -1726,6 +1732,13 @@ public:
             const std::string allowHomeStr =
                 (openfalcon::loadShellModePref(profile) == "stock") ? "1" : "0";
             ::setenv("OPENFALCON_STOCK_ALLOW_HOME", allowHomeStr.c_str(), 1);
+            {
+                const auto pol = openfalcon::getRuntimeGuardrailPolicy();
+                const std::string gmStr = std::to_string(static_cast<int>(pol.globalMode));
+                const std::string gfStr = std::to_string(pol.categoryFlags);
+                ::setenv("OPENFALCON_GUARDRAIL_MODE", gmStr.c_str(), 1);
+                ::setenv("OPENFALCON_GUARDRAIL_FLAGS", gfStr.c_str(), 1);
+            }
             ::setenv("OPENFALCON_STOCK_XOFFSET", xOffStr.c_str(), 1);
             ::setenv("OPENFALCON_STOCK_YOFFSET", yOffStr.c_str(), 1);
             ::setenv("OPENFALCON_STOCK_SURFACE_W", surfWStr.c_str(), 1);
@@ -1791,13 +1804,29 @@ public:
         return mSlotSurfaces[slot] ? mSlotSurfaces[slot] : mSlotSurfaces[0];
     }
 
-    bool sendLaunchStockApp(const std::string &appId, const std::string &page, bool allowStockHome) {
+    bool sendLaunchStockApp(const std::string &appId,
+                            const std::string &page,
+                            bool allowStockHome,
+                            uint32_t policyBits = 0) {
         if (mIpcFd < 0 || mExited || appId.empty()) return false;
         openfalcon::OfSubEngineMsg msg{};
         msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::LaunchStockApp);
         msg.param0 = allowStockHome ? 1u : 0u;
+        msg.param1 = policyBits;
         std::snprintf(msg.appId, sizeof(msg.appId), "%s", appId.c_str());
         std::snprintf(msg.text, sizeof(msg.text), "%s", page.empty() ? "index" : page.c_str());
+        return ::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(msg));
+    }
+
+    bool sendSetGuardrailPolicy(uint32_t globalMode, uint32_t categoryFlags, const std::string &jsonTable) {
+        if (mIpcFd < 0 || mExited) return false;
+        openfalcon::OfSubEngineMsg msg{};
+        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::SetGuardrailPolicy);
+        msg.param0 = globalMode;
+        msg.param1 = categoryFlags;
+        if (!jsonTable.empty()) {
+            std::snprintf(msg.text, sizeof(msg.text), "%s", jsonTable.c_str());
+        }
         return ::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(msg));
     }
 
@@ -2069,6 +2098,26 @@ public:
                     mPendingRpcs.push_back(std::move(item));
                     break;
                 }
+                case openfalcon::OfSubMsgType::GuardrailEvent: {
+                    std::string evApp(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
+                    std::string raw(msg.text, strnlen(msg.text, sizeof(msg.text)));
+                    size_t p1 = raw.find('|');
+                    size_t p2 = (p1 != std::string::npos) ? raw.find('|', p1 + 1) : std::string::npos;
+                    size_t p3 = (p2 != std::string::npos) ? raw.find('|', p2 + 1) : std::string::npos;
+                    std::string cat = (p1 != std::string::npos) ? raw.substr(0, p1) : std::string("sidecar");
+                    std::string api = (p1 != std::string::npos && p2 != std::string::npos)
+                                          ? raw.substr(p1 + 1, p2 - p1 - 1)
+                                          : std::string("libc");
+                    std::string target = (p2 != std::string::npos && p3 != std::string::npos)
+                                             ? raw.substr(p2 + 1, p3 - p2 - 1)
+                                             : std::string("");
+                    std::string reason = (p3 != std::string::npos) ? raw.substr(p3 + 1) : raw;
+                    const char *act = (msg.param0 == 0u) ? "blocked"
+                                    : (msg.param0 == 1u) ? "sanitized"
+                                                         : "warned";
+                    openfalcon::recordGuardrailEvent(evApp, cat, api, act, target, reason, "stock");
+                    break;
+                }
                 default:
                     break;
             }
@@ -2149,6 +2198,8 @@ public:
         openfalcon::setGuardrailToastCallback([this](const std::string &msg) {
             if (pthread_equal(pthread_self(), mMainThread)) {
                 mWindow.showToast(msg, 2600);
+            } else {
+                postMainCallback([this, msg]() { mWindow.showToast(msg, 2600); });
             }
         });
         if (!mIsSubEngine) {
@@ -2271,6 +2322,9 @@ public:
         mBackend = openfalcon::createPlatformBackend(mProfile);
 
         mWindow.setTouchCallback([this](openfalcon::TouchPhase phase, float lx, float ly, int64_t eventTimeMs) {
+            if (mBackend && mBackend->isScreenOff()) {
+                return;
+            }
             if (phase == openfalcon::TouchPhase::Down && mPanelSlide.active && mPanelSlide.settling) {
                 commitPanelSlideFinish();
             }
@@ -2572,14 +2626,38 @@ public:
                         launchApp(homeTarget, "index", /*forceCloseCurrent=*/false, /*recordBackStack=*/false);
                     });
                 });
+                hal.setScreenWakeHandler([this]() {
+                    postMainCallback([this]() {
+                        mWindow.setScreenPower(true);
+                        mWindow.markDirty();
+                    });
+                });
+                hal.setPowerShortPressHandler([this]() {
+                    postMainCallback([this]() {
+                        if (mWindow.isPowerMenuActive()) {
+                            mWindow.closePowerMenu();
+                            mWindow.markDirty();
+                            return;
+                        }
+                        if (mBackend) {
+                            mBackend->setScreenOff(true);
+                        } else {
+                            mWindow.setScreenPower(false);
+                            openfalcon::DeviceHalHub::instance().setScreenOff(true);
+                        }
+                    });
+                });
                 hal.setPowerMenuHandler([this]() {
                     postMainCallback([this]() {
                         if (mWindow.isPowerMenuActive()) return;
                         mWindow.openPowerMenu([this](openfalcon::PowerAction act) {
                             switch (act) {
                                 case openfalcon::PowerAction::ScreenOff:
-                                    if (::access("/usr/bin/hal-screen", X_OK) == 0) {
-                                        (void)::system("/usr/bin/hal-screen off >/dev/null 2>&1");
+                                    if (mBackend) {
+                                        mBackend->setScreenOff(true);
+                                    } else {
+                                        mWindow.setScreenPower(false);
+                                        openfalcon::DeviceHalHub::instance().setScreenOff(true);
                                     }
                                     break;
                                 case openfalcon::PowerAction::SwitchStock:
@@ -3171,7 +3249,8 @@ public:
                 mStockSidecar->sendLifecycleShow(true);
                 if (entryPage != "__stock_resumed__" && !entryPage.empty()) {
                     mStockSidecar->sendLaunchStockApp(
-                        appId, entryPage, (!mProfile.stockHomeAppId.empty() && appId == mProfile.stockHomeAppId));
+                        appId, entryPage, (!mProfile.stockHomeAppId.empty() && appId == mProfile.stockHomeAppId),
+                        buildStockAppPolicyBits(appId));
                 }
             }
             mWindow.markDirty();
@@ -3293,7 +3372,8 @@ public:
                     if (entryPage != "__stock_resumed__") {
                         mStockSidecar->sendLaunchStockApp(
                             mCurrentAppId, entryPage,
-                            (!mProfile.stockHomeAppId.empty() && mCurrentAppId == mProfile.stockHomeAppId));
+                            (!mProfile.stockHomeAppId.empty() && mCurrentAppId == mProfile.stockHomeAppId),
+                            buildStockAppPolicyBits(mCurrentAppId));
                     }
                     updateLastLaunchSnapshot();
                     mWindow.markDirty();
@@ -3358,6 +3438,10 @@ public:
                 JQuick::setTopApp(mCurrentAppId);
                 JQuick::Looper::setMainLooper(mSession->rtOpaque.mainLooper);
                 openfalcon::vhalSetCurrentAppId(mCurrentAppId);
+                openfalcon::setActiveGuardrailAppContext(
+                    mCurrentAppId,
+                    openfalcon::resolveEffectiveGuardrailMode(mCurrentAppId),
+                    openfalcon::getRuntimeGuardrailPolicy().categoryFlags);
                 if (mBackend) mBackend->onActiveDomChanged(mSession->domBridge.get());
                 mSession->domBridge->setForeground(true);
                 if (mCtx) {
@@ -3500,6 +3584,10 @@ public:
         std::string dataDir = openfalcon::resolveAppDataDirectory(appId, workspaceDir);
         openfalcon::vhalSetCurrentAppId(appId);
         openfalcon::vhalSetForegroundAppId(appId);
+        openfalcon::setActiveGuardrailAppContext(
+            appId,
+            openfalcon::resolveEffectiveGuardrailMode(appId),
+            openfalcon::getRuntimeGuardrailPolicy().categoryFlags);
 
         std::string precomputedGuardTitle;
         std::string precomputedGuardDetail;
@@ -3553,7 +3641,8 @@ public:
                 if (entryPage != "__stock_resumed__") {
                     mStockSidecar->sendLaunchStockApp(
                         appId, entryPage,
-                        (!mProfile.stockHomeAppId.empty() && appId == mProfile.stockHomeAppId));
+                        (!mProfile.stockHomeAppId.empty() && appId == mProfile.stockHomeAppId),
+                        buildStockAppPolicyBits(appId));
                 }
                 updateLastLaunchSnapshot();
                 const bool screenOffAtLaunch = mBackend && mBackend->isScreenOff();
@@ -4557,6 +4646,39 @@ private:
             if (mProfile.topPanelAppId.empty()) return false;
             postMainCallback([this]() { startAutoCloseTopPanel(); });
             return true;
+        };
+        hooks.isStockSidecarAvailable = [this]() {
+            return !mIsSubEngine && mProfile.quirks.useStockFalconSidecar;
+        };
+        hooks.onAppRuntimePolicyChanged = [this](const std::string &changedAppId) {
+            postMainCallback([this, changedAppId]() {
+                openfalcon::setActiveGuardrailAppContext(
+                    mCurrentAppId,
+                    openfalcon::resolveEffectiveGuardrailMode(mCurrentAppId),
+                    openfalcon::getRuntimeGuardrailPolicy().categoryFlags);
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+                syncGuardrailPolicyToSidecar();
+                if (!changedAppId.empty()) {
+                    openfalcon::MiniAppInfo info;
+                    if (findAppFast(changedAppId, info) && !info.pkgDir.empty()) {
+                        auto ofm = openfalcon::parseAppOpenFalconManifest(info.pkgDir);
+                        const bool wantStock = shouldRouteAppToStockSidecar(changedAppId, info.pkgDir, ofm);
+                        if (JsSession *live = findLiveSession(changedAppId)) {
+                            if (live->isStockSidecarProxy != wantStock) {
+                                if (live->isStockSidecarProxy && mStockSidecar) {
+                                    mStockSidecar->sendCloseStockApp(changedAppId, true);
+                                }
+                                stopAppById(changedAppId);
+                            }
+                        } else if (!wantStock && mStockSidecar) {
+                            mStockSidecar->sendCloseStockApp(changedAppId, true);
+                        }
+                    }
+                }
+#else
+                (void)changedAppId;
+#endif
+            });
         };
         return hooks;
     }
@@ -6638,8 +6760,10 @@ private:
 
         if (uri == "/dumpDom" || uri == "/compat" || uri == "/dumpVue" ||
             uri == "/eval" || uri == "/disasm" || uri == "/decompile" ||
-            uri == "/trace" || uri == "/guardrail" || uri == "/mod-diag" ||
-            uri == "/logs" || uri == "/net-diag") {
+            uri == "/trace" ||
+            (uri == "/guardrail" && body.find("\"reload\"") == std::string::npos &&
+             body.find("\"reap\"") == std::string::npos) ||
+            uri == "/mod-diag" || uri == "/logs" || uri == "/net-diag") {
             std::string subSock;
             {
                 std::lock_guard<std::mutex> lk(mControlMutex);
@@ -7333,11 +7457,50 @@ private:
 
         if (uri == "/guardrail") {
             std::string act = parseField("action");
+            std::string changedAppId = parseField("appId");
             int tail = std::clamp(static_cast<int>(parseNumField("tail", 50.0)), 1, 256);
+            int reaped = 0;
             if (act == "enforce" || act == "warn" || act == "off") {
                 openfalcon::setGuardrailMode(openfalcon::parseGuardrailModeStr(act));
+            } else if (act == "reload") {
+                (void)openfalcon::reloadRuntimeGuardrailPolicyFromDisk(true);
+                postMainCallback([this, changedAppId]() {
+                    openfalcon::setActiveGuardrailAppContext(
+                        mCurrentAppId,
+                        openfalcon::resolveEffectiveGuardrailMode(mCurrentAppId),
+                        openfalcon::getRuntimeGuardrailPolicy().categoryFlags);
+#if INTPTR_MAX == INT64_MAX && !defined(OF_DISPLAY_SHM_PROXY)
+                    syncGuardrailPolicyToSidecar();
+                    if (!changedAppId.empty()) {
+                        openfalcon::MiniAppInfo info;
+                        if (findAppFast(changedAppId, info) && !info.pkgDir.empty()) {
+                            auto ofm = openfalcon::parseAppOpenFalconManifest(info.pkgDir);
+                            const bool wantStock = shouldRouteAppToStockSidecar(changedAppId, info.pkgDir, ofm);
+                            if (JsSession *live = findLiveSession(changedAppId)) {
+                                if (live->isStockSidecarProxy != wantStock) {
+                                    if (live->isStockSidecarProxy && mStockSidecar) {
+                                        mStockSidecar->sendCloseStockApp(changedAppId, true);
+                                    }
+                                    stopAppById(changedAppId);
+                                }
+                            } else if (!wantStock && mStockSidecar) {
+                                mStockSidecar->sendCloseStockApp(changedAppId, true);
+                            }
+                        }
+                    }
+#else
+                    (void)changedAppId;
+#endif
+                });
+            } else if (act == "reap") {
+                reaped = openfalcon::reapStrayInputGrabs("hub_ipc");
             }
-            return openfalcon::exportGuardrailDiagJson(static_cast<size_t>(tail), act == "clear");
+            std::string diagJson = openfalcon::exportGuardrailDiagJson(static_cast<size_t>(tail), act == "clear");
+            if (act == "reap" && !diagJson.empty() && diagJson.back() == '}') {
+                diagJson.pop_back();
+                diagJson += ",\"reaped\":" + std::to_string(reaped) + "}";
+            }
+            return diagJson;
         }
 
         if (uri == "/displayDiag") {
@@ -8804,25 +8967,80 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
             return false;
         }
         mStockSidecar = std::move(ctrl);
+        syncGuardrailPolicyToSidecar();
         return true;
+    }
+
+    uint32_t buildStockAppPolicyBits(const std::string &appId) {
+        const auto pol = openfalcon::getRuntimeGuardrailPolicy();
+        const auto ov = openfalcon::getAppRuntimePolicyOverride(appId);
+        const auto effMode = openfalcon::resolveEffectiveGuardrailMode(appId);
+        openfalcon::MiniAppInfo info;
+        bool isPreset = false;
+        if (findAppFast(appId, info)) {
+            isPreset = info.isSystemPreset || info.isSystem;
+        }
+        uint32_t bits = (static_cast<uint32_t>(effMode) & 0xFFu) |
+                        ((pol.categoryFlags & 0xFFu) << 8);
+        if (isPreset) bits |= 0x10000u;
+        if (ov.guardrail != openfalcon::AppGuardrailChoice::Inherit) bits |= 0x20000u;
+        return bits;
+    }
+
+    void syncGuardrailPolicyToSidecar() {
+        if (!mStockSidecar || !mStockSidecar->checkAlive()) return;
+        const auto pol = openfalcon::getRuntimeGuardrailPolicy();
+        TempJsParser parser;
+        std::vector<openfalcon::MiniAppInfo> allApps;
+        if (parser.ctx) {
+            allApps = mPkgMgr.listInstalledApps(parser.ctx, true);
+        }
+        std::string json = "{\"presets\":[";
+        bool firstP = true;
+        for (const auto &a : allApps) {
+            if (!(a.isSystemPreset || a.isSystem) || a.appid.empty()) continue;
+            if (!firstP) json += ",";
+            firstP = false;
+            json += "\"" + jsonEscapeStr(a.appid) + "\"";
+        }
+        json += "],\"overrides\":{";
+        bool firstO = true;
+        for (const auto &kv : pol.perApp) {
+            if (kv.second.guardrail == openfalcon::AppGuardrailChoice::Inherit) continue;
+            int mv = 2;
+            if (kv.second.guardrail == openfalcon::AppGuardrailChoice::Off) mv = 0;
+            else if (kv.second.guardrail == openfalcon::AppGuardrailChoice::Warn) mv = 1;
+            if (!firstO) json += ",";
+            firstO = false;
+            json += "\"" + jsonEscapeStr(kv.first) + "\":" + std::to_string(mv);
+        }
+        json += "}}";
+        (void)mStockSidecar->sendSetGuardrailPolicy(
+            static_cast<uint32_t>(pol.globalMode), pol.categoryFlags, json);
     }
 
     bool shouldRouteAppToStockSidecar(const std::string &appId,
                                       const std::string &workspaceDir,
-                                      const openfalcon::AppOpenFalconManifest &ofManifest) const {
+                                      const openfalcon::AppOpenFalconManifest &ofManifest) {
         if (!mProfile.quirks.useStockFalconSidecar || mIsSubEngine || appId.empty()) return false;
-        if (appId == "openpen-home" || appId == "openfalcon-sysui" || appId == "8080261207849201") {
-            return false;
-        }
-        if (workspaceDir.find("/openfalcon/") != std::string::npos) return false;
-        if (!ofManifest.runtime.empty() || openfalcon::isOpenFalconExclusiveManifest(appId, workspaceDir)) {
-            return false;
-        }
-        if (::access((workspaceDir + "/of_app/app.js").c_str(), R_OK) == 0 ||
-            ::access((workspaceDir + "/of_flutter").c_str(), F_OK) == 0) {
-            return false;
-        }
-        return true;
+        const bool isOfExclusive =
+            (appId == "openpen-home" || appId == "openfalcon-sysui" || appId == "8080261207849201" ||
+             workspaceDir.find("/openfalcon/") != std::string::npos ||
+             !ofManifest.runtime.empty() ||
+             openfalcon::isOpenFalconExclusiveManifest(appId, workspaceDir) ||
+             ::access((workspaceDir + "/of_app/app.js").c_str(), R_OK) == 0 ||
+             ::access((workspaceDir + "/of_flutter").c_str(), F_OK) == 0);
+        if (isOfExclusive) return false;
+
+        openfalcon::MiniAppInfo info;
+        const bool found = findAppFast(appId, info);
+        const bool isSystemPreset = found && (info.isSystemPreset || info.isSystem);
+        const SubEngineCandidate subCand = detectSubEngineForApp(workspaceDir, ofManifest, appId, mProfile);
+        const bool requires32BitCompat =
+            (subCand.kind == SubEngineKind::Compat32Uclibc || subCand.kind == SubEngineKind::Compat32Glibc);
+        return openfalcon::resolveEffectiveEngine(
+                   appId, isSystemPreset, isOfExclusive, requires32BitCompat, true) ==
+               openfalcon::AppEngineChoice::StockSidecar;
     }
 
     void syncStockSidecarCanvas() {

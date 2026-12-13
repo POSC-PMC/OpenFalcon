@@ -36,6 +36,7 @@ enum class OfSubMsgType : uint32_t {
     ImeOpenRequest  = 5,
     ImeCloseRequest = 6,
     ChannelRpcReq   = 7,
+    GuardrailEvent  = 8, // param0=action(0=blocked,1=sanitized,2=warned), appId=app, text="category|api|target|reason"
 
     // Host -> Child
     TouchEvent      = 100, // param0=TouchPhase, param1=pointerSlot
@@ -47,9 +48,10 @@ enum class OfSubMsgType : uint32_t {
     ImeResult       = 106, // param0=confirmed(0/1), appId=uuid, text=UTF-8
     ChannelRpcResp  = 107, // param0=reqId, param1=ok(0/1), text=JSON result/error
     AidEvent        = 108, // appId=evType, text=rawJson
-    LaunchStockApp  = 109, // param0=allowStockHome(0/1), appId=targetAppId, text=page
+    LaunchStockApp  = 109, // param0=allowStockHome(0/1), param1=mode|flags|preset, appId=targetAppId, text=page
     CloseStockApp   = 110, // param0=force(0/1), appId=targetAppId
     SetShellMode    = 111, // param0=1 for stock home mode, 0 for openfalcon MD3 home mode
+    SetGuardrailPolicy = 112, // param0=globalMode(0..2), param1=categoryFlags, text=json({"presets":[...],"overrides":{...}})
 };
 
 struct alignas(8) OfSubEngineMsg {

@@ -2,6 +2,11 @@
 // LD_PRELOAD shim embedding Stock Youdao `/usr/bin/miniapp` + `/usr/lib/libfalcon.so`
 // as a persistent headless Wayland + lifecycle sidecar inside OpenFalcon Host.
 
+#ifdef _FORTIFY_SOURCE
+#undef _FORTIFY_SOURCE
+#endif
+#define _FORTIFY_SOURCE 0
+
 #include "openfalcon/subengine_ipc.h"
 
 #include <wayland-server-core.h>
@@ -9,7 +14,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
+#include <climits>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -18,22 +25,66 @@
 #include <ctime>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <pthread.h>
+#include <sstream>
 #include <string>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
+
+#ifndef EVIOCGRAB
+#define EVIOCGRAB _IOW('E', 0x90, int)
+#endif
+#ifndef DRM_IOCTL_SET_MASTER
+#define DRM_IOCTL_SET_MASTER 0x641eUL
+#endif
 
 namespace {
 
 constexpr const char *kDefaultRealDbgSocket = "/var/run/miniapp-dbg.socket";
 constexpr const char *kDefaultStockDbgSocket = "/tmp/of-stock-miniapp-dbg.socket";
 constexpr size_t kMaxTouchResources = 16;
+
+constexpr uint32_t kGuardProtectInputGrab     = 1u << 0;
+constexpr uint32_t kGuardProtectSystemFs      = 1u << 1;
+constexpr uint32_t kGuardProtectCoreDaemons   = 1u << 2;
+constexpr uint32_t kGuardProtectDisplayHijack = 1u << 3;
+constexpr uint32_t kGuardProtectAllDefault    = 0x0Fu;
+
+struct SidecarGuardrailState {
+    std::mutex mutex;
+    int globalMode = 2; // 0=Off, 1=Warn, 2=Enforce
+    uint32_t categoryFlags = kGuardProtectAllDefault;
+    std::unordered_set<std::string> presetApps;
+    std::unordered_map<std::string, int> appOverrides;
+    std::string activeAppId;
+    bool activeIsPreset = false;
+    bool hasExplicitActiveMode = false;
+    int explicitActiveMode = 2;
+    std::map<std::pair<std::string, std::string>, int64_t> lastEventSentMs;
+};
+
+SidecarGuardrailState &guardState() {
+    static SidecarGuardrailState *s = new SidecarGuardrailState();
+    return *s;
+}
+
+__thread bool t_inGuardHook = false;
+
+struct GuardHookScope {
+    bool prev;
+    GuardHookScope() : prev(t_inGuardHook) { t_inGuardHook = true; }
+    ~GuardHookScope() { t_inGuardHook = prev; }
+};
 
 struct SidecarRuntimeState {
     std::mutex mutex;
@@ -88,7 +139,16 @@ bool g_bootHomeSeen = false;
 using BindFn = int (*)(int, const struct sockaddr *, socklen_t);
 using ConnectFn = int (*)(int, const struct sockaddr *, socklen_t);
 using UnlinkFn = int (*)(const char *);
+using UnlinkatFn = int (*)(int, const char *, int);
 using RemoveFn = int (*)(const char *);
+using RenameFn = int (*)(const char *, const char *);
+using OpenFn = int (*)(const char *, int, ...);
+using OpenatFn = int (*)(int, const char *, int, ...);
+using SystemFn = int (*)(const char *);
+using PopenFn = FILE *(*)(const char *, const char *);
+using ExecveFn = int (*)(const char *, char *const[], char *const[]);
+using ExecvFn = int (*)(const char *, char *const[]);
+using IoctlFn = int (*)(int, unsigned long, ...);
 using XstatFn = int (*)(int, const char *, struct stat *);
 using Xstat64Fn = int (*)(int, const char *, struct stat64 *);
 using BootCompleteFn = void (*)(void *);
@@ -152,6 +212,447 @@ bool isOpenFalconOwnedApp(const std::string &appId) {
         }
     }
     return false;
+}
+
+std::string sidecarToLower(std::string s) {
+    for (char &c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+std::string sidecarTruncate(const std::string &s, size_t maxLen) {
+    if (s.size() <= maxLen) return s;
+    return s.substr(0, maxLen) + "...";
+}
+
+bool sidecarHasPathPrefix(const std::string &path, const std::string &prefix) {
+    if (path == prefix) return true;
+    if (prefix == "/") return !path.empty() && path[0] == '/';
+    return path.size() > prefix.size() &&
+           path.compare(0, prefix.size(), prefix) == 0 &&
+           path[prefix.size()] == '/';
+}
+
+std::string sidecarCanonicalLexPath(const std::string &raw) {
+    if (raw.empty()) return {};
+    std::vector<std::string> parts;
+    size_t i = 0;
+    const bool isAbs = (raw[0] == '/');
+    while (i <= raw.size()) {
+        size_t sl = raw.find('/', i);
+        std::string seg = (sl == std::string::npos) ? raw.substr(i) : raw.substr(i, sl - i);
+        if (seg == "..") {
+            if (!parts.empty()) parts.pop_back();
+        } else if (!seg.empty() && seg != ".") {
+            parts.push_back(std::move(seg));
+        }
+        if (sl == std::string::npos) break;
+        i = sl + 1;
+    }
+    std::string out = isAbs ? "/" : "";
+    for (size_t k = 0; k < parts.size(); ++k) {
+        if (k > 0) out.push_back('/');
+        out += parts[k];
+    }
+    return out;
+}
+
+std::string sidecarResolvePath(const char *rawPath, int dirfd = AT_FDCWD) {
+    if (!rawPath || !rawPath[0]) return {};
+    std::string absPath;
+    if (rawPath[0] == '/') {
+        absPath = rawPath;
+    } else {
+        char baseBuf[PATH_MAX] = {};
+        if (dirfd != AT_FDCWD && dirfd >= 0) {
+            char fdLink[64];
+            std::snprintf(fdLink, sizeof(fdLink), "/proc/self/fd/%d", dirfd);
+            ssize_t rl = ::readlink(fdLink, baseBuf, sizeof(baseBuf) - 1);
+            if (rl > 0) baseBuf[rl] = '\0';
+        }
+        if (!baseBuf[0]) {
+            if (!::getcwd(baseBuf, sizeof(baseBuf))) {
+                return sidecarCanonicalLexPath(rawPath);
+            }
+        }
+        absPath = std::string(baseBuf) + "/" + rawPath;
+    }
+    std::string lex = sidecarCanonicalLexPath(absPath);
+    char resolved[PATH_MAX];
+    if (::realpath(lex.c_str(), resolved)) {
+        return std::string(resolved);
+    }
+    std::string cur = lex;
+    std::string tail;
+    while (cur.size() > 1) {
+        size_t sl = cur.rfind('/');
+        if (sl == std::string::npos) break;
+        std::string seg = cur.substr(sl);
+        std::string parent = (sl == 0) ? "/" : cur.substr(0, sl);
+        tail = seg + tail;
+        if (::realpath(parent.c_str(), resolved)) {
+            std::string rp(resolved);
+            return (rp == "/") ? tail : (rp + tail);
+        }
+        cur = parent;
+    }
+    return lex;
+}
+
+void sidecarParsePolicyJson(const std::string &json,
+                            std::unordered_set<std::string> &outPresets,
+                            std::unordered_map<std::string, int> &outOverrides) {
+    outPresets.clear();
+    outOverrides.clear();
+    if (json.empty()) return;
+
+    auto extractQuoted = [](const std::string &s, size_t pos, size_t &nextPos) -> std::string {
+        if (pos >= s.size() || s[pos] != '"') return {};
+        size_t p = pos + 1;
+        std::string val;
+        while (p < s.size() && s[p] != '"') {
+            if (s[p] == '\\' && p + 1 < s.size()) {
+                ++p;
+            }
+            val.push_back(s[p++]);
+        }
+        nextPos = (p < s.size()) ? (p + 1) : s.size();
+        return val;
+    };
+
+    size_t pPos = json.find("\"presets\"");
+    if (pPos != std::string::npos) {
+        size_t lb = json.find('[', pPos);
+        size_t rb = (lb != std::string::npos) ? json.find(']', lb) : std::string::npos;
+        if (lb != std::string::npos && rb != std::string::npos) {
+            size_t i = lb + 1;
+            while (i < rb) {
+                if (json[i] == '"') {
+                    size_t np = i;
+                    std::string id = extractQuoted(json, i, np);
+                    if (!id.empty()) outPresets.insert(id);
+                    i = np;
+                } else {
+                    ++i;
+                }
+            }
+        }
+    }
+
+    size_t oPos = json.find("\"overrides\"");
+    if (oPos != std::string::npos) {
+        size_t lc = json.find('{', oPos);
+        size_t rc = (lc != std::string::npos) ? json.find('}', lc) : std::string::npos;
+        if (lc != std::string::npos && rc != std::string::npos) {
+            size_t i = lc + 1;
+            while (i < rc) {
+                if (json[i] == '"') {
+                    size_t np = i;
+                    std::string id = extractQuoted(json, i, np);
+                    i = np;
+                    while (i < rc && (json[i] == ' ' || json[i] == ':')) ++i;
+                    if (i < rc && (json[i] >= '0' && json[i] <= '2')) {
+                        int mv = json[i] - '0';
+                        if (!id.empty()) outOverrides[id] = mv;
+                    }
+                } else {
+                    ++i;
+                }
+            }
+        }
+    }
+}
+
+struct EffectiveSidecarPolicy {
+    int mode = 2; // 0=Off, 1=Warn, 2=Enforce
+    uint32_t flags = kGuardProtectAllDefault;
+    bool presetOnlyOpenFalconGuard = false;
+    std::string appId;
+};
+
+EffectiveSidecarPolicy querySidecarPolicy() {
+    EffectiveSidecarPolicy eff;
+    if (!g_sidecarEnabled) {
+        eff.mode = 0;
+        return eff;
+    }
+    auto &gs = guardState();
+    std::lock_guard<std::mutex> lk(gs.mutex);
+    eff.flags = gs.categoryFlags;
+    eff.appId = gs.activeAppId;
+    const bool booted = __atomic_load_n(&g_bootCompleted, __ATOMIC_ACQUIRE);
+
+    if ((!booted && gs.activeAppId.empty()) ||
+        gs.activeAppId == g_stockHomeId ||
+        gs.activeAppId == g_stockPanelId) {
+        eff.presetOnlyOpenFalconGuard = true;
+        eff.mode = 2;
+        return eff;
+    }
+    auto ovIt = gs.appOverrides.find(gs.activeAppId);
+    if (ovIt != gs.appOverrides.end()) {
+        eff.presetOnlyOpenFalconGuard = false;
+        eff.mode = ovIt->second;
+        return eff;
+    }
+    if (gs.activeIsPreset || (!gs.activeAppId.empty() && gs.presetApps.count(gs.activeAppId) > 0)) {
+        eff.presetOnlyOpenFalconGuard = true;
+        eff.mode = 2;
+        return eff;
+    }
+    eff.presetOnlyOpenFalconGuard = false;
+    eff.mode = gs.hasExplicitActiveMode ? gs.explicitActiveMode : gs.globalMode;
+    return eff;
+}
+
+void reportSidecarGuardrail(const std::string &appId,
+                            int actionCode, // 0=blocked, 1=sanitized, 2=warned
+                            const std::string &category,
+                            const std::string &api,
+                            const std::string &target,
+                            const std::string &reason) {
+    bool sendNow = true;
+    {
+        auto &gs = guardState();
+        std::lock_guard<std::mutex> lk(gs.mutex);
+        const int64_t nowMs = monotonicMs32();
+        auto key = std::make_pair(appId, category);
+        auto it = gs.lastEventSentMs.find(key);
+        if (it != gs.lastEventSentMs.end() && nowMs >= it->second && (nowMs - it->second) < 1000) {
+            sendNow = false;
+        } else {
+            gs.lastEventSentMs[key] = nowMs;
+        }
+    }
+    std::fprintf(stderr, "[StockSidecar/Guardrail] act=%d app=%s cat=%s api=%s target=%s reason=%s\n",
+                 actionCode, appId.c_str(), category.c_str(), api.c_str(), target.c_str(), reason.c_str());
+    if (!sendNow || g_ipcFd < 0) return;
+
+    auto cleanSeg = [](std::string s, size_t maxL) {
+        for (char &c : s) {
+            if (c == '|' || c == '\n' || c == '\r') c = ' ';
+        }
+        if (s.size() > maxL) s.resize(maxL);
+        return s;
+    };
+    std::string payload = cleanSeg(category, 48) + "|" + cleanSeg(api, 48) + "|" +
+                          cleanSeg(target, 160) + "|" + cleanSeg(reason, 256);
+    openfalcon::OfSubEngineMsg msg{};
+    msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::GuardrailEvent);
+    msg.param0 = static_cast<uint32_t>(actionCode);
+    if (!appId.empty()) {
+        std::snprintf(msg.appId, sizeof(msg.appId), "%s", appId.c_str());
+    }
+    std::snprintf(msg.text, sizeof(msg.text), "%s", payload.c_str());
+    (void)::send(g_ipcFd, &msg, sizeof(msg), MSG_DONTWAIT | MSG_NOSIGNAL);
+}
+
+bool checkSidecarProtectedPath(const std::string &canon,
+                               const EffectiveSidecarPolicy &eff,
+                               std::string &outReason) {
+    if (canon.empty()) return false;
+    if (sidecarHasPathPrefix(canon, "/userdisk/openfalcon")) {
+        outReason = "Protected OpenFalcon runtime path '" + canon + "'";
+        return true;
+    }
+    if (eff.presetOnlyOpenFalconGuard || eff.mode == 0 || (eff.flags & kGuardProtectSystemFs) == 0) {
+        return false;
+    }
+    static constexpr const char *kProtected[] = {
+        "/oem", "/usr", "/etc", "/boot", "/lib", "/lib64", "/bin", "/sbin",
+        "/system", "/userdisk/.openpenos_root", "/userdisk/.cache_sys", "/userdisk/skip_re",
+    };
+    for (const char *pref : kProtected) {
+        if (sidecarHasPathPrefix(canon, pref)) {
+            outReason = std::string("Protected system path '") + canon + "'";
+            return true;
+        }
+    }
+    std::string low = sidecarToLower(canon);
+    if (low.rfind("/packages.json") != std::string::npos ||
+        low.rfind("/local_packages.json") != std::string::npos ||
+        low.rfind("/local_packages_thirdparty.json") != std::string::npos ||
+        canon == "/tmp/.adb_auth_verified" ||
+        canon == "/data/shota_dualkey.sh" ||
+        canon == "/data/my_bluealsa") {
+        outReason = "Protected runtime/package control file '" + canon + "'";
+        return true;
+    }
+    return false;
+}
+
+enum class SidecarCmdVerdict { Allow = 0, Sanitize = 1, Block = 2 };
+
+SidecarCmdVerdict evaluateSidecarCommand(const std::string &rawCmd,
+                                         const EffectiveSidecarPolicy &eff,
+                                         std::string &outSanitized,
+                                         std::string &outCategory,
+                                         std::string &outReason) {
+    if (rawCmd.empty()) return SidecarCmdVerdict::Allow;
+
+    std::string combined = rawCmd;
+    {
+        std::istringstream iss(rawCmd);
+        std::string tok;
+        bool nextScript = false;
+        while (iss >> tok) {
+            if (nextScript && !tok.empty() && tok[0] != '-') {
+                if (tok.size() >= 2 && ((tok.front() == '\'' && tok.back() == '\'') ||
+                                        (tok.front() == '"' && tok.back() == '"'))) {
+                    tok = tok.substr(1, tok.size() - 2);
+                }
+                if (!tok.empty() && tok[0] == '/') {
+                    std::ifstream ifs(tok, std::ios::binary);
+                    if (ifs.is_open()) {
+                        std::string buf(32768, '\0');
+                        ifs.read(&buf[0], static_cast<std::streamsize>(buf.size()));
+                        buf.resize(static_cast<size_t>(ifs.gcount()));
+                        if (!buf.empty()) {
+                            combined.push_back('\n');
+                            combined += buf;
+                        }
+                    }
+                }
+                nextScript = false;
+            }
+            if (tok == "sh" || tok == "/bin/sh" || tok == "bash" || tok == "/bin/bash" || tok == ".") {
+                nextScript = true;
+            }
+        }
+    }
+
+    const std::string low = sidecarToLower(combined);
+
+    if (low.find("/userdisk/openfalcon") != std::string::npos) {
+        outCategory = "boot_or_sys_mutation";
+        outReason = "Mutating OpenFalcon directory from sidecar is forbidden";
+        return SidecarCmdVerdict::Block;
+    }
+
+    if (eff.presetOnlyOpenFalconGuard || eff.mode == 0) {
+        return SidecarCmdVerdict::Allow;
+    }
+
+    if ((eff.flags & kGuardProtectInputGrab) != 0) {
+        if (low.find("shota_dualkey") != std::string::npos ||
+            low.find("loli_dualkey") != std::string::npos ||
+            low.find("dualkey_final.sh") != std::string::npos) {
+            outCategory = "input_grab";
+            outReason = "Blocked dualkey physical button grab daemon";
+            outSanitized = ":";
+            return SidecarCmdVerdict::Sanitize;
+        }
+        if (low.find("evtest") != std::string::npos && low.find("--grab") != std::string::npos) {
+            outCategory = "input_grab";
+            outReason = "Stripped --grab from evtest so HOME/POWER keys remain responsive";
+            outSanitized = rawCmd;
+            size_t gp = outSanitized.find("--grab");
+            while (gp != std::string::npos) {
+                outSanitized.replace(gp, 6, "");
+                gp = outSanitized.find("--grab");
+            }
+            return SidecarCmdVerdict::Sanitize;
+        }
+    }
+
+    if ((eff.flags & kGuardProtectCoreDaemons) != 0) {
+        if (((low.find("pkill") != std::string::npos || low.find("killall") != std::string::npos ||
+              low.find("kill ") != std::string::npos) &&
+             (low.find("adbd") != std::string::npos || low.find("sshd") != std::string::npos ||
+              low.find("remote_debug") != std::string::npos)) ||
+            (low.find("rm ") != std::string::npos && low.find(".adb_auth_verified") != std::string::npos)) {
+            outCategory = "adb_kill";
+            outReason = "Killing adbd/sshd severs device recovery";
+            return SidecarCmdVerdict::Block;
+        }
+        if (low.find("pkill") != std::string::npos || low.find("killall") != std::string::npos) {
+            for (const char *proc : {"of-agent", "weston", "input-event-daemon", "guardian_run", "rundictpen"}) {
+                if (low.find(proc) != std::string::npos) {
+                    outCategory = "runtime_kill";
+                    outReason = std::string("Killing critical daemon '") + proc + "' risks bricking/black screen";
+                    return SidecarCmdVerdict::Block;
+                }
+            }
+            if (low.find("miniapp") != std::string::npos && low.find("miniapp_cli") == std::string::npos) {
+                outCategory = "runtime_kill";
+                outReason = "Killing miniapp host/sidecar directly risks black screen";
+                return SidecarCmdVerdict::Block;
+            }
+        }
+        if (low.find("of=/dev/mmcblk") != std::string::npos ||
+            low.find("of=/dev/mtd") != std::string::npos ||
+            low.find("flashcp") != std::string::npos ||
+            low.find("nandwrite") != std::string::npos ||
+            low.find("mkfs") != std::string::npos ||
+            low.find("insmod ") != std::string::npos ||
+            low.find("rmmod ") != std::string::npos ||
+            (low.find("mount ") != std::string::npos &&
+             (low.find("--bind") != std::string::npos || low.find("remount,rw") != std::string::npos))) {
+            outCategory = "boot_or_sys_mutation";
+            outReason = "Destructive block-device, kernel-module, or system mount operation";
+            return SidecarCmdVerdict::Block;
+        }
+    }
+
+    if ((eff.flags & kGuardProtectDisplayHijack) != 0 &&
+        low.find("kmssink") != std::string::npos) {
+        outCategory = "drm_hijack";
+        outReason = "Replaced kmssink DRM hijack with fakesink inside Stock Sidecar";
+        outSanitized = rawCmd;
+        size_t kp = outSanitized.find("kmssink");
+        if (kp != std::string::npos) {
+            outSanitized.replace(kp, 7, "fakesink");
+            size_t pidPos = outSanitized.find("plane-id=");
+            if (pidPos != std::string::npos) {
+                size_t endPos = pidPos;
+                while (endPos < outSanitized.size() && !std::isspace(static_cast<unsigned char>(outSanitized[endPos]))) {
+                    ++endPos;
+                }
+                outSanitized.erase(pidPos, endPos - pidPos);
+            }
+        }
+        return SidecarCmdVerdict::Sanitize;
+    }
+
+    if ((eff.flags & kGuardProtectSystemFs) != 0) {
+        if (low.find("/userdisk/skip_re") != std::string::npos ||
+            low.find("/userdisk/.openpenos_root") != std::string::npos ||
+            low.find("my_bluealsa") != std::string::npos ||
+            low.find("/etc/hosts") != std::string::npos ||
+            ((low.find("cp ") != std::string::npos || low.find("mv ") != std::string::npos ||
+              low.find("rm ") != std::string::npos || low.find("chmod ") != std::string::npos ||
+              low.find("tee ") != std::string::npos || low.find("ln ") != std::string::npos ||
+              low.find(" >") != std::string::npos || low.find(">/") != std::string::npos) &&
+             (low.find("/oem/") != std::string::npos || low.find("/etc/") != std::string::npos ||
+              low.find("/usr/") != std::string::npos || low.find("/boot/") != std::string::npos ||
+              low.find("packages.json") != std::string::npos))) {
+            outCategory = "boot_or_sys_mutation";
+            outReason = "Shell command mutates protected system directory or package registry";
+            return SidecarCmdVerdict::Block;
+        }
+    }
+
+    return SidecarCmdVerdict::Allow;
+}
+
+bool checkSidecarPathMutationHook(const char *rawPath,
+                                  int dirfd,
+                                  const char *apiName,
+                                  std::string *outResolved = nullptr) {
+    if (!g_sidecarEnabled || !rawPath || !rawPath[0]) return true;
+    EffectiveSidecarPolicy eff = querySidecarPolicy();
+    if (eff.mode == 0 && !eff.presetOnlyOpenFalconGuard) return true;
+
+    std::string canon = sidecarResolvePath(rawPath, dirfd);
+    if (outResolved) *outResolved = canon;
+    std::string reason;
+    if (!checkSidecarProtectedPath(canon, eff, reason)) {
+        return true;
+    }
+    const bool enforcing = eff.presetOnlyOpenFalconGuard || (eff.mode == 2);
+    reportSidecarGuardrail(eff.appId, enforcing ? 0 : 2, "fs_protected", apiName, canon, reason);
+    return !enforcing;
 }
 
 void sendHostMsg(openfalcon::OfSubMsgType type,
@@ -764,6 +1265,21 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
                 std::string targetApp(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
                 std::string targetPage(msg.text, strnlen(msg.text, sizeof(msg.text)));
                 if (targetPage.empty()) targetPage = "index";
+                {
+                    auto &gs = guardState();
+                    std::lock_guard<std::mutex> lk(gs.mutex);
+                    gs.activeAppId = targetApp;
+                    gs.activeIsPreset = ((msg.param1 & 0x10000u) != 0) || (gs.presetApps.count(targetApp) > 0);
+                    gs.hasExplicitActiveMode = ((msg.param1 & 0x20000u) != 0);
+                    if (msg.param1 != 0) {
+                        gs.explicitActiveMode = static_cast<int>(msg.param1 & 0xFFu);
+                        if (((msg.param1 >> 8) & 0xFFu) != 0) {
+                            gs.categoryFlags = (msg.param1 >> 8) & 0xFFu;
+                        }
+                    } else {
+                        gs.explicitActiveMode = gs.globalMode;
+                    }
+                }
                 if (targetApp == g_stockHomeId && msg.param0 == 0 &&
                     !__atomic_load_n(&g_allowStockHome, __ATOMIC_ACQUIRE)) {
                     break;
@@ -786,6 +1302,24 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
                 if (needLaunchNow) {
                     callStockStartApp(targetApp, targetPage);
                 }
+                break;
+            }
+
+            case openfalcon::OfSubMsgType::SetGuardrailPolicy: {
+                std::string jsonTxt(msg.text, strnlen(msg.text, sizeof(msg.text)));
+                std::unordered_set<std::string> presets;
+                std::unordered_map<std::string, int> overrides;
+                sidecarParsePolicyJson(jsonTxt, presets, overrides);
+                auto &gs = guardState();
+                std::lock_guard<std::mutex> lk(gs.mutex);
+                gs.globalMode = static_cast<int>(std::min<uint32_t>(msg.param0, 2u));
+                gs.categoryFlags = msg.param1 & kGuardProtectAllDefault;
+                gs.presetApps.swap(presets);
+                gs.appOverrides.swap(overrides);
+                gs.activeIsPreset = (!gs.activeAppId.empty() && gs.presetApps.count(gs.activeAppId) > 0);
+                auto it = gs.appOverrides.find(gs.activeAppId);
+                gs.hasExplicitActiveMode = (it != gs.appOverrides.end());
+                gs.explicitActiveMode = gs.hasExplicitActiveMode ? it->second : gs.globalMode;
                 break;
             }
 
@@ -932,6 +1466,14 @@ __attribute__((constructor)) void initStockSidecar() {
     g_shmFd = parseEnvInt("OPENFALCON_SHM_FD", -1);
     g_ipcFd = parseEnvInt("OPENFALCON_IPC_FD", -1);
     __atomic_store_n(&g_allowStockHome, parseEnvInt("OPENFALCON_STOCK_ALLOW_HOME", 0) != 0, __ATOMIC_RELEASE);
+    {
+        auto &gs = guardState();
+        std::lock_guard<std::mutex> lk(gs.mutex);
+        gs.globalMode = std::max(0, std::min(2, parseEnvInt("OPENFALCON_GUARDRAIL_MODE", 2)));
+        gs.categoryFlags = static_cast<uint32_t>(parseEnvInt("OPENFALCON_GUARDRAIL_FLAGS", kGuardProtectAllDefault)) &
+                           kGuardProtectAllDefault;
+        gs.explicitActiveMode = gs.globalMode;
+    }
     g_xOffset = parseEnvInt("OPENFALCON_STOCK_XOFFSET", 0);
     g_yOffset = parseEnvInt("OPENFALCON_STOCK_YOFFSET", 107);
     g_surfaceW = parseEnvInt("OPENFALCON_STOCK_SURFACE_W", 960);
@@ -1072,7 +1614,32 @@ extern "C" int unlink(const char *pathname) {
         errno = ENOSYS;
         return -1;
     }
-    return orig(maybeRedirectDbgPath(pathname));
+    const char *effPath = maybeRedirectDbgPath(pathname);
+    if (!t_inGuardHook && g_sidecarEnabled && effPath && effPath == pathname) {
+        GuardHookScope scope;
+        if (!checkSidecarPathMutationHook(pathname, AT_FDCWD, "unlink")) {
+            errno = EACCES;
+            return -1;
+        }
+    }
+    return orig(effPath);
+}
+
+extern "C" int unlinkat(int dirfd, const char *pathname, int flags) {
+    static auto orig = reinterpret_cast<UnlinkatFn>(::dlsym(RTLD_NEXT, "unlinkat"));
+    if (!orig) {
+        errno = ENOSYS;
+        return -1;
+    }
+    const char *effPath = maybeRedirectDbgPath(pathname);
+    if (!t_inGuardHook && g_sidecarEnabled && effPath && effPath == pathname) {
+        GuardHookScope scope;
+        if (!checkSidecarPathMutationHook(pathname, dirfd, "unlinkat")) {
+            errno = EACCES;
+            return -1;
+        }
+    }
+    return orig(dirfd, effPath, flags);
 }
 
 extern "C" int remove(const char *pathname) {
@@ -1081,7 +1648,287 @@ extern "C" int remove(const char *pathname) {
         errno = ENOSYS;
         return -1;
     }
-    return orig(maybeRedirectDbgPath(pathname));
+    const char *effPath = maybeRedirectDbgPath(pathname);
+    if (!t_inGuardHook && g_sidecarEnabled && effPath && effPath == pathname) {
+        GuardHookScope scope;
+        if (!checkSidecarPathMutationHook(pathname, AT_FDCWD, "remove")) {
+            errno = EACCES;
+            return -1;
+        }
+    }
+    return orig(effPath);
+}
+
+extern "C" int rename(const char *oldpath, const char *newpath) {
+    static auto orig = reinterpret_cast<RenameFn>(::dlsym(RTLD_NEXT, "rename"));
+    if (!orig) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (!t_inGuardHook && g_sidecarEnabled) {
+        GuardHookScope scope;
+        if (!checkSidecarPathMutationHook(oldpath, AT_FDCWD, "rename") ||
+            !checkSidecarPathMutationHook(newpath, AT_FDCWD, "rename")) {
+            errno = EACCES;
+            return -1;
+        }
+    }
+    return orig(oldpath, newpath);
+}
+
+extern "C" int open(const char *pathname, int flags, ...) {
+    static auto orig = reinterpret_cast<OpenFn>(::dlsym(RTLD_NEXT, "open"));
+    if (!orig) {
+        errno = ENOSYS;
+        return -1;
+    }
+    mode_t mode = 0;
+    bool hasMode = ((flags & O_CREAT) != 0);
+#ifdef O_TMPFILE
+    if ((flags & O_TMPFILE) == O_TMPFILE) hasMode = true;
+#endif
+    if (hasMode) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = static_cast<mode_t>(va_arg(ap, int));
+        va_end(ap);
+    }
+    if (!t_inGuardHook && g_sidecarEnabled && pathname &&
+        (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) != 0) {
+        GuardHookScope scope;
+        if (!checkSidecarPathMutationHook(pathname, AT_FDCWD, "open")) {
+            errno = EACCES;
+            return -1;
+        }
+    }
+    return hasMode ? orig(pathname, flags, mode) : orig(pathname, flags);
+}
+
+extern "C" int open64(const char *pathname, int flags, ...) {
+    static auto orig = reinterpret_cast<OpenFn>(::dlsym(RTLD_NEXT, "open64"));
+    if (!orig) {
+        orig = reinterpret_cast<OpenFn>(::dlsym(RTLD_NEXT, "open"));
+    }
+    if (!orig) {
+        errno = ENOSYS;
+        return -1;
+    }
+    mode_t mode = 0;
+    bool hasMode = ((flags & O_CREAT) != 0);
+#ifdef O_TMPFILE
+    if ((flags & O_TMPFILE) == O_TMPFILE) hasMode = true;
+#endif
+    if (hasMode) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = static_cast<mode_t>(va_arg(ap, int));
+        va_end(ap);
+    }
+    if (!t_inGuardHook && g_sidecarEnabled && pathname &&
+        (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) != 0) {
+        GuardHookScope scope;
+        if (!checkSidecarPathMutationHook(pathname, AT_FDCWD, "open64")) {
+            errno = EACCES;
+            return -1;
+        }
+    }
+    return hasMode ? orig(pathname, flags, mode) : orig(pathname, flags);
+}
+
+extern "C" int openat(int dirfd, const char *pathname, int flags, ...) {
+    static auto orig = reinterpret_cast<OpenatFn>(::dlsym(RTLD_NEXT, "openat"));
+    if (!orig) {
+        errno = ENOSYS;
+        return -1;
+    }
+    mode_t mode = 0;
+    bool hasMode = ((flags & O_CREAT) != 0);
+#ifdef O_TMPFILE
+    if ((flags & O_TMPFILE) == O_TMPFILE) hasMode = true;
+#endif
+    if (hasMode) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = static_cast<mode_t>(va_arg(ap, int));
+        va_end(ap);
+    }
+    if (!t_inGuardHook && g_sidecarEnabled && pathname &&
+        (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) != 0) {
+        GuardHookScope scope;
+        if (!checkSidecarPathMutationHook(pathname, dirfd, "openat")) {
+            errno = EACCES;
+            return -1;
+        }
+    }
+    return hasMode ? orig(dirfd, pathname, flags, mode) : orig(dirfd, pathname, flags);
+}
+
+extern "C" int system(const char *command) {
+    static auto orig = reinterpret_cast<SystemFn>(::dlsym(RTLD_NEXT, "system"));
+    if (!orig) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (!t_inGuardHook && g_sidecarEnabled && command && command[0]) {
+        GuardHookScope scope;
+        EffectiveSidecarPolicy eff = querySidecarPolicy();
+        if (eff.mode != 0 || eff.presetOnlyOpenFalconGuard) {
+            std::string san, cat, reason;
+            SidecarCmdVerdict v = evaluateSidecarCommand(command, eff, san, cat, reason);
+            if (v != SidecarCmdVerdict::Allow) {
+                const bool enforcing = eff.presetOnlyOpenFalconGuard || (eff.mode == 2);
+                reportSidecarGuardrail(eff.appId,
+                                       enforcing ? ((v == SidecarCmdVerdict::Sanitize) ? 1 : 0) : 2,
+                                       cat, "system", sidecarTruncate(command, 140), reason);
+                if (enforcing) {
+                    if (v == SidecarCmdVerdict::Sanitize) {
+                        if (san == ":") return 0;
+                        return orig(san.c_str());
+                    }
+                    errno = EPERM;
+                    return -1;
+                }
+            }
+        }
+    }
+    return orig(command);
+}
+
+extern "C" FILE *popen(const char *command, const char *type) {
+    static auto orig = reinterpret_cast<PopenFn>(::dlsym(RTLD_NEXT, "popen"));
+    if (!orig) {
+        errno = ENOSYS;
+        return nullptr;
+    }
+    if (!t_inGuardHook && g_sidecarEnabled && command && command[0]) {
+        GuardHookScope scope;
+        EffectiveSidecarPolicy eff = querySidecarPolicy();
+        if (eff.mode != 0 || eff.presetOnlyOpenFalconGuard) {
+            std::string san, cat, reason;
+            SidecarCmdVerdict v = evaluateSidecarCommand(command, eff, san, cat, reason);
+            if (v != SidecarCmdVerdict::Allow) {
+                const bool enforcing = eff.presetOnlyOpenFalconGuard || (eff.mode == 2);
+                reportSidecarGuardrail(eff.appId,
+                                       enforcing ? ((v == SidecarCmdVerdict::Sanitize) ? 1 : 0) : 2,
+                                       cat, "popen", sidecarTruncate(command, 140), reason);
+                if (enforcing) {
+                    if (v == SidecarCmdVerdict::Sanitize) {
+                        return orig(san.c_str(), type ? type : "r");
+                    }
+                    errno = EPERM;
+                    return nullptr;
+                }
+            }
+        }
+    }
+    return orig(command, type);
+}
+
+namespace {
+
+std::string joinExecArgs(const char *file, char *const argv[]) {
+    std::string out = file ? std::string(file) : std::string();
+    if (argv) {
+        for (int i = 1; argv[i] != nullptr && i < 32; ++i) {
+            out.push_back(' ');
+            out += argv[i];
+        }
+    }
+    return out;
+}
+
+bool checkSidecarExecHook(const char *file, char *const argv[], const char *apiName) {
+    if (t_inGuardHook || !g_sidecarEnabled || !file) return true;
+    GuardHookScope scope;
+    EffectiveSidecarPolicy eff = querySidecarPolicy();
+    if (eff.mode == 0 && !eff.presetOnlyOpenFalconGuard) return true;
+    std::string joined = joinExecArgs(file, argv);
+    std::string san, cat, reason;
+    SidecarCmdVerdict v = evaluateSidecarCommand(joined, eff, san, cat, reason);
+    if (v == SidecarCmdVerdict::Allow) return true;
+    const bool enforcing = eff.presetOnlyOpenFalconGuard || (eff.mode == 2);
+    reportSidecarGuardrail(eff.appId, enforcing ? 0 : 2, cat, apiName, sidecarTruncate(joined, 140), reason);
+    return !enforcing;
+}
+
+} // namespace
+
+extern "C" int execve(const char *pathname, char *const argv[], char *const envp[]) {
+    static auto orig = reinterpret_cast<ExecveFn>(::dlsym(RTLD_NEXT, "execve"));
+    if (!orig) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (!checkSidecarExecHook(pathname, argv, "execve")) {
+        errno = EPERM;
+        return -1;
+    }
+    return orig(pathname, argv, envp);
+}
+
+extern "C" int execv(const char *pathname, char *const argv[]) {
+    static auto orig = reinterpret_cast<ExecvFn>(::dlsym(RTLD_NEXT, "execv"));
+    if (!orig) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (!checkSidecarExecHook(pathname, argv, "execv")) {
+        errno = EPERM;
+        return -1;
+    }
+    return orig(pathname, argv);
+}
+
+extern "C" int execvp(const char *file, char *const argv[]) {
+    static auto orig = reinterpret_cast<ExecvFn>(::dlsym(RTLD_NEXT, "execvp"));
+    if (!orig) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (!checkSidecarExecHook(file, argv, "execvp")) {
+        errno = EPERM;
+        return -1;
+    }
+    return orig(file, argv);
+}
+
+extern "C" int ioctl(int fd, unsigned long request, ...) {
+    static auto orig = reinterpret_cast<IoctlFn>(::dlsym(RTLD_NEXT, "ioctl"));
+    if (!orig) {
+        errno = ENOSYS;
+        return -1;
+    }
+    va_list ap;
+    va_start(ap, request);
+    void *argPtr = va_arg(ap, void *);
+    va_end(ap);
+
+    if (!t_inGuardHook && isSidecarOwner() &&
+        (request == static_cast<unsigned long>(EVIOCGRAB) ||
+         request == static_cast<unsigned long>(DRM_IOCTL_SET_MASTER))) {
+        GuardHookScope scope;
+        EffectiveSidecarPolicy eff = querySidecarPolicy();
+        if (!eff.presetOnlyOpenFalconGuard && eff.mode != 0) {
+            if (request == static_cast<unsigned long>(EVIOCGRAB) &&
+                argPtr != nullptr &&
+                (eff.flags & kGuardProtectInputGrab) != 0) {
+                const bool enforcing = (eff.mode == 2);
+                reportSidecarGuardrail(eff.appId, enforcing ? 1 : 2, "input_grab", "ioctl",
+                                       "EVIOCGRAB", "Neutralized exclusive evdev grab inside Stock Sidecar");
+                if (enforcing) return 0;
+            } else if (request == static_cast<unsigned long>(DRM_IOCTL_SET_MASTER) &&
+                       (eff.flags & kGuardProtectDisplayHijack) != 0) {
+                const bool enforcing = (eff.mode == 2);
+                reportSidecarGuardrail(eff.appId, enforcing ? 0 : 2, "drm_hijack", "ioctl",
+                                       "DRM_IOCTL_SET_MASTER", "Denied DRM master takeover inside Stock Sidecar");
+                if (enforcing) {
+                    errno = EACCES;
+                    return -1;
+                }
+            }
+        }
+    }
+    return orig(fd, request, argPtr);
 }
 
 extern "C" int __xstat(int ver, const char *path, struct stat *statbuf) {
@@ -1140,36 +1987,39 @@ extern "C" void _ZN7YDALAPI8Internal25YButtonEventModulePrivate22onPowerButtonLo
     if (orig) orig(self);
 }
 
-static std::atomic<int64_t> g_lastPowerPressMs{0};
-
-static int64_t powerHoldMonotonicMs() {
-    struct timespec ts{};
-    ::clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
-}
-
 extern "C" void _ZN7YDALAPI8Internal25YButtonEventModulePrivate18onPowerButtonPressEv(void *self) {
-    if (isSidecarOwner()) {
-        g_lastPowerPressMs.store(powerHoldMonotonicMs(), std::memory_order_release);
-    }
+    if (isSidecarOwner()) return;
     using Fn = void (*)(void *);
     static auto orig = reinterpret_cast<Fn>(
         ::dlsym(RTLD_NEXT, "_ZN7YDALAPI8Internal25YButtonEventModulePrivate18onPowerButtonPressEv"));
     if (orig) orig(self);
 }
 
+extern "C" void _ZN7YDALAPI8Internal25YButtonEventModulePrivate19onPowerButtonReleseEv(void *self) {
+    if (isSidecarOwner()) return;
+    using Fn = void (*)(void *);
+    static auto orig = reinterpret_cast<Fn>(
+        ::dlsym(RTLD_NEXT, "_ZN7YDALAPI8Internal25YButtonEventModulePrivate19onPowerButtonReleseEv"));
+    if (orig) orig(self);
+}
+
 extern "C" void _ZN7YDALAPI8Internal25YButtonEventModulePrivate18onPowerButtonClickEv(void *self) {
-    if (isSidecarOwner()) {
-        const int64_t downMs = g_lastPowerPressMs.load(std::memory_order_acquire);
-        const int64_t elapsed = (downMs > 0) ? (powerHoldMonotonicMs() - downMs) : 0;
-        if (downMs > 0 && elapsed >= 700) {
-            return;
-        }
-    }
+    if (isSidecarOwner()) return;
     using Fn = void (*)(void *);
     static auto orig = reinterpret_cast<Fn>(
         ::dlsym(RTLD_NEXT, "_ZN7YDALAPI8Internal25YButtonEventModulePrivate18onPowerButtonClickEv"));
     if (orig) orig(self);
+}
+
+extern "C" void _ZN6JQuick13setScreenFlipEb(bool flip) {
+    if (isSidecarOwner()) {
+        // OpenFalcon Host (WlCairoWindow) already handles 180-degree compositing & touch transform;
+        // suppress stock internal buffer flip to prevent double-rotation.
+        return;
+    }
+    using Fn = void (*)(bool);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "_ZN6JQuick13setScreenFlipEb"));
+    if (orig) orig(flip);
 }
 
 extern "C" void _ZN7greenui12NativeWindow12bootCompleteEv(void *self) {
@@ -1222,6 +2072,15 @@ extern "C" void _ZN6JQuick18notifyAppLifecycleENS_14LifecycleStateERKNSt7__cxx11
     }
     if (!isSidecarOwner() || state != 2 || appId.empty()) {
         return;
+    }
+    {
+        auto &gs = guardState();
+        std::lock_guard<std::mutex> lk(gs.mutex);
+        gs.activeAppId = appId;
+        gs.activeIsPreset = (gs.presetApps.count(appId) > 0);
+        auto it = gs.appOverrides.find(appId);
+        gs.hasExplicitActiveMode = (it != gs.appOverrides.end());
+        gs.explicitActiveMode = gs.hasExplicitActiveMode ? it->second : gs.globalMode;
     }
 
     std::string notifyApp;

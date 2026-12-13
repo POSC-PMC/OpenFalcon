@@ -19,6 +19,7 @@
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace openfalcon {
@@ -61,9 +62,37 @@ bool hasEvBit(const unsigned long *bits, size_t words, int bit) {
     return (bits[idx] & (1UL << (static_cast<size_t>(bit) % bitsPerWord))) != 0;
 }
 
-bool isStockCompositorOff() {
-    std::string state = readSmallText("/tmp/.weston_drm.conf");
-    return state.rfind("compositor:state:off", 0) == 0;
+void spawnDetachedShell(const char *cmd) {
+    if (!cmd || !cmd[0]) return;
+    pid_t pid = ::fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        pid_t grand = ::fork();
+        if (grand == 0) {
+            int nullFd = ::open("/dev/null", O_RDWR);
+            if (nullFd >= 0) {
+                ::dup2(nullFd, STDIN_FILENO);
+                ::dup2(nullFd, STDOUT_FILENO);
+                ::dup2(nullFd, STDERR_FILENO);
+                if (nullFd > STDERR_FILENO) ::close(nullFd);
+            }
+            ::execl("/bin/sh", "sh", "-c", cmd, static_cast<char *>(nullptr));
+            ::_exit(127);
+        }
+        ::_exit(0);
+    }
+    int st = 0;
+    while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+}
+
+bool writeSmallText(const std::string &path, const char *text) {
+    if (path.empty() || !text) return false;
+    int fd = ::open(path.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
+    if (fd < 0) return false;
+    size_t len = std::strlen(text);
+    ssize_t wr = ::write(fd, text, len);
+    ::close(fd);
+    return wr == static_cast<ssize_t>(len);
 }
 
 bool isValidMacAddress(const std::string &s) {
@@ -302,8 +331,10 @@ void DeviceHalHub::closeInputKeyDevicesLocked() {
     mKeyEvdevDevs.clear();
     mHeldHomeCode = 0;
     mHomeHoldConsumed = false;
+    mHomeWakeConsumed = false;
     mPowerKeyHeld = false;
     mPowerHoldConsumed = false;
+    mPowerWakeConsumed = false;
 }
 
 void DeviceHalHub::rescanInputKeyDevicesLocked() {
@@ -375,6 +406,7 @@ void DeviceHalHub::processPollEvents(const std::vector<struct pollfd> &pfds, siz
     size_t idx = startIdx;
     bool headSetChanged = false;
     bool inputChanged = false;
+    bool screenStateFileChanged = false;
     if (inotifyFd >= 0) {
         if (idx < pfds.size() && pfds[idx].fd == inotifyFd && (pfds[idx].revents & POLLIN) != 0) {
             alignas(struct inotify_event) char buf[2048];
@@ -387,6 +419,10 @@ void DeviceHalHub::processPollEvents(const std::vector<struct pollfd> &pfds, siz
                     if (ev->len > 0) {
                         if (ev->wd == tmpWd && std::strcmp(ev->name, "headSetStatus") == 0) {
                             headSetChanged = true;
+                        } else if (ev->wd == tmpWd &&
+                                   (std::strcmp(ev->name, ".weston_drm.conf") == 0 ||
+                                    std::strcmp(ev->name, ".screen_state") == 0)) {
+                            screenStateFileChanged = true;
                         } else if (ev->wd == inputWd && std::strncmp(ev->name, "event", 5) == 0) {
                             inputChanged = true;
                         }
@@ -397,12 +433,16 @@ void DeviceHalHub::processPollEvents(const std::vector<struct pollfd> &pfds, siz
         }
         ++idx;
     }
+    if (screenStateFileChanged) {
+        mLastScreenProbeMs.store(0, std::memory_order_release);
+    }
 
     if (headSetChanged) {
         refreshAudioRoute(/*triggerCallbacks=*/true);
     }
 
     bool fireHome = false;
+    bool firePowerShort = false;
     std::vector<const char *> mediaActions;
     std::vector<int> deadFds;
 
@@ -437,27 +477,73 @@ void DeviceHalHub::processPollEvents(const std::vector<struct pollfd> &pfds, siz
                 if (hal.isPenTipKey(code)) continue;
 
                 if (hal.isHomeKey(code)) {
-                    std::lock_guard<std::mutex> lk(mMutex);
-                    if (down) {
-                        mHeldHomeCode = code;
-                        mHomeDownMs = now;
-                        mHomeHoldConsumed = isStockCompositorOff();
-                    } else if (mHeldHomeCode == code) {
-                        mHeldHomeCode = 0;
-                        if (!mHomeHoldConsumed) {
-                            fireHome = true;
+                    const bool asleep = isScreenOff() || isScreenDimmed();
+                    bool needWake = false;
+                    {
+                        std::lock_guard<std::mutex> lk(mMutex);
+                        if (down) {
+                            mHeldHomeCode = code;
+                            mHomeDownMs = now;
+                            mHomeHoldConsumed = false;
+                            if (asleep) {
+                                mHomeWakeConsumed = true;
+                                needWake = true;
+                            } else {
+                                mHomeWakeConsumed = false;
+                            }
+                        } else {
+                            const bool wakeOnly = mHomeWakeConsumed;
+                            const bool holdDone = mHomeHoldConsumed;
+                            const bool matchCode = (mHeldHomeCode == code);
+                            mHeldHomeCode = 0;
+                            mHomeHoldConsumed = false;
+                            mHomeWakeConsumed = false;
+                            if (asleep) {
+                                needWake = true;
+                            } else if (matchCode && !holdDone && !wakeOnly) {
+                                fireHome = true;
+                            }
                         }
-                        mHomeHoldConsumed = false;
+                    }
+                    if (needWake) {
+                        setScreenOff(false);
                     }
                 } else if (code == hal.powerKeyCode) {
-                    std::lock_guard<std::mutex> lk(mMutex);
-                    if (down) {
-                        mPowerKeyHeld = true;
-                        mPowerDownMs = now;
-                        mPowerHoldConsumed = isStockCompositorOff();
-                    } else {
-                        mPowerKeyHeld = false;
-                        mPowerHoldConsumed = false;
+                    const bool asleep = isScreenOff() || isScreenDimmed();
+                    bool needWake = false;
+                    bool needShortPower = false;
+                    {
+                        std::lock_guard<std::mutex> lk(mMutex);
+                        if (down) {
+                            mPowerKeyHeld = true;
+                            mPowerDownMs = now;
+                            mPowerHoldConsumed = false;
+                            if (asleep) {
+                                mPowerWakeConsumed = true;
+                                needWake = true;
+                            } else {
+                                mPowerWakeConsumed = false;
+                            }
+                        } else {
+                            const bool wasHeld = mPowerKeyHeld;
+                            const bool holdDone = mPowerHoldConsumed;
+                            const bool wakeDone = mPowerWakeConsumed;
+                            mPowerKeyHeld = false;
+                            mPowerHoldConsumed = false;
+                            mPowerWakeConsumed = false;
+                            // If kernel PMIC mem-suspend wakeup swallowed the KEY_POWER press edge,
+                            // releasing while still asleep must wake the screen on this single key press.
+                            if (asleep) {
+                                needWake = true;
+                            } else if (wasHeld && !holdDone && !wakeDone) {
+                                needShortPower = true;
+                            }
+                        }
+                    }
+                    if (needWake) {
+                        setScreenOff(false);
+                    } else if (needShortPower) {
+                        firePowerShort = true;
                     }
                 } else if (down) {
                     switch (code) {
@@ -495,11 +581,20 @@ void DeviceHalHub::processPollEvents(const std::vector<struct pollfd> &pfds, siz
     }
 
     std::function<void()> homeCb;
+    std::function<void()> powerShortCb;
     std::function<void(const char *)> mediaCb;
     {
         std::lock_guard<std::mutex> lk(mMutex);
         homeCb = mHomeKeyHandler;
+        powerShortCb = mPowerShortPressHandler;
         mediaCb = mMediaKeyHandler;
+    }
+    if (firePowerShort) {
+        if (powerShortCb) {
+            powerShortCb();
+        } else {
+            setScreenOff(true);
+        }
     }
     if (fireHome && homeCb) {
         homeCb();
@@ -1102,6 +1197,130 @@ void DeviceHalHub::setHomeKeyHandler(std::function<void()> cb) {
 void DeviceHalHub::setMediaKeyHandler(std::function<void(const char *action)> cb) {
     std::lock_guard<std::mutex> lk(mMutex);
     mMediaKeyHandler = std::move(cb);
+}
+
+void DeviceHalHub::setPowerShortPressHandler(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(mMutex);
+    mPowerShortPressHandler = std::move(cb);
+}
+
+void DeviceHalHub::setScreenWakeHandler(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(mMutex);
+    mScreenWakeHandler = std::move(cb);
+}
+
+std::string DeviceHalHub::resolveBacklightBrightnessPath() const {
+    std::lock_guard<std::mutex> lk(mMutex);
+    if (!mProfile.hal.backlightPath.empty()) {
+        return mProfile.hal.backlightPath;
+    }
+    return "/sys/class/backlight/backlight/brightness";
+}
+
+std::string DeviceHalHub::resolveBacklightPowerPath() const {
+    std::string bpath = resolveBacklightBrightnessPath();
+    size_t sl = bpath.rfind('/');
+    if (sl != std::string::npos && sl > 0) {
+        return bpath.substr(0, sl) + "/bl_power";
+    }
+    return "/sys/class/backlight/backlight/bl_power";
+}
+
+bool DeviceHalHub::isScreenOff() const {
+    const int64_t now = halNowMs();
+    const int64_t lastMs = mLastScreenTransitionMs.load(std::memory_order_acquire);
+    if (lastMs > 0 && now >= lastMs && (now - lastMs) < 350) {
+        return mLogicalScreenOff.load(std::memory_order_acquire);
+    }
+    const int64_t lastProbe = mLastScreenProbeMs.load(std::memory_order_acquire);
+    if (lastProbe > 0 && now >= lastProbe && (now - lastProbe) < 400) {
+        return mLogicalScreenOff.load(std::memory_order_acquire);
+    }
+    mLastScreenProbeMs.store(now, std::memory_order_release);
+
+    const std::string westonConf = readSmallText("/tmp/.weston_drm.conf");
+    if (!westonConf.empty()) {
+        if (westonConf.rfind("compositor:state:off", 0) == 0) {
+            mLogicalScreenOff.store(true, std::memory_order_release);
+            return true;
+        }
+    }
+
+    const std::string blPower = readSmallText(resolveBacklightPowerPath());
+    if (!blPower.empty()) {
+        const bool off = (std::atoi(blPower.c_str()) != 0);
+        mLogicalScreenOff.store(off, std::memory_order_release);
+        return off;
+    }
+
+    if (!westonConf.empty()) {
+        const bool off = (westonConf.rfind("compositor:state:off", 0) == 0);
+        mLogicalScreenOff.store(off, std::memory_order_release);
+        return off;
+    }
+
+    return mLogicalScreenOff.load(std::memory_order_acquire);
+}
+
+bool DeviceHalHub::isScreenDimmed() const {
+    if (isScreenOff()) return false;
+    int maxBl = 255;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        maxBl = std::max(1, mProfile.hal.backlightMax);
+    }
+    const std::string rawTxt = readSmallText(resolveBacklightBrightnessPath());
+    if (rawTxt.empty()) return false;
+    const int raw = std::atoi(rawTxt.c_str());
+    const int cachedPct = std::clamp(
+        static_cast<int>(std::lround((static_cast<double>(mCachedBrightnessRaw) * 100.0) / static_cast<double>(maxBl))),
+        1, 100);
+    return (raw > 0 && raw <= 5 && cachedPct > 8);
+}
+
+bool DeviceHalHub::setScreenOff(bool off) {
+    const int64_t now = halNowMs();
+    mLogicalScreenOff.store(off, std::memory_order_release);
+    mLastScreenTransitionMs.store(now, std::memory_order_release);
+    mLastScreenProbeMs.store(now, std::memory_order_release);
+
+    const bool hasHalScreen = (::access("/usr/bin/hal-screen", X_OK) == 0);
+    const bool hasScreenOnoff = (::access("/usr/bin/screen_onoff", X_OK) == 0);
+    const bool hasWestonConf = (::access("/tmp/.weston_drm.conf", F_OK) == 0);
+
+    if (off) {
+        if (hasHalScreen) {
+            spawnDetachedShell("/usr/bin/hal-screen off");
+        } else if (hasScreenOnoff) {
+            spawnDetachedShell("/usr/bin/screen_onoff off");
+        } else if (hasWestonConf) {
+            writeSmallText("/tmp/.weston_drm.conf", "compositor:state:off\n");
+            writeSmallText(resolveBacklightPowerPath(), "4\n");
+        }
+        return true;
+    }
+
+    // Immediate panel wake for minimal power-key wake latency, then restore brightness & Wi-Fi/BT state.
+    writeSmallText(resolveBacklightPowerPath(), "0\n");
+    if (hasWestonConf) {
+        writeSmallText("/tmp/.weston_drm.conf", "compositor:state:on\n");
+    }
+    if (hasHalScreen) {
+        spawnDetachedShell(
+            "/usr/bin/hal-screen on; "
+            "if [ -e /tmp/.bes2600_suspended ] || [ -e /tmp/wifi_status ]; then /usr/bin/system_post_wakeup; fi; "
+            "if [ -x /usr/bin/hal-gsensor ]; then /usr/bin/hal-gsensor wakeup 0; fi");
+    } else if (hasScreenOnoff) {
+        spawnDetachedShell("/usr/bin/screen_onoff on");
+    }
+
+    std::function<void()> wakeCb;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        wakeCb = mScreenWakeHandler;
+    }
+    if (wakeCb) wakeCb();
+    return true;
 }
 
 } // namespace openfalcon

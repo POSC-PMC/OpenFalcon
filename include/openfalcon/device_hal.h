@@ -4,6 +4,7 @@
 #include "openfalcon/device_identity.h"
 #include "openfalcon/platform_config.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -103,6 +104,12 @@ public:
     void triggerPowerMenu();
     void setHomeKeyHandler(std::function<void()> cb);
     void setMediaKeyHandler(std::function<void(const char *action)> cb);
+    void setPowerShortPressHandler(std::function<void()> cb);
+    void setScreenWakeHandler(std::function<void()> cb);
+
+    bool isScreenOff() const;
+    bool isScreenDimmed() const;
+    bool setScreenOff(bool off);
 
 private:
     struct KeyEvdevDev {
@@ -121,6 +128,8 @@ private:
     std::string probeBluealsaDeviceName(const std::string &mac) const;
     void rescanInputKeyDevicesLocked();
     void closeInputKeyDevicesLocked();
+    std::string resolveBacklightPowerPath() const;
+    std::string resolveBacklightBrightnessPath() const;
 
     mutable std::mutex mMutex;
     RuntimePlatformProfile mProfile;
@@ -135,9 +144,14 @@ private:
     int mHeldHomeCode = 0;
     int64_t mHomeDownMs = 0;
     bool mHomeHoldConsumed = false;
+    bool mHomeWakeConsumed = false;
     bool mPowerKeyHeld = false;
     int64_t mPowerDownMs = 0;
     bool mPowerHoldConsumed = false;
+    bool mPowerWakeConsumed = false;
+    mutable std::atomic<bool> mLogicalScreenOff{false};
+    mutable std::atomic<int64_t> mLastScreenTransitionMs{0};
+    mutable std::atomic<int64_t> mLastScreenProbeMs{0};
 
     AudioRouteState mRoute;
     bool mManualSpeakerOverride = false;
@@ -154,6 +168,8 @@ private:
     ConnectivityToggleHook mWifiToggleHook;
     ConnectivityToggleHook mBtToggleHook;
     std::function<void()> mPowerMenuHandler;
+    std::function<void()> mPowerShortPressHandler;
+    std::function<void()> mScreenWakeHandler;
     std::function<void()> mHomeKeyHandler;
     std::function<void(const char *)> mMediaKeyHandler;
 };

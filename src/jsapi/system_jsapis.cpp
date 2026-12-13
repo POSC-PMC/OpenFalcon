@@ -877,16 +877,28 @@ JSValue js_global_switchDesktop(JSContext *ctx, JSValueConst, int argc, JSValueC
 }
 
 JSValue js_sysinfo_getHandedness(JSContext *ctx, JSValueConst, int, JSValueConst *) {
-    return JS_NewBool(ctx, currentGripHand() == PenGripHand::Right);
+    const auto &prof = activeDeviceProfile();
+    const int rot = gripHandScreenRotationDeg(currentGripHand(),
+                                              prof.gripRightRotates180,
+                                              prof.supportsLeftHandMode);
+    return JS_NewInt32(ctx, rot != 0 ? 1 : 0);
 }
 
 JSValue js_sysinfo_setHandedness(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
     bool isRight = true;
     if (argc > 0) {
-        if (JS_IsNumber(argv[0])) {
-            int32_t v = 1;
+        if (JS_IsString(argv[0])) {
+            const char *s = JS_ToCString(ctx, argv[0]);
+            if (s) {
+                isRight = (parseGripHand(s, PenGripHand::Right) == PenGripHand::Right);
+                JS_FreeCString(ctx, s);
+            }
+        } else if (JS_IsNumber(argv[0])) {
+            int32_t v = 0;
             JS_ToInt32(ctx, &v, argv[0]);
-            isRight = (v == 1);
+            const bool wantFlip180 = (v != 0);
+            const auto &prof = activeDeviceProfile();
+            isRight = prof.gripRightRotates180 ? wantFlip180 : !wantFlip180;
         } else if (JS_IsBool(argv[0])) {
             isRight = (JS_ToBool(ctx, argv[0]) != 0);
         }
@@ -895,6 +907,10 @@ JSValue js_sysinfo_setHandedness(JSContext *ctx, JSValueConst thisVal, int argc,
     JSValue r = js_global_setIsRightHandMode(ctx, thisVal, 1, &bval);
     JS_FreeValue(ctx, r);
     JS_FreeValue(ctx, bval);
+    if (g_win) {
+        setActiveWindowRotated180(g_win->isRotated180());
+        g_win->markDirty();
+    }
     return JS_UNDEFINED;
 }
 
@@ -5798,12 +5814,27 @@ JSValue js_openfalcon_getSystemSnapshot(JSContext *ctx, JSValueConst, int argc, 
 
     JS_SetPropertyStr(ctx, obj, "volume", JS_NewInt32(ctx, hal.getVolumePercent()));
     JS_SetPropertyStr(ctx, obj, "brightness", JS_NewInt32(ctx, hal.getBrightnessPercent()));
-    JS_SetPropertyStr(ctx, obj, "gripHand", JS_NewString(ctx, gripHandToString(hal.getGripHand())));
+    const PenGripHand curGrip = hal.getGripHand();
+    const int curRot = gripHandScreenRotationDeg(curGrip, prof.gripRightRotates180, prof.supportsLeftHandMode);
+    JS_SetPropertyStr(ctx, obj, "gripHand", JS_NewString(ctx, gripHandToString(curGrip)));
     JS_SetPropertyStr(ctx, obj, "supportsLeftHandMode", JS_NewBool(ctx, prof.supportsLeftHandMode));
+    JS_SetPropertyStr(ctx, obj, "gripRightRotates180", JS_NewBool(ctx, prof.gripRightRotates180));
+    JS_SetPropertyStr(ctx, obj, "screenRotation", JS_NewInt32(ctx, curRot));
 
     const std::string mode = g_hooks.getShellMode ? g_hooks.getShellMode() : loadShellModePref(prof);
+    const auto gPol = getRuntimeGuardrailPolicy();
+    const auto gStats = getGuardrailStats();
+    const bool sidecarAvail = g_hooks.isStockSidecarAvailable
+                                  ? g_hooks.isStockSidecarAvailable()
+                                  : prof.quirks.useStockFalconSidecar;
     JS_SetPropertyStr(ctx, obj, "shellMode", JS_NewString(ctx, mode.c_str()));
     JS_SetPropertyStr(ctx, obj, "stockShellAvailable", JS_NewBool(ctx, !prof.stockHomeAppId.empty()));
+    JS_SetPropertyStr(ctx, obj, "stockSidecarAvailable", JS_NewBool(ctx, sidecarAvail));
+    JS_SetPropertyStr(ctx, obj, "guardrailMode", JS_NewString(ctx, guardrailModeName(gPol.globalMode)));
+    JS_SetPropertyStr(ctx, obj, "guardrailInterceptCount",
+                      JS_NewInt64(ctx, static_cast<int64_t>(gStats.blockedCount + gStats.sanitizedCount)));
+    JS_SetPropertyStr(ctx, obj, "guardrailWarnCount",
+                      JS_NewInt64(ctx, static_cast<int64_t>(gStats.warnedCount)));
     JS_SetPropertyStr(ctx, obj, "unreadNotifications",
                       JS_NewInt32(ctx, static_cast<int32_t>(NotificationCenter::instance().unreadCount())));
     JS_SetPropertyStr(ctx, obj, "mediaSession", buildMediaSessionJsObj(ctx, ms));
@@ -6038,9 +6069,22 @@ JSValue js_openfalcon_setShellMode(JSContext *ctx, JSValueConst, int argc, JSVal
 JSValue js_openfalcon_listAppsWithVisibility(JSContext *ctx, JSValueConst, int, JSValueConst *) {
     JSValue arr = JS_NewArray(ctx);
     if (!g_pkg) return arr;
+    const auto &prof = activeDeviceProfile();
+    const bool sidecarAvail = g_hooks.isStockSidecarAvailable
+                                  ? g_hooks.isStockSidecarAvailable()
+                                  : prof.quirks.useStockFalconSidecar;
     const auto list = g_pkg->listAppsWithVisibility(ctx);
     for (uint32_t i = 0; i < list.size(); ++i) {
         const auto &a = list[i];
+        const auto ov = getAppRuntimePolicyOverride(a.appid);
+        const bool onlyArm32Hint =
+            !a.pkgDir.empty() &&
+            ((::access((a.pkgDir + "/libs/armeabi-v7a").c_str(), F_OK) == 0 ||
+              ::access((a.pkgDir + "/libs/armeabi").c_str(), F_OK) == 0) &&
+             ::access((a.pkgDir + "/libs/arm64-v8a").c_str(), F_OK) != 0);
+        const auto effEng = resolveEffectiveEngine(
+            a.appid, a.isSystemPreset, a.isOpenFalconExclusive, onlyArm32Hint, sidecarAvail);
+        const auto effGuard = resolveEffectiveGuardrailMode(a.appid);
         JSValue item = JS_NewObject(ctx);
         JS_SetPropertyStr(ctx, item, "appid", JS_NewString(ctx, a.appid.c_str()));
         JS_SetPropertyStr(ctx, item, "appName", JS_NewString(ctx, a.appName.c_str()));
@@ -6048,11 +6092,17 @@ JSValue js_openfalcon_listAppsWithVisibility(JSContext *ctx, JSValueConst, int, 
         JS_SetPropertyStr(ctx, item, "icon", JS_NewString(ctx, a.iconPath.c_str()));
         JS_SetPropertyStr(ctx, item, "runtime", JS_NewString(ctx, a.runtime.c_str()));
         JS_SetPropertyStr(ctx, item, "isOpenFalconExclusive", JS_NewBool(ctx, a.isOpenFalconExclusive));
+        JS_SetPropertyStr(ctx, item, "isSystemPreset", JS_NewBool(ctx, a.isSystemPreset));
         JS_SetPropertyStr(ctx, item, "canToggleOpenFalcon", JS_NewBool(ctx, a.canToggleOpenFalcon));
         JS_SetPropertyStr(ctx, item, "canToggleStock", JS_NewBool(ctx, a.canToggleStock));
         JS_SetPropertyStr(ctx, item, "lockedOnStock", JS_NewBool(ctx, a.lockedOnStock));
         JS_SetPropertyStr(ctx, item, "showOnOpenFalcon", JS_NewBool(ctx, a.showOnOpenFalcon));
         JS_SetPropertyStr(ctx, item, "showOnStock", JS_NewBool(ctx, a.showOnStock));
+        JS_SetPropertyStr(ctx, item, "enginePolicy", JS_NewString(ctx, appEngineChoiceName(ov.engine)));
+        JS_SetPropertyStr(ctx, item, "effectiveEngine", JS_NewString(ctx, appEngineChoiceName(effEng)));
+        JS_SetPropertyStr(ctx, item, "guardrailPolicy", JS_NewString(ctx, appGuardrailChoiceName(ov.guardrail)));
+        JS_SetPropertyStr(ctx, item, "effectiveGuardrail", JS_NewString(ctx, guardrailModeName(effGuard)));
+        JS_SetPropertyStr(ctx, item, "stockSidecarAvailable", JS_NewBool(ctx, sidecarAvail));
         JS_SetPropertyUint32(ctx, arr, i, item);
     }
     return arr;
@@ -6126,6 +6176,200 @@ JSValue js_openfalcon_hasNativeModule(JSContext *ctx, JSValueConst, int argc, JS
     return JS_FALSE;
 }
 
+JSValue buildGuardrailPolicyJsObj(JSContext *ctx) {
+    const auto &prof = activeDeviceProfile();
+    const bool sidecarAvail = g_hooks.isStockSidecarAvailable
+                                  ? g_hooks.isStockSidecarAvailable()
+                                  : prof.quirks.useStockFalconSidecar;
+    const RuntimeGuardrailPolicy pol = getRuntimeGuardrailPolicy();
+    const GuardrailStats st = getGuardrailStats();
+    const auto events = getRecentGuardrailEvents(16);
+
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "globalMode", JS_NewString(ctx, guardrailModeName(pol.globalMode)));
+    JS_SetPropertyStr(ctx, obj, "thirdPartyPreferEngine",
+                      JS_NewString(ctx, appEngineChoiceName(pol.thirdPartyPreferEngine)));
+    JS_SetPropertyStr(ctx, obj, "stockSidecarAvailable", JS_NewBool(ctx, sidecarAvail));
+    JS_SetPropertyStr(ctx, obj, "protectInputGrab",
+                      JS_NewBool(ctx, (pol.categoryFlags & kGuardProtectInputGrab) != 0));
+    JS_SetPropertyStr(ctx, obj, "protectSystemFs",
+                      JS_NewBool(ctx, (pol.categoryFlags & kGuardProtectSystemFs) != 0));
+    JS_SetPropertyStr(ctx, obj, "protectCoreDaemons",
+                      JS_NewBool(ctx, (pol.categoryFlags & kGuardProtectCoreDaemons) != 0));
+    JS_SetPropertyStr(ctx, obj, "protectDisplayHijack",
+                      JS_NewBool(ctx, (pol.categoryFlags & kGuardProtectDisplayHijack) != 0));
+
+    JSValue stObj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, stObj, "blockedCount", JS_NewInt64(ctx, static_cast<int64_t>(st.blockedCount)));
+    JS_SetPropertyStr(ctx, stObj, "sanitizedCount", JS_NewInt64(ctx, static_cast<int64_t>(st.sanitizedCount)));
+    JS_SetPropertyStr(ctx, stObj, "warnedCount", JS_NewInt64(ctx, static_cast<int64_t>(st.warnedCount)));
+    JS_SetPropertyStr(ctx, stObj, "reapedGrabCount", JS_NewInt64(ctx, static_cast<int64_t>(st.reapedGrabCount)));
+    JS_SetPropertyStr(ctx, obj, "stats", stObj);
+
+    JSValue evArr = JS_NewArray(ctx);
+    for (uint32_t i = 0; i < events.size(); ++i) {
+        const auto &e = events[i];
+        JSValue eo = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, eo, "seq", JS_NewInt64(ctx, static_cast<int64_t>(e.seq)));
+        JS_SetPropertyStr(ctx, eo, "timestampMs", JS_NewInt64(ctx, e.timestampMs));
+        JS_SetPropertyStr(ctx, eo, "appId", JS_NewString(ctx, e.appId.c_str()));
+        JS_SetPropertyStr(ctx, eo, "engine", JS_NewString(ctx, e.engine.c_str()));
+        JS_SetPropertyStr(ctx, eo, "action", JS_NewString(ctx, e.action.c_str()));
+        JS_SetPropertyStr(ctx, eo, "category", JS_NewString(ctx, e.category.c_str()));
+        JS_SetPropertyStr(ctx, eo, "api", JS_NewString(ctx, e.api.c_str()));
+        JS_SetPropertyStr(ctx, eo, "target", JS_NewString(ctx, e.target.c_str()));
+        JS_SetPropertyStr(ctx, eo, "detail", JS_NewString(ctx, e.detail.c_str()));
+        JS_SetPropertyUint32(ctx, evArr, i, eo);
+    }
+    JS_SetPropertyStr(ctx, obj, "recentEvents", evArr);
+    return obj;
+}
+
+JSValue buildAppRuntimePolicyJsObj(JSContext *ctx, const std::string &appId) {
+    const auto &prof = activeDeviceProfile();
+    const bool sidecarAvail = g_hooks.isStockSidecarAvailable
+                                  ? g_hooks.isStockSidecarAvailable()
+                                  : prof.quirks.useStockFalconSidecar;
+    bool isOfExcl = (appId == "openpen-home" || appId == "openfalcon-sysui" || appId == "8080261207849201");
+    bool isPreset = false;
+    bool onlyArm32Hint = false;
+    if (g_pkg && !appId.empty()) {
+        MiniAppInfo info;
+        if (g_pkg->findApp(ctx, appId, info)) {
+            isPreset = info.isSystemPreset || info.isSystem;
+            if (isOpenFalconExclusiveManifest(info.appid, info.pkgDir)) {
+                isOfExcl = true;
+            }
+            onlyArm32Hint =
+                !info.pkgDir.empty() &&
+                ((::access((info.pkgDir + "/libs/armeabi-v7a").c_str(), F_OK) == 0 ||
+                  ::access((info.pkgDir + "/libs/armeabi").c_str(), F_OK) == 0) &&
+                 ::access((info.pkgDir + "/libs/arm64-v8a").c_str(), F_OK) != 0);
+        }
+    }
+    const auto ov = getAppRuntimePolicyOverride(appId);
+    const auto effEng = resolveEffectiveEngine(appId, isPreset, isOfExcl, onlyArm32Hint, sidecarAvail);
+    const auto effGuard = resolveEffectiveGuardrailMode(appId);
+
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "appId", JS_NewString(ctx, appId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "engine", JS_NewString(ctx, appEngineChoiceName(ov.engine)));
+    JS_SetPropertyStr(ctx, obj, "guardrail", JS_NewString(ctx, appGuardrailChoiceName(ov.guardrail)));
+    JS_SetPropertyStr(ctx, obj, "effectiveEngine", JS_NewString(ctx, appEngineChoiceName(effEng)));
+    JS_SetPropertyStr(ctx, obj, "effectiveGuardrail", JS_NewString(ctx, guardrailModeName(effGuard)));
+    JS_SetPropertyStr(ctx, obj, "isOpenFalconExclusive", JS_NewBool(ctx, isOfExcl));
+    JS_SetPropertyStr(ctx, obj, "isSystemPreset", JS_NewBool(ctx, isPreset));
+    JS_SetPropertyStr(ctx, obj, "stockSidecarAvailable", JS_NewBool(ctx, sidecarAvail));
+    return obj;
+}
+
+JSValue js_openfalcon_getGuardrailPolicy(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    return buildGuardrailPolicyJsObj(ctx);
+}
+
+JSValue js_openfalcon_setGuardrailPolicy(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc >= 1 && JS_IsObject(argv[0])) {
+        RuntimeGuardrailPolicy cur = getRuntimeGuardrailPolicy();
+        bool hasMode = false;
+        GuardrailMode nextMode = cur.globalMode;
+        std::string modeStr = extractOptStrProp(ctx, argv[0], "globalMode", "");
+        if (modeStr.empty()) modeStr = extractOptStrProp(ctx, argv[0], "mode", "");
+        if (!modeStr.empty()) {
+            nextMode = parseGuardrailModeStr(modeStr);
+            hasMode = true;
+        }
+
+        bool hasPref = false;
+        AppEngineChoice nextPref = cur.thirdPartyPreferEngine;
+        std::string prefStr = extractOptStrProp(ctx, argv[0], "thirdPartyPreferEngine", "");
+        if (!prefStr.empty()) {
+            nextPref = parseAppEngineChoiceStr(prefStr, AppEngineChoice::StockSidecar);
+            hasPref = true;
+        }
+
+        uint32_t nextFlags = cur.categoryFlags;
+        auto readFlag = [&](const char *k, uint32_t bit) {
+            JSValue v = JS_GetPropertyStr(ctx, argv[0], k);
+            if (JS_IsBool(v)) {
+                if (JS_ToBool(ctx, v) > 0) nextFlags |= bit;
+                else nextFlags &= ~bit;
+            }
+            JS_FreeValue(ctx, v);
+        };
+        readFlag("protectInputGrab", kGuardProtectInputGrab);
+        readFlag("protectSystemFs", kGuardProtectSystemFs);
+        readFlag("protectCoreDaemons", kGuardProtectCoreDaemons);
+        readFlag("protectDisplayHijack", kGuardProtectDisplayHijack);
+        bool hasFlags = (nextFlags != cur.categoryFlags);
+
+        if (hasMode || hasPref || hasFlags) {
+            (void)updateGlobalGuardrailPolicy(
+                hasMode ? &nextMode : nullptr,
+                hasFlags ? &nextFlags : nullptr,
+                hasPref ? &nextPref : nullptr);
+            if (g_hooks.onAppRuntimePolicyChanged) {
+                g_hooks.onAppRuntimePolicyChanged("");
+            }
+        }
+    }
+    return buildGuardrailPolicyJsObj(ctx);
+}
+
+JSValue js_openfalcon_getAppRuntimePolicy(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string appId;
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        const char *cs = JS_ToCString(ctx, argv[0]);
+        if (cs) { appId = cs; JS_FreeCString(ctx, cs); }
+    }
+    return buildAppRuntimePolicyJsObj(ctx, appId);
+}
+
+JSValue js_openfalcon_setAppRuntimePolicy(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 2 || !JS_IsString(argv[0]) || !JS_IsObject(argv[1])) {
+        return JS_FALSE;
+    }
+    const char *cs = JS_ToCString(ctx, argv[0]);
+    std::string appId(cs ? cs : "");
+    if (cs) JS_FreeCString(ctx, cs);
+    if (appId.empty()) return JS_FALSE;
+
+    bool hasEng = false;
+    AppEngineChoice eng = AppEngineChoice::Auto;
+    std::string engStr = extractOptStrProp(ctx, argv[1], "engine", "");
+    if (!engStr.empty()) {
+        eng = parseAppEngineChoiceStr(engStr, AppEngineChoice::Auto);
+        hasEng = true;
+    }
+
+    bool hasGuard = false;
+    AppGuardrailChoice grd = AppGuardrailChoice::Inherit;
+    std::string grdStr = extractOptStrProp(ctx, argv[1], "guardrail", "");
+    if (!grdStr.empty()) {
+        grd = parseAppGuardrailChoiceStr(grdStr, AppGuardrailChoice::Inherit);
+        hasGuard = true;
+    }
+
+    if (hasEng || hasGuard) {
+        (void)setAppRuntimePolicyOverride(appId, hasEng ? &eng : nullptr, hasGuard ? &grd : nullptr);
+        if (g_hooks.onAppRuntimePolicyChanged) {
+            g_hooks.onAppRuntimePolicyChanged(appId);
+        }
+    }
+    return buildAppRuntimePolicyJsObj(ctx, appId);
+}
+
+JSValue js_openfalcon_reapInputGrabs(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    int reaped = reapStrayInputGrabs("manual_ui");
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "reaped", JS_NewInt32(ctx, reaped));
+    return obj;
+}
+
+JSValue js_openfalcon_clearGuardrailEvents(JSContext *, JSValueConst, int, JSValueConst *) {
+    clearGuardrailEvents();
+    return JS_TRUE;
+}
+
 JSValue js_openfalcon_switchToStockRuntime(JSContext *ctx, JSValueConst, int, JSValueConst *) {
     const char *sockEnv = std::getenv("OPENFALCON_AGENT_SOCKET");
     const char *sockPath = (sockEnv && sockEnv[0]) ? sockEnv : "/tmp/of-agent.sock";
@@ -6179,6 +6423,12 @@ JSModuleDef *loadOpenFalconModule(JSContext *ctx, const char *name) {
         {"setAppVisibility", js_openfalcon_setAppVisibility, 2},
         {"hideOpenFalconOnlyOnStock", js_openfalcon_hideOpenFalconOnlyOnStock, 0},
         {"hasNativeModule", js_openfalcon_hasNativeModule, 1},
+        {"getGuardrailPolicy", js_openfalcon_getGuardrailPolicy, 0},
+        {"setGuardrailPolicy", js_openfalcon_setGuardrailPolicy, 1},
+        {"getAppRuntimePolicy", js_openfalcon_getAppRuntimePolicy, 1},
+        {"setAppRuntimePolicy", js_openfalcon_setAppRuntimePolicy, 2},
+        {"reapInputGrabs", js_openfalcon_reapInputGrabs, 0},
+        {"clearGuardrailEvents", js_openfalcon_clearGuardrailEvents, 0},
         {"switchToStockRuntime", js_openfalcon_switchToStockRuntime, 0},
         {"on", js_global_on, 2},
         {"off", js_global_off, 2},

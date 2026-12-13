@@ -1467,7 +1467,8 @@ int vhal_ioctl(int fd, unsigned long request, ...) {
 
     if (request == EVIOCGRAB) {
         int grabFlag = static_cast<int>(reinterpret_cast<uintptr_t>(argPtr));
-        if (grabFlag != 0 && isGuardrailEnabled()) {
+        if (grabFlag != 0 && isGuardrailEnabled() &&
+            (guardrailCategoryFlags() & kGuardProtectInputGrab) != 0) {
             const bool enforcing = isGuardrailEnforcing();
             recordGuardrailEvent(vhalCurrentAppId(), "input_grab", "vhal.ioctl",
                                  enforcing ? "sanitized" : "warned",

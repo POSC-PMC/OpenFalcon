@@ -48,6 +48,8 @@ struct SystemSessionHooks {
     std::function<bool(const std::string &mode)> setShellMode;
     std::function<bool()> openControlShade;
     std::function<bool()> closeControlShade;
+    std::function<bool()> isStockSidecarAvailable;
+    std::function<void(const std::string &appId)> onAppRuntimePolicyChanged;
 };
 
 void notifyServiceReady(const std::string &serviceKey);

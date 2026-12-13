@@ -1595,6 +1595,7 @@ std::vector<AppVisibilityInfo> PackageManager::listAppsWithVisibility(JSContext 
         v.pkgDir = a.pkgDir;
         v.runtime = rt;
         v.isOpenFalconExclusive = isOfExcl;
+        v.isSystemPreset = (a.isSystemPreset || a.isSystem);
         v.origStockAddDesktop = origStock;
         v.lockedOnStock = (a.appid == "8080261207849201");
         v.canToggleOpenFalcon = true;

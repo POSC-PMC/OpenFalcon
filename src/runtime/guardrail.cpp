@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/guardrail.h"
+#include "jquick/jquick_json.h"
 #include "openfalcon/dom_bridge.h"
 #include "openfalcon/platform_config.h"
 #include "openfalcon/renderer.h"
@@ -35,6 +36,7 @@ namespace openfalcon {
 
 std::atomic<uint8_t> g_guardrailMode{static_cast<uint8_t>(GuardrailMode::Enforce)};
 std::atomic<bool> g_cmodTraceEnabled{false};
+std::atomic<uint32_t> g_guardrailCategoryFlags{kGuardProtectAllDefault};
 
 namespace {
 
@@ -42,6 +44,7 @@ struct GuardrailEventEntry {
     uint64_t seq = 0;
     int64_t timestampMs = 0;
     std::string appId;
+    std::string engine = "openfalcon";
     std::string category;
     std::string api;
     std::string action;
@@ -73,8 +76,16 @@ uint64_t g_nextGuardSeq = 1;
 uint64_t g_totalBlockedCount = 0;
 uint64_t g_totalSanitizedCount = 0;
 uint64_t g_totalWarnedCount = 0;
+uint64_t g_totalReapedGrabCount = 0;
 std::set<std::pair<std::string, std::string>> g_toastedCategories;
 GuardrailToastCallback g_toastCb;
+
+std::mutex g_policyMutex;
+RuntimeGuardrailPolicy g_policy;
+std::string g_activeGuardAppId;
+struct timespec g_lastPolicyMtim{0, 0};
+off_t g_lastPolicySize = -1;
+bool g_hasPolicyStat = false;
 
 std::mutex g_cmodDiagMutex;
 // key: appId -> moduleName -> CModuleSchemaInfo
@@ -420,6 +431,11 @@ std::vector<void (*)()> g_mediaCleanupFns;
 int64_t guardrailNowMs() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+int64_t guardrailWallNowMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
 }
 
 int64_t guardrailNowUs() {
@@ -859,7 +875,8 @@ JSValue cmoduleProxyTrampoline(JSContext *ctx, JSValueConst this_val,
                 }
             }
         } else if (memberPath == "Shell.toggleAdb") {
-            if (argc >= 1 && !JS_ToBool(ctx, argv[0])) {
+            if (argc >= 1 && !JS_ToBool(ctx, argv[0]) &&
+                (guardrailCategoryFlags() & kGuardProtectCoreDaemons) != 0) {
                 const bool enforcing = isGuardrailEnforcing();
                 recordGuardrailEvent(appId, "adb_kill", fullApi,
                                      enforcing ? "blocked" : "warned",
@@ -870,28 +887,33 @@ JSValue cmoduleProxyTrampoline(JSContext *ctx, JSValueConst this_val,
                 }
             }
         } else if (memberPath == "Shell.reloadDriver") {
-            const bool enforcing = isGuardrailEnforcing();
-            recordGuardrailEvent(appId, "boot_or_sys_mutation", fullApi,
-                                 enforcing ? "blocked" : "warned",
-                                 "kernel_module/surfaceflinger",
-                                 "Refusing kernel module reload / display compositor kill");
-            if (enforcing) {
-                finishTrace(JS_FALSE, true, false);
-                return JS_FALSE;
+            if ((guardrailCategoryFlags() & kGuardProtectCoreDaemons) != 0) {
+                const bool enforcing = isGuardrailEnforcing();
+                recordGuardrailEvent(appId, "boot_or_sys_mutation", fullApi,
+                                     enforcing ? "blocked" : "warned",
+                                     "kernel_module/surfaceflinger",
+                                     "Refusing kernel module reload / display compositor kill");
+                if (enforcing) {
+                    finishTrace(JS_FALSE, true, false);
+                    return JS_FALSE;
+                }
             }
         } else if (memberPath == "Files.patchBluetoothAudio") {
-            const bool enforcing = isGuardrailEnforcing();
-            recordGuardrailEvent(appId, "boot_or_sys_mutation", fullApi,
-                                 enforcing ? "blocked" : "warned",
-                                 "/usr/bin/bluealsa",
-                                 "Refusing system bind-mount over /usr/bin/bluealsa");
-            if (enforcing) {
-                JSValue res = makeFsActionBlockedResult(ctx, "System /usr/bin/bluealsa bind-mount blocked");
-                finishTrace(res, true, false);
-                return res;
+            if ((guardrailCategoryFlags() & kGuardProtectSystemFs) != 0) {
+                const bool enforcing = isGuardrailEnforcing();
+                recordGuardrailEvent(appId, "boot_or_sys_mutation", fullApi,
+                                     enforcing ? "blocked" : "warned",
+                                     "/usr/bin/bluealsa",
+                                     "Refusing system bind-mount over /usr/bin/bluealsa");
+                if (enforcing) {
+                    JSValue res = makeFsActionBlockedResult(ctx, "System /usr/bin/bluealsa bind-mount blocked");
+                    finishTrace(res, true, false);
+                    return res;
+                }
             }
         } else if (memberPath == "Files.fsAction") {
-            if (argc >= 1 && JS_IsObject(argv[0])) {
+            if (argc >= 1 && JS_IsObject(argv[0]) &&
+                (guardrailCategoryFlags() & kGuardProtectSystemFs) != 0) {
                 std::string act = toLowerAscii(extractPropStr(ctx, argv[0], "action"));
                 if (act.empty()) act = toLowerAscii(extractPropStr(ctx, argv[0], "op"));
                 if (act.empty()) act = toLowerAscii(extractPropStr(ctx, argv[0], "type"));
@@ -932,16 +954,18 @@ JSValue cmoduleProxyTrampoline(JSContext *ctx, JSValueConst this_val,
                 }
             }
         } else if (memberPath == "Video.play" || memberPath == "Camera.openPreview") {
-            const ResolvedVideoBackend vb = resolveVideoBackend();
-            if (vb.kind == VideoSinkKind::Blocked) {
-                (void)probeDrmOverlayPlane(75);
-                const bool enforcing = isGuardrailEnforcing();
-                recordGuardrailEvent(appId, "drm_hijack", fullApi,
-                                     enforcing ? "blocked" : "warned",
-                                     "kmssink plane-id=75", g_drmProbeDetail);
-                if (enforcing) {
-                    finishTrace(JS_FALSE, true, false);
-                    return JS_FALSE;
+            if ((guardrailCategoryFlags() & kGuardProtectDisplayHijack) != 0) {
+                const ResolvedVideoBackend vb = resolveVideoBackend();
+                if (vb.kind == VideoSinkKind::Blocked) {
+                    (void)probeDrmOverlayPlane(75);
+                    const bool enforcing = isGuardrailEnforcing();
+                    recordGuardrailEvent(appId, "drm_hijack", fullApi,
+                                         enforcing ? "blocked" : "warned",
+                                         "kmssink plane-id=75", g_drmProbeDetail);
+                    if (enforcing) {
+                        finishTrace(JS_FALSE, true, false);
+                        return JS_FALSE;
+                    }
                 }
             }
         }
@@ -1244,13 +1268,240 @@ const char *guardrailModeName(GuardrailMode mode) {
     }
 }
 
-void initGuardrailFromEnv() {
-    GuardrailMode mode = GuardrailMode::Enforce;
-    if (const char *env = std::getenv("OPENFALCON_GUARDRAIL")) {
-        if (env[0]) mode = parseGuardrailModeStr(env);
+const char *appEngineChoiceName(AppEngineChoice c) {
+    switch (c) {
+        case AppEngineChoice::OpenFalcon:   return "openfalcon";
+        case AppEngineChoice::StockSidecar: return "stock";
+        case AppEngineChoice::Auto:
+        default:                            return "auto";
     }
-    g_guardrailMode.store(static_cast<uint8_t>(mode), std::memory_order_relaxed);
-    std::fprintf(stderr, "[OpenFalcon/Guardrail] Initialized mode=%s\n", guardrailModeName(mode));
+}
+
+AppEngineChoice parseAppEngineChoiceStr(const std::string &s, AppEngineChoice fallback) {
+    std::string lv = toLowerAscii(s);
+    if (lv == "auto" || lv == "default") return AppEngineChoice::Auto;
+    if (lv == "openfalcon" || lv == "native" || lv == "of") return AppEngineChoice::OpenFalcon;
+    if (lv == "stock" || lv == "sidecar" || lv == "falcon") return AppEngineChoice::StockSidecar;
+    return fallback;
+}
+
+const char *appGuardrailChoiceName(AppGuardrailChoice c) {
+    switch (c) {
+        case AppGuardrailChoice::Enforce: return "enforce";
+        case AppGuardrailChoice::Warn:    return "warn";
+        case AppGuardrailChoice::Off:     return "off";
+        case AppGuardrailChoice::Inherit:
+        default:                          return "inherit";
+    }
+}
+
+AppGuardrailChoice parseAppGuardrailChoiceStr(const std::string &s, AppGuardrailChoice fallback) {
+    std::string lv = toLowerAscii(s);
+    if (lv == "inherit" || lv == "auto" || lv == "global") return AppGuardrailChoice::Inherit;
+    if (lv == "enforce" || lv == "strict" || lv == "2") return AppGuardrailChoice::Enforce;
+    if (lv == "warn" || lv == "audit" || lv == "1") return AppGuardrailChoice::Warn;
+    if (lv == "off" || lv == "disable" || lv == "0") return AppGuardrailChoice::Off;
+    return fallback;
+}
+
+std::string runtimeGuardrailPolicyPath() {
+    if (const char *env = std::getenv("OPENFALCON_POLICY_PATH"); env && env[0]) {
+        return std::string(env);
+    }
+    struct stat st{};
+    if (::stat("/userdisk/openfalcon", &st) == 0 && S_ISDIR(st.st_mode)) {
+        return "/userdisk/openfalcon/runtime_guardrail_policy.json";
+    }
+    return "/tmp/openfalcon_runtime_guardrail_policy.json";
+}
+
+namespace {
+
+RuntimeGuardrailPolicy parsePolicyJsonText(const std::string &txt) {
+    RuntimeGuardrailPolicy pol;
+    if (txt.empty()) return pol;
+    std::string err;
+    JQuick::Json root = JQuick::Json::parse(txt, err);
+    if (!err.empty() || !root.is_object()) return pol;
+
+    if (root["globalMode"].is_string()) {
+        pol.globalMode = parseGuardrailModeStr(root["globalMode"].string_value());
+    }
+    if (root["categoryFlags"].is_number()) {
+        pol.categoryFlags = static_cast<uint32_t>(root["categoryFlags"].int_value()) & kGuardProtectAllDefault;
+    } else {
+        uint32_t flags = pol.categoryFlags;
+        auto optFlag = [&](const char *k, uint32_t bit) {
+            if (root[k].is_bool()) {
+                if (root[k].bool_value()) flags |= bit;
+                else flags &= ~bit;
+            }
+        };
+        optFlag("protectInputGrab", kGuardProtectInputGrab);
+        optFlag("protectSystemFs", kGuardProtectSystemFs);
+        optFlag("protectCoreDaemons", kGuardProtectCoreDaemons);
+        optFlag("protectDisplayHijack", kGuardProtectDisplayHijack);
+        pol.categoryFlags = flags;
+    }
+    if (root["thirdPartyPreferEngine"].is_string()) {
+        AppEngineChoice pref = parseAppEngineChoiceStr(
+            root["thirdPartyPreferEngine"].string_value(), AppEngineChoice::StockSidecar);
+        pol.thirdPartyPreferEngine = (pref == AppEngineChoice::OpenFalcon)
+                                         ? AppEngineChoice::OpenFalcon
+                                         : AppEngineChoice::StockSidecar;
+    }
+    const JQuick::Json &perApp = root["perApp"];
+    if (perApp.is_object()) {
+        for (const auto &kv : perApp.object_items()) {
+            if (kv.first.empty() || !kv.second.is_object()) continue;
+            AppRuntimeOverride ov;
+            if (kv.second["engine"].is_string()) {
+                ov.engine = parseAppEngineChoiceStr(kv.second["engine"].string_value(), AppEngineChoice::Auto);
+            }
+            if (kv.second["guardrail"].is_string()) {
+                ov.guardrail = parseAppGuardrailChoiceStr(
+                    kv.second["guardrail"].string_value(), AppGuardrailChoice::Inherit);
+            }
+            if (ov.engine != AppEngineChoice::Auto || ov.guardrail != AppGuardrailChoice::Inherit) {
+                pol.perApp[kv.first] = ov;
+            }
+        }
+    }
+    return pol;
+}
+
+bool writePolicyFileAtomic(const RuntimeGuardrailPolicy &pol) {
+    JQuick::Json::object perAppObj;
+    for (const auto &kv : pol.perApp) {
+        if (kv.first.empty()) continue;
+        if (kv.second.engine == AppEngineChoice::Auto &&
+            kv.second.guardrail == AppGuardrailChoice::Inherit) {
+            continue;
+        }
+        JQuick::Json::object entry;
+        entry["engine"] = std::string(appEngineChoiceName(kv.second.engine));
+        entry["guardrail"] = std::string(appGuardrailChoiceName(kv.second.guardrail));
+        perAppObj[kv.first] = JQuick::Json(std::move(entry));
+    }
+
+    JQuick::Json::object root;
+    root["version"] = 1;
+    root["globalMode"] = std::string(guardrailModeName(pol.globalMode));
+    root["categoryFlags"] = static_cast<int>(pol.categoryFlags);
+    root["protectInputGrab"] = (pol.categoryFlags & kGuardProtectInputGrab) != 0;
+    root["protectSystemFs"] = (pol.categoryFlags & kGuardProtectSystemFs) != 0;
+    root["protectCoreDaemons"] = (pol.categoryFlags & kGuardProtectCoreDaemons) != 0;
+    root["protectDisplayHijack"] = (pol.categoryFlags & kGuardProtectDisplayHijack) != 0;
+    root["thirdPartyPreferEngine"] = std::string(appEngineChoiceName(pol.thirdPartyPreferEngine));
+    root["perApp"] = JQuick::Json(std::move(perAppObj));
+
+    const std::string jsonOut = JQuick::Json(std::move(root)).dump() + "\n";
+    const std::string dst = runtimeGuardrailPolicyPath();
+    const std::string tmp = dst + ".tmp";
+    FILE *fp = ::fopen(tmp.c_str(), "wb");
+    if (!fp) return false;
+    const size_t wr = std::fwrite(jsonOut.data(), 1, jsonOut.size(), fp);
+    std::fflush(fp);
+    (void)::fsync(::fileno(fp));
+    ::fclose(fp);
+    if (wr != jsonOut.size()) {
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    const bool ok = (::rename(tmp.c_str(), dst.c_str()) == 0);
+    if (ok) {
+        struct stat st{};
+        if (::stat(dst.c_str(), &st) == 0) {
+            std::lock_guard<std::mutex> lk(g_policyMutex);
+            g_lastPolicyMtim = st.st_mtim;
+            g_lastPolicySize = st.st_size;
+            g_hasPolicyStat = true;
+        }
+    }
+    return ok;
+}
+
+GuardrailMode resolveEffectiveGuardrailModeLocked(const std::string &appId) {
+    auto it = g_policy.perApp.find(appId);
+    if (it != g_policy.perApp.end()) {
+        switch (it->second.guardrail) {
+            case AppGuardrailChoice::Enforce: return GuardrailMode::Enforce;
+            case AppGuardrailChoice::Warn:    return GuardrailMode::Warn;
+            case AppGuardrailChoice::Off:     return GuardrailMode::Off;
+            case AppGuardrailChoice::Inherit:
+            default:                          break;
+        }
+    }
+    return g_policy.globalMode;
+}
+
+bool reloadPolicyLocked(bool force) {
+    const std::string path = runtimeGuardrailPolicyPath();
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) {
+        return false;
+    }
+    if (!force && g_hasPolicyStat &&
+        st.st_mtim.tv_sec == g_lastPolicyMtim.tv_sec &&
+        st.st_mtim.tv_nsec == g_lastPolicyMtim.tv_nsec &&
+        st.st_size == g_lastPolicySize) {
+        return false;
+    }
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+        return false;
+    }
+    std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    RuntimeGuardrailPolicy loaded = parsePolicyJsonText(txt);
+    g_policy = std::move(loaded);
+    g_lastPolicyMtim = st.st_mtim;
+    g_lastPolicySize = st.st_size;
+    g_hasPolicyStat = true;
+    const GuardrailMode eff = resolveEffectiveGuardrailModeLocked(g_activeGuardAppId);
+    g_guardrailMode.store(static_cast<uint8_t>(eff), std::memory_order_relaxed);
+    g_guardrailCategoryFlags.store(g_policy.categoryFlags, std::memory_order_relaxed);
+    return true;
+}
+
+} // namespace
+
+void initGuardrailFromEnv() {
+    RuntimeGuardrailPolicy loaded;
+    struct stat policySt{};
+    bool hasPolicySt = false;
+    {
+        const std::string path = runtimeGuardrailPolicyPath();
+        if (::stat(path.c_str(), &policySt) == 0) {
+            hasPolicySt = true;
+        }
+        std::ifstream ifs(path, std::ios::binary);
+        if (ifs.is_open()) {
+            std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            loaded = parsePolicyJsonText(txt);
+        }
+    }
+
+    GuardrailMode activeMode = loaded.globalMode;
+    if (const char *env = std::getenv("OPENFALCON_GUARDRAIL")) {
+        if (env[0]) activeMode = parseGuardrailModeStr(env);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_policyMutex);
+        g_policy = loaded;
+        if (hasPolicySt) {
+            g_lastPolicyMtim = policySt.st_mtim;
+            g_lastPolicySize = policySt.st_size;
+            g_hasPolicyStat = true;
+        }
+    }
+    g_guardrailMode.store(static_cast<uint8_t>(activeMode), std::memory_order_relaxed);
+    g_guardrailCategoryFlags.store(loaded.categoryFlags, std::memory_order_relaxed);
+    std::fprintf(stderr, "[OpenFalcon/Guardrail] Initialized mode=%s flags=0x%x prefer3p=%s (overrides=%zu)\n",
+                 guardrailModeName(activeMode),
+                 loaded.categoryFlags,
+                 appEngineChoiceName(loaded.thirdPartyPreferEngine),
+                 loaded.perApp.size());
 
     if (const char *tc = std::getenv("OPENFALCON_TRACE_CMOD")) {
         if (tc[0] == '1' || toLowerAscii(tc) == "true" || toLowerAscii(tc) == "on") {
@@ -1261,8 +1512,146 @@ void initGuardrailFromEnv() {
 }
 
 void setGuardrailMode(GuardrailMode mode) {
+    {
+        std::lock_guard<std::mutex> lk(g_policyMutex);
+        g_policy.globalMode = mode;
+    }
     g_guardrailMode.store(static_cast<uint8_t>(mode), std::memory_order_relaxed);
     std::fprintf(stderr, "[OpenFalcon/Guardrail] Mode switched to %s\n", guardrailModeName(mode));
+}
+
+bool reloadRuntimeGuardrailPolicyFromDisk(bool force) {
+    std::lock_guard<std::mutex> lk(g_policyMutex);
+    return reloadPolicyLocked(force);
+}
+
+RuntimeGuardrailPolicy getRuntimeGuardrailPolicy() {
+    std::lock_guard<std::mutex> lk(g_policyMutex);
+    (void)reloadPolicyLocked(false);
+    return g_policy;
+}
+
+bool saveRuntimeGuardrailPolicy(const RuntimeGuardrailPolicy &policy) {
+    RuntimeGuardrailPolicy clean = policy;
+    clean.categoryFlags &= kGuardProtectAllDefault;
+    if (clean.thirdPartyPreferEngine == AppEngineChoice::Auto) {
+        clean.thirdPartyPreferEngine = AppEngineChoice::StockSidecar;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_policyMutex);
+        g_policy = clean;
+    }
+    g_guardrailMode.store(static_cast<uint8_t>(resolveEffectiveGuardrailMode(g_activeGuardAppId)),
+                          std::memory_order_relaxed);
+    g_guardrailCategoryFlags.store(clean.categoryFlags, std::memory_order_relaxed);
+    return writePolicyFileAtomic(clean);
+}
+
+bool updateGlobalGuardrailPolicy(const GuardrailMode *globalMode,
+                                 const uint32_t *categoryFlags,
+                                 const AppEngineChoice *thirdPartyPreferEngine) {
+    RuntimeGuardrailPolicy copy = getRuntimeGuardrailPolicy();
+    if (globalMode) copy.globalMode = *globalMode;
+    if (categoryFlags) copy.categoryFlags = (*categoryFlags) & kGuardProtectAllDefault;
+    if (thirdPartyPreferEngine) {
+        copy.thirdPartyPreferEngine = (*thirdPartyPreferEngine == AppEngineChoice::OpenFalcon)
+                                          ? AppEngineChoice::OpenFalcon
+                                          : AppEngineChoice::StockSidecar;
+    }
+    return saveRuntimeGuardrailPolicy(copy);
+}
+
+bool setAppRuntimePolicyOverride(const std::string &appId,
+                                 const AppEngineChoice *engine,
+                                 const AppGuardrailChoice *guardrail) {
+    if (appId.empty()) return false;
+    RuntimeGuardrailPolicy copy = getRuntimeGuardrailPolicy();
+    AppRuntimeOverride cur = copy.perApp[appId];
+    if (engine) cur.engine = *engine;
+    if (guardrail) cur.guardrail = *guardrail;
+    if (cur.engine == AppEngineChoice::Auto && cur.guardrail == AppGuardrailChoice::Inherit) {
+        copy.perApp.erase(appId);
+    } else {
+        copy.perApp[appId] = cur;
+    }
+    return saveRuntimeGuardrailPolicy(copy);
+}
+
+AppRuntimeOverride getAppRuntimePolicyOverride(const std::string &appId) {
+    std::lock_guard<std::mutex> lk(g_policyMutex);
+    auto it = g_policy.perApp.find(appId);
+    if (it != g_policy.perApp.end()) return it->second;
+    return {};
+}
+
+AppEngineChoice resolveEffectiveEngine(const std::string &appId,
+                                       bool isSystemPreset,
+                                       bool isOfExclusive,
+                                       bool requires32BitCompat,
+                                       bool stockSidecarAvailable) {
+    if (isOfExclusive || !stockSidecarAvailable) {
+        return AppEngineChoice::OpenFalcon;
+    }
+    RuntimeGuardrailPolicy copy = getRuntimeGuardrailPolicy();
+    auto it = copy.perApp.find(appId);
+    if (it != copy.perApp.end() && it->second.engine != AppEngineChoice::Auto) {
+        return it->second.engine;
+    }
+    if (requires32BitCompat) {
+        return AppEngineChoice::OpenFalcon;
+    }
+    if (isSystemPreset) {
+        return AppEngineChoice::StockSidecar;
+    }
+    return (copy.thirdPartyPreferEngine == AppEngineChoice::OpenFalcon)
+               ? AppEngineChoice::OpenFalcon
+               : AppEngineChoice::StockSidecar;
+}
+
+GuardrailMode resolveEffectiveGuardrailMode(const std::string &appId) {
+    std::lock_guard<std::mutex> lk(g_policyMutex);
+    (void)reloadPolicyLocked(false);
+    return resolveEffectiveGuardrailModeLocked(appId);
+}
+
+void setActiveGuardrailAppContext(const std::string &appId,
+                                  GuardrailMode effectiveMode,
+                                  uint32_t categoryFlags) {
+    {
+        std::lock_guard<std::mutex> lk(g_policyMutex);
+        g_activeGuardAppId = appId;
+    }
+    g_guardrailMode.store(static_cast<uint8_t>(effectiveMode), std::memory_order_relaxed);
+    g_guardrailCategoryFlags.store(categoryFlags & kGuardProtectAllDefault, std::memory_order_relaxed);
+}
+
+GuardrailStats getGuardrailStats() {
+    std::lock_guard<std::mutex> lk(g_guardMutex);
+    return GuardrailStats{
+        g_totalBlockedCount,
+        g_totalSanitizedCount,
+        g_totalWarnedCount,
+        g_totalReapedGrabCount,
+    };
+}
+
+std::vector<GuardrailEventRecord> getRecentGuardrailEvents(size_t maxCount) {
+    std::lock_guard<std::mutex> lk(g_guardMutex);
+    std::vector<GuardrailEventRecord> out;
+    const size_t n = std::min(maxCount, g_guardEvents.size());
+    out.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        const auto &e = g_guardEvents[g_guardEvents.size() - 1 - i];
+        out.push_back(GuardrailEventRecord{
+            e.seq, e.timestampMs, e.appId, e.engine, e.action, e.category, e.api, e.target, e.reason});
+    }
+    return out;
+}
+
+void clearGuardrailEvents() {
+    std::lock_guard<std::mutex> lk(g_guardMutex);
+    g_guardEvents.clear();
+    g_toastedCategories.clear();
 }
 
 void setCModuleTraceEnabled(bool enabled) {
@@ -1407,7 +1796,13 @@ std::string stripBenignShellRedirections(const std::string &low) {
     return out;
 }
 
-GuardrailVerdict classifyShellCommand(const std::string &cmd, const std::string & /*appId*/) {
+GuardrailVerdict classifyShellCommand(const std::string &cmd, const std::string &appId) {
+    return classifyShellCommandForPolicy(cmd, guardrailCategoryFlags(), appId);
+}
+
+GuardrailVerdict classifyShellCommandForPolicy(const std::string &cmd,
+                                               uint32_t categoryFlags,
+                                               const std::string & /*appId*/) {
     GuardrailVerdict out;
     if (cmd.empty()) return out;
 
@@ -1429,10 +1824,11 @@ GuardrailVerdict classifyShellCommand(const std::string &cmd, const std::string 
     const std::string low = toLowerAscii(combined);
 
     // 1. Exclusive evdev grab / dualkey button hijacking
-    if ((low.find("evtest") != std::string::npos && low.find("--grab") != std::string::npos) ||
-        low.find("shota_dualkey") != std::string::npos ||
-        low.find("loli_dualkey") != std::string::npos ||
-        low.find("dualkey_final.sh") != std::string::npos) {
+    if ((categoryFlags & kGuardProtectInputGrab) != 0 &&
+        ((low.find("evtest") != std::string::npos && low.find("--grab") != std::string::npos) ||
+         low.find("shota_dualkey") != std::string::npos ||
+         low.find("loli_dualkey") != std::string::npos ||
+         low.find("dualkey_final.sh") != std::string::npos)) {
         out.blocked = true;
         out.neutralizeSuccess = true;
         out.category = "input_grab";
@@ -1442,11 +1838,12 @@ GuardrailVerdict classifyShellCommand(const std::string &cmd, const std::string 
     }
 
     // 2. Killing ADB / SSH recovery paths
-    if (((low.find("pkill") != std::string::npos || low.find("killall") != std::string::npos ||
-          low.find("kill ") != std::string::npos) &&
-         (low.find("adbd") != std::string::npos || low.find("sshd") != std::string::npos ||
-          low.find("remote_debug") != std::string::npos)) ||
-        (low.find("rm ") != std::string::npos && low.find(".adb_auth_verified") != std::string::npos)) {
+    if ((categoryFlags & kGuardProtectCoreDaemons) != 0 &&
+        (((low.find("pkill") != std::string::npos || low.find("killall") != std::string::npos ||
+           low.find("kill ") != std::string::npos) &&
+          (low.find("adbd") != std::string::npos || low.find("sshd") != std::string::npos ||
+           low.find("remote_debug") != std::string::npos)) ||
+         (low.find("rm ") != std::string::npos && low.find(".adb_auth_verified") != std::string::npos))) {
         out.blocked = true;
         out.category = "adb_kill";
         out.target = "adbd/sshd";
@@ -1459,7 +1856,7 @@ GuardrailVerdict classifyShellCommand(const std::string &cmd, const std::string 
         (low.find("miniapp_cli ") != std::string::npos &&
          low.find("pkill") == std::string::npos &&
          low.find("killall") == std::string::npos);
-    if (!isSafeMiniappRestart &&
+    if ((categoryFlags & kGuardProtectCoreDaemons) != 0 && !isSafeMiniappRestart &&
         (low.find("pkill") != std::string::npos || low.find("killall") != std::string::npos)) {
         for (const char *proc : {"of-agent", "weston", "surfaceflinger", "guardian_run", "rundictpen", "bluealsa"}) {
             if (low.find(proc) != std::string::npos) {
@@ -1481,7 +1878,8 @@ GuardrailVerdict classifyShellCommand(const std::string &cmd, const std::string 
     }
 
     // 4. Hardcoded kmssink DRM overlay hijack
-    if (low.find("kmssink") != std::string::npos) {
+    if ((categoryFlags & kGuardProtectDisplayHijack) != 0 &&
+        low.find("kmssink") != std::string::npos) {
         int planeId = -1;
         size_t pos = low.find("plane-id=");
         if (pos != std::string::npos) {
@@ -1500,52 +1898,90 @@ GuardrailVerdict classifyShellCommand(const std::string &cmd, const std::string 
         }
     }
 
-    // 5. Block-device / boot script / system partition / kernel module mutation
-    if (low.find("of=/dev/mmcblk") != std::string::npos ||
-        low.find("of=/dev/mtd") != std::string::npos ||
-        low.find("flashcp") != std::string::npos ||
-        low.find("nandwrite") != std::string::npos ||
-        low.find("mtd_debug") != std::string::npos ||
-        low.find("mkfs") != std::string::npos ||
-        low.find("fdisk ") != std::string::npos ||
-        low.find("parted ") != std::string::npos ||
-        low.find("insmod ") != std::string::npos ||
-        low.find("rmmod ") != std::string::npos ||
-        low.find("modprobe ") != std::string::npos ||
-        (low.find("mount ") != std::string::npos &&
-         (low.find("--bind") != std::string::npos || low.find("remount,rw") != std::string::npos) &&
-         (low.find("/usr") != std::string::npos || low.find("/etc") != std::string::npos ||
-          low.find("/oem") != std::string::npos || low.find("/lib") != std::string::npos ||
-          low.find("/system") != std::string::npos || low.find("/boot") != std::string::npos)) ||
-        low.find("/userdisk/skip_re") != std::string::npos ||
-        low.find("/userdisk/openfalcon") != std::string::npos ||
-        low.find("/userdisk/.openpenos_root") != std::string::npos ||
-        low.find("my_bluealsa") != std::string::npos ||
-        low.find("/etc/hosts") != std::string::npos) {
+    // 5a. Block-device / kernel module / system remount mutation
+    if ((categoryFlags & kGuardProtectCoreDaemons) != 0 &&
+        (low.find("of=/dev/mmcblk") != std::string::npos ||
+         low.find("of=/dev/mtd") != std::string::npos ||
+         low.find("flashcp") != std::string::npos ||
+         low.find("nandwrite") != std::string::npos ||
+         low.find("mtd_debug") != std::string::npos ||
+         low.find("mkfs") != std::string::npos ||
+         low.find("fdisk ") != std::string::npos ||
+         low.find("parted ") != std::string::npos ||
+         low.find("insmod ") != std::string::npos ||
+         low.find("rmmod ") != std::string::npos ||
+         low.find("modprobe ") != std::string::npos ||
+         (low.find("mount ") != std::string::npos &&
+          (low.find("--bind") != std::string::npos || low.find("remount,rw") != std::string::npos) &&
+          (low.find("/usr") != std::string::npos || low.find("/etc") != std::string::npos ||
+           low.find("/oem") != std::string::npos || low.find("/lib") != std::string::npos ||
+           low.find("/system") != std::string::npos || low.find("/boot") != std::string::npos)))) {
         out.blocked = true;
         out.category = "boot_or_sys_mutation";
         out.target = truncateStr(cmd, 120);
-        out.reason = "Destructive block-device, kernel-module, boot-hook, or system mount/config mutation";
+        out.reason = "Destructive block-device, kernel-module, or system mount mutation";
         return out;
     }
 
-    // Check direct shell redirection or file ops targeting /oem, /usr, /etc, /boot
+    // 5b. Boot script / system partition / OpenFalcon / package registry mutation
     const std::string lowRedir = stripBenignShellRedirections(low);
-    if ((low.find("cp ") != std::string::npos || low.find("mv ") != std::string::npos ||
-         low.find("rm ") != std::string::npos || low.find("chmod ") != std::string::npos ||
-         low.find("tee ") != std::string::npos || low.find("ln ") != std::string::npos ||
-         lowRedir.find(">") != std::string::npos) &&
-        (low.find("/oem/") != std::string::npos || low.find("/etc/") != std::string::npos ||
-         low.find("/usr/") != std::string::npos || low.find("/boot/") != std::string::npos ||
-         low.find("packages.json") != std::string::npos)) {
+    if ((categoryFlags & kGuardProtectSystemFs) != 0 &&
+        (low.find("/userdisk/skip_re") != std::string::npos ||
+         low.find("/userdisk/openfalcon") != std::string::npos ||
+         low.find("/userdisk/.openpenos_root") != std::string::npos ||
+         low.find("my_bluealsa") != std::string::npos ||
+         low.find("/etc/hosts") != std::string::npos ||
+         ((low.find("cp ") != std::string::npos || low.find("mv ") != std::string::npos ||
+           low.find("rm ") != std::string::npos || low.find("chmod ") != std::string::npos ||
+           low.find("tee ") != std::string::npos || low.find("ln ") != std::string::npos ||
+           lowRedir.find(">") != std::string::npos) &&
+          (low.find("/oem/") != std::string::npos || low.find("/etc/") != std::string::npos ||
+           low.find("/usr/") != std::string::npos || low.find("/boot/") != std::string::npos ||
+           low.find("packages.json") != std::string::npos)))) {
         out.blocked = true;
         out.category = "boot_or_sys_mutation";
         out.target = truncateStr(cmd, 120);
-        out.reason = "Shell command mutates protected system directory or package registry";
+        out.reason = "Shell command mutates protected system directory, boot hook, or package registry";
         return out;
     }
 
     return out;
+}
+
+bool isProtectedSystemMutationPath(const std::string &rawPath, std::string *reasonOut) {
+    if (rawPath.empty()) return false;
+    std::string canon = resolveRealOrNearestParent(rawPath);
+    if (canon.empty() || canon[0] != '/') {
+        canon = canonicalizeLexicalPath(rawPath);
+    }
+
+    static constexpr const char *kProtectedPrefixes[] = {
+        "/oem", "/usr", "/etc", "/lib", "/lib64", "/bin", "/sbin", "/boot",
+        "/system", "/dev", "/proc", "/sys", "/root",
+        "/userdisk/openfalcon", "/userdisk/.openpenos_root",
+        "/userdisk/.cache_sys", "/userdisk/skip_re",
+    };
+
+    for (const char *pref : kProtectedPrefixes) {
+        if (hasPathPrefix(canon, pref)) {
+            if (reasonOut) *reasonOut = std::string("Protected system/runtime path '") + canon + "'";
+            return true;
+        }
+    }
+
+    std::string low = toLowerAscii(canon);
+    if (low.rfind("/packages.json") != std::string::npos ||
+        low.rfind("/local_packages.json") != std::string::npos ||
+        low.rfind("/local_packages_thirdparty.json") != std::string::npos ||
+        canon == "/tmp/openfalcon-dbg.socket" ||
+        canon == "/var/run/miniapp-dbg.socket" ||
+        canon == "/tmp/.adb_auth_verified" ||
+        canon == "/data/shota_dualkey.sh" ||
+        canon == "/data/my_bluealsa") {
+        if (reasonOut) *reasonOut = "Protected runtime/package control file '" + canon + "'";
+        return true;
+    }
+    return false;
 }
 
 bool checkFsMutationAllowed(const std::string &appId,
@@ -1558,7 +1994,9 @@ bool checkFsMutationAllowed(const std::string &appId,
         outReason = "Empty filesystem mutation path";
         return false;
     }
-    if (!isGuardrailEnabled()) return true;
+    if (!isGuardrailEnabled() || (guardrailCategoryFlags() & kGuardProtectSystemFs) == 0) {
+        return true;
+    }
 
     std::string canon = resolveRealOrNearestParent(rawPath);
     if (canon.empty() || canon[0] != '/') {
@@ -1566,34 +2004,8 @@ bool checkFsMutationAllowed(const std::string &appId,
         canon = canonicalizeLexicalPath(rawPath);
     }
 
-    static constexpr const char *kProtectedPrefixes[] = {
-        "/oem", "/usr", "/etc", "/lib", "/lib64", "/bin", "/sbin", "/boot",
-        "/system", "/dev", "/proc", "/sys", "/root",
-        "/userdisk/openfalcon", "/userdisk/.openpenos_root",
-        "/userdisk/.cache_sys", "/userdisk/skip_re",
-    };
-
     std::string deniedReason;
-    for (const char *pref : kProtectedPrefixes) {
-        if (hasPathPrefix(canon, pref)) {
-            deniedReason = std::string("Protected system/runtime path '") + canon + "'";
-            break;
-        }
-    }
-
-    if (deniedReason.empty()) {
-        std::string low = toLowerAscii(canon);
-        if (low.rfind("/packages.json") != std::string::npos ||
-            low.rfind("/local_packages.json") != std::string::npos ||
-            low.rfind("/local_packages_thirdparty.json") != std::string::npos ||
-            canon == "/tmp/openfalcon-dbg.socket" ||
-            canon == "/var/run/miniapp-dbg.socket" ||
-            canon == "/tmp/.adb_auth_verified" ||
-            canon == "/data/shota_dualkey.sh" ||
-            canon == "/data/my_bluealsa") {
-            deniedReason = "Protected runtime/package control file '" + canon + "'";
-        }
-    }
+    (void)isProtectedSystemMutationPath(canon, &deniedReason);
 
     if (deniedReason.empty() && canon[0] == '/') {
         std::string canonDataDir = dataDir.empty() ? "" : resolveRealOrNearestParent(dataDir);
@@ -1626,15 +2038,23 @@ void recordGuardrailEvent(const std::string &appId,
                           const std::string &api,
                           const std::string &action,
                           const std::string &target,
-                          const std::string &reason) {
+                          const std::string &reason,
+                          const std::string &engine) {
+    std::string effAppId = appId;
+    if (effAppId.empty()) {
+        std::lock_guard<std::mutex> plk(g_policyMutex);
+        effAppId = g_activeGuardAppId;
+    }
+    const std::string effEngine = engine.empty() ? std::string("openfalcon") : engine;
     GuardrailToastCallback toastCopy;
     bool shouldToast = false;
     {
         std::lock_guard<std::mutex> lk(g_guardMutex);
         GuardrailEventEntry ev;
         ev.seq = g_nextGuardSeq++;
-        ev.timestampMs = guardrailNowMs();
-        ev.appId = appId;
+        ev.timestampMs = guardrailWallNowMs();
+        ev.appId = effAppId;
+        ev.engine = effEngine;
         ev.category = category;
         ev.api = api;
         ev.action = action;
@@ -1648,7 +2068,7 @@ void recordGuardrailEvent(const std::string &appId,
         else ++g_totalWarnedCount;
 
         if ((action == "blocked" || action == "sanitized") && category != "drm_virtualized" && g_toastCb) {
-            auto key = std::make_pair(appId, category);
+            auto key = std::make_pair(effAppId, category);
             if (g_toastedCategories.insert(key).second) {
                 shouldToast = true;
                 toastCopy = g_toastCb;
@@ -1656,11 +2076,15 @@ void recordGuardrailEvent(const std::string &appId,
         }
     }
 
-    std::fprintf(stderr, "[OpenFalcon/Guardrail] %s app=%s cat=%s api=%s target=%s reason=%s\n",
-                 action.c_str(), appId.c_str(), category.c_str(), api.c_str(),
+    std::fprintf(stderr, "[OpenFalcon/Guardrail:%s] %s app=%s cat=%s api=%s target=%s reason=%s\n",
+                 effEngine.c_str(), action.c_str(), effAppId.c_str(), category.c_str(), api.c_str(),
                  target.c_str(), reason.c_str());
     if (shouldToast && toastCopy) {
-        toastCopy(formatToastForCategory(category));
+        std::string toastMsg = formatToastForCategory(category);
+        if (effEngine == "stock") {
+            toastMsg += " [Sidecar]";
+        }
+        toastCopy(toastMsg);
     }
 }
 
@@ -1697,6 +2121,10 @@ int reapStrayInputGrabs(const std::string &callerReason) {
         if (isHazardProc) {
             if (::kill(pid, SIGKILL) == 0) {
                 ++killed;
+                {
+                    std::lock_guard<std::mutex> lk(g_guardMutex);
+                    ++g_totalReapedGrabCount;
+                }
                 recordGuardrailEvent("system", "input_grab", "reapStrayInputGrabs",
                                      "sanitized", truncateStr(raw, 120),
                                      "Killed stray evtest/dualkey process during " + callerReason);
@@ -1827,6 +2255,7 @@ std::string exportGuardrailDiagJson(size_t tail, bool clear) {
     out += ",\"blockedCount\":" + std::to_string(g_totalBlockedCount);
     out += ",\"sanitizedCount\":" + std::to_string(g_totalSanitizedCount);
     out += ",\"warnedCount\":" + std::to_string(g_totalWarnedCount);
+    out += ",\"reapedCount\":" + std::to_string(g_totalReapedGrabCount);
     out += ",\"vhalStats\":" + vhalStats;
     out += ",\"vhalAudit\":" + vhalAudit;
     out += ",\"events\":[";
@@ -1837,6 +2266,7 @@ std::string exportGuardrailDiagJson(size_t tail, bool clear) {
         out += "{\"seq\":" + std::to_string(e.seq) +
                ",\"tsMs\":" + std::to_string(e.timestampMs) +
                ",\"appId\":\"" + jsonEscape(e.appId) +
+               "\",\"engine\":\"" + jsonEscape(e.engine) +
                "\",\"category\":\"" + jsonEscape(e.category) +
                "\",\"api\":\"" + jsonEscape(e.api) +
                "\",\"action\":\"" + jsonEscape(e.action) +

@@ -239,6 +239,24 @@ export default {
       } catch (_) {}
       this.menuApp = null;
       this.refreshStatus();
+    },
+    setMenuAppEngine(engine) {
+      const app = this.menuApp;
+      if (!app || !ofMod.setAppRuntimePolicy) return;
+      const res = ofMod.setAppRuntimePolicy(app.appid, { engine: engine });
+      this.refreshApps();
+      this.refreshStatus();
+      const effName = res && res.effectiveEngine === "stock" ? "原厂 Sidecar" : "OpenFalcon 原生";
+      $falcon.toast("运行环境已设: " + effName + " (下次启动生效)");
+    },
+    setMenuAppGuardrail(guardrail) {
+      const app = this.menuApp;
+      if (!app || !ofMod.setAppRuntimePolicy) return;
+      const res = ofMod.setAppRuntimePolicy(app.appid, { guardrail: guardrail });
+      this.refreshApps();
+      const eff = res && res.effectiveGuardrail;
+      const lbl = eff === "off" ? "已关闭 (高危)" : (eff === "warn" ? "仅告警" : "严格拦截");
+      $falcon.toast("安全护栏已设: " + lbl);
     }
   },
   style: {
@@ -502,22 +520,103 @@ export default {
       zIndex: "20"
     },
     modalCard: {
-      width: "520px",
-      borderRadius: "20px",
+      width: "600px",
+      borderRadius: "18px",
       backgroundColor: "#1b202b",
       borderWidth: "1px",
       borderColor: "#3a4559",
-      paddingTop: "14px",
-      paddingBottom: "14px",
-      paddingLeft: "16px",
-      paddingRight: "16px",
+      paddingTop: "10px",
+      paddingBottom: "10px",
+      paddingLeft: "14px",
+      paddingRight: "14px",
       flexDirection: "column"
     },
+    modalHeaderRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      marginBottom: "6px"
+    },
     modalTitle: {
-      fontSize: "17px",
+      fontSize: "16px",
       fontWeight: "bold",
       color: "#eff2fb",
-      marginBottom: "10px",
+      maxLines: "1",
+      flex: "1"
+    },
+    modalBadgeTxt: {
+      fontSize: "11px",
+      color: "#9db8e8",
+      maxLines: "1",
+      marginLeft: "8px"
+    },
+    modalPolicyRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      marginBottom: "5px"
+    },
+    modalPolicyLbl: {
+      fontSize: "12px",
+      color: "#9aa4b8",
+      width: "66px",
+      flexShrink: "0"
+    },
+    modalChipRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      flexWrap: "wrap",
+      flex: "1"
+    },
+    modalChip: {
+      height: "26px",
+      paddingLeft: "10px",
+      paddingRight: "10px",
+      borderRadius: "13px",
+      backgroundColor: "#252e40",
+      alignItems: "center",
+      justifyContent: "center",
+      marginRight: "6px"
+    },
+    modalChipActive: {
+      height: "26px",
+      paddingLeft: "10px",
+      paddingRight: "10px",
+      borderRadius: "13px",
+      backgroundColor: "#a8c7fa",
+      alignItems: "center",
+      justifyContent: "center",
+      marginRight: "6px"
+    },
+    modalChipWarnActive: {
+      height: "26px",
+      paddingLeft: "10px",
+      paddingRight: "10px",
+      borderRadius: "13px",
+      backgroundColor: "#5c262a",
+      borderWidth: "1px",
+      borderColor: "#ff897d",
+      alignItems: "center",
+      justifyContent: "center",
+      marginRight: "6px"
+    },
+    modalChipTxt: {
+      fontSize: "12px",
+      color: "#d4def3"
+    },
+    modalChipActiveTxt: {
+      fontSize: "12px",
+      fontWeight: "bold",
+      color: "#092140"
+    },
+    modalChipWarnTxt: {
+      fontSize: "12px",
+      fontWeight: "bold",
+      color: "#ffb4ab"
+    },
+    modalWarnLine: {
+      fontSize: "11px",
+      color: "#ff9b8f",
+      marginBottom: "5px",
       maxLines: "1"
     },
     modalBtnRow: {
@@ -526,50 +625,50 @@ export default {
       flexWrap: "wrap"
     },
     modalBtnPrimary: {
-      height: "36px",
-      paddingLeft: "14px",
-      paddingRight: "14px",
-      borderRadius: "12px",
+      height: "32px",
+      paddingLeft: "12px",
+      paddingRight: "12px",
+      borderRadius: "11px",
       backgroundColor: "#a8c7fa",
       alignItems: "center",
       justifyContent: "center",
       marginRight: "8px",
-      marginTop: "4px"
+      marginTop: "3px"
     },
     modalBtnPrimaryTxt: {
-      fontSize: "13px",
+      fontSize: "12px",
       fontWeight: "bold",
       color: "#092140"
     },
     modalBtnTonal: {
-      height: "36px",
-      paddingLeft: "12px",
-      paddingRight: "12px",
-      borderRadius: "12px",
+      height: "32px",
+      paddingLeft: "11px",
+      paddingRight: "11px",
+      borderRadius: "11px",
       backgroundColor: "#283244",
       alignItems: "center",
       justifyContent: "center",
       marginRight: "8px",
-      marginTop: "4px"
+      marginTop: "3px"
     },
     modalBtnTonalTxt: {
-      fontSize: "13px",
+      fontSize: "12px",
       fontWeight: "bold",
       color: "#d8e2f8"
     },
     modalBtnDanger: {
-      height: "36px",
-      paddingLeft: "12px",
-      paddingRight: "12px",
-      borderRadius: "12px",
+      height: "32px",
+      paddingLeft: "11px",
+      paddingRight: "11px",
+      borderRadius: "11px",
       backgroundColor: "#472227",
       alignItems: "center",
       justifyContent: "center",
       marginRight: "8px",
-      marginTop: "4px"
+      marginTop: "3px"
     },
     modalBtnDangerTxt: {
-      fontSize: "13px",
+      fontSize: "12px",
       fontWeight: "bold",
       color: "#ffb4ab"
     }
@@ -589,7 +688,14 @@ export default {
       const isRun = !!runInfo;
       const cls = isPlaying ? "tilePlaying" : (isRun ? "tileRunning" : "tile");
       const subCls = isPlaying ? "tileSubPlaying" : (isRun ? "tileSubRunning" : "tileSub");
-      const subTxt = isPlaying ? "正在播放" : (isRun ? "● 后台运行" : ("v" + (app.version || "1.0")));
+      const vrTile = this.visMap[app.appid];
+      let idleSub = "v" + (app.version || "1.0");
+      if (vrTile) {
+        if (vrTile.effectiveGuardrail === "off") idleSub += " · 护栏关";
+        else if (vrTile.enginePolicy === "openfalcon") idleSub += " · OF原生";
+        else if (vrTile.enginePolicy === "stock") idleSub += " · Sidecar";
+      }
+      const subTxt = isPlaying ? "正在播放" : (isRun ? "● 后台运行" : idleSub);
 
       allCards.push(
         h("div", {
@@ -745,42 +851,121 @@ export default {
 
     if (this.menuApp) {
       const mApp = this.menuApp;
-      const vr = this.visMap[mApp.appid] || { showOnOpenFalcon: true, showOnStock: true, lockedOnStock: false, canToggleStock: true };
+      const vr = this.visMap[mApp.appid] || {
+        showOnOpenFalcon: true,
+        showOnStock: true,
+        lockedOnStock: false,
+        canToggleStock: true,
+        isOpenFalconExclusive: false,
+        stockSidecarAvailable: !!s.stockSidecarAvailable,
+        enginePolicy: "auto",
+        effectiveEngine: "openfalcon",
+        guardrailPolicy: "inherit",
+        effectiveGuardrail: s.guardrailMode || "enforce"
+      };
       const isRun = !!(this.runningMap && this.runningMap[mApp.appid]);
+      const effEngLbl = vr.effectiveEngine === "stock" ? "原厂Sidecar" : "OF原生";
+      const effGuardLbl = vr.effectiveGuardrail === "off"
+        ? "护栏关"
+        : (vr.effectiveGuardrail === "warn" ? "仅告警" : "严格护栏");
+      const curEngChoice = vr.enginePolicy || "auto";
+      const curGuardChoice = vr.guardrailPolicy || "inherit";
+      const showRuntimeControls = !vr.isOpenFalconExclusive && !!ofMod.setAppRuntimePolicy;
+      const modalChildren = [
+        h("div", { staticClass: ["modalHeaderRow"] }, [
+          h("text", { staticClass: ["modalTitle"] }, [mApp.appName || mApp.appid]),
+          h("text", { staticClass: ["modalBadgeTxt"] }, ["当前: " + effEngLbl + " · " + effGuardLbl])
+        ])
+      ];
+      if (showRuntimeControls) {
+        const engChips = [
+          { k: "auto", label: "自动" },
+          { k: "openfalcon", label: "OF原生" }
+        ];
+        if (vr.stockSidecarAvailable || s.stockSidecarAvailable) {
+          engChips.push({ k: "stock", label: "原厂Sidecar" });
+        }
+        modalChildren.push(
+          h("div", { staticClass: ["modalPolicyRow"] }, [
+            h("text", { staticClass: ["modalPolicyLbl"] }, ["运行环境"]),
+            h("div", { staticClass: ["modalChipRow"] }, engChips.map((ec) =>
+              h("div", {
+                key: "eng_" + ec.k,
+                staticClass: [curEngChoice === ec.k ? "modalChipActive" : "modalChip"],
+                on: { click: () => this.setMenuAppEngine(ec.k) }
+              }, [
+                h("text", { staticClass: [curEngChoice === ec.k ? "modalChipActiveTxt" : "modalChipTxt"] }, [ec.label])
+              ])
+            ))
+          ])
+        );
+        const guardChips = [
+          { k: "inherit", label: "跟随全局" },
+          { k: "enforce", label: "严格拦截" },
+          { k: "warn", label: "仅告警" },
+          { k: "off", label: "关闭" }
+        ];
+        modalChildren.push(
+          h("div", { staticClass: ["modalPolicyRow"] }, [
+            h("text", { staticClass: ["modalPolicyLbl"] }, ["安全护栏"]),
+            h("div", { staticClass: ["modalChipRow"] }, guardChips.map((gc) => {
+              const active = (curGuardChoice === gc.k);
+              const clsName = active
+                ? (gc.k === "off" ? "modalChipWarnActive" : "modalChipActive")
+                : "modalChip";
+              const txtCls = active
+                ? (gc.k === "off" ? "modalChipWarnTxt" : "modalChipActiveTxt")
+                : "modalChipTxt";
+              return h("div", {
+                key: "grd_" + gc.k,
+                staticClass: [clsName],
+                on: { click: () => this.setMenuAppGuardrail(gc.k) }
+              }, [h("text", { staticClass: [txtCls] }, [gc.label])]);
+            }))
+          ])
+        );
+        if (vr.effectiveGuardrail === "off") {
+          modalChildren.push(
+            h("text", { staticClass: ["modalWarnLine"] }, [
+              "⚠ 护栏已关闭：侵入性野生应用可能抢占物理按键或写坏系统分区"
+            ])
+          );
+        }
+      }
+      modalChildren.push(
+        h("div", { staticClass: ["modalBtnRow"] }, [
+          h("div", {
+            staticClass: ["modalBtnPrimary"],
+            on: { click: () => { this.closeCardMenu(); this.launchApp(mApp); } }
+          }, [h("text", { staticClass: ["modalBtnPrimaryTxt"] }, ["打开应用"])]),
+          h("div", {
+            staticClass: ["modalBtnTonal"],
+            on: { click: () => this.toggleMenuAppVisibility("openfalcon") }
+          }, [h("text", { staticClass: ["modalBtnTonalTxt"] }, [vr.showOnOpenFalcon ? "OF隐藏" : "OF显示"])]),
+          h("div", {
+            staticClass: ["modalBtnTonal"],
+            on: { click: () => this.toggleMenuAppVisibility("stock") }
+          }, [
+            h("text", { staticClass: ["modalBtnTonalTxt"] }, [
+              vr.lockedOnStock ? "原厂锁定" : (vr.showOnStock ? "原厂隐藏" : "原厂显示")
+            ])
+          ]),
+          isRun ? h("div", {
+            staticClass: ["modalBtnDanger"],
+            on: { click: () => this.stopBgApp(mApp) }
+          }, [h("text", { staticClass: ["modalBtnDangerTxt"] }, ["结束运行"])]) : null,
+          h("div", {
+            staticClass: ["modalBtnTonal"],
+            on: { click: () => this.closeCardMenu() }
+          }, [h("text", { staticClass: ["modalBtnTonalTxt"] }, ["取消"])])
+        ])
+      );
       children.push(
         h("div", { staticClass: ["modalOverlay"], on: { click: () => this.closeCardMenu() } }, [
           h("div", {
             staticClass: ["modalCard"],
             on: { click: (e) => { if (e && e.stopPropagation) e.stopPropagation(); } }
-          }, [
-            h("text", { staticClass: ["modalTitle"] }, [mApp.appName || mApp.appid]),
-            h("div", { staticClass: ["modalBtnRow"] }, [
-              h("div", {
-                staticClass: ["modalBtnPrimary"],
-                on: { click: () => { this.closeCardMenu(); this.launchApp(mApp); } }
-              }, [h("text", { staticClass: ["modalBtnPrimaryTxt"] }, ["打开应用"])]),
-              h("div", {
-                staticClass: ["modalBtnTonal"],
-                on: { click: () => this.toggleMenuAppVisibility("openfalcon") }
-              }, [h("text", { staticClass: ["modalBtnTonalTxt"] }, [vr.showOnOpenFalcon ? "OpenFalcon 隐藏" : "OpenFalcon 显示"])]),
-              h("div", {
-                staticClass: ["modalBtnTonal"],
-                on: { click: () => this.toggleMenuAppVisibility("stock") }
-              }, [
-                h("text", { staticClass: ["modalBtnTonalTxt"] }, [
-                  vr.lockedOnStock ? "原厂: 锁定显示" : (vr.showOnStock ? "原厂桌面隐藏" : "原厂桌面恢复显示")
-                ])
-              ]),
-              isRun ? h("div", {
-                staticClass: ["modalBtnDanger"],
-                on: { click: () => this.stopBgApp(mApp) }
-              }, [h("text", { staticClass: ["modalBtnDangerTxt"] }, ["结束运行"])]) : null,
-              h("div", {
-                staticClass: ["modalBtnTonal"],
-                on: { click: () => this.closeCardMenu() }
-              }, [h("text", { staticClass: ["modalBtnTonalTxt"] }, ["取消"])])
-            ])
-          ])
+          }, modalChildren)
         ])
       );
     }

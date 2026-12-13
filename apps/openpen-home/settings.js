@@ -16,16 +16,34 @@ export default {
         brightness: 80,
         gripHand: "right",
         supportsLeftHandMode: true,
+        gripRightRotates180: false,
+        screenRotation: 0,
+        stockSidecarAvailable: true,
+        guardrailMode: "enforce",
+        guardrailInterceptCount: 0,
+        guardrailWarnCount: 0,
         shellMode: "openfalcon",
         stockShellAvailable: true
       },
       visApps: [],
+      guardPolicy: {
+        globalMode: "enforce",
+        thirdPartyPreferEngine: "stock",
+        stockSidecarAvailable: true,
+        protectInputGrab: true,
+        protectSystemFs: true,
+        protectCoreDaemons: true,
+        protectDisplayHijack: true,
+        stats: { blockedCount: 0, sanitizedCount: 0, warnedCount: 0, reapedGrabCount: 0 },
+        recentEvents: []
+      },
+      showAllGuardApps: false,
       pollTimer: 0
     };
   },
   onLoad(query) {
     if (query && query.tab) {
-      if (query.tab === "net" || query.tab === "desktop" || query.tab === "about") {
+      if (query.tab === "net" || query.tab === "desktop" || query.tab === "guard" || query.tab === "about") {
         this.activeTab = query.tab;
       }
     }
@@ -52,16 +70,28 @@ export default {
       } catch (_) {
         this.visApps = [];
       }
+      try {
+        if (ofMod.getGuardrailPolicy) {
+          const gp = ofMod.getGuardrailPolicy();
+          if (gp) this.guardPolicy = gp;
+        }
+      } catch (_) {}
     },
     reloadSnapshotOnly() {
       try {
         const s = ofMod.getSystemSnapshot();
         if (s) this.snap = s;
       } catch (_) {}
+      if (this.activeTab === "guard" && ofMod.getGuardrailPolicy) {
+        try {
+          const gp = ofMod.getGuardrailPolicy();
+          if (gp) this.guardPolicy = gp;
+        } catch (_) {}
+      }
     },
     selectTab(k) {
       this.activeTab = k;
-      if (k === "desktop") this.reload();
+      if (k === "desktop" || k === "guard") this.reload();
     },
     goBack() {
       if ($falcon.getCurrentPages().length > 1) {
@@ -79,7 +109,69 @@ export default {
     setGrip(hand) {
       ofMod.setGripHand(hand);
       this.reloadSnapshotOnly();
-      $falcon.toast(hand === "right" ? "已切至右手握持 (180°)" : "已切至左手握持");
+      const rot = (this.snap && this.snap.screenRotation) || 0;
+      $falcon.toast(
+        (hand === "right" ? "已切至右手握持" : "已切至左手握持") +
+        (rot === 180 ? " (翻转 180°)" : "")
+      );
+    },
+    setGlobalGuardMode(mode) {
+      if (!ofMod.setGuardrailPolicy) return;
+      const gp = ofMod.setGuardrailPolicy({ globalMode: mode });
+      if (gp) this.guardPolicy = gp;
+      this.reloadSnapshotOnly();
+      $falcon.toast(
+        mode === "off"
+          ? "⚠ 已关闭全局护栏：请谨慎运行未知来源应用"
+          : (mode === "warn" ? "护栏已设为仅告警模式" : "护栏已设为严格拦截模式")
+      );
+    },
+    setDefault3pEngine(engine) {
+      if (!ofMod.setGuardrailPolicy) return;
+      const gp = ofMod.setGuardrailPolicy({ thirdPartyPreferEngine: engine });
+      if (gp) this.guardPolicy = gp;
+      this.reload();
+      $falcon.toast(engine === "stock" ? "第三方应用默认: 原厂 Sidecar 优先" : "第三方应用默认: OpenFalcon 原生优先");
+    },
+    toggleGuardCategory(key) {
+      if (!ofMod.setGuardrailPolicy) return;
+      const cur = !!(this.guardPolicy && this.guardPolicy[key]);
+      const patch = {};
+      patch[key] = !cur;
+      const gp = ofMod.setGuardrailPolicy(patch);
+      if (gp) this.guardPolicy = gp;
+    },
+    reapInputGrabsNow() {
+      if (!ofMod.reapInputGrabs) return;
+      const r = ofMod.reapInputGrabs();
+      const cnt = (r && r.reaped) ? r.reaped : 0;
+      this.reload();
+      $falcon.toast(cnt > 0 ? ("已清理 " + cnt + " 个按键抢占进程") : "未发现按键抢占进程");
+    },
+    clearGuardEventsNow() {
+      if (ofMod.clearGuardrailEvents) ofMod.clearGuardrailEvents();
+      this.reload();
+      $falcon.toast("已清空护栏拦截记录");
+    },
+    cycleAppEngine(app) {
+      if (!app || !ofMod.setAppRuntimePolicy) return;
+      const order = ["auto", "openfalcon", "stock"];
+      const availStock = !!(this.guardPolicy && this.guardPolicy.stockSidecarAvailable);
+      const cur = app.enginePolicy || "auto";
+      let idx = order.indexOf(cur);
+      let next = order[(idx + 1) % order.length];
+      if (!availStock && next === "stock") next = "auto";
+      ofMod.setAppRuntimePolicy(app.appid, { engine: next });
+      this.reload();
+    },
+    cycleAppGuardrail(app) {
+      if (!app || !ofMod.setAppRuntimePolicy) return;
+      const order = ["inherit", "enforce", "warn", "off"];
+      const cur = app.guardrailPolicy || "inherit";
+      let idx = order.indexOf(cur);
+      const next = order[(idx + 1) % order.length];
+      ofMod.setAppRuntimePolicy(app.appid, { guardrail: next });
+      this.reload();
     },
     toggleSpeakerOverride() {
       const next = !(this.snap.audioRoute && this.snap.audioRoute.manualSpeakerOverride);
@@ -166,19 +258,19 @@ export default {
       flexDirection: "column"
     },
     railBtn: {
-      height: "36px",
-      borderRadius: "12px",
+      height: "33px",
+      borderRadius: "11px",
       justifyContent: "center",
       paddingLeft: "10px",
-      marginBottom: "4px",
+      marginBottom: "3px",
       backgroundColor: "transparent"
     },
     railBtnActive: {
-      height: "36px",
-      borderRadius: "12px",
+      height: "33px",
+      borderRadius: "11px",
       justifyContent: "center",
       paddingLeft: "10px",
-      marginBottom: "4px",
+      marginBottom: "3px",
       backgroundColor: "#263854"
     },
     railTxt: {
@@ -193,8 +285,8 @@ export default {
       maxLines: "1"
     },
     backBtn: {
-      height: "34px",
-      borderRadius: "12px",
+      height: "32px",
+      borderRadius: "11px",
       backgroundColor: "#232a38",
       alignItems: "center",
       justifyContent: "center"
@@ -302,6 +394,7 @@ export default {
       { k: "display", label: "显示声音" },
       { k: "net", label: "连接与通知" },
       { k: "desktop", label: "桌面与显隐" },
+      { k: "guard", label: "护栏与兼容" },
       { k: "about", label: "关于系统" }
     ];
 
@@ -354,11 +447,15 @@ export default {
               s.supportsLeftHandMode ? h("div", {
                 staticClass: [s.gripHand === "left" ? "chipActive" : "chip"],
                 on: { click: () => this.setGrip("left") }
-              }, [h("text", { staticClass: [s.gripHand === "left" ? "chipTxtDark" : "chipTxt"] }, ["左手"])]) : null,
+              }, [h("text", { staticClass: [s.gripHand === "left" ? "chipTxtDark" : "chipTxt"] }, [
+                s.gripRightRotates180 === false ? "左手 180°" : "左手"
+              ])]) : null,
               s.supportsLeftHandMode ? h("div", {
                 staticClass: [s.gripHand === "right" ? "chipActive" : "chip"],
                 on: { click: () => this.setGrip("right") }
-              }, [h("text", { staticClass: [s.gripHand === "right" ? "chipTxtDark" : "chipTxt"] }, ["右手 180°"])]) : null,
+              }, [h("text", { staticClass: [s.gripHand === "right" ? "chipTxtDark" : "chipTxt"] }, [
+                s.gripRightRotates180 === false ? "右手" : "右手 180°"
+              ])]) : null,
               route.btConnected ? h("div", {
                 staticClass: [route.manualSpeakerOverride ? "chipActive" : "chip"],
                 on: { click: () => this.toggleSpeakerOverride() }
@@ -454,6 +551,171 @@ export default {
                     a.lockedOnStock ? "原厂:锁定" : (a.showOnStock ? "原厂:显示" : "原厂:隐藏")
                   ])
                 ])
+              ])
+            ])
+          ])
+        );
+      }
+    } else if (this.activeTab === "guard") {
+      const gp = this.guardPolicy || {};
+      const st = gp.stats || {};
+      const evs = gp.recentEvents || [];
+      contentCards.push(
+        h("div", { key: "guard_mode", staticClass: ["card"] }, [
+          h("div", { staticClass: ["rowBetween"] }, [
+            h("div", { staticClass: ["colText"] }, [
+              h("text", { staticClass: ["title"] }, ["全局安全护栏 (原生 + Sidecar)"]),
+              h("text", { staticClass: ["sub"] }, [
+                gp.globalMode === "off"
+                  ? "⚠ 已关闭：高危野生插件可直接抢占按键或改写系统分区，存在变砖风险"
+                  : (gp.globalMode === "warn"
+                      ? "仅告警观测：放行调用但记录审计日志，适合调试兼容问题"
+                      : "严格拦截 [推荐]：自动中和 evtest/kmssink 并拦截写系统分区与杀 adb")
+              ])
+            ]),
+            h("div", { staticClass: ["btnRow"] }, [
+              h("div", {
+                staticClass: [gp.globalMode === "enforce" ? "chipActive" : "chip"],
+                on: { click: () => this.setGlobalGuardMode("enforce") }
+              }, [h("text", { staticClass: [gp.globalMode === "enforce" ? "chipTxtDark" : "chipTxt"] }, ["严格"])]),
+              h("div", {
+                staticClass: [gp.globalMode === "warn" ? "chipActive" : "chip"],
+                on: { click: () => this.setGlobalGuardMode("warn") }
+              }, [h("text", { staticClass: [gp.globalMode === "warn" ? "chipTxtDark" : "chipTxt"] }, ["告警"])]),
+              h("div", {
+                staticClass: [gp.globalMode === "off" ? "chipWarn" : "chip"],
+                on: { click: () => this.setGlobalGuardMode("off") }
+              }, [h("text", { staticClass: [gp.globalMode === "off" ? "chipTxtWarn" : "chipTxt"] }, ["关闭"])])
+            ])
+          ])
+        ])
+      );
+      if (gp.stockSidecarAvailable) {
+        contentCards.push(
+          h("div", { key: "guard_3p_eng", staticClass: ["card"] }, [
+            h("div", { staticClass: ["rowBetween"] }, [
+              h("div", { staticClass: ["colText"] }, [
+                h("text", { staticClass: ["title"] }, ["第三方野生应用默认引擎"]),
+                h("text", { staticClass: ["sub"] }, [
+                  "原厂 Sidecar 兼容性高且已内置 LD 护栏；也可切为 OpenFalcon 原生沙箱，或在桌面 ⋯ 单独设置"
+                ])
+              ]),
+              h("div", { staticClass: ["btnRow"] }, [
+                h("div", {
+                  staticClass: [gp.thirdPartyPreferEngine !== "openfalcon" ? "chipActive" : "chip"],
+                  on: { click: () => this.setDefault3pEngine("stock") }
+                }, [h("text", { staticClass: [gp.thirdPartyPreferEngine !== "openfalcon" ? "chipTxtDark" : "chipTxt"] }, ["Sidecar"])]),
+                h("div", {
+                  staticClass: [gp.thirdPartyPreferEngine === "openfalcon" ? "chipActive" : "chip"],
+                  on: { click: () => this.setDefault3pEngine("openfalcon") }
+                }, [h("text", { staticClass: [gp.thirdPartyPreferEngine === "openfalcon" ? "chipTxtDark" : "chipTxt"] }, ["OF原生"])])
+              ])
+            ])
+          ])
+        );
+      }
+      contentCards.push(
+        h("div", { key: "guard_cats", staticClass: ["card"] }, [
+          h("div", { staticClass: ["rowBetween"] }, [
+            h("div", { staticClass: ["colText"] }, [
+              h("text", { staticClass: ["title"] }, ["细分防护项与按键救援"]),
+              h("text", { staticClass: ["sub"] }, ["按需开关某类拦截（按键抢占/系统分区/核心服务/DRM显示）"])
+            ]),
+            h("div", {
+              staticClass: ["chipActive"],
+              on: { click: () => this.reapInputGrabsNow() }
+            }, [h("text", { staticClass: ["chipTxtDark"] }, ["清理按键抢占"])])
+          ]),
+          h("div", { staticClass: ["btnRow"], style: { marginTop: "8px", flexWrap: "wrap" } }, [
+            h("div", {
+              staticClass: [gp.protectInputGrab ? "chipActive" : "chip"],
+              style: { marginLeft: "0px", marginRight: "6px" },
+              on: { click: () => this.toggleGuardCategory("protectInputGrab") }
+            }, [h("text", { staticClass: [gp.protectInputGrab ? "chipTxtDark" : "chipTxt"] }, ["防按键抢占"])]),
+            h("div", {
+              staticClass: [gp.protectSystemFs ? "chipActive" : "chip"],
+              style: { marginLeft: "0px", marginRight: "6px" },
+              on: { click: () => this.toggleGuardCategory("protectSystemFs") }
+            }, [h("text", { staticClass: [gp.protectSystemFs ? "chipTxtDark" : "chipTxt"] }, ["防系统篡改"])]),
+            h("div", {
+              staticClass: [gp.protectCoreDaemons ? "chipActive" : "chip"],
+              style: { marginLeft: "0px", marginRight: "6px" },
+              on: { click: () => this.toggleGuardCategory("protectCoreDaemons") }
+            }, [h("text", { staticClass: [gp.protectCoreDaemons ? "chipTxtDark" : "chipTxt"] }, ["防杀ADB/进程"])]),
+            h("div", {
+              staticClass: [gp.protectDisplayHijack ? "chipActive" : "chip"],
+              style: { marginLeft: "0px", marginRight: "6px" },
+              on: { click: () => this.toggleGuardCategory("protectDisplayHijack") }
+            }, [h("text", { staticClass: [gp.protectDisplayHijack ? "chipTxtDark" : "chipTxt"] }, ["防显示劫持"])])
+          ])
+        ]),
+        h("div", { key: "guard_log", staticClass: ["card"] }, [
+          h("div", { staticClass: ["rowBetween"] }, [
+            h("div", { staticClass: ["colText"] }, [
+              h("text", { staticClass: ["title"] }, [
+                "拦截统计 · 拦截 " + (st.blockedCount || 0) + " / 中和 " + (st.sanitizedCount || 0) + " / 告警 " + (st.warnedCount || 0)
+              ]),
+              h("text", { staticClass: ["sub"] }, [
+                evs.length > 0
+                  ? ("最近[" + (evs[0].engine || "of") + "] " + (evs[0].appId || "-") + ": " + (evs[0].category || "") + " (" + (evs[0].target || "") + ")")
+                  : "暂无高危调用拦截记录"
+              ])
+            ]),
+            evs.length > 0 ? h("div", {
+              staticClass: ["chip"],
+              on: { click: () => this.clearGuardEventsNow() }
+            }, [h("text", { staticClass: ["chipTxt"] }, ["清空记录"])]) : null
+          ])
+        ])
+      );
+      const editableApps = this.visApps.filter((a) => !a.isOpenFalconExclusive && (this.showAllGuardApps || !a.isSystemPreset));
+      contentCards.push(
+        h("div", { key: "guard_apps_hdr", staticClass: ["card"] }, [
+          h("div", { staticClass: ["rowBetween"] }, [
+            h("div", { staticClass: ["colText"] }, [
+              h("text", { staticClass: ["title"] }, ["单应用运行环境与护栏 (" + editableApps.length + ")"])
+            ]),
+            h("div", {
+              staticClass: [this.showAllGuardApps ? "chipActive" : "chip"],
+              on: { click: () => { this.showAllGuardApps = !this.showAllGuardApps; } }
+            }, [h("text", { staticClass: [this.showAllGuardApps ? "chipTxtDark" : "chipTxt"] }, [
+              this.showAllGuardApps ? "含系统应用" : "显示全部应用"
+            ])])
+          ])
+        ])
+      );
+      for (let i = 0; i < editableApps.length; i++) {
+        const a = editableApps[i];
+        const engTxt = a.enginePolicy === "openfalcon"
+          ? "引擎:OF原生"
+          : (a.enginePolicy === "stock"
+              ? "引擎:Sidecar"
+              : ("自动(" + (a.effectiveEngine === "stock" ? "Sidecar" : "OF") + ")"));
+        const grdTxt = a.guardrailPolicy === "off"
+          ? "护栏:关闭"
+          : (a.guardrailPolicy === "warn"
+              ? "护栏:告警"
+              : (a.guardrailPolicy === "enforce"
+                  ? "护栏:严格"
+                  : ("跟随(" + (a.effectiveGuardrail === "off" ? "关" : (a.effectiveGuardrail === "warn" ? "告警" : "严格")) + ")")));
+        contentCards.push(
+          h("div", { key: "ga_" + a.appid, staticClass: ["card"] }, [
+            h("div", { staticClass: ["rowBetween"] }, [
+              h("div", { staticClass: ["colText"] }, [
+                h("text", { staticClass: ["title"] }, [a.appName || a.appid]),
+                h("text", { staticClass: ["sub"] }, [(a.isSystemPreset ? "系统预设 · " : "第三方 · ") + a.appid])
+              ]),
+              h("div", { staticClass: ["btnRow"] }, [
+                h("div", {
+                  staticClass: [a.enginePolicy !== "auto" ? "chipActive" : "chip"],
+                  on: { click: () => this.cycleAppEngine(a) }
+                }, [h("text", { staticClass: [a.enginePolicy !== "auto" ? "chipTxtDark" : "chipTxt"] }, [engTxt])]),
+                h("div", {
+                  staticClass: [a.effectiveGuardrail === "off" ? "chipWarn" : (a.guardrailPolicy !== "inherit" ? "chipActive" : "chip")],
+                  on: { click: () => this.cycleAppGuardrail(a) }
+                }, [h("text", {
+                  staticClass: [a.effectiveGuardrail === "off" ? "chipTxtWarn" : (a.guardrailPolicy !== "inherit" ? "chipTxtDark" : "chipTxt")]
+                }, [grdTxt])])
               ])
             ])
           ])

@@ -327,8 +327,12 @@ public:
         return -1;
     }
 
-    bool isScreenOff() const override { return false; }
-    void setScreenOff(bool /*off*/) override {}
+    bool isScreenOff() const override { return DeviceHalHub::instance().isScreenOff(); }
+    void setScreenOff(bool off) override {
+        if (mWindow) mWindow->setScreenPower(!off);
+        (void)DeviceHalHub::instance().setScreenOff(off);
+        if (!off && mWindow) mWindow->markDirty();
+    }
     void notifyUserActivity() override {}
     void appendPollFds(std::vector<struct pollfd> & /*pfds*/) const override {}
     void processPollEvents(const std::vector<struct pollfd> & /*pfds*/, size_t /*startIdx*/) override {}

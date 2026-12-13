@@ -73,7 +73,7 @@ struct StockModelPreset {
 
 constexpr StockModelPreset kKnownYoudaoModels[] = {
     {"Y11",     640,  "youdao-r3",    "y11_platform",     "Youdao Dictionary Pen R3",     "Youdao R3",     false, false},
-    {"P5",      960,  "youdao-p5",    "almond_platform",  "Youdao Dictionary Pen P5",     "Youdao P5",     true,  true},
+    {"P5",      960,  "youdao-p5",    "almond_platform",  "Youdao Dictionary Pen P5",     "Youdao P5",     true,  false},
     {"Y02-1",   0,    "youdao-x7pro", "y02_1_platform",   "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
     {"YDPY02",  936,  "youdao-x7pro", "popcorn_platform", "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
     {"Y02",     936,  "youdao-x7pro", "popcorn_platform", "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},

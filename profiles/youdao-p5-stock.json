@@ -26,7 +26,7 @@
     "surfaceHeight": 480,
     "stripMode": true,
     "supportsLeftHandMode": true,
-    "gripRightRotates180": true
+    "gripRightRotates180": false
   },
   "storage": {
     "tempDir": "/tmp",

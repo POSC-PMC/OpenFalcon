@@ -37,6 +37,7 @@ struct AppVisibilityInfo {
     std::string pkgDir;
     std::string runtime;
     bool isOpenFalconExclusive = false;
+    bool isSystemPreset = false;
     bool canToggleOpenFalcon = true;
     bool canToggleStock = true;
     bool lockedOnStock = false;
