@@ -46,6 +46,20 @@ struct AppVisibilityInfo {
     bool origStockAddDesktop = true;
 };
 
+struct ShellProviderInfo {
+    std::string appid;
+    std::string appName;
+    std::string version;
+    std::string iconPath;
+    std::string pkgDir;
+    std::string role;    // "launcher" | "sysui"
+    std::string runtime; // "" | "quickjs" | "flutter-v1"
+    bool isBuiltin = false;
+    std::string shadePage;
+    std::string tasksPage;
+    std::string settingsPage;
+};
+
 std::string appVisibilityConfigPath();
 bool isOpenFalconExclusiveManifest(const std::string &appId,
                                    const std::string &pkgDir,
@@ -70,6 +84,7 @@ public:
     std::string registryFilePath() const;
     std::vector<MiniAppInfo> listInstalledApps(JSContext *parseCtx, bool includeHidden = false);
     std::vector<AppVisibilityInfo> listAppsWithVisibility(JSContext *parseCtx);
+    std::vector<ShellProviderInfo> listInstalledShellProviders(JSContext *parseCtx);
     bool setAppVisibility(JSContext *parseCtx,
                           const std::string &appId,
                           bool hasOpenFalcon,

@@ -1014,7 +1014,7 @@ bool onStockStartAppIntercept(const std::string &appId,
     if (appId == g_stockPanelId) {
         std::fprintf(stderr, "[StockSidecar] Intercepted stock SettingPanel '%s'; opening OpenFalcon Control Shade\n",
                      appId.c_str());
-        sendHostMsg(openfalcon::OfSubMsgType::NavRequest, 0u, 0u, "openfalcon-sysui", "index");
+        sendHostMsg(openfalcon::OfSubMsgType::NavRequest, 0u, 0u, "SYSTEM_UI", "index");
         return true;
     }
     if (appId == g_stockHomeId &&

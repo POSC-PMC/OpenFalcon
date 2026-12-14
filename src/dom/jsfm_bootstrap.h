@@ -1804,10 +1804,18 @@ static const char *const kPostVueBootstrapJs = R"JS(
     u = u.replace(/^\.\//, "").replace(/^\//, "");
     if ($falcon.__AppClazz && $falcon.__AppClazz.meta && $falcon.__AppClazz.meta.pages) {
       var pages = $falcon.__AppClazz.meta.pages;
-      if (pages[u]) return { key: u, query: query };
-      for (var k in pages) {
-        if (pages[k] === u || pages[k] === u + ".vue" || ("pages/" + k + "/" + k) === u) {
-          return { key: k, query: query };
+      if (Array.isArray(pages)) {
+        for (var ai = 0; ai < pages.length; ai++) {
+          if (pages[ai] === u || pages[ai] === u + ".vue" || ("pages/" + pages[ai] + "/" + pages[ai]) === u) {
+            return { key: pages[ai], query: query };
+          }
+        }
+      } else {
+        if (pages[u]) return { key: u, query: query };
+        for (var k in pages) {
+          if (pages[k] === u || pages[k] === u + ".vue" || ("pages/" + k + "/" + k) === u) {
+            return { key: k, query: query };
+          }
         }
       }
     }

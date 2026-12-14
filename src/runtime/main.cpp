@@ -2575,7 +2575,7 @@ public:
                         mProfile.stockHomeAppId = resolvedHome;
                         openfalcon::setActiveDeviceProfile(mProfile);
                     }
-                    if (openfalcon::loadShellModePref(mProfile) == "stock" || mHomeAppId != "openpen-home") {
+                    if (openfalcon::loadShellModePref(mProfile) == "stock") {
                         std::lock_guard<std::mutex> lk(mControlMutex);
                         mHomeAppId = resolvedHome;
                     }
@@ -2586,6 +2586,12 @@ public:
         } else {
             mPkgMgr.ensureDirectoriesAndRegistry(nullptr);
             refreshAppLookupCaches(nullptr);
+        }
+        if (!mIsSubEngine) {
+            validateAndSyncShellPrefs(/*toastOnFallback=*/false);
+            if (!initialAppOverride.empty()) {
+                // Keep explicit --app override for startup if requested, while profile remains synced.
+            }
         }
 
         g_activeHost = this;
@@ -2758,17 +2764,19 @@ public:
                         if (mPanelSlide.active) {
                             cancelPanelSlide(true);
                         }
-                        const std::string mode = openfalcon::loadShellModePref(mProfile);
+                        const auto prefs = openfalcon::loadShellPrefs(mProfile);
+                        const std::string customHome =
+                            prefs.selectedHomeAppId.empty() ? std::string("openpen-home") : prefs.selectedHomeAppId;
                         const std::string homeTarget =
-                            (mode == "stock" && !mProfile.stockHomeAppId.empty())
+                            (prefs.shellMode == "stock" && !mProfile.stockHomeAppId.empty())
                                 ? mProfile.stockHomeAppId
-                                : std::string("openpen-home");
+                                : customHome;
                         {
                             std::lock_guard<std::mutex> lk(mControlMutex);
                             mHomeAppId = homeTarget;
                         }
 #if !defined(OF_DISPLAY_SHM_PROXY)
-                        if (mStockSidecar && homeTarget == "openpen-home") {
+                        if (mStockSidecar && homeTarget != mProfile.stockHomeAppId) {
                             mStockSidecar->sendLifecycleShow(false);
                         }
 #endif
@@ -2941,14 +2949,26 @@ public:
         std::string bootApp = initialAppOverride.empty() ? mHomeAppId : initialAppOverride;
         std::string bootPage = initialPageOverride.empty() ? std::string("index") : initialPageOverride;
         bool homeOk = launchApp(bootApp, bootPage);
-        if (!mIsSubEngine && !homeOk && mHomeAppId != "openpen-home" && !mHomeAppDir.empty()) {
-            fprintf(stderr, "[OpenFalcon] Home app '%s' not found; falling back to built-in openpen-home\n",
+        if (homeOk && mSession && mSession->bootFailed &&
+            (!mSession->domBridge || !mSession->domBridge->activeRoot())) {
+            homeOk = false;
+        }
+        if (!mIsSubEngine && !homeOk && bootApp != "openpen-home" && !mHomeAppDir.empty()) {
+            fprintf(stderr, "[OpenFalcon] Home app '%s' failed or missing; falling back to built-in openpen-home\n",
                     bootApp.c_str());
+            auto prefs = openfalcon::loadShellPrefs(mProfile);
+            if (prefs.selectedHomeAppId == bootApp) {
+                prefs.selectedHomeAppId = "openpen-home";
+            }
+            prefs.shellMode = "openfalcon";
+            openfalcon::saveShellPrefs(prefs, mProfile);
+            openfalcon::applyShellPrefsToProfile(mProfile, prefs);
+            openfalcon::setActiveDeviceProfile(mProfile);
             {
                 std::lock_guard<std::mutex> lk(mControlMutex);
                 mHomeAppId = "openpen-home";
             }
-            homeOk = launchApp(mHomeAppId, "index");
+            homeOk = launchApp(mHomeAppId, "index", /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
         }
 #if defined(OF_DISPLAY_SHM_PROXY)
         if (auto *shm = mWindow.shmProxyBackend()) {
@@ -3041,8 +3061,20 @@ public:
             openfalcon::reloadStockPackageBridge(outSummary);
         }
 #if !defined(OF_DISPLAY_SHM_PROXY)
+        auto notifySubPkgChanged = [](JsSession *s) {
+            if (s && s->subEngine && s->subEngine->kind() == SubEngineKind::FlutterV1) {
+                s->subEngine->sendAidEvent("package_changed", "{}");
+            }
+        };
+        notifySubPkgChanged(mSession.get());
+        for (const auto &bg : mBackgroundSessions) {
+            notifySubPkgChanged(bg.get());
+        }
         syncGuardrailPolicyToSidecar();
 #endif
+        if (!mIsSubEngine) {
+            validateAndSyncShellPrefs(/*toastOnFallback=*/true);
+        }
         mWindow.markDirty();
     }
 
@@ -3156,14 +3188,315 @@ public:
         });
     }
 
-    void setShellModeOnMain(const std::string &mode) {
-        const std::string norm = (mode == "stock" && !mProfile.stockHomeAppId.empty()) ? "stock" : "openfalcon";
-        if (norm == "openfalcon" && resolveBuiltinAppDir("openpen-home").empty()) {
-            mWindow.showToast("未安装 OpenFalcon 桌面资源", 2200);
-            return;
+    bool isValidShellProviderDir(const std::string &pkgDir,
+                                 const openfalcon::AppOpenFalconManifest &ofm,
+                                 const std::string &expectedRole) const {
+        if (pkgDir.empty()) return false;
+        if (expectedRole == "launcher" && !ofm.isLauncherRole()) return false;
+        if (expectedRole == "sysui" && !ofm.isSysUiRole()) return false;
+        if (ofm.runtime == "flutter-v1" && !openfalcon::isFlutterV1AddonInstalled()) {
+            return false;
         }
-        openfalcon::saveShellModePref(norm, mProfile);
-        openfalcon::applyShellModeToProfile(mProfile, norm);
+        return true;
+    }
+
+    openfalcon::AppOpenFalconManifest loadManifestForApp(const std::string &appId, std::string *outPkgDir = nullptr) {
+        if (outPkgDir) outPkgDir->clear();
+        if (appId.empty()) return {};
+        if (appId == "openpen-home" || appId == "openfalcon-sysui") {
+            std::string bdir = resolveBuiltinAppDir(appId);
+            if (outPkgDir) *outPkgDir = bdir;
+            return bdir.empty() ? openfalcon::AppOpenFalconManifest{} : openfalcon::parseAppOpenFalconManifest(bdir);
+        }
+        if (JsSession *live = findLiveSession(appId)) {
+            if (outPkgDir) *outPkgDir = live->workspaceDir;
+            if (live->ofManifest.present) return live->ofManifest;
+            if (!live->workspaceDir.empty()) return openfalcon::parseAppOpenFalconManifest(live->workspaceDir);
+        }
+        openfalcon::MiniAppInfo info;
+        if (findAppFast(appId, info) && !info.pkgDir.empty()) {
+            if (outPkgDir) *outPkgDir = info.pkgDir;
+            return openfalcon::parseAppOpenFalconManifest(info.pkgDir);
+        }
+        return {};
+    }
+
+    std::string builtinSysUiAppId() const {
+        if (!resolveBuiltinAppDir("openfalcon-sysui").empty()) {
+            return "openfalcon-sysui";
+        }
+        return !mProfile.stockTopPanelAppId.empty() ? mProfile.stockTopPanelAppId : std::string("openfalcon-sysui");
+    }
+
+    bool resolveSysUiTarget(const std::string &surface,
+                            bool forceBuiltin,
+                            std::string &outAppId,
+                            std::string &outPage) {
+        const std::string builtinId = builtinSysUiAppId();
+        const std::string defaultPage =
+            (surface == "tasks") ? std::string("tasks")
+          : (surface == "settings") ? std::string("settings")
+                                    : std::string("index");
+
+        if (forceBuiltin) {
+            outAppId = builtinId;
+            outPage = defaultPage;
+            return !outAppId.empty();
+        }
+
+        const auto prefs = openfalcon::loadShellPrefs(mProfile);
+        if (prefs.shellMode == "stock" && !mProfile.quirks.useStockFalconSidecar &&
+            !mProfile.stockTopPanelAppId.empty()) {
+            outAppId = mProfile.stockTopPanelAppId;
+            outPage = defaultPage;
+            return true;
+        }
+
+        const std::string selSysUi =
+            prefs.selectedSysUiAppId.empty() ? std::string("openfalcon-sysui") : prefs.selectedSysUiAppId;
+        if (selSysUi == "openfalcon-sysui") {
+            outAppId = builtinId;
+            outPage = defaultPage;
+            return !outAppId.empty();
+        }
+
+        std::string pkgDir;
+        const auto ofm = loadManifestForApp(selSysUi, &pkgDir);
+        if (!isValidShellProviderDir(pkgDir, ofm, "sysui")) {
+            outAppId = builtinId;
+            outPage = defaultPage;
+            return !outAppId.empty();
+        }
+
+        if (surface == "tasks") {
+            if (!ofm.sysui.tasks.empty()) {
+                outAppId = selSysUi;
+                outPage = ofm.sysui.tasks;
+            } else {
+                outAppId = builtinId;
+                outPage = "tasks";
+            }
+            return !outAppId.empty();
+        }
+        if (surface == "settings") {
+            if (!ofm.sysui.settings.empty()) {
+                outAppId = selSysUi;
+                outPage = ofm.sysui.settings;
+            } else {
+                outAppId = builtinId;
+                outPage = "settings";
+            }
+            return !outAppId.empty();
+        }
+
+        outAppId = selSysUi;
+        outPage = ofm.sysui.shade.empty() ? std::string("index") : ofm.sysui.shade;
+        return !outAppId.empty();
+    }
+
+    void validateAndSyncShellPrefs(bool toastOnFallback) {
+        if (mIsSubEngine) return;
+        openfalcon::ShellPreferences prefs = openfalcon::loadShellPrefs(mProfile);
+        bool dirty = false;
+        std::string fallbackMsg;
+
+        if (prefs.selectedHomeAppId.empty()) {
+            prefs.selectedHomeAppId = "openpen-home";
+            dirty = true;
+        } else if (prefs.selectedHomeAppId != "openpen-home") {
+            std::string pkgDir;
+            const auto ofm = loadManifestForApp(prefs.selectedHomeAppId, &pkgDir);
+            if (!isValidShellProviderDir(pkgDir, ofm, "launcher")) {
+                if (!resolveBuiltinAppDir("openpen-home").empty()) {
+                    prefs.selectedHomeAppId = "openpen-home";
+                    dirty = true;
+                    fallbackMsg = "三方桌面不可用，已恢复默认桌面";
+                }
+            }
+        }
+        if (prefs.selectedHomeAppId == "openpen-home" && resolveBuiltinAppDir("openpen-home").empty() &&
+            !mProfile.stockHomeAppId.empty()) {
+            prefs.shellMode = "stock";
+        }
+
+        if (prefs.selectedSysUiAppId.empty()) {
+            prefs.selectedSysUiAppId = "openfalcon-sysui";
+            dirty = true;
+        } else if (prefs.selectedSysUiAppId != "openfalcon-sysui") {
+            std::string pkgDir;
+            const auto ofm = loadManifestForApp(prefs.selectedSysUiAppId, &pkgDir);
+            if (!isValidShellProviderDir(pkgDir, ofm, "sysui")) {
+                prefs.selectedSysUiAppId = "openfalcon-sysui";
+                dirty = true;
+                if (fallbackMsg.empty()) {
+                    fallbackMsg = "三方 SysUI 不可用，已恢复默认控制中心";
+                }
+            }
+        }
+
+        if (dirty) {
+            openfalcon::saveShellPrefs(prefs, mProfile);
+        }
+        openfalcon::applyShellPrefsToProfile(mProfile, prefs);
+        if (mProfile.topPanelAppId == "openfalcon-sysui" && resolveBuiltinAppDir("openfalcon-sysui").empty() &&
+            !mProfile.stockTopPanelAppId.empty()) {
+            mProfile.topPanelAppId = mProfile.stockTopPanelAppId;
+        }
+        openfalcon::setActiveDeviceProfile(mProfile);
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            mHomeAppId = mProfile.defaultHomeAppId;
+        }
+        if (toastOnFallback && !fallbackMsg.empty()) {
+            mWindow.showToast(fallbackMsg, 2400);
+        }
+    }
+
+    openfalcon::ShellConfigSnapshot buildShellConfigSnapshot() {
+        openfalcon::ShellConfigSnapshot snap;
+        const auto prefs = openfalcon::loadShellPrefs(mProfile);
+        snap.shellMode = (prefs.shellMode == "stock" && !mProfile.stockHomeAppId.empty())
+                             ? std::string("stock")
+                             : std::string("openfalcon");
+        snap.stockShellAvailable = !mProfile.stockHomeAppId.empty();
+        snap.activeHomeAppId = currentHomeAppId();
+        snap.selectedHomeAppId =
+            prefs.selectedHomeAppId.empty() ? std::string("openpen-home") : prefs.selectedHomeAppId;
+        snap.activeSysUiAppId = mProfile.topPanelAppId;
+        snap.selectedSysUiAppId =
+            prefs.selectedSysUiAppId.empty() ? std::string("openfalcon-sysui") : prefs.selectedSysUiAppId;
+        snap.stockHomeAppId = mProfile.stockHomeAppId;
+
+        if (!resolveBuiltinAppDir("openpen-home").empty()) {
+            openfalcon::ShellProviderInfo bi;
+            bi.appid = "openpen-home";
+            bi.appName = "OpenFalcon 桌面";
+            bi.version = "2.0.0";
+            bi.pkgDir = resolveBuiltinAppDir("openpen-home");
+            bi.role = "launcher";
+            bi.runtime = "quickjs";
+            bi.isBuiltin = true;
+            snap.launchers.push_back(std::move(bi));
+        }
+        if (!resolveBuiltinAppDir("openfalcon-sysui").empty()) {
+            openfalcon::ShellProviderInfo bi;
+            bi.appid = "openfalcon-sysui";
+            bi.appName = "控制与通知中心";
+            bi.version = "1.0.0";
+            bi.pkgDir = resolveBuiltinAppDir("openfalcon-sysui");
+            bi.role = "sysui";
+            bi.runtime = "quickjs";
+            bi.isBuiltin = true;
+            bi.shadePage = "index";
+            bi.tasksPage = "tasks";
+            bi.settingsPage = "settings";
+            snap.sysuis.push_back(std::move(bi));
+        }
+
+        std::vector<openfalcon::ShellProviderInfo> installed;
+        {
+            TempJsParser parser;
+            installed = mPkgMgr.listInstalledShellProviders(parser.ctx);
+        }
+        for (auto &sp : installed) {
+            if (sp.runtime == "flutter-v1" && !openfalcon::isFlutterV1AddonInstalled()) {
+                continue;
+            }
+            if (sp.role == "launcher") {
+                snap.launchers.push_back(std::move(sp));
+            } else if (sp.role == "sysui") {
+                snap.sysuis.push_back(std::move(sp));
+            }
+        }
+
+        snap.selectedHomeAppName = snap.selectedHomeAppId;
+        for (const auto &l : snap.launchers) {
+            if (l.appid == snap.selectedHomeAppId) {
+                snap.selectedHomeAppName = l.appName;
+                break;
+            }
+        }
+        snap.selectedSysUiAppName = snap.selectedSysUiAppId;
+        for (const auto &s : snap.sysuis) {
+            if (s.appid == snap.selectedSysUiAppId) {
+                snap.selectedSysUiAppName = s.appName;
+                break;
+            }
+        }
+        return snap;
+    }
+
+    bool checkCallerShellPermission(const std::string &callerAppId,
+                                    const std::string &permSpec,
+                                    const std::string &apiName) {
+        if (permSpec.empty()) return true;
+        if (callerAppId.empty() || callerAppId == "openpen-home" ||
+            callerAppId == "openfalcon-sysui" || callerAppId == "8080261207849201" ||
+            (!mProfile.stockHomeAppId.empty() && callerAppId == mProfile.stockHomeAppId) ||
+            (!mProfile.stockTopPanelAppId.empty() && callerAppId == mProfile.stockTopPanelAppId)) {
+            return true;
+        }
+        const auto prefs = openfalcon::loadShellPrefs(mProfile);
+        const auto ofm = loadManifestForApp(callerAppId);
+
+        auto hasSinglePerm = [&](const std::string &p) -> bool {
+            if (p.empty()) return true;
+            if (p == "shell.launcher" && callerAppId == prefs.selectedHomeAppId) return true;
+            if (p == "shell.sysui" && callerAppId == prefs.selectedSysUiAppId) return true;
+            return ofm.hasPermission(p);
+        };
+
+        bool granted = false;
+        size_t pos = 0;
+        while (pos <= permSpec.size()) {
+            size_t bar = permSpec.find('|', pos);
+            std::string tok = (bar == std::string::npos) ? permSpec.substr(pos)
+                                                         : permSpec.substr(pos, bar - pos);
+            if (hasSinglePerm(tok)) {
+                granted = true;
+                break;
+            }
+            if (bar == std::string::npos) break;
+            pos = bar + 1;
+        }
+        if (granted) return true;
+
+        const auto effGuard = openfalcon::resolveEffectiveGuardrailMode(callerAppId);
+        if (effGuard == openfalcon::GuardrailMode::Off) {
+            return true;
+        }
+        const bool block = (effGuard == openfalcon::GuardrailMode::Enforce);
+        openfalcon::recordGuardrailEvent(
+            callerAppId, "shell_permission", apiName,
+            block ? "blocked" : "warned", permSpec,
+            "Missing manifest permission: " + permSpec, "openfalcon");
+        return !block;
+    }
+
+    void setShellModeOnMain(const std::string &mode) {
+        openfalcon::ShellPreferences prefs = openfalcon::loadShellPrefs(mProfile);
+        std::string req = mode;
+        if (req == "custom") req = "openfalcon";
+        if (req == "toggle") {
+            req = (prefs.shellMode == "stock") ? "openfalcon" : "stock";
+        }
+        const std::string norm = (req == "stock" && !mProfile.stockHomeAppId.empty()) ? "stock" : "openfalcon";
+        prefs.shellMode = norm;
+        if (norm == "openfalcon") {
+            if (prefs.selectedHomeAppId != "openpen-home") {
+                std::string pkgDir;
+                const auto ofm = loadManifestForApp(prefs.selectedHomeAppId, &pkgDir);
+                if (!isValidShellProviderDir(pkgDir, ofm, "launcher")) {
+                    prefs.selectedHomeAppId = "openpen-home";
+                }
+            }
+            if (prefs.selectedHomeAppId == "openpen-home" && resolveBuiltinAppDir("openpen-home").empty()) {
+                mWindow.showToast("未安装 OpenFalcon 桌面资源", 2200);
+                return;
+            }
+        }
+        openfalcon::saveShellPrefs(prefs, mProfile);
+        openfalcon::applyShellPrefsToProfile(mProfile, prefs);
         if (mProfile.topPanelAppId == "openfalcon-sysui" && resolveBuiltinAppDir("openfalcon-sysui").empty()) {
             mProfile.topPanelAppId = mProfile.stockTopPanelAppId;
         }
@@ -3186,6 +3519,93 @@ public:
         launchApp(mHomeAppId, "index", /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
     }
 
+    bool selectHomeAppOnMain(const std::string &appId, bool activateNow) {
+        if (appId.empty()) return false;
+        if (appId == "openpen-home") {
+            if (resolveBuiltinAppDir("openpen-home").empty()) {
+                mWindow.showToast("未找到内置 OpenFalcon 桌面", 2200);
+                return false;
+            }
+        } else {
+            std::string pkgDir;
+            const auto ofm = loadManifestForApp(appId, &pkgDir);
+            if (!isValidShellProviderDir(pkgDir, ofm, "launcher")) {
+                mWindow.showToast("该应用未声明有效 launcher 桌面角色", 2200);
+                return false;
+            }
+        }
+
+        openfalcon::ShellPreferences prefs = openfalcon::loadShellPrefs(mProfile);
+        const std::string prevSelected = prefs.selectedHomeAppId;
+        prefs.selectedHomeAppId = appId;
+        if (activateNow) {
+            prefs.shellMode = "openfalcon";
+        }
+        openfalcon::saveShellPrefs(prefs, mProfile);
+        openfalcon::applyShellPrefsToProfile(mProfile, prefs);
+        openfalcon::setActiveDeviceProfile(mProfile);
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            mHomeAppId = mProfile.defaultHomeAppId;
+        }
+        if (prevSelected != appId && !prevSelected.empty() &&
+            !(mSession && mSession->appId == prevSelected)) {
+            stopAppById(prevSelected);
+        }
+        syncPackagesAndNotifyHome();
+#if !defined(OF_DISPLAY_SHM_PROXY)
+        if (activateNow && mStockSidecar) {
+            mStockSidecar->sendSetShellMode(false);
+        }
+#endif
+        if (activateNow) {
+            mAppBackStack.clear();
+            launchApp(mHomeAppId, "index", /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
+        }
+        return true;
+    }
+
+    bool selectSysUiAppOnMain(const std::string &appId) {
+        if (appId.empty()) return false;
+        if (appId == "openfalcon-sysui") {
+            if (resolveBuiltinAppDir("openfalcon-sysui").empty()) {
+                mWindow.showToast("未找到内置控制中心", 2200);
+                return false;
+            }
+        } else {
+            std::string pkgDir;
+            const auto ofm = loadManifestForApp(appId, &pkgDir);
+            if (!isValidShellProviderDir(pkgDir, ofm, "sysui")) {
+                mWindow.showToast("该应用未声明有效 sysui 角色", 2200);
+                return false;
+            }
+        }
+
+        openfalcon::ShellPreferences prefs = openfalcon::loadShellPrefs(mProfile);
+        const std::string prevSysUi = prefs.selectedSysUiAppId;
+        prefs.selectedSysUiAppId = appId;
+        openfalcon::saveShellPrefs(prefs, mProfile);
+        openfalcon::applyShellPrefsToProfile(mProfile, prefs);
+        openfalcon::setActiveDeviceProfile(mProfile);
+        if (prevSysUi != appId && !prevSysUi.empty()) {
+            for (size_t i = 0; i < mBackgroundSessions.size(); ++i) {
+                if (mBackgroundSessions[i] && mBackgroundSessions[i]->appId == prevSysUi &&
+                    !mBackgroundSessions[i]->hasActiveServices) {
+                    auto dead = std::move(mBackgroundSessions[i]);
+                    mBackgroundSessions.erase(mBackgroundSessions.begin() + static_cast<std::ptrdiff_t>(i));
+                    destroySession(std::move(dead));
+                    break;
+                }
+            }
+        }
+        syncPackagesAndNotifyHome();
+        if (!mProfile.topPanelAppId.empty() && mProfile.memory.maxIdleBackgroundApps > 0) {
+            mTopPanelPrewarmPending = true;
+            mTopPanelPrewarmDueMs = monotonicNowMs() + 250;
+        }
+        return true;
+    }
+
     std::string resolveStockSettingsAppId() {
         std::string resolved = resolveAppAlias("SETTING");
         if (!resolved.empty() && resolved != "SETTING") return resolved;
@@ -3200,8 +3620,14 @@ public:
     std::string resolveAppAlias(const std::string &idOrAlias) {
         if (idOrAlias.empty()) return idOrAlias;
         if (idOrAlias == "HOME" || idOrAlias == "home") return currentHomeAppId();
+        if (idOrAlias == "CUSTOM_HOME") {
+            return openfalcon::loadShellPrefs(mProfile).selectedHomeAppId;
+        }
+        if (idOrAlias == "BUILTIN_SYSUI") {
+            return builtinSysUiAppId();
+        }
         if (idOrAlias == "SYSTEM_UI" || idOrAlias == "TOP_PANEL" || idOrAlias == "sysui") {
-            return !mProfile.topPanelAppId.empty() ? mProfile.topPanelAppId : std::string("openfalcon-sysui");
+            return !mProfile.topPanelAppId.empty() ? mProfile.topPanelAppId : builtinSysUiAppId();
         }
         if (idOrAlias == "STOCK_HOME") {
             return !mProfile.stockHomeAppId.empty() ? mProfile.stockHomeAppId : std::string("8080222437664451");
@@ -3398,9 +3824,17 @@ public:
         std::string basePage = (qPos == std::string::npos) ? effectiveEntryPage : effectiveEntryPage.substr(0, qPos);
         while (!basePage.empty() && basePage[0] == '/') basePage.erase(0, 1);
         if (basePage.empty()) basePage = "index";
-        if (appId == "openpen-home" && (basePage == "settings" || basePage == "tasks") &&
-            !mProfile.topPanelAppId.empty()) {
-            appId = mProfile.topPanelAppId;
+        if (appId == "openpen-home" && (basePage == "settings" || basePage == "tasks")) {
+            std::string targetSysUi, targetPage;
+            if (resolveSysUiTarget(basePage, false, targetSysUi, targetPage)) {
+                appId = targetSysUi;
+                if (qPos != std::string::npos) {
+                    effectiveEntryPage = targetPage + effectiveEntryPage.substr(qPos);
+                } else {
+                    effectiveEntryPage = targetPage;
+                }
+                basePage = targetPage;
+            }
         }
         if (mPanelSlide.active && appId != mCurrentAppId) {
             cancelPanelSlide(/*hideBackgroundPanelIfNotified=*/appId != mProfile.topPanelAppId);
@@ -4128,6 +4562,39 @@ public:
             JS_FreeValue(mCtx, pe);
             JS_FreeValue(mCtx, g);
         }
+        if (!mIsSubEngine && mSession && mCtx && appId == mHomeAppId &&
+            appId != "openpen-home" && appId != mProfile.stockHomeAppId &&
+            (mSession->bootFailed || !mSession->domBridge || !mSession->domBridge->activeRoot()) &&
+            !resolveBuiltinAppDir("openpen-home").empty()) {
+            fprintf(stderr, "[OpenFalcon] Custom launcher '%s' failed to boot; falling back to openpen-home\n",
+                    appId.c_str());
+            auto prefs = openfalcon::loadShellPrefs(mProfile);
+            prefs.selectedHomeAppId = "openpen-home";
+            prefs.shellMode = "openfalcon";
+            openfalcon::saveShellPrefs(prefs, mProfile);
+            openfalcon::applyShellPrefsToProfile(mProfile, prefs);
+            openfalcon::setActiveDeviceProfile(mProfile);
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                mHomeAppId = "openpen-home";
+            }
+            mWindow.showToast("三方桌面启动异常，已回退默认桌面", 2400);
+            return launchApp("openpen-home", "index", /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
+        }
+        if (!mIsSubEngine && mSession && mCtx && appId == mProfile.topPanelAppId &&
+            appId != "openfalcon-sysui" && appId != mProfile.stockTopPanelAppId &&
+            (mSession->bootFailed || !mSession->domBridge || !mSession->domBridge->activeRoot()) &&
+            !resolveBuiltinAppDir("openfalcon-sysui").empty()) {
+            fprintf(stderr, "[OpenFalcon] Custom SysUI '%s' failed to boot; falling back to openfalcon-sysui\n",
+                    appId.c_str());
+            auto prefs = openfalcon::loadShellPrefs(mProfile);
+            prefs.selectedSysUiAppId = "openfalcon-sysui";
+            openfalcon::saveShellPrefs(prefs, mProfile);
+            openfalcon::applyShellPrefsToProfile(mProfile, prefs);
+            openfalcon::setActiveDeviceProfile(mProfile);
+            mWindow.showToast("三方 SysUI 启动异常，已回退默认控制中心", 2400);
+            return launchApp("openfalcon-sysui", effectiveEntryPage, /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
+        }
         if (mSession && mCtx && appId != mHomeAppId &&
             (mSession->bootFailed || !mSession->domBridge || !mSession->domBridge->activeRoot())) {
             std::string fbTitle;
@@ -4738,17 +5205,24 @@ private:
         if (appId.empty()) return false;
         if (appId == mHomeAppId) return true;
         if (appId == "openpen-home" && !mHomeAppDir.empty()) return true;
+        const auto prefs = openfalcon::loadShellPrefs(mProfile);
+        if (appId == prefs.selectedHomeAppId || appId == prefs.selectedSysUiAppId) return true;
         return mProfile.isProtectedResidentApp(appId);
     }
 
     bool isShellOrOverlayApp(const std::string &appId) const {
         if (appId.empty()) return true;
+        const auto prefs = openfalcon::loadShellPrefs(mProfile);
         if (appId == mHomeAppId || appId == "openpen-home" || appId == "openfalcon-sysui" ||
+            appId == prefs.selectedHomeAppId || appId == prefs.selectedSysUiAppId ||
             (!mProfile.stockHomeAppId.empty() && appId == mProfile.stockHomeAppId) ||
             (!mProfile.stockTopPanelAppId.empty() && appId == mProfile.stockTopPanelAppId) ||
             appId == "8080222437664451" || appId == "8080222501178405" ||
             appId == "8080282888534774" || appId == "8001666679481944") {
             return true;
+        }
+        if (const JsSession *live = findLiveSession(appId)) {
+            if (live->ofManifest.isShellProviderRole()) return true;
         }
         return mProfile.isProtectedResidentApp(appId);
     }
@@ -4921,18 +5395,35 @@ private:
             });
         };
         hooks.getShellMode = [this]() {
-            if (mHomeAppId == "openpen-home") return std::string("openfalcon");
-            return openfalcon::loadShellModePref(mProfile);
+            if (!mProfile.stockHomeAppId.empty() && mHomeAppId == mProfile.stockHomeAppId) {
+                return std::string("stock");
+            }
+            const auto prefs = openfalcon::loadShellPrefs(mProfile);
+            return (prefs.shellMode == "stock" && !mProfile.stockHomeAppId.empty())
+                       ? std::string("stock")
+                       : std::string("openfalcon");
         };
         hooks.setShellMode = [this](const std::string &mode) {
             postMainCallback([this, mode]() { setShellModeOnMain(mode); });
             return true;
         };
+        hooks.getShellConfig = [this]() {
+            return buildShellConfigSnapshot();
+        };
+        hooks.selectHomeApp = [this](const std::string &appId, bool activateNow) {
+            postMainCallback([this, appId, activateNow]() { (void)selectHomeAppOnMain(appId, activateNow); });
+            return true;
+        };
+        hooks.selectSysUiApp = [this](const std::string &appId) {
+            postMainCallback([this, appId]() { (void)selectSysUiAppOnMain(appId); });
+            return true;
+        };
         hooks.openControlShade = [this]() {
-            if (mProfile.topPanelAppId.empty()) return false;
-            postMainCallback([this]() {
-                if (!mProfile.topPanelAppId.empty() && mCurrentAppId != mProfile.topPanelAppId) {
-                    launchApp(mProfile.topPanelAppId, "index", false, true);
+            std::string sysUiId, shadePage;
+            if (!resolveSysUiTarget("shade", false, sysUiId, shadePage)) return false;
+            postMainCallback([this, sysUiId, shadePage]() {
+                if (!sysUiId.empty() && mCurrentAppId != sysUiId) {
+                    launchApp(sysUiId, shadePage, false, true);
                 }
             });
             return true;
@@ -4959,6 +5450,9 @@ private:
                     std::lock_guard<std::mutex> lk(mControlMutex);
                     homeTarget = mHomeAppId;
                 }
+                if (homeTarget.empty()) {
+                    homeTarget = openfalcon::loadShellPrefs(mProfile).selectedHomeAppId;
+                }
                 if (homeTarget.empty()) homeTarget = "openpen-home";
                 launchApp(homeTarget, "index", /*forceCloseCurrent=*/false, /*recordBackStack=*/false);
             });
@@ -4966,22 +5460,37 @@ private:
         };
         hooks.openMultitasking = [this]() {
             postMainCallback([this]() {
-                std::string sysUiId = !resolveBuiltinAppDir("openfalcon-sysui").empty()
-                    ? std::string("openfalcon-sysui")
-                    : (!mProfile.topPanelAppId.empty() ? mProfile.topPanelAppId : std::string("openfalcon-sysui"));
-                launchApp(sysUiId, "tasks", /*forceCloseCurrent=*/false, /*recordBackStack=*/true);
+                std::string sysUiId, tasksPage;
+                if (resolveSysUiTarget("tasks", false, sysUiId, tasksPage)) {
+                    launchApp(sysUiId, tasksPage, /*forceCloseCurrent=*/false, /*recordBackStack=*/true);
+                }
             });
             return true;
         };
         hooks.openSystemSettings = [this](const std::string &tab) {
-            std::string page = tab.empty() ? std::string("settings") : (std::string("settings?tab=") + tab);
-            postMainCallback([this, page]() {
-                std::string sysUiId = !resolveBuiltinAppDir("openfalcon-sysui").empty()
-                    ? std::string("openfalcon-sysui")
-                    : (!mProfile.topPanelAppId.empty() ? mProfile.topPanelAppId : std::string("openfalcon-sysui"));
-                launchApp(sysUiId, page, /*forceCloseCurrent=*/false, /*recordBackStack=*/true);
+            postMainCallback([this, tab]() {
+                std::string sysUiId, settingsPage;
+                if (resolveSysUiTarget("settings", false, sysUiId, settingsPage)) {
+                    std::string page = tab.empty() ? settingsPage : (settingsPage + "?tab=" + tab);
+                    launchApp(sysUiId, page, /*forceCloseCurrent=*/false, /*recordBackStack=*/true);
+                }
             });
             return true;
+        };
+        hooks.openBuiltinSystemSettings = [this](const std::string &tab) {
+            postMainCallback([this, tab]() {
+                std::string sysUiId, settingsPage;
+                if (resolveSysUiTarget("settings", true, sysUiId, settingsPage)) {
+                    std::string page = tab.empty() ? settingsPage : (settingsPage + "?tab=" + tab);
+                    launchApp(sysUiId, page, /*forceCloseCurrent=*/false, /*recordBackStack=*/true);
+                }
+            });
+            return true;
+        };
+        hooks.checkShellPermission = [this](const std::string &callerAppId,
+                                            const std::string &perm,
+                                            const std::string &apiName) {
+            return checkCallerShellPermission(callerAppId, perm, apiName);
         };
         hooks.openStockSettings = [this](const std::string &page) {
             std::string normPage = (page.empty() || page == "index") ? std::string("index?explicit=1") : page;
@@ -5208,6 +5717,70 @@ private:
         }
         if (hasLiveSession(appId)) return;
 
+        std::string appNameForUi = appId;
+        openfalcon::AppOpenFalconManifest ofManifest =
+            openfalcon::parseAppOpenFalconManifest(pkgDir, &appNameForUi);
+        const std::string shadePage =
+            (ofManifest.isSysUiRole() && !ofManifest.sysui.shade.empty())
+                ? ofManifest.sysui.shade
+                : std::string("index");
+
+        auto fallbackToBuiltinSysUi = [&](const char *reason) {
+            if (appId == "openfalcon-sysui" || appId != mProfile.topPanelAppId ||
+                resolveBuiltinAppDir("openfalcon-sysui").empty()) {
+                return;
+            }
+            fprintf(stderr, "[OpenFalcon] Prewarm fallback for '%s' (%s) -> openfalcon-sysui\n",
+                    appId.c_str(), reason ? reason : "error");
+            auto prefs = openfalcon::loadShellPrefs(mProfile);
+            prefs.selectedSysUiAppId = "openfalcon-sysui";
+            openfalcon::saveShellPrefs(prefs, mProfile);
+            openfalcon::applyShellPrefsToProfile(mProfile, prefs);
+            openfalcon::setActiveDeviceProfile(mProfile);
+            mWindow.showToast("三方 SysUI 预热失败，已回退默认控制中心", 2400);
+            prewarmResidentApp("openfalcon-sysui");
+        };
+
+#if !defined(OF_DISPLAY_SHM_PROXY)
+        {
+            SubEngineCandidate subCand = detectSubEngineForApp(pkgDir, ofManifest, appNameForUi, mProfile);
+            if (subCand.needed) {
+                if (subCand.binPath.empty()) {
+                    fallbackToBuiltinSysUi("missing_subengine");
+                    return;
+                }
+                auto sess = std::make_unique<JsSession>();
+                sess->appId = appId;
+                sess->workspaceDir = pkgDir;
+                sess->dataDir = openfalcon::resolveAppDataDirectory(appId, pkgDir);
+                sess->ofManifest = ofManifest;
+                sess->lastActiveMs = monotonicNowMs();
+                sess->hasNativeJsapi = (subCand.kind != SubEngineKind::FlutterV1);
+                sess->domBridge = std::make_unique<openfalcon::DomBridge>(&mWindow);
+                sess->domBridge->attachProxyMetadata(appId, pkgDir, sess->dataDir, true);
+                auto subCtrl = std::make_unique<SubEngineHostController>();
+                std::string startupToast;
+                if (subCtrl->start(subCand, appId, pkgDir, sess->dataDir, shadePage, mActiveProfilePath,
+                                   ofManifest, mProfile, sess->domBridge.get(),
+                                   mWindow.logicalWidth(), mWindow.logicalHeight(),
+                                   mWindow.isRotated180(), startupToast)) {
+                    subCtrl->sendLifecycleShow(false);
+                    sess->subEngine = std::move(subCtrl);
+                    {
+                        std::lock_guard<std::mutex> lk(mControlMutex);
+                        mAppDataDirCache[sess->appId] = sess->dataDir;
+                        mAppAliasCache[sess->appId] = sess->appId;
+                    }
+                    mBackgroundSessions.push_back(std::move(sess));
+                    fprintf(stderr, "[OpenFalcon] Prewarmed sub-engine resident panel '%s'\n", appId.c_str());
+                } else {
+                    fallbackToBuiltinSysUi("subengine_start_failed");
+                }
+                return;
+            }
+        }
+#endif
+
         auto savedLoaders = JQuick::snapshotCModuleLoaders();
         std::string savedTopApp = JQuick::getTopApp();
         JQuick::sp<JQuick::Looper> savedMainLooper = JQuick::Looper::getMainLooper();
@@ -5216,8 +5789,17 @@ private:
         sess->appId = appId;
         sess->workspaceDir = pkgDir;
         sess->dataDir = openfalcon::resolveAppDataDirectory(appId, pkgDir);
+        sess->ofManifest = ofManifest;
         sess->lastActiveMs = monotonicNowMs();
         sess->domBridge = std::make_unique<openfalcon::DomBridge>(&mWindow);
+        if (ofManifest.designWidth > 0.0f) {
+            sess->domBridge->setDesignViewportWidth(ofManifest.designWidth);
+        }
+        if (ofManifest.present) {
+            sess->domBridge->setDesignViewportHeight(
+                ofManifest.designHeight,
+                ofManifest.scaleMode == "fixed-height");
+        }
 
         sess->rt = JS_NewRuntime();
         JS_SetMaxStackSize(sess->rt, mProfile.memory.jsStackLimitBytes);
@@ -5260,10 +5842,11 @@ private:
                                        /*foreground=*/false);
         openfalcon::registerServiceRuntimeGlobals(sess->ctx);
         registerRuntimeGlobalHooks(sess->ctx);
+        configureSessionEntryGlobals(sess->ctx, ofManifest);
 
         bool bootExc = false;
-        const char *bootCall = "__of_boot_app('index');";
-        JSValue r = JS_Eval(sess->ctx, bootCall, strlen(bootCall), "<prewarm>", JS_EVAL_TYPE_GLOBAL);
+        std::string bootCall = "__of_boot_app(\"" + jsonEscapeStr(shadePage) + "\");";
+        JSValue r = JS_Eval(sess->ctx, bootCall.c_str(), bootCall.size(), "<prewarm>", JS_EVAL_TYPE_GLOBAL);
         if (JS_IsException(r)) {
             bootExc = true;
             JSValue exc = JS_GetException(sess->ctx);
@@ -5277,6 +5860,13 @@ private:
         if (sess->rtOpaque.mainLooper.get()) {
             (void)sess->rtOpaque.mainLooper->drainDueTasks();
             drainRuntimeJobs(sess->rt);
+        }
+        {
+            JSValue g = JS_GetGlobalObject(sess->ctx);
+            JSValue bf = JS_GetPropertyStr(sess->ctx, g, "__of_boot_failed");
+            if (JS_ToBool(sess->ctx, bf) > 0) bootExc = true;
+            JS_FreeValue(sess->ctx, bf);
+            JS_FreeValue(sess->ctx, g);
         }
         if (sess->domBridge->activeRoot()) {
             sess->domBridge->ensureLayout();
@@ -5293,6 +5883,7 @@ private:
 
         if (bootExc || !sess->domBridge->activeRoot()) {
             destroySession(std::move(sess));
+            fallbackToBuiltinSysUi("boot_failed");
             return;
         }
         {
@@ -5302,7 +5893,8 @@ private:
         }
         mBackgroundSessions.push_back(std::move(sess));
         trimProcessHeap();
-        fprintf(stderr, "[OpenFalcon] Prewarmed resident panel '%s' in background\n", appId.c_str());
+        fprintf(stderr, "[OpenFalcon] Prewarmed resident panel '%s' (page='%s') in background\n",
+                appId.c_str(), shadePage.c_str());
     }
 
     void startAppServiceByKey(const std::string &serviceKey) {
@@ -6016,6 +6608,20 @@ private:
             uint64_t id = (err.empty() && p.is_object() && p["id"].is_number())
                               ? static_cast<uint64_t>(p["id"].number_value())
                               : 0ULL;
+            if (!mCurrentAppId.empty()) {
+                bool ownedByCaller = false;
+                for (const auto &it : openfalcon::NotificationCenter::instance().list()) {
+                    if (it.id == id) {
+                        ownedByCaller = (it.appId == mCurrentAppId);
+                        break;
+                    }
+                }
+                if (!ownedByCaller &&
+                    !checkCallerShellPermission(mCurrentAppId, "shell.sysui|shell.settings", m)) {
+                    sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":false}");
+                    return;
+                }
+            }
             bool ok = openfalcon::NotificationCenter::instance().dismiss(id);
             sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
             return;
@@ -6036,6 +6642,482 @@ private:
             }
             sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":true}");
             launchApp(target, page, /*forceCloseCurrent=*/false, /*recordBackStack=*/true);
+            return;
+        }
+        if (m == "system.getSnapshot") {
+            auto &hal = openfalcon::DeviceHalHub::instance();
+            const auto bat = hal.getBatteryStatus();
+            const auto wifi = hal.getWifiSummary(false);
+            const auto bt = hal.getBluetoothSummary(false);
+            const auto route = hal.currentAudioRoute();
+            const auto ms = openfalcon::MediaSessionManager::instance().currentSession();
+            const auto sc = buildShellConfigSnapshot();
+            const openfalcon::PenGripHand grip = hal.getGripHand();
+            const int curRot = openfalcon::gripHandScreenRotationDeg(
+                grip, mProfile.gripRightRotates180, mProfile.supportsLeftHandMode);
+            std::time_t now = std::time(nullptr);
+            struct tm tmBuf{};
+            localtime_r(&now, &tmBuf);
+            char timeBuf[16];
+            char dateBuf[16];
+            std::snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", tmBuf.tm_hour, tmBuf.tm_min);
+            std::snprintf(dateBuf, sizeof(dateBuf), "%02d-%02d", tmBuf.tm_mon + 1, tmBuf.tm_mday);
+
+            std::string json = "{";
+            json += "\"timeStr\":\"" + jsonEscapeStr(timeBuf) + "\"";
+            json += ",\"dateStr\":\"" + jsonEscapeStr(dateBuf) + "\"";
+            json += ",\"battery\":{\"level\":" + std::to_string(bat.level) +
+                    ",\"charging\":" + (bat.charging ? "true" : "false") + "}";
+            json += ",\"wifi\":{\"enabled\":" + std::string(wifi.enabled ? "true" : "false") +
+                    ",\"connected\":" + (wifi.connected ? "true" : "false") +
+                    ",\"ssid\":\"" + jsonEscapeStr(wifi.ssid) + "\"" +
+                    ",\"ip\":\"" + jsonEscapeStr(wifi.ip) + "\"}";
+            json += ",\"bluetooth\":{\"supported\":" + std::string(bt.supported ? "true" : "false") +
+                    ",\"enabled\":" + (bt.enabled ? "true" : "false") +
+                    ",\"connected\":" + (bt.connected ? "true" : "false") +
+                    ",\"deviceName\":\"" + jsonEscapeStr(bt.deviceName) + "\"" +
+                    ",\"deviceMac\":\"" + jsonEscapeStr(bt.deviceMac) + "\"}";
+            json += ",\"audioRoute\":{\"kind\":\"" + jsonEscapeStr(openfalcon::audioOutputKindToString(route.kind)) +
+                    "\",\"deviceName\":\"" + jsonEscapeStr(route.deviceName) + "\"" +
+                    ",\"btMac\":\"" + jsonEscapeStr(route.btMac) + "\"" +
+                    ",\"btConnected\":" + (route.btConnected ? "true" : "false") +
+                    ",\"manualSpeakerOverride\":" + (route.manualSpeakerOverride ? "true" : "false") + "}";
+            json += ",\"volume\":" + std::to_string(hal.getVolumePercent());
+            json += ",\"brightness\":" + std::to_string(hal.getBrightnessPercent());
+            json += ",\"gripHand\":\"" + jsonEscapeStr(openfalcon::gripHandToString(grip)) + "\"";
+            json += ",\"supportsLeftHandMode\":" + std::string(mProfile.supportsLeftHandMode ? "true" : "false");
+            json += ",\"gripRightRotates180\":" + std::string(mProfile.gripRightRotates180 ? "true" : "false");
+            json += ",\"screenRotation\":" + std::to_string(curRot);
+            json += ",\"homeAppId\":\"" + jsonEscapeStr(sc.activeHomeAppId) + "\"";
+            json += ",\"topPanelAppId\":\"" + jsonEscapeStr(sc.activeSysUiAppId) + "\"";
+            json += ",\"selectedHomeAppId\":\"" + jsonEscapeStr(sc.selectedHomeAppId) + "\"";
+            json += ",\"selectedHomeAppName\":\"" + jsonEscapeStr(sc.selectedHomeAppName) + "\"";
+            json += ",\"selectedSysUiAppId\":\"" + jsonEscapeStr(sc.selectedSysUiAppId) + "\"";
+            json += ",\"selectedSysUiAppName\":\"" + jsonEscapeStr(sc.selectedSysUiAppName) + "\"";
+            json += ",\"stockHomeAppId\":\"" + jsonEscapeStr(sc.stockHomeAppId) + "\"";
+            json += ",\"shellMode\":\"" + jsonEscapeStr(sc.shellMode) + "\"";
+            json += ",\"stockShellAvailable\":" + std::string(sc.stockShellAvailable ? "true" : "false");
+            json += ",\"stockSidecarAvailable\":" +
+                    std::string((!mIsSubEngine && mProfile.quirks.useStockFalconSidecar) ? "true" : "false");
+            json += ",\"unreadNotifications\":" +
+                    std::to_string(openfalcon::NotificationCenter::instance().unreadCount());
+            json += ",\"mediaSession\":{\"active\":" + std::string(ms.active ? "true" : "false") +
+                    ",\"playing\":" + (ms.playing ? "true" : "false") +
+                    ",\"paused\":" + (ms.paused ? "true" : "false") +
+                    ",\"appId\":\"" + jsonEscapeStr(ms.appId) + "\"" +
+                    ",\"appName\":\"" + jsonEscapeStr(ms.appName) + "\"" +
+                    ",\"title\":\"" + jsonEscapeStr(ms.title) + "\"" +
+                    ",\"artist\":\"" + jsonEscapeStr(ms.artist) + "\"" +
+                    ",\"coverUri\":\"" + jsonEscapeStr(ms.coverUri) + "\"" +
+                    ",\"positionMs\":" + std::to_string(ms.estimatedPositionMs()) +
+                    ",\"durationMs\":" + std::to_string(ms.durationMs) +
+                    ",\"rate\":" + std::to_string(ms.rate) +
+                    ",\"explicitSdk\":" + (ms.explicitSdk ? "true" : "false") +
+                    ",\"capabilitiesMask\":" + std::to_string(ms.capabilitiesMask) + "}";
+            json += "}";
+            sub->sendChannelRpcResp(rpc.reqId, true, json);
+            return;
+        }
+        if (m == "shell.getConfig") {
+            const auto sc = buildShellConfigSnapshot();
+            auto emitProviders = [&](const std::vector<openfalcon::ShellProviderInfo> &list) -> std::string {
+                std::string arr = "[";
+                for (size_t i = 0; i < list.size(); ++i) {
+                    const auto &p = list[i];
+                    if (i > 0) arr += ",";
+                    arr += "{\"appid\":\"" + jsonEscapeStr(p.appid) +
+                           "\",\"appName\":\"" + jsonEscapeStr(p.appName) +
+                           "\",\"version\":\"" + jsonEscapeStr(p.version) +
+                           "\",\"icon\":\"" + jsonEscapeStr(p.iconPath) +
+                           "\",\"role\":\"" + jsonEscapeStr(p.role) +
+                           "\",\"runtime\":\"" + jsonEscapeStr(p.runtime) +
+                           "\",\"isBuiltin\":" + (p.isBuiltin ? "true" : "false") +
+                           ",\"sysui\":{";
+                    if (p.role == "sysui") {
+                        arr += "\"shade\":\"" + jsonEscapeStr(p.shadePage) +
+                               "\",\"tasks\":\"" + jsonEscapeStr(p.tasksPage) +
+                               "\",\"settings\":\"" + jsonEscapeStr(p.settingsPage) + "\"";
+                    }
+                    arr += "}}";
+                }
+                arr += "]";
+                return arr;
+            };
+            std::string json = "{";
+            json += "\"shellMode\":\"" + jsonEscapeStr(sc.shellMode) + "\"";
+            json += ",\"stockShellAvailable\":" + std::string(sc.stockShellAvailable ? "true" : "false");
+            json += ",\"activeHomeAppId\":\"" + jsonEscapeStr(sc.activeHomeAppId) + "\"";
+            json += ",\"selectedHomeAppId\":\"" + jsonEscapeStr(sc.selectedHomeAppId) + "\"";
+            json += ",\"selectedHomeAppName\":\"" + jsonEscapeStr(sc.selectedHomeAppName) + "\"";
+            json += ",\"activeSysUiAppId\":\"" + jsonEscapeStr(sc.activeSysUiAppId) + "\"";
+            json += ",\"selectedSysUiAppId\":\"" + jsonEscapeStr(sc.selectedSysUiAppId) + "\"";
+            json += ",\"selectedSysUiAppName\":\"" + jsonEscapeStr(sc.selectedSysUiAppName) + "\"";
+            json += ",\"stockHomeAppId\":\"" + jsonEscapeStr(sc.stockHomeAppId) + "\"";
+            json += ",\"launchers\":" + emitProviders(sc.launchers);
+            json += ",\"sysuis\":" + emitProviders(sc.sysuis);
+            json += "}";
+            sub->sendChannelRpcResp(rpc.reqId, true, json);
+            return;
+        }
+        if (m == "shell.switchDesktop" || m == "shell.setMode") {
+            if (!checkCallerShellPermission(mCurrentAppId, "shell.launcher|shell.sysui", m)) {
+                sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":false}");
+                return;
+            }
+            std::string mode = jsonExtractFieldStr(rpc.argsJson, "mode");
+            if (mode.empty()) mode = "toggle";
+            sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":true}");
+            postMainCallback([this, mode]() { setShellModeOnMain(mode); });
+            return;
+        }
+        if (m == "shell.selectHome") {
+            if (!checkCallerShellPermission(mCurrentAppId, "shell.settings", m)) {
+                sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":false}");
+                return;
+            }
+            std::string appId = jsonExtractFieldStr(rpc.argsJson, "appId");
+            if (appId.empty()) appId = jsonExtractFieldStr(rpc.argsJson, "appid");
+            bool activateNow = true;
+            std::string err;
+            JQuick::Json p = JQuick::Json::parse(rpc.argsJson, err);
+            if (err.empty() && p.is_object() && p["activateNow"].is_bool()) {
+                activateNow = p["activateNow"].bool_value();
+            }
+            bool ok = selectHomeAppOnMain(appId, activateNow);
+            sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            return;
+        }
+        if (m == "shell.selectSysUi") {
+            if (!checkCallerShellPermission(mCurrentAppId, "shell.settings", m)) {
+                sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":false}");
+                return;
+            }
+            std::string appId = jsonExtractFieldStr(rpc.argsJson, "appId");
+            if (appId.empty()) appId = jsonExtractFieldStr(rpc.argsJson, "appid");
+            bool ok = selectSysUiAppOnMain(appId);
+            sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            return;
+        }
+        if (m == "shell.goHome") {
+            sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":true}");
+            postMainCallback([this]() {
+                std::string homeTarget = currentHomeAppId();
+                if (homeTarget.empty()) homeTarget = openfalcon::loadShellPrefs(mProfile).selectedHomeAppId;
+                if (homeTarget.empty()) homeTarget = "openpen-home";
+                launchApp(homeTarget, "index", false, false);
+            });
+            return;
+        }
+        if (m == "shell.openControlShade") {
+            std::string sysUiId, shadePage;
+            bool ok = resolveSysUiTarget("shade", false, sysUiId, shadePage);
+            sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            if (ok && mCurrentAppId != sysUiId) {
+                postMainCallback([this, sysUiId, shadePage]() { launchApp(sysUiId, shadePage, false, true); });
+            }
+            return;
+        }
+        if (m == "shell.closeControlShade") {
+            bool ok = !mProfile.topPanelAppId.empty();
+            sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            if (ok) postMainCallback([this]() { startAutoCloseTopPanel(); });
+            return;
+        }
+        if (m == "shell.openMultitasking") {
+            std::string sysUiId, tasksPage;
+            bool ok = resolveSysUiTarget("tasks", false, sysUiId, tasksPage);
+            sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            if (ok) postMainCallback([this, sysUiId, tasksPage]() { launchApp(sysUiId, tasksPage, false, true); });
+            return;
+        }
+        if (m == "shell.openSystemSettings") {
+            std::string tab = jsonExtractFieldStr(rpc.argsJson, "tab");
+            bool forceBuiltin = false;
+            std::string err;
+            JQuick::Json p = JQuick::Json::parse(rpc.argsJson, err);
+            if (err.empty() && p.is_object() && p["forceBuiltin"].is_bool()) {
+                forceBuiltin = p["forceBuiltin"].bool_value();
+            }
+            std::string sysUiId, settingsPage;
+            bool ok = resolveSysUiTarget("settings", forceBuiltin, sysUiId, settingsPage);
+            sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            if (ok) {
+                std::string page = tab.empty() ? settingsPage : (settingsPage + "?tab=" + tab);
+                postMainCallback([this, sysUiId, page]() { launchApp(sysUiId, page, false, true); });
+            }
+            return;
+        }
+        if (m == "shell.openStockSettings") {
+            std::string page = jsonExtractFieldStr(rpc.argsJson, "page");
+            if (page.empty() || page == "main") page = "index?explicit=1";
+            else if (page == "index") page = "index?explicit=1";
+            else if (page == "bluetooth") page = "bt";
+            std::string sid = resolveStockSettingsAppId();
+            bool ok = !sid.empty();
+            sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            if (ok) postMainCallback([this, sid, page]() { launchApp(sid, page, false, true); });
+            return;
+        }
+        if (m == "shell.switchToStockRuntime") {
+            if (!checkCallerShellPermission(mCurrentAppId, "shell.settings", m)) {
+                sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":false}");
+                return;
+            }
+            const char *sockEnv = std::getenv("OPENFALCON_AGENT_SOCKET");
+            const char *sockPath = (sockEnv && sockEnv[0]) ? sockEnv : "/tmp/of-agent.sock";
+            int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            bool sent = false;
+            if (fd >= 0) {
+                struct sockaddr_un addr{};
+                addr.sun_family = AF_UNIX;
+                std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sockPath);
+                if (::connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0) {
+                    const char *cmd = "{\"cmd\":\"restore_stock\"}\n";
+                    if (::write(fd, cmd, std::strlen(cmd)) > 0) sent = true;
+                }
+                ::close(fd);
+            }
+            sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (sent ? "true" : "false") + "}");
+            return;
+        }
+        if (m == "pm.listAppsWithVisibility") {
+            TempJsParser parser;
+            const auto list = mPkgMgr.listAppsWithVisibility(parser.ctx);
+            const bool sidecarAvail = !mIsSubEngine && mProfile.quirks.useStockFalconSidecar;
+            std::string json = "[";
+            for (size_t i = 0; i < list.size(); ++i) {
+                const auto &a = list[i];
+                const auto ov = openfalcon::getAppRuntimePolicyOverride(a.appid);
+                const bool onlyArm32Hint =
+                    !a.pkgDir.empty() &&
+                    ((::access((a.pkgDir + "/libs/armeabi-v7a").c_str(), F_OK) == 0 ||
+                      ::access((a.pkgDir + "/libs/armeabi").c_str(), F_OK) == 0) &&
+                     ::access((a.pkgDir + "/libs/arm64-v8a").c_str(), F_OK) != 0);
+                const auto effEng = openfalcon::resolveEffectiveEngine(
+                    a.appid, a.isSystemPreset, a.isOpenFalconExclusive, onlyArm32Hint, sidecarAvail);
+                const auto effGuard = openfalcon::resolveEffectiveGuardrailMode(a.appid);
+                std::string iconUri = a.iconPath;
+                if (!iconUri.empty() && iconUri[0] == '/') iconUri = "file://" + iconUri;
+                if (i > 0) json += ",";
+                json += "{\"appid\":\"" + jsonEscapeStr(a.appid) +
+                        "\",\"appName\":\"" + jsonEscapeStr(a.appName) +
+                        "\",\"version\":\"" + jsonEscapeStr(a.version) +
+                        "\",\"icon\":\"" + jsonEscapeStr(iconUri) +
+                        "\",\"runtime\":\"" + jsonEscapeStr(a.runtime) +
+                        "\",\"isOpenFalconExclusive\":" + (a.isOpenFalconExclusive ? "true" : "false") +
+                        ",\"isSystemPreset\":" + (a.isSystemPreset ? "true" : "false") +
+                        ",\"canToggleOpenFalcon\":" + (a.canToggleOpenFalcon ? "true" : "false") +
+                        ",\"canToggleStock\":" + (a.canToggleStock ? "true" : "false") +
+                        ",\"lockedOnStock\":" + (a.lockedOnStock ? "true" : "false") +
+                        ",\"showOnOpenFalcon\":" + (a.showOnOpenFalcon ? "true" : "false") +
+                        ",\"showOnStock\":" + (a.showOnStock ? "true" : "false") +
+                        ",\"enginePolicy\":\"" + jsonEscapeStr(openfalcon::appEngineChoiceName(ov.engine)) +
+                        "\",\"effectiveEngine\":\"" + jsonEscapeStr(openfalcon::appEngineChoiceName(effEng)) +
+                        "\",\"guardrailPolicy\":\"" + jsonEscapeStr(openfalcon::appGuardrailChoiceName(ov.guardrail)) +
+                        "\",\"effectiveGuardrail\":\"" + jsonEscapeStr(openfalcon::guardrailModeName(effGuard)) +
+                        "\",\"stockSidecarAvailable\":" + (sidecarAvail ? "true" : "false") + "}";
+            }
+            json += "]";
+            sub->sendChannelRpcResp(rpc.reqId, true, json);
+            return;
+        }
+        if (m == "pm.setAppVisibility") {
+            if (!checkCallerShellPermission(mCurrentAppId, "shell.settings", m)) {
+                sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":false}");
+                return;
+            }
+            std::string err;
+            JQuick::Json p = JQuick::Json::parse(rpc.argsJson, err);
+            bool ok = false;
+            if (err.empty() && p.is_object()) {
+                std::string appId = p["appId"].is_string() ? p["appId"].string_value()
+                                  : (p["appid"].is_string() ? p["appid"].string_value() : std::string());
+                bool hasOf = p["showOnOpenFalcon"].is_bool();
+                bool showOf = hasOf ? p["showOnOpenFalcon"].bool_value() : true;
+                bool hasStock = p["showOnStock"].is_bool();
+                bool showStock = hasStock ? p["showOnStock"].bool_value() : true;
+                TempJsParser parser;
+                ok = mPkgMgr.setAppVisibility(parser.ctx, appId, hasOf, showOf, hasStock, showStock);
+                if (ok) postMainCallback([this]() { syncPackagesAndNotifyHome(); });
+            }
+            sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            return;
+        }
+        if (m == "pm.hideOpenFalconOnlyOnStock") {
+            if (!checkCallerShellPermission(mCurrentAppId, "shell.settings", m)) {
+                sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":false}");
+                return;
+            }
+            TempJsParser parser;
+            bool ok = mPkgMgr.hideOpenFalconExclusiveOnStock(parser.ctx);
+            if (ok) postMainCallback([this]() { syncPackagesAndNotifyHome(); });
+            sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            return;
+        }
+        if (m == "pm.getRunningApps") {
+            std::vector<openfalcon::RunningAppStatus> running;
+            if (mSession && !mSession->appId.empty() && !isShellOrOverlayApp(mSession->appId)) {
+                running.push_back({mSession->appId, true, isAppPlayingAudio(mSession->appId)});
+            }
+            for (auto it = mBackgroundSessions.rbegin(); it != mBackgroundSessions.rend(); ++it) {
+                const auto &bg = *it;
+                if (!bg || bg->appId.empty() || isShellOrOverlayApp(bg->appId)) continue;
+                if (!bg->domBridge || !bg->domBridge->activeRoot()) continue;
+                running.push_back({bg->appId, false, isAppPlayingAudio(bg->appId)});
+            }
+            std::string json = "[";
+            for (size_t i = 0; i < running.size(); ++i) {
+                if (i > 0) json += ",";
+                json += "{\"appid\":\"" + jsonEscapeStr(running[i].appId) +
+                        "\",\"foreground\":" + (running[i].foreground ? "true" : "false") +
+                        ",\"playingAudio\":" + (running[i].playingAudio ? "true" : "false") + "}";
+            }
+            json += "]";
+            sub->sendChannelRpcResp(rpc.reqId, true, json);
+            return;
+        }
+        if (m == "pm.stopApp") {
+            std::string target = jsonExtractFieldStr(rpc.argsJson, "appId");
+            if (target.empty()) target = jsonExtractFieldStr(rpc.argsJson, "appid");
+            if (!target.empty() && target != mCurrentAppId &&
+                !checkCallerShellPermission(mCurrentAppId, "shell.launcher|shell.sysui", m)) {
+                sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":false}");
+                return;
+            }
+            if (mBackend) mBackend->stopAudioForApp(target);
+            openfalcon::AudioPlayerEngine::instance().stopForApp(target);
+            openfalcon::MediaSessionManager::instance().clearSession(target);
+            bool ok = stopAppById(target);
+            sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            return;
+        }
+        if (m == "pm.uninstallApp") {
+            if (!checkCallerShellPermission(mCurrentAppId, "shell.settings", m)) {
+                sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":false}");
+                return;
+            }
+            std::string target = jsonExtractFieldStr(rpc.argsJson, "appId");
+            if (target.empty()) target = jsonExtractFieldStr(rpc.argsJson, "appid");
+            bool ok = false;
+            if (!target.empty()) {
+                if (mBackend) mBackend->stopAudioForApp(target);
+                stopAppById(target);
+                TempJsParser parser;
+                std::string err;
+                ok = mPkgMgr.uninstallApp(parser.ctx, target, err);
+                if (ok) postMainCallback([this]() { syncPackagesAndNotifyHome(); });
+            }
+            sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            return;
+        }
+        if (m == "device.setBrightnessPercent") {
+            int pct = jsonExtractFieldInt(rpc.argsJson, "percent", -1);
+            if (pct < 0) pct = jsonExtractFieldInt(rpc.argsJson, "value", 80);
+            pct = std::clamp(pct, 1, 100);
+            auto &hal = openfalcon::DeviceHalHub::instance();
+            bool ok = hal.setBrightnessPercent(pct);
+            sub->sendChannelRpcResp(rpc.reqId, true,
+                                    std::string("{\"ok\":") + (ok ? "true" : "false") +
+                                        ",\"brightness\":" + std::to_string(hal.getBrightnessPercent()) + "}");
+            return;
+        }
+        if (m == "device.setWifiEnabled") {
+            if (!checkCallerShellPermission(mCurrentAppId, "shell.sysui|shell.settings", m)) {
+                sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":false}");
+                return;
+            }
+            std::string err;
+            JQuick::Json p = JQuick::Json::parse(rpc.argsJson, err);
+            bool en = (err.empty() && p.is_object() && p["enabled"].is_bool()) ? p["enabled"].bool_value() : true;
+            bool ok = openfalcon::DeviceHalHub::instance().setWifiEnabled(en);
+            sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            return;
+        }
+        if (m == "device.setBluetoothEnabled") {
+            if (!checkCallerShellPermission(mCurrentAppId, "shell.sysui|shell.settings", m)) {
+                sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":false}");
+                return;
+            }
+            std::string err;
+            JQuick::Json p = JQuick::Json::parse(rpc.argsJson, err);
+            bool en = (err.empty() && p.is_object() && p["enabled"].is_bool()) ? p["enabled"].bool_value() : true;
+            bool ok = openfalcon::DeviceHalHub::instance().setBluetoothEnabled(en);
+            sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            return;
+        }
+        if (m == "notification.list") {
+            const auto items = openfalcon::NotificationCenter::instance().list();
+            std::string json = "[";
+            for (size_t i = 0; i < items.size(); ++i) {
+                const auto &n = items[i];
+                if (i > 0) json += ",";
+                json += "{\"id\":" + std::to_string(n.id) +
+                        ",\"appId\":\"" + jsonEscapeStr(n.appId) +
+                        "\",\"appName\":\"" + jsonEscapeStr(n.appName) +
+                        "\",\"tag\":\"" + jsonEscapeStr(n.tag) +
+                        "\",\"title\":\"" + jsonEscapeStr(n.title) +
+                        "\",\"body\":\"" + jsonEscapeStr(n.body) +
+                        "\",\"actionUrl\":\"" + jsonEscapeStr(n.actionUrl) +
+                        "\",\"priority\":" + std::to_string(static_cast<int>(n.priority)) +
+                        ",\"ongoing\":" + (n.ongoing ? "true" : "false") +
+                        ",\"read\":" + (n.read ? "true" : "false") +
+                        ",\"timestampMs\":" + std::to_string(n.timestampMs) + "}";
+            }
+            json += "]";
+            sub->sendChannelRpcResp(rpc.reqId, true, json);
+            return;
+        }
+        if (m == "notification.clear") {
+            if (!checkCallerShellPermission(mCurrentAppId, "shell.sysui|shell.settings", m)) {
+                sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":false}");
+                return;
+            }
+            std::string err;
+            JQuick::Json p = JQuick::Json::parse(rpc.argsJson, err);
+            bool inc = (err.empty() && p.is_object() && p["includeOngoing"].is_bool())
+                           ? p["includeOngoing"].bool_value()
+                           : false;
+            openfalcon::NotificationCenter::instance().clearAll(inc);
+            sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":true}");
+            return;
+        }
+        if (m == "notification.markRead") {
+            if (!checkCallerShellPermission(mCurrentAppId, "shell.sysui|shell.settings", m)) {
+                sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":false}");
+                return;
+            }
+            openfalcon::NotificationCenter::instance().markAllRead();
+            sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":true}");
+            return;
+        }
+        if (m == "media.getSession") {
+            const auto ms = openfalcon::MediaSessionManager::instance().currentSession();
+            std::string json = "{\"active\":" + std::string(ms.active ? "true" : "false") +
+                               ",\"playing\":" + (ms.playing ? "true" : "false") +
+                               ",\"paused\":" + (ms.paused ? "true" : "false") +
+                               ",\"appId\":\"" + jsonEscapeStr(ms.appId) + "\"" +
+                               ",\"appName\":\"" + jsonEscapeStr(ms.appName) + "\"" +
+                               ",\"title\":\"" + jsonEscapeStr(ms.title) + "\"" +
+                               ",\"artist\":\"" + jsonEscapeStr(ms.artist) + "\"" +
+                               ",\"coverUri\":\"" + jsonEscapeStr(ms.coverUri) + "\"" +
+                               ",\"positionMs\":" + std::to_string(ms.estimatedPositionMs()) +
+                               ",\"durationMs\":" + std::to_string(ms.durationMs) +
+                               ",\"rate\":" + std::to_string(ms.rate) +
+                               ",\"explicitSdk\":" + (ms.explicitSdk ? "true" : "false") +
+                               ",\"capabilitiesMask\":" + std::to_string(ms.capabilitiesMask) + "}";
+            sub->sendChannelRpcResp(rpc.reqId, true, json);
+            return;
+        }
+        if (m == "media.dispatchControl") {
+            if (!checkCallerShellPermission(mCurrentAppId, "shell.launcher|shell.sysui", m)) {
+                sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":false}");
+                return;
+            }
+            std::string actStr = jsonExtractFieldStr(rpc.argsJson, "action");
+            int64_t seekMs = jsonExtractFieldInt(rpc.argsJson, "seekMs", 0);
+            bool ok = openfalcon::MediaSessionManager::instance().dispatchControl(
+                openfalcon::parseMediaControlAction(actStr), seekMs);
+            sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
             return;
         }
         sub->sendChannelRpcResp(rpc.reqId, false, "\"unknown method: " + jsonEscapeStr(m) + "\"");
@@ -9123,6 +10205,15 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
 
     void notifyBackgroundTopPanelVisibility(JsSession *panelSess, bool visible) {
         if (!panelSess || !panelSess->domBridge) return;
+#if !defined(OF_DISPLAY_SHM_PROXY)
+        if (panelSess->subEngine) {
+            panelSess->subEngine->sendLifecycleShow(visible);
+            bool dirty = false, wantNav = false, nForce = false;
+            std::string toast, nApp, nPage;
+            panelSess->subEngine->pollEvents(dirty, toast, wantNav, nApp, nPage, nForce);
+            return;
+        }
+#endif
         withSessionLooperScope(panelSess, [&]() {
             if (!panelSess->appId.empty()) falcon::setJSModuleContext(panelSess->appId);
             if (visible) {
@@ -9271,7 +10362,12 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
         mWindow.clearSlideOverlay();
         if (wasPullingToShow) {
             if (shouldOpen && !mProfile.topPanelAppId.empty()) {
-                launchApp(mProfile.topPanelAppId, "index");
+                std::string panelId, shadePage;
+                if (resolveSysUiTarget("shade", false, panelId, shadePage)) {
+                    launchApp(panelId, shadePage);
+                } else {
+                    launchApp(mProfile.topPanelAppId, "index");
+                }
             } else {
                 if (hadNotifiedShow && !mProfile.topPanelAppId.empty() &&
                     mCurrentAppId != mProfile.topPanelAppId) {

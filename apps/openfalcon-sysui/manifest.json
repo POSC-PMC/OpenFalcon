@@ -6,5 +6,18 @@
   "props": {
     "addDesktop": false,
     "supportUnInstall": false
+  },
+  "openfalcon": {
+    "role": "sysui",
+    "sysui": {
+      "shade": "index",
+      "tasks": "tasks",
+      "settings": "settings"
+    },
+    "permissions": [
+      "shell.sysui",
+      "shell.settings",
+      "shell.launcher"
+    ]
   }
 }

@@ -173,10 +173,18 @@ struct RuntimePlatformProfile {
 
 using DeviceProfile = RuntimePlatformProfile;
 
+struct AppSysUiPages {
+    std::string shade = "index";
+    std::string tasks;
+    std::string settings;
+};
+
 struct AppOpenFalconManifest {
     bool present = false;
     std::string runtime;         // "" | "quickjs" | "flutter-v1"
     std::string entry;           // Normalized relative path, e.g. "of_app/app.js" (empty => default "app.js")
+    std::string role;            // "" | "app" | "launcher" | "sysui"
+    AppSysUiPages sysui;
     int minApiLevel = 0;
     float designWidth = 0.0f;
     float designHeight = 240.0f; // Default strip design height for `spx` units
@@ -184,6 +192,26 @@ struct AppOpenFalconManifest {
     std::vector<std::string> permissions;
     std::vector<std::string> requiresCapabilities;
     std::vector<std::string> optionalCapabilities;
+
+    bool isLauncherRole() const { return role == "launcher"; }
+    bool isSysUiRole() const { return role == "sysui"; }
+    bool isShellProviderRole() const { return isLauncherRole() || isSysUiRole(); }
+    bool hasPermission(const std::string &perm) const {
+        if (perm.empty()) return true;
+        if (std::find(permissions.begin(), permissions.end(), perm) != permissions.end()) {
+            return true;
+        }
+        if (perm == "shell.launcher" && isLauncherRole()) return true;
+        if (perm == "shell.sysui" && isSysUiRole()) return true;
+        if (perm == "shell.settings" && isSysUiRole() && !sysui.settings.empty()) return true;
+        return false;
+    }
+};
+
+struct ShellPreferences {
+    std::string shellMode = "openfalcon";         // "openfalcon" | "stock"
+    std::string selectedHomeAppId = "openpen-home";
+    std::string selectedSysUiAppId = "openfalcon-sysui";
 };
 
 const RuntimePlatformProfile &activeDeviceProfile();
@@ -221,6 +249,9 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
                                              int stripOverride = -1);
 
 std::string shellPrefsPath(const RuntimePlatformProfile &prof = activeDeviceProfile());
+ShellPreferences loadShellPrefs(const RuntimePlatformProfile &prof = activeDeviceProfile());
+bool saveShellPrefs(const ShellPreferences &prefs, const RuntimePlatformProfile &prof = activeDeviceProfile());
+void applyShellPrefsToProfile(RuntimePlatformProfile &prof, const ShellPreferences &prefs);
 std::string loadShellModePref(const RuntimePlatformProfile &prof = activeDeviceProfile());
 bool saveShellModePref(const std::string &mode, const RuntimePlatformProfile &prof = activeDeviceProfile());
 void applyShellModeToProfile(RuntimePlatformProfile &prof, const std::string &mode);

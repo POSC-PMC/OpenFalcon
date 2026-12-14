@@ -55,6 +55,12 @@ static uint64_t g_imeSeq = 1;
 static uint64_t g_wifiScanSeq = 1;
 static uint64_t g_httpReqSeq = 1;
 
+bool checkCallerShellPermission(JSContext *ctx, const char *permSpec, const char *apiName) {
+    if (!g_hooks.checkShellPermission) return true;
+    const std::string caller = JQuick::getAppid(ctx);
+    return g_hooks.checkShellPermission(caller, permSpec ? permSpec : "", apiName ? apiName : "");
+}
+
 std::string resolveAppLocalPath(JSContext *ctx, const std::string &p);
 std::string resolveFsPath(JSContext *ctx, const std::string &p, bool forWrite = false);
 std::string extractOptStrProp(JSContext *ctx, JSValueConst v, const char *prop, const std::string &def = "");
@@ -603,8 +609,15 @@ JSValue buildGripConfigJsObject(JSContext *ctx, PenGripHand hand) {
     const std::string homeId = g_hooks.getHomeAppId ? g_hooks.getHomeAppId() : prof.defaultHomeAppId;
     const std::string panelId = g_hooks.getTopPanelAppId ? g_hooks.getTopPanelAppId() : prof.topPanelAppId;
     const std::string stockSetId = g_hooks.getStockSettingsAppId ? g_hooks.getStockSettingsAppId() : std::string("8080272425914438");
+    const ShellConfigSnapshot sc = g_hooks.getShellConfig ? g_hooks.getShellConfig() : ShellConfigSnapshot{};
+    const std::string selHome = !sc.selectedHomeAppId.empty() ? sc.selectedHomeAppId : loadShellPrefs(prof).selectedHomeAppId;
+    const std::string selSysUi = !sc.selectedSysUiAppId.empty() ? sc.selectedSysUiAppId : loadShellPrefs(prof).selectedSysUiAppId;
     JS_SetPropertyStr(ctx, obj, "homeAppId", JS_NewString(ctx, homeId.c_str()));
     JS_SetPropertyStr(ctx, obj, "topPanelAppId", JS_NewString(ctx, panelId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "selectedHomeAppId", JS_NewString(ctx, selHome.c_str()));
+    JS_SetPropertyStr(ctx, obj, "selectedHomeAppName", JS_NewString(ctx, sc.selectedHomeAppName.c_str()));
+    JS_SetPropertyStr(ctx, obj, "selectedSysUiAppId", JS_NewString(ctx, selSysUi.c_str()));
+    JS_SetPropertyStr(ctx, obj, "selectedSysUiAppName", JS_NewString(ctx, sc.selectedSysUiAppName.c_str()));
     JS_SetPropertyStr(ctx, obj, "stockHomeAppId", JS_NewString(ctx, prof.stockHomeAppId.c_str()));
     JS_SetPropertyStr(ctx, obj, "stockSettingsAppId", JS_NewString(ctx, stockSetId.c_str()));
     JS_SetPropertyStr(ctx, obj, "ocrStitchDirection", JS_NewString(ctx, ocrDir));
@@ -1374,7 +1387,8 @@ JSValue js_sound_pause(JSContext *ctx, JSValueConst, int argc, JSValueConst *arg
     if (uuid.empty()) {
         std::string callerApp = JQuick::getAppid(ctx);
         auto st = AudioPlayerEngine::instance().status();
-        if (!callerApp.empty() && callerApp != "openpen-home" && st.active && st.appId != callerApp) {
+        if (!callerApp.empty() && st.active && st.appId != callerApp &&
+            !checkCallerShellPermission(ctx, "shell.launcher|shell.sysui", "sound.pause")) {
             return JS_FALSE;
         }
     }
@@ -1387,7 +1401,8 @@ JSValue js_sound_resume(JSContext *ctx, JSValueConst, int argc, JSValueConst *ar
     if (uuid.empty()) {
         std::string callerApp = JQuick::getAppid(ctx);
         auto st = AudioPlayerEngine::instance().status();
-        if (!callerApp.empty() && callerApp != "openpen-home" && st.active && st.appId != callerApp) {
+        if (!callerApp.empty() && st.active && st.appId != callerApp &&
+            !checkCallerShellPermission(ctx, "shell.launcher|shell.sysui", "sound.resume")) {
             return JS_FALSE;
         }
     }
@@ -1401,8 +1416,12 @@ JSValue js_sound_stop(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv
         return JS_NewBool(ctx, AudioPlayerEngine::instance().stop(uuid));
     }
     std::string callerApp = JQuick::getAppid(ctx);
-    if (callerApp.empty() || callerApp == "openpen-home") {
-        return JS_NewBool(ctx, AudioPlayerEngine::instance().stop(""));
+    if (callerApp.empty() ||
+        checkCallerShellPermission(ctx, "shell.launcher|shell.sysui", "sound.stop")) {
+        auto st = AudioPlayerEngine::instance().status();
+        if (callerApp.empty() || !st.active || st.appId != callerApp) {
+            return JS_NewBool(ctx, AudioPlayerEngine::instance().stop(""));
+        }
     }
     AudioPlayerEngine::instance().stopForApp(callerApp);
     return JS_TRUE;
@@ -2626,6 +2645,7 @@ JSValue js_am_startApp(JSContext *ctx, JSValueConst, int argc, JSValueConst *arg
 
 JSValue js_pm_uninstall(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     if (!g_pkg || argc < 1) return JS_FALSE;
+    if (!checkCallerShellPermission(ctx, "shell.settings", "pm.uninstall")) return JS_FALSE;
     const char *id = JS_ToCString(ctx, argv[0]);
     std::string err;
     bool ok = false;
@@ -2708,6 +2728,11 @@ JSValue js_pm_stopApp(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv
         appId = extractOptStrProp(ctx, argv[0], "appid", extractOptStrProp(ctx, argv[0], "appID", ""));
     }
     if (appId.empty()) return JS_FALSE;
+    const std::string callerApp = JQuick::getAppid(ctx);
+    if (!callerApp.empty() && callerApp != appId &&
+        !checkCallerShellPermission(ctx, "shell.launcher|shell.sysui", "pm.stopApp")) {
+        return JS_FALSE;
+    }
     if (g_hooks.stopAudioForApp) g_hooks.stopAudioForApp(appId);
     bool ok = g_hooks.stopApp ? g_hooks.stopApp(appId) : false;
     return JS_NewBool(ctx, ok);
@@ -5735,8 +5760,15 @@ JSValue js_openfalcon_getRuntimeInfo(JSContext *ctx, JSValueConst, int argc, JSV
     const std::string homeId = g_hooks.getHomeAppId ? g_hooks.getHomeAppId() : prof.defaultHomeAppId;
     const std::string panelId = g_hooks.getTopPanelAppId ? g_hooks.getTopPanelAppId() : prof.topPanelAppId;
     const std::string stockSetId = g_hooks.getStockSettingsAppId ? g_hooks.getStockSettingsAppId() : std::string("8080272425914438");
+    const ShellConfigSnapshot sc = g_hooks.getShellConfig ? g_hooks.getShellConfig() : ShellConfigSnapshot{};
+    const std::string selHome = !sc.selectedHomeAppId.empty() ? sc.selectedHomeAppId : loadShellPrefs(prof).selectedHomeAppId;
+    const std::string selSysUi = !sc.selectedSysUiAppId.empty() ? sc.selectedSysUiAppId : loadShellPrefs(prof).selectedSysUiAppId;
     JS_SetPropertyStr(ctx, obj, "homeAppId", JS_NewString(ctx, homeId.c_str()));
     JS_SetPropertyStr(ctx, obj, "topPanelAppId", JS_NewString(ctx, panelId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "selectedHomeAppId", JS_NewString(ctx, selHome.c_str()));
+    JS_SetPropertyStr(ctx, obj, "selectedHomeAppName", JS_NewString(ctx, sc.selectedHomeAppName.c_str()));
+    JS_SetPropertyStr(ctx, obj, "selectedSysUiAppId", JS_NewString(ctx, selSysUi.c_str()));
+    JS_SetPropertyStr(ctx, obj, "selectedSysUiAppName", JS_NewString(ctx, sc.selectedSysUiAppName.c_str()));
     JS_SetPropertyStr(ctx, obj, "stockHomeAppId", JS_NewString(ctx, prof.stockHomeAppId.c_str()));
     JS_SetPropertyStr(ctx, obj, "stockSettingsAppId", JS_NewString(ctx, stockSetId.c_str()));
     JS_SetPropertyStr(ctx, obj, "gpuAccelerated", JS_NewBool(ctx, gpuOk));
@@ -5881,8 +5913,15 @@ JSValue js_openfalcon_getSystemSnapshot(JSContext *ctx, JSValueConst, int argc, 
     const std::string homeId = g_hooks.getHomeAppId ? g_hooks.getHomeAppId() : prof.defaultHomeAppId;
     const std::string panelId = g_hooks.getTopPanelAppId ? g_hooks.getTopPanelAppId() : prof.topPanelAppId;
     const std::string stockSetId = g_hooks.getStockSettingsAppId ? g_hooks.getStockSettingsAppId() : std::string("8080272425914438");
+    const ShellConfigSnapshot sc = g_hooks.getShellConfig ? g_hooks.getShellConfig() : ShellConfigSnapshot{};
+    const std::string selHome = !sc.selectedHomeAppId.empty() ? sc.selectedHomeAppId : loadShellPrefs(prof).selectedHomeAppId;
+    const std::string selSysUi = !sc.selectedSysUiAppId.empty() ? sc.selectedSysUiAppId : loadShellPrefs(prof).selectedSysUiAppId;
     JS_SetPropertyStr(ctx, obj, "homeAppId", JS_NewString(ctx, homeId.c_str()));
     JS_SetPropertyStr(ctx, obj, "topPanelAppId", JS_NewString(ctx, panelId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "selectedHomeAppId", JS_NewString(ctx, selHome.c_str()));
+    JS_SetPropertyStr(ctx, obj, "selectedHomeAppName", JS_NewString(ctx, sc.selectedHomeAppName.c_str()));
+    JS_SetPropertyStr(ctx, obj, "selectedSysUiAppId", JS_NewString(ctx, selSysUi.c_str()));
+    JS_SetPropertyStr(ctx, obj, "selectedSysUiAppName", JS_NewString(ctx, sc.selectedSysUiAppName.c_str()));
     JS_SetPropertyStr(ctx, obj, "stockHomeAppId", JS_NewString(ctx, prof.stockHomeAppId.c_str()));
     JS_SetPropertyStr(ctx, obj, "stockSettingsAppId", JS_NewString(ctx, stockSetId.c_str()));
     JS_SetPropertyStr(ctx, obj, "shellMode", JS_NewString(ctx, mode.c_str()));
@@ -5940,18 +5979,27 @@ JSValue js_openfalcon_setGripHand(JSContext *ctx, JSValueConst, int argc, JSValu
 }
 
 JSValue js_openfalcon_setWifiEnabled(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!checkCallerShellPermission(ctx, "shell.sysui|shell.settings", "openfalcon.setWifiEnabled")) {
+        return JS_FALSE;
+    }
     bool en = true;
     if (argc >= 1) en = (JS_ToBool(ctx, argv[0]) > 0);
     return JS_NewBool(ctx, DeviceHalHub::instance().setWifiEnabled(en));
 }
 
 JSValue js_openfalcon_setBluetoothEnabled(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!checkCallerShellPermission(ctx, "shell.sysui|shell.settings", "openfalcon.setBluetoothEnabled")) {
+        return JS_FALSE;
+    }
     bool en = true;
     if (argc >= 1) en = (JS_ToBool(ctx, argv[0]) > 0);
     return JS_NewBool(ctx, DeviceHalHub::instance().setBluetoothEnabled(en));
 }
 
 JSValue js_openfalcon_setManualSpeakerOverride(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!checkCallerShellPermission(ctx, "shell.sysui|shell.settings", "openfalcon.setManualSpeakerOverride")) {
+        return JS_FALSE;
+    }
     bool force = false;
     if (argc >= 1) force = (JS_ToBool(ctx, argv[0]) > 0);
     return JS_NewBool(ctx, DeviceHalHub::instance().setManualSpeakerOverride(force));
@@ -5963,6 +6011,9 @@ JSValue js_openfalcon_getMediaSession(JSContext *ctx, JSValueConst, int, JSValue
 
 JSValue js_openfalcon_dispatchMediaControl(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     if (argc < 1) return JS_FALSE;
+    if (!checkCallerShellPermission(ctx, "shell.launcher|shell.sysui", "openfalcon.dispatchMediaControl")) {
+        return JS_FALSE;
+    }
     std::string actStr;
     if (JS_IsString(argv[0])) {
         const char *cs = JS_ToCString(ctx, argv[0]);
@@ -6084,17 +6135,39 @@ JSValue js_openfalcon_dismissNotification(JSContext *ctx, JSValueConst, int argc
     if (argc < 1) return JS_FALSE;
     double d = 0.0;
     if (JS_ToFloat64(ctx, &d, argv[0]) != 0 || d <= 0.0) return JS_FALSE;
-    return JS_NewBool(ctx, NotificationCenter::instance().dismiss(static_cast<uint64_t>(d)));
+    const uint64_t targetId = static_cast<uint64_t>(d);
+    const std::string caller = JQuick::getAppid(ctx);
+    if (!caller.empty()) {
+        bool ownedByCaller = false;
+        const auto items = NotificationCenter::instance().list();
+        for (const auto &it : items) {
+            if (it.id == targetId) {
+                ownedByCaller = (it.appId == caller);
+                break;
+            }
+        }
+        if (!ownedByCaller &&
+            !checkCallerShellPermission(ctx, "shell.sysui|shell.settings", "openfalcon.dismissNotification")) {
+            return JS_FALSE;
+        }
+    }
+    return JS_NewBool(ctx, NotificationCenter::instance().dismiss(targetId));
 }
 
 JSValue js_openfalcon_clearNotifications(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!checkCallerShellPermission(ctx, "shell.sysui|shell.settings", "openfalcon.clearNotifications")) {
+        return JS_FALSE;
+    }
     bool incOngoing = false;
     if (argc >= 1) incOngoing = (JS_ToBool(ctx, argv[0]) > 0);
     NotificationCenter::instance().clearAll(incOngoing);
     return JS_TRUE;
 }
 
-JSValue js_openfalcon_markNotificationsRead(JSContext *, JSValueConst, int, JSValueConst *) {
+JSValue js_openfalcon_markNotificationsRead(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    if (!checkCallerShellPermission(ctx, "shell.sysui|shell.settings", "openfalcon.markNotificationsRead")) {
+        return JS_FALSE;
+    }
     NotificationCenter::instance().markAllRead();
     return JS_TRUE;
 }
@@ -6117,6 +6190,7 @@ JSValue js_openfalcon_openMultitasking(JSContext *ctx, JSValueConst, int, JSValu
 
 JSValue js_openfalcon_openSystemSettings(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     std::string tab;
+    bool forceBuiltin = false;
     if (argc >= 1 && JS_IsString(argv[0])) {
         const char *cs = JS_ToCString(ctx, argv[0]);
         if (cs) {
@@ -6124,7 +6198,32 @@ JSValue js_openfalcon_openSystemSettings(JSContext *ctx, JSValueConst, int argc,
             JS_FreeCString(ctx, cs);
         }
     }
+    if (argc >= 2 && JS_IsObject(argv[1])) {
+        JSValue fb = JS_GetPropertyStr(ctx, argv[1], "forceBuiltin");
+        if (JS_IsBool(fb)) forceBuiltin = (JS_ToBool(ctx, fb) > 0);
+        JS_FreeValue(ctx, fb);
+    } else if (argc >= 1 && JS_IsObject(argv[0])) {
+        tab = extractOptStrProp(ctx, argv[0], "tab", "");
+        JSValue fb = JS_GetPropertyStr(ctx, argv[0], "forceBuiltin");
+        if (JS_IsBool(fb)) forceBuiltin = (JS_ToBool(ctx, fb) > 0);
+        JS_FreeValue(ctx, fb);
+    }
+    if (forceBuiltin && g_hooks.openBuiltinSystemSettings) {
+        return JS_NewBool(ctx, g_hooks.openBuiltinSystemSettings(tab));
+    }
     return JS_NewBool(ctx, g_hooks.openSystemSettings && g_hooks.openSystemSettings(tab));
+}
+
+JSValue js_openfalcon_openBuiltinSystemSettings(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string tab;
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        const char *cs = JS_ToCString(ctx, argv[0]);
+        if (cs) {
+            tab = cs;
+            JS_FreeCString(ctx, cs);
+        }
+    }
+    return JS_NewBool(ctx, g_hooks.openBuiltinSystemSettings && g_hooks.openBuiltinSystemSettings(tab));
 }
 
 JSValue js_openfalcon_openStockSettings(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
@@ -6141,20 +6240,166 @@ JSValue js_openfalcon_openStockSettings(JSContext *ctx, JSValueConst, int argc, 
     return JS_NewBool(ctx, g_hooks.openStockSettings && g_hooks.openStockSettings(page));
 }
 
+JSValue buildShellProviderJsObj(JSContext *ctx, const ShellProviderInfo &sp) {
+    JSValue item = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, item, "appid", JS_NewString(ctx, sp.appid.c_str()));
+    JS_SetPropertyStr(ctx, item, "appName", JS_NewString(ctx, sp.appName.c_str()));
+    JS_SetPropertyStr(ctx, item, "version", JS_NewString(ctx, sp.version.c_str()));
+    JS_SetPropertyStr(ctx, item, "icon", JS_NewString(ctx, sp.iconPath.c_str()));
+    JS_SetPropertyStr(ctx, item, "role", JS_NewString(ctx, sp.role.c_str()));
+    JS_SetPropertyStr(ctx, item, "runtime", JS_NewString(ctx, sp.runtime.c_str()));
+    JS_SetPropertyStr(ctx, item, "isBuiltin", JS_NewBool(ctx, sp.isBuiltin));
+    JSValue sysuiObj = JS_NewObject(ctx);
+    if (sp.role == "sysui") {
+        JS_SetPropertyStr(ctx, sysuiObj, "shade", JS_NewString(ctx, sp.shadePage.c_str()));
+        JS_SetPropertyStr(ctx, sysuiObj, "tasks", JS_NewString(ctx, sp.tasksPage.c_str()));
+        JS_SetPropertyStr(ctx, sysuiObj, "settings", JS_NewString(ctx, sp.settingsPage.c_str()));
+    }
+    JS_SetPropertyStr(ctx, item, "sysui", sysuiObj);
+    return item;
+}
+
+JSValue buildShellConfigJsObj(JSContext *ctx) {
+    const auto &prof = activeDeviceProfile();
+    ShellConfigSnapshot sc;
+    if (g_hooks.getShellConfig) {
+        sc = g_hooks.getShellConfig();
+    } else {
+        const ShellPreferences prefs = loadShellPrefs(prof);
+        sc.shellMode = prefs.shellMode;
+        sc.stockShellAvailable = !prof.stockHomeAppId.empty();
+        sc.activeHomeAppId = prof.defaultHomeAppId;
+        sc.selectedHomeAppId = prefs.selectedHomeAppId;
+        sc.selectedHomeAppName = prefs.selectedHomeAppId;
+        sc.activeSysUiAppId = prof.topPanelAppId;
+        sc.selectedSysUiAppId = prefs.selectedSysUiAppId;
+        sc.selectedSysUiAppName = prefs.selectedSysUiAppId;
+        sc.stockHomeAppId = prof.stockHomeAppId;
+    }
+
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "shellMode", JS_NewString(ctx, sc.shellMode.c_str()));
+    JS_SetPropertyStr(ctx, obj, "stockShellAvailable", JS_NewBool(ctx, sc.stockShellAvailable));
+    JS_SetPropertyStr(ctx, obj, "activeHomeAppId", JS_NewString(ctx, sc.activeHomeAppId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "selectedHomeAppId", JS_NewString(ctx, sc.selectedHomeAppId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "selectedHomeAppName", JS_NewString(ctx, sc.selectedHomeAppName.c_str()));
+    JS_SetPropertyStr(ctx, obj, "activeSysUiAppId", JS_NewString(ctx, sc.activeSysUiAppId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "selectedSysUiAppId", JS_NewString(ctx, sc.selectedSysUiAppId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "selectedSysUiAppName", JS_NewString(ctx, sc.selectedSysUiAppName.c_str()));
+    JS_SetPropertyStr(ctx, obj, "stockHomeAppId", JS_NewString(ctx, sc.stockHomeAppId.c_str()));
+
+    JSValue lArr = JS_NewArray(ctx);
+    for (uint32_t i = 0; i < sc.launchers.size(); ++i) {
+        JS_SetPropertyUint32(ctx, lArr, i, buildShellProviderJsObj(ctx, sc.launchers[i]));
+    }
+    JS_SetPropertyStr(ctx, obj, "launchers", lArr);
+
+    JSValue sArr = JS_NewArray(ctx);
+    for (uint32_t i = 0; i < sc.sysuis.size(); ++i) {
+        JS_SetPropertyUint32(ctx, sArr, i, buildShellProviderJsObj(ctx, sc.sysuis[i]));
+    }
+    JS_SetPropertyStr(ctx, obj, "sysuis", sArr);
+    return obj;
+}
+
+JSValue js_openfalcon_getShellConfig(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    return buildShellConfigJsObj(ctx);
+}
+
+JSValue js_openfalcon_listShellProviders(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string roleFilter;
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        const char *cs = JS_ToCString(ctx, argv[0]);
+        if (cs) {
+            roleFilter = cs;
+            JS_FreeCString(ctx, cs);
+        }
+        if (roleFilter == "desktop") roleFilter = "launcher";
+    }
+    const ShellConfigSnapshot sc = g_hooks.getShellConfig ? g_hooks.getShellConfig() : ShellConfigSnapshot{};
+    JSValue arr = JS_NewArray(ctx);
+    uint32_t idx = 0;
+    if (roleFilter.empty() || roleFilter == "launcher") {
+        for (const auto &sp : sc.launchers) {
+            JS_SetPropertyUint32(ctx, arr, idx++, buildShellProviderJsObj(ctx, sp));
+        }
+    }
+    if (roleFilter.empty() || roleFilter == "sysui") {
+        for (const auto &sp : sc.sysuis) {
+            JS_SetPropertyUint32(ctx, arr, idx++, buildShellProviderJsObj(ctx, sp));
+        }
+    }
+    return arr;
+}
+
 JSValue js_openfalcon_getShellMode(JSContext *ctx, JSValueConst, int, JSValueConst *) {
     std::string mode = g_hooks.getShellMode ? g_hooks.getShellMode() : loadShellModePref();
     return JS_NewString(ctx, mode.c_str());
 }
 
 JSValue js_openfalcon_setShellMode(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    if (argc < 1) return JS_FALSE;
-    std::string mode;
-    if (JS_IsString(argv[0])) {
+    if (!checkCallerShellPermission(ctx, "shell.launcher|shell.sysui", "openfalcon.setShellMode")) {
+        return JS_FALSE;
+    }
+    std::string mode = "toggle";
+    if (argc >= 1 && JS_IsString(argv[0])) {
         const char *cs = JS_ToCString(ctx, argv[0]);
         if (cs) { mode = cs; JS_FreeCString(ctx, cs); }
     }
+    if (mode == "custom") mode = "openfalcon";
+    if (mode == "toggle") {
+        const std::string cur = g_hooks.getShellMode ? g_hooks.getShellMode() : loadShellModePref();
+        mode = (cur == "stock") ? "openfalcon" : "stock";
+    }
     if (mode != "stock" && mode != "openfalcon") return JS_FALSE;
     bool ok = g_hooks.setShellMode ? g_hooks.setShellMode(mode) : saveShellModePref(mode);
+    return JS_NewBool(ctx, ok);
+}
+
+JSValue js_openfalcon_switchDesktop(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    if (!checkCallerShellPermission(ctx, "shell.launcher|shell.sysui", "openfalcon.switchDesktop")) {
+        return JS_FALSE;
+    }
+    if (argc < 1 || JS_IsUndefined(argv[0]) || JS_IsNull(argv[0])) {
+        JSValue arg = JS_NewString(ctx, "toggle");
+        JSValue r = js_openfalcon_setShellMode(ctx, thisVal, 1, &arg);
+        JS_FreeValue(ctx, arg);
+        return r;
+    }
+    return js_openfalcon_setShellMode(ctx, thisVal, argc, argv);
+}
+
+JSValue js_openfalcon_selectHomeApp(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1 || !JS_IsString(argv[0])) return JS_FALSE;
+    if (!checkCallerShellPermission(ctx, "shell.settings", "openfalcon.selectHomeApp")) {
+        return JS_FALSE;
+    }
+    const char *cs = JS_ToCString(ctx, argv[0]);
+    std::string appId = cs ? cs : "";
+    if (cs) JS_FreeCString(ctx, cs);
+    if (appId.empty()) return JS_FALSE;
+    bool activateNow = true;
+    if (argc >= 2 && JS_IsBool(argv[1])) {
+        activateNow = (JS_ToBool(ctx, argv[1]) > 0);
+    } else if (argc >= 2 && JS_IsObject(argv[1])) {
+        JSValue av = JS_GetPropertyStr(ctx, argv[1], "activateNow");
+        if (JS_IsBool(av)) activateNow = (JS_ToBool(ctx, av) > 0);
+        JS_FreeValue(ctx, av);
+    }
+    bool ok = g_hooks.selectHomeApp ? g_hooks.selectHomeApp(appId, activateNow) : false;
+    return JS_NewBool(ctx, ok);
+}
+
+JSValue js_openfalcon_selectSysUiApp(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1 || !JS_IsString(argv[0])) return JS_FALSE;
+    if (!checkCallerShellPermission(ctx, "shell.settings", "openfalcon.selectSysUiApp")) {
+        return JS_FALSE;
+    }
+    const char *cs = JS_ToCString(ctx, argv[0]);
+    std::string appId = cs ? cs : "";
+    if (cs) JS_FreeCString(ctx, cs);
+    if (appId.empty()) return JS_FALSE;
+    bool ok = g_hooks.selectSysUiApp ? g_hooks.selectSysUiApp(appId) : false;
     return JS_NewBool(ctx, ok);
 }
 
@@ -6202,6 +6447,9 @@ JSValue js_openfalcon_listAppsWithVisibility(JSContext *ctx, JSValueConst, int, 
 
 JSValue js_openfalcon_setAppVisibility(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     if (!g_pkg || argc < 2 || !JS_IsObject(argv[1])) return JS_FALSE;
+    if (!checkCallerShellPermission(ctx, "shell.settings", "openfalcon.setAppVisibility")) {
+        return JS_FALSE;
+    }
     std::string appId;
     if (JS_IsString(argv[0])) {
         const char *cs = JS_ToCString(ctx, argv[0]);
@@ -6234,6 +6482,9 @@ JSValue js_openfalcon_setAppVisibility(JSContext *ctx, JSValueConst, int argc, J
 
 JSValue js_openfalcon_hideOpenFalconOnlyOnStock(JSContext *ctx, JSValueConst, int, JSValueConst *) {
     if (!g_pkg) return JS_FALSE;
+    if (!checkCallerShellPermission(ctx, "shell.settings", "openfalcon.hideOpenFalconOnlyOnStock")) {
+        return JS_FALSE;
+    }
     bool ok = g_pkg->hideOpenFalconExclusiveOnStock(ctx);
     JSValue g = JS_GetGlobalObject(ctx);
     JSValue notifyFn = JS_GetPropertyStr(ctx, g, "__of_notify_pkg_registry_changed");
@@ -6360,6 +6611,9 @@ JSValue js_openfalcon_getGuardrailPolicy(JSContext *ctx, JSValueConst, int, JSVa
 }
 
 JSValue js_openfalcon_setGuardrailPolicy(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!checkCallerShellPermission(ctx, "shell.settings", "openfalcon.setGuardrailPolicy")) {
+        return JS_FALSE;
+    }
     if (argc >= 1 && JS_IsObject(argv[0])) {
         RuntimeGuardrailPolicy cur = getRuntimeGuardrailPolicy();
         bool hasMode = false;
@@ -6420,6 +6674,9 @@ JSValue js_openfalcon_setAppRuntimePolicy(JSContext *ctx, JSValueConst, int argc
     if (argc < 2 || !JS_IsString(argv[0]) || !JS_IsObject(argv[1])) {
         return JS_FALSE;
     }
+    if (!checkCallerShellPermission(ctx, "shell.settings", "openfalcon.setAppRuntimePolicy")) {
+        return JS_FALSE;
+    }
     const char *cs = JS_ToCString(ctx, argv[0]);
     std::string appId(cs ? cs : "");
     if (cs) JS_FreeCString(ctx, cs);
@@ -6451,18 +6708,29 @@ JSValue js_openfalcon_setAppRuntimePolicy(JSContext *ctx, JSValueConst, int argc
 }
 
 JSValue js_openfalcon_reapInputGrabs(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    if (!checkCallerShellPermission(ctx, "shell.settings", "openfalcon.reapInputGrabs")) {
+        return JS_FALSE;
+    }
     int reaped = reapStrayInputGrabs("manual_ui");
     JSValue obj = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, obj, "reaped", JS_NewInt32(ctx, reaped));
     return obj;
 }
 
-JSValue js_openfalcon_clearGuardrailEvents(JSContext *, JSValueConst, int, JSValueConst *) {
+JSValue js_openfalcon_clearGuardrailEvents(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    if (!checkCallerShellPermission(ctx, "shell.settings", "openfalcon.clearGuardrailEvents")) {
+        return JS_FALSE;
+    }
     clearGuardrailEvents();
     return JS_TRUE;
 }
 
 JSValue js_openfalcon_switchToStockRuntime(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    if (!checkCallerShellPermission(ctx, "shell.settings", "openfalcon.switchToStockRuntime")) {
+        JSValue obj = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, obj, "ok", JS_FALSE);
+        return obj;
+    }
     const char *sockEnv = std::getenv("OPENFALCON_AGENT_SOCKET");
     const char *sockPath = (sockEnv && sockEnv[0]) ? sockEnv : "/tmp/of-agent.sock";
     int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -6511,10 +6779,16 @@ JSModuleDef *loadOpenFalconModule(JSContext *ctx, const char *name) {
         {"closeControlShade", js_openfalcon_closeControlShade, 0},
         {"goHome", js_openfalcon_goHome, 0},
         {"openMultitasking", js_openfalcon_openMultitasking, 0},
-        {"openSystemSettings", js_openfalcon_openSystemSettings, 1},
+        {"openSystemSettings", js_openfalcon_openSystemSettings, 2},
+        {"openBuiltinSystemSettings", js_openfalcon_openBuiltinSystemSettings, 1},
         {"openStockSettings", js_openfalcon_openStockSettings, 1},
+        {"getShellConfig", js_openfalcon_getShellConfig, 0},
+        {"listShellProviders", js_openfalcon_listShellProviders, 1},
         {"getShellMode", js_openfalcon_getShellMode, 0},
         {"setShellMode", js_openfalcon_setShellMode, 1},
+        {"switchDesktop", js_openfalcon_switchDesktop, 1},
+        {"selectHomeApp", js_openfalcon_selectHomeApp, 2},
+        {"selectSysUiApp", js_openfalcon_selectSysUiApp, 1},
         {"listAppsWithVisibility", js_openfalcon_listAppsWithVisibility, 0},
         {"setAppVisibility", js_openfalcon_setAppVisibility, 2},
         {"hideOpenFalconOnlyOnStock", js_openfalcon_hideOpenFalconOnlyOnStock, 0},

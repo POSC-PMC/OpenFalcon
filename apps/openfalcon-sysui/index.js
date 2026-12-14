@@ -542,12 +542,16 @@ export default {
       $falcon.toast((next === "right" ? "右手握持" : "左手握持") + (rot === 180 ? " (180°)" : ""));
     },
     switchShell() {
-      if (this.snap && this.snap.shellMode === "stock") {
-        ofMod.setShellMode("openfalcon");
-      } else if (this.snap && this.snap.stockShellAvailable) {
-        ofMod.setShellMode("stock");
-      } else {
+      if (this.snap && !this.snap.stockShellAvailable) {
         this.openSettings("desktop");
+        return;
+      }
+      if (ofMod.switchDesktop) {
+        ofMod.switchDesktop("toggle");
+      } else if (this.snap && this.snap.shellMode === "stock") {
+        ofMod.setShellMode("openfalcon");
+      } else {
+        ofMod.setShellMode("stock");
       }
     },
     goHome() {

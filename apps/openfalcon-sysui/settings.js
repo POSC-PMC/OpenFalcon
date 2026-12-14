@@ -95,6 +95,16 @@ export default {
         shellMode: "openfalcon",
         stockShellAvailable: true
       },
+      shellConfig: {
+        shellMode: "openfalcon",
+        stockShellAvailable: false,
+        selectedHomeAppId: "openpen-home",
+        selectedHomeAppName: "OpenFalcon 桌面",
+        selectedSysUiAppId: "openfalcon-sysui",
+        selectedSysUiAppName: "控制与通知中心",
+        launchers: [],
+        sysuis: []
+      },
       visApps: [],
       guardPolicy: {
         globalMode: "enforce",
@@ -149,6 +159,10 @@ export default {
     },
     reload() {
       this.reloadSnapshotOnly();
+      try {
+        const sc = ofMod.getShellConfig ? ofMod.getShellConfig() : null;
+        if (sc) this.shellConfig = sc;
+      } catch (_) {}
       try {
         const list = ofMod.listAppsWithVisibility ? ofMod.listAppsWithVisibility() : [];
         this.visApps = Array.isArray(list) ? list : [];
@@ -287,6 +301,19 @@ export default {
     },
     switchShell(mode) {
       ofMod.setShellMode(mode);
+    },
+    selectLauncher(appid) {
+      if (!appid || !ofMod.selectHomeApp) return;
+      const activateNow = !(this.snap && this.snap.shellMode === "stock");
+      ofMod.selectHomeApp(appid, { activateNow: activateNow });
+      setTimeout(() => this.reload(), 120);
+      $falcon.toast("已选择桌面: " + appid);
+    },
+    selectSysUi(appid) {
+      if (!appid || !ofMod.selectSysUiApp) return;
+      ofMod.selectSysUiApp(appid);
+      setTimeout(() => this.reload(), 120);
+      $falcon.toast("已选择控制中心: " + appid);
     },
     restoreStockRuntime() {
       const r = ofMod.switchToStockRuntime();
@@ -614,19 +641,30 @@ export default {
         ])
       );
     } else if (this.activeTab === "desktop") {
+      const sc = this.shellConfig || {};
+      const launchers = Array.isArray(sc.launchers) ? sc.launchers : [];
+      const sysuis = Array.isArray(sc.sysuis) ? sc.sysuis : [];
+      const selHomeId = sc.selectedHomeAppId || s.selectedHomeAppId || "openpen-home";
+      const selHomeName = sc.selectedHomeAppName || s.selectedHomeAppName || selHomeId;
+      const selSysUiId = sc.selectedSysUiAppId || s.selectedSysUiAppId || "openfalcon-sysui";
+      const selSysUiName = sc.selectedSysUiAppName || s.selectedSysUiAppName || selSysUiId;
+      const isStockMode = s.shellMode === "stock";
+
       contentCards.push(
         h("div", { key: "shell_mode", staticClass: ["card"], style: m.cardStyle }, [
           h("div", { staticClass: ["rowBetween"] }, [
             h("div", { staticClass: ["colText"], style: m.colTextStyle }, [
-              h("text", { staticClass: ["title"], style: m.titleStyle }, ["默认桌面与运行环境"]),
-              h("text", { staticClass: ["sub"], style: m.subStyle }, ["支持 OpenFalcon 桌面与原厂桌面秒切；也可在原厂桌面隐藏 OpenFalcon 专属应用"])
+              h("text", { staticClass: ["title"], style: m.titleStyle }, ["桌面切换与运行环境"]),
+              h("text", { staticClass: ["sub"], style: m.subStyle }, [
+                "当前: " + (isStockMode ? "原厂桌面" : selHomeName) + " · 切换在原厂桌面与所选三方桌面之间进行"
+              ])
             ]),
             h("div", { staticClass: ["btnRow"], style: m.btnRowStyle }, [
               s.stockShellAvailable ? h("div", {
                 staticClass: ["chipActive"],
                 style: m.chipStyle,
-                on: { click: () => this.switchShell("stock") }
-              }, [h("text", { staticClass: ["chipTxtDark"], style: m.chipTxtStyle }, ["切原厂桌面"])]) : null,
+                on: { click: () => this.switchShell(isStockMode ? "openfalcon" : "stock") }
+              }, [h("text", { staticClass: ["chipTxtDark"], style: m.chipTxtStyle }, [isStockMode ? "切所选桌面" : "切原厂桌面"])]) : null,
               h("div", {
                 staticClass: ["chip"],
                 style: m.chipStyle,
@@ -639,6 +677,47 @@ export default {
               }, [h("text", { staticClass: ["chipTxtWarn"], style: m.chipTxtStyle }, ["退回原厂系统"])])
             ])
           ])
+        ]),
+        h("div", { key: "shell_launcher_pick", staticClass: ["card"], style: m.cardStyle }, [
+          h("text", { staticClass: ["title"], style: m.titleStyle }, ["三方桌面选择 · " + selHomeName]),
+          h("text", { staticClass: ["sub"], style: m.subStyle }, ["安装声明 openfalcon.role=\"launcher\" 的应用即可在此选用"]),
+          h("div", { staticClass: ["btnRow"], style: { marginTop: m.ultraCompact ? "5px" : "8px", flexWrap: "wrap" } },
+            launchers.map((l) => {
+              const active = l.appid === selHomeId;
+              return h("div", {
+                key: "ln_" + l.appid,
+                staticClass: [active ? "chipActive" : "chip"],
+                style: mkChipStyle({ marginLeft: "0px", marginRight: m.ultraCompact ? "4px" : "6px" }),
+                on: { click: () => this.selectLauncher(l.appid) }
+              }, [
+                h("text", { staticClass: [active ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, [
+                  (l.appName || l.appid) + (l.isBuiltin ? " (默认)" : "")
+                ])
+              ]);
+            })
+          )
+        ]),
+        h("div", { key: "shell_sysui_pick", staticClass: ["card"], style: m.cardStyle }, [
+          h("text", { staticClass: ["title"], style: m.titleStyle }, ["控制中心 (SysUI) 选择 · " + selSysUiName]),
+          h("text", { staticClass: ["sub"], style: m.subStyle }, ["支持接管下拉控制栏、多任务或设置；未实现的子页面自动回退内置"]),
+          h("div", { staticClass: ["btnRow"], style: { marginTop: m.ultraCompact ? "5px" : "8px", flexWrap: "wrap" } },
+            sysuis.map((su) => {
+              const active = su.appid === selSysUiId;
+              const caps = ["控制栏"];
+              if (su.sysui && su.sysui.tasks) caps.push("多任务");
+              if (su.sysui && su.sysui.settings) caps.push("设置");
+              return h("div", {
+                key: "su_" + su.appid,
+                staticClass: [active ? "chipActive" : "chip"],
+                style: mkChipStyle({ marginLeft: "0px", marginRight: m.ultraCompact ? "4px" : "6px" }),
+                on: { click: () => this.selectSysUi(su.appid) }
+              }, [
+                h("text", { staticClass: [active ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, [
+                  (su.appName || su.appid) + " [" + caps.join("/") + "]"
+                ])
+              ]);
+            })
+          )
         ])
       );
       for (let i = 0; i < this.visApps.length; i++) {

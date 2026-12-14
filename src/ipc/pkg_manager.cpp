@@ -383,7 +383,12 @@ std::string jsValueToCompactJson(JSContext *ctx, JSValueConst v) {
 bool isSystemShellOrOverlayAppId(const std::string &appId) {
     if (appId.empty()) return true;
     const auto &prof = activeDeviceProfile();
+    const auto prefs = loadShellPrefs(prof);
     if (appId == "openpen-home" || appId == "openfalcon-sysui" ||
+        (!prof.defaultHomeAppId.empty() && appId == prof.defaultHomeAppId) ||
+        (!prof.topPanelAppId.empty() && appId == prof.topPanelAppId) ||
+        (!prefs.selectedHomeAppId.empty() && appId == prefs.selectedHomeAppId) ||
+        (!prefs.selectedSysUiAppId.empty() && appId == prefs.selectedSysUiAppId) ||
         (!prof.stockHomeAppId.empty() && appId == prof.stockHomeAppId) ||
         (!prof.stockTopPanelAppId.empty() && appId == prof.stockTopPanelAppId) ||
         appId == "8080222437664451" || appId == "8080222501178405" ||
@@ -548,7 +553,8 @@ bool isOpenFalconExclusiveManifest(const std::string &appId,
     AppOpenFalconManifest ofm = parseAppOpenFalconManifest(pkgDir);
     if (outRuntime) *outRuntime = ofm.runtime;
     if (!ofm.present) return false;
-    if (ofm.runtime == "flutter-v1" || !ofm.requiresCapabilities.empty() || ofm.minApiLevel > 0) {
+    if (ofm.isShellProviderRole() || ofm.runtime == "flutter-v1" ||
+        !ofm.requiresCapabilities.empty() || ofm.minApiLevel > 0) {
         return true;
     }
     return appId == "org.openpen.starter";
@@ -559,6 +565,9 @@ bool evaluateEffectiveDesktopVisibility(const std::string &appId,
                                         const std::string &pkgDir,
                                         const std::string &shellMode) {
     if (isSystemShellOrOverlayAppId(appId)) return false;
+    if (!pkgDir.empty() && parseAppOpenFalconManifest(pkgDir).isShellProviderRole()) {
+        return false;
+    }
     const std::string mode = shellMode.empty() ? loadShellModePref() : shellMode;
     StoredVisibilityRule rule = readStoredVisibilityRule(appId);
     if (appId == "8080261207849201") {
@@ -1444,6 +1453,12 @@ bool PackageManager::installAmr(JSContext *parseCtx, const std::string &amrPath,
     }
     if (!JS_IsUndefined(existingAddDesktop)) {
         JS_SetPropertyStr(parseCtx, finalProps, "addDesktop", existingAddDesktop);
+    } else if (parseAppOpenFalconManifest(finalDir).isShellProviderRole()) {
+        JSValue curAd = JS_GetPropertyStr(parseCtx, finalProps, "addDesktop");
+        if (JS_IsUndefined(curAd) || JS_IsNull(curAd)) {
+            JS_SetPropertyStr(parseCtx, finalProps, "addDesktop", JS_FALSE);
+        }
+        JS_FreeValue(parseCtx, curAd);
     }
 
     JSValue newEntry = JS_NewObject(parseCtx);
@@ -1574,6 +1589,8 @@ std::vector<AppVisibilityInfo> PackageManager::listAppsWithVisibility(JSContext 
         if (a.category == "HOME" || a.category == "TOP_PANEL" || a.category == "GUIDE" || a.category == "Youdao_IM") {
             continue;
         }
+        const AppOpenFalconManifest ofm = parseAppOpenFalconManifest(a.pkgDir);
+        if (ofm.isShellProviderRole()) continue;
         bool stockShow = true;
         auto wsIt = writableStockAdd.find(a.appid);
         if (wsIt != writableStockAdd.end()) {
@@ -1620,6 +1637,34 @@ std::vector<AppVisibilityInfo> PackageManager::listAppsWithVisibility(JSContext 
                                    ? ruleIt->second.showOnStock
                                    : (isOfExcl ? false : stockShow));
         out.push_back(std::move(v));
+    }
+    return out;
+}
+
+std::vector<ShellProviderInfo> PackageManager::listInstalledShellProviders(JSContext *parseCtx) {
+    std::lock_guard<std::recursive_mutex> lk(mMutex);
+    auto all = listInstalledApps(parseCtx, true);
+    std::vector<ShellProviderInfo> out;
+    for (const auto &a : all) {
+        if (a.appid.empty() || a.pkgDir.empty()) continue;
+        if (a.appid == "openpen-home" || a.appid == "openfalcon-sysui") continue;
+        const AppOpenFalconManifest ofm = parseAppOpenFalconManifest(a.pkgDir);
+        if (!ofm.isShellProviderRole()) continue;
+        ShellProviderInfo sp;
+        sp.appid = a.appid;
+        sp.appName = a.appName.empty() ? a.appid : a.appName;
+        sp.version = a.version.empty() ? std::string("1.0.0") : a.version;
+        sp.iconPath = a.iconPath;
+        sp.pkgDir = a.pkgDir;
+        sp.role = ofm.role;
+        sp.runtime = ofm.runtime;
+        sp.isBuiltin = false;
+        if (ofm.isSysUiRole()) {
+            sp.shadePage = ofm.sysui.shade.empty() ? std::string("index") : ofm.sysui.shade;
+            sp.tasksPage = ofm.sysui.tasks;
+            sp.settingsPage = ofm.sysui.settings;
+        }
+        out.push_back(std::move(sp));
     }
     return out;
 }

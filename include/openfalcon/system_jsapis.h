@@ -31,6 +31,20 @@ struct SessionAudioSnapshot {
     double rate = 1.0;
 };
 
+struct ShellConfigSnapshot {
+    std::string shellMode = "openfalcon";
+    bool stockShellAvailable = false;
+    std::string activeHomeAppId;
+    std::string selectedHomeAppId = "openpen-home";
+    std::string selectedHomeAppName = "OpenFalcon 桌面";
+    std::string activeSysUiAppId;
+    std::string selectedSysUiAppId = "openfalcon-sysui";
+    std::string selectedSysUiAppName = "控制与通知中心";
+    std::string stockHomeAppId;
+    std::vector<ShellProviderInfo> launchers;
+    std::vector<ShellProviderInfo> sysuis;
+};
+
 struct SystemSessionHooks {
     std::function<std::vector<RunningAppStatus>()> listRunningApps;
     std::function<bool(const std::string &appId)> stopApp;
@@ -46,6 +60,9 @@ struct SystemSessionHooks {
     std::function<void(const std::string &serviceKey, bool connected)> notifyServiceLinkState;
     std::function<std::string()> getShellMode;
     std::function<bool(const std::string &mode)> setShellMode;
+    std::function<ShellConfigSnapshot()> getShellConfig;
+    std::function<bool(const std::string &appId, bool activateNow)> selectHomeApp;
+    std::function<bool(const std::string &appId)> selectSysUiApp;
     std::function<bool()> openControlShade;
     std::function<bool()> closeControlShade;
     std::function<std::string()> getHomeAppId;
@@ -54,8 +71,11 @@ struct SystemSessionHooks {
     std::function<bool()> goHome;
     std::function<bool()> openMultitasking;
     std::function<bool(const std::string &tab)> openSystemSettings;
+    std::function<bool(const std::string &tab)> openBuiltinSystemSettings;
     std::function<bool(const std::string &page)> openStockSettings;
     std::function<bool()> isStockSidecarAvailable;
+    std::function<bool(const std::string &callerAppId, const std::string &perm, const std::string &apiName)>
+        checkShellPermission;
     std::function<void(const std::string &appId)> onAppRuntimePolicyChanged;
 };
 

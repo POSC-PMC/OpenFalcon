@@ -6,5 +6,12 @@
   "props": {
     "addDesktop": false,
     "supportUnInstall": false
+  },
+  "openfalcon": {
+    "role": "launcher",
+    "permissions": [
+      "shell.launcher",
+      "shell.settings"
+    ]
   }
 }
