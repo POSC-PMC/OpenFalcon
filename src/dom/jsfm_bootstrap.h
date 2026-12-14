@@ -54,26 +54,34 @@ static const char *const kPreVueBootstrapJs = R"JS(
   if (typeof g.btoa !== "function") {
     g.btoa = function(input) {
       var s = String(input == null ? "" : input);
-      var out = "";
-      for (var i = 0; i < s.length; i += 3) {
-        var b0 = s.charCodeAt(i) & 0xff;
-        var has1 = (i + 1) < s.length;
-        var has2 = (i + 2) < s.length;
-        var b1 = has1 ? (s.charCodeAt(i + 1) & 0xff) : 0;
-        var b2 = has2 ? (s.charCodeAt(i + 2) & 0xff) : 0;
-        var triplet = (b0 << 16) | (b1 << 8) | b2;
-        out += kB64Chars.charAt((triplet >> 18) & 0x3f);
-        out += kB64Chars.charAt((triplet >> 12) & 0x3f);
-        out += has1 ? kB64Chars.charAt((triplet >> 6) & 0x3f) : "=";
-        out += has2 ? kB64Chars.charAt(triplet & 0x3f) : "=";
+      var chunks = [];
+      for (var c = 0; c < s.length; c += 3072) {
+        var end = Math.min(s.length, c + 3072);
+        var codes = [];
+        for (var i = c; i < end; i += 3) {
+          var b0 = s.charCodeAt(i) & 0xff;
+          var has1 = (i + 1) < s.length;
+          var has2 = (i + 2) < s.length;
+          var b1 = has1 ? (s.charCodeAt(i + 1) & 0xff) : 0;
+          var b2 = has2 ? (s.charCodeAt(i + 2) & 0xff) : 0;
+          var triplet = (b0 << 16) | (b1 << 8) | b2;
+          codes.push(
+            kB64Chars.charCodeAt((triplet >> 18) & 0x3f),
+            kB64Chars.charCodeAt((triplet >> 12) & 0x3f),
+            has1 ? kB64Chars.charCodeAt((triplet >> 6) & 0x3f) : 61,
+            has2 ? kB64Chars.charCodeAt(triplet & 0x3f) : 61
+          );
+        }
+        chunks.push(String.fromCharCode.apply(null, codes));
       }
-      return out;
+      return chunks.join("");
     };
   }
   if (typeof g.atob !== "function") {
     g.atob = function(input) {
       var s = String(input == null ? "" : input).replace(/[\t\n\f\r ]+/g, "").replace(/-/g, "+").replace(/_/g, "/");
-      var out = "";
+      var chunks = [];
+      var codes = [];
       var acc = 0, bits = 0;
       for (var i = 0; i < s.length; i++) {
         var ch = s.charAt(i);
@@ -84,10 +92,15 @@ static const char *const kPreVueBootstrapJs = R"JS(
         bits += 6;
         if (bits >= 8) {
           bits -= 8;
-          out += String.fromCharCode((acc >> bits) & 0xff);
+          codes.push((acc >> bits) & 0xff);
+          if (codes.length >= 4096) {
+            chunks.push(String.fromCharCode.apply(null, codes));
+            codes.length = 0;
+          }
         }
       }
-      return out;
+      if (codes.length > 0) chunks.push(String.fromCharCode.apply(null, codes));
+      return chunks.join("");
     };
   }
   if (typeof g.TextEncoder !== "function") {

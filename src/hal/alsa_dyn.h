@@ -12,6 +12,7 @@ namespace openfalcon {
 // sysroots (even when <alsa/asoundlib.h> or libasound.so dev symlinks are absent)
 // via runtime dlopen("libasound.so.2").
 struct snd_pcm_t;
+struct snd_pcm_sw_params_t;
 struct snd_mixer_t;
 struct snd_mixer_elem_t;
 struct snd_mixer_selem_id_t;
@@ -71,6 +72,15 @@ public:
     int (*snd_pcm_drain)(snd_pcm_t *pcm) = nullptr;
     int (*snd_pcm_drop)(snd_pcm_t *pcm) = nullptr;
     snd_pcm_sframes_t (*snd_pcm_avail_update)(snd_pcm_t *pcm) = nullptr;
+    size_t (*snd_pcm_sw_params_sizeof)() = nullptr;
+    int (*snd_pcm_sw_params_current)(snd_pcm_t *pcm, snd_pcm_sw_params_t *params) = nullptr;
+    int (*snd_pcm_sw_params_set_start_threshold)(snd_pcm_t *pcm,
+                                                 snd_pcm_sw_params_t *params,
+                                                 snd_pcm_uframes_t val) = nullptr;
+    int (*snd_pcm_sw_params_set_avail_min)(snd_pcm_t *pcm,
+                                           snd_pcm_sw_params_t *params,
+                                           snd_pcm_uframes_t val) = nullptr;
+    int (*snd_pcm_sw_params)(snd_pcm_t *pcm, snd_pcm_sw_params_t *params) = nullptr;
     const char *(*snd_strerror)(int errnum) = nullptr;
 
     int (*snd_mixer_open)(snd_mixer_t **mixer, int mode) = nullptr;
@@ -117,6 +127,11 @@ private:
         load(snd_pcm_drain, "snd_pcm_drain");
         load(snd_pcm_drop, "snd_pcm_drop");
         load(snd_pcm_avail_update, "snd_pcm_avail_update");
+        load(snd_pcm_sw_params_sizeof, "snd_pcm_sw_params_sizeof");
+        load(snd_pcm_sw_params_current, "snd_pcm_sw_params_current");
+        load(snd_pcm_sw_params_set_start_threshold, "snd_pcm_sw_params_set_start_threshold");
+        load(snd_pcm_sw_params_set_avail_min, "snd_pcm_sw_params_set_avail_min");
+        load(snd_pcm_sw_params, "snd_pcm_sw_params");
         load(snd_strerror, "snd_strerror");
 
         load(snd_mixer_open, "snd_mixer_open");
