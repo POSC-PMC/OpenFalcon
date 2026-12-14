@@ -203,7 +203,9 @@ sequenceDiagram
 ```
 
 > [!TIP]
-> **安装期端侧字节码预编译（Install-Time AOT）**：`of_app/` 目录下默认分发压缩后的标准 ES Module `.js` 文件以保证跨 32/64 位通用与开源可读；当包被 `PackageManager::installAmr()` 安装到设备时，由设备本地的 QuickJS 自动预编译生成同目录 `.js.bin` 缓存并在启动时直接 `mmap` 只读映射。这样既避开了跨架构字节码差异，又消除了 R3 单核 A7 启动时的语法解析耗时与 AST 内存峰值。
+> **源码可见性选项与构建期字节码预编译（`openfalcon.openSource`）**：在 `falcon create` 或首次交互式构建时，SDK 会询问开发者是否愿意在 `.amr` 中公开可读 JS 源码（公开源码有助于包括 OpenFalcon 团队在内的其他开发者排查和协助调试问题），并将结果记录至 `manifest.json` 的 `openfalcon.openSource`：
+> - 当 `openfalcon.openSource = true` 时：`of_app/` 保留可读 ES Module `.js`，方便开源协作与调试；
+> - 当 `openfalcon.openSource = false`（或非交互默认发布模式）时：`@openfalcon/vite-plugin` 会在构建期先经 `esbuild` 压缩混淆，再通过内置与 Runtime 同源的 QuickJS WASM 编译器（`BC_VERSION = 5`、`JS_STRIP_DEBUG`）预编译为跨 32/64 位通用的 `of_app/*.js.bin`，并剥离 `.js` 与 `.map` 源码，在保护闭源开发者源码的同时消除 R3 单核 A7 启动时的解析耗时与 AST 内存峰值。
 
 ### 7.2 原厂固件与低版本兜底机制：「双入口物理隔离引导桩」
 

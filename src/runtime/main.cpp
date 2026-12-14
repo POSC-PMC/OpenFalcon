@@ -8811,7 +8811,7 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
         }
 
         bool isBytecode = (foundPath.size() > 4 && foundPath.substr(foundPath.size() - 4) == ".bin") ||
-                          buf[0] == 0x01 || buf[0] == 0x81 || buf[0] == 0x0c;
+                          buf[0] == 0x01 || buf[0] == 0x05 || buf[0] == 0x81 || buf[0] == 0x0c;
 
         if (isBytecode) {
             JSValue obj = JS_ReadObject(ctx, buf.data(), buf.size(), JS_READ_OBJ_BYTECODE);
@@ -9508,6 +9508,7 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
              !ofManifest.runtime.empty() ||
              openfalcon::isOpenFalconExclusiveManifest(appId, workspaceDir) ||
              ::access((workspaceDir + "/of_app/app.js").c_str(), R_OK) == 0 ||
+             ::access((workspaceDir + "/of_app/app.js.bin").c_str(), R_OK) == 0 ||
              ::access((workspaceDir + "/of_flutter").c_str(), F_OK) == 0);
         if (isOfExclusive) return false;
 

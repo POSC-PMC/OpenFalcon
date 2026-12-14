@@ -498,6 +498,9 @@ bool isOpenFalconOwnedApp(const std::string &appId) {
         "/of_app/app.js",
         "/b/of_app/app.js",
         "/a/of_app/app.js",
+        "/of_app/app.js.bin",
+        "/b/of_app/app.js.bin",
+        "/a/of_app/app.js.bin",
     };
     for (const char *r : roots) {
         for (const char *m : markers) {
