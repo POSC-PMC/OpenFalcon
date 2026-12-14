@@ -265,9 +265,23 @@ void ImePainter::drawInputBox(ImeController &ctrl, cairo_t *cr, float x, float y
     else if (ctrl.mVoiceTranscribing) statusBadge = "正在识别语音…";
     else if (ctrl.mScanning) statusBadge = "正在提笔扫入…";
 
+    std::string localSendBadge;
+    double localSendBadgeW = 0.0;
+    if (statusBadge.empty() && ctrl.mText.empty() && !ctrl.mLocalSendAddr.empty() && w >= 240.0f) {
+        localSendBadge = (w >= 380.0f) ? ("LocalSend · " + ctrl.mLocalSendAddr)
+                                       : ("快传 " + ctrl.mLocalSendAddr);
+        cairo_save(cr);
+        openfalcon::selectUiFontFace(cr, uiFontFamily().c_str(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        cairo_set_font_size(cr, compact ? 11.5 : 13.0);
+        localSendBadgeW = textAdvance(cr, localSendBadge);
+        cairo_restore(cr);
+    }
+
     double reservedRightW = 0.0;
     if (!statusBadge.empty()) {
         reservedRightW = compact ? 156.0 : 182.0;
+    } else if (!localSendBadge.empty()) {
+        reservedRightW = std::min<double>(w * 0.48, localSendBadgeW + 16.0);
     } else if (allowIdlePreds && !ctrl.mPredictions.empty() && w >= 280.0f) {
         reservedRightW = std::min<double>(w * 0.42, 240.0);
     }
@@ -294,22 +308,27 @@ void ImePainter::drawInputBox(ImeController &ctrl, cairo_t *cr, float x, float y
         cairo_fill(cr);
         ctrl.mInputGlyphBounds.push_back(GlyphBound{0, x + 10.0f});
     } else {
+        // 1:1 byte-length display copy replacing control bytes with spaces to avoid tofu glyphs
+        std::string dispText = ctrl.mText;
+        for (char &ch : dispText) {
+            if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+        }
         // Compute UTF-8 prefix advance up to every boundary so cursor stays visible
         std::vector<size_t> boundaries;
         std::vector<double> advances;
         boundaries.push_back(0);
         advances.push_back(0.0);
         size_t pos = 0;
-        while (pos < ctrl.mText.size()) {
-            unsigned char c = static_cast<unsigned char>(ctrl.mText[pos]);
+        while (pos < dispText.size()) {
+            unsigned char c = static_cast<unsigned char>(dispText[pos]);
             size_t adv = 1;
             if (c < 0x80) adv = 1;
             else if ((c & 0xE0) == 0xC0) adv = 2;
             else if ((c & 0xF0) == 0xE0) adv = 3;
             else if ((c & 0xF8) == 0xF0) adv = 4;
-            pos = std::min(ctrl.mText.size(), pos + adv);
+            pos = std::min(dispText.size(), pos + adv);
             boundaries.push_back(pos);
-            advances.push_back(textAdvance(cr, ctrl.mText.substr(0, pos)));
+            advances.push_back(textAdvance(cr, dispText.substr(0, pos)));
         }
 
         size_t curSnap = ctrl.snapToUtf8Boundary(ctrl.mCursorBytePos);
@@ -333,7 +352,7 @@ void ImePainter::drawInputBox(ImeController &ctrl, cairo_t *cr, float x, float y
 
         cairo_set_source_rgba(cr, 0.97, 0.97, 0.99, 1.0);
         cairo_move_to(cr, startX, baseY);
-        cairo_show_text(cr, ctrl.mText.c_str());
+        cairo_show_text(cr, dispText.c_str());
 
         double curX = startX + curAdv;
         cairo_set_source_rgba(cr, 0.04, 0.52, 1.0, 1.0);
@@ -358,6 +377,17 @@ void ImePainter::drawInputBox(ImeController &ctrl, cairo_t *cr, float x, float y
         else cairo_set_source_rgba(cr, 0.45, 0.72, 1.0, 1.0);
         cairo_move_to(cr, (x + w - 8.0) - bw, baseY - 1.0);
         cairo_show_text(cr, statusBadge.c_str());
+        cairo_restore(cr);
+    } else if (!localSendBadge.empty()) {
+        cairo_save(cr);
+        openfalcon::selectUiFontFace(cr, uiFontFamily().c_str(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        cairo_set_font_size(cr, compact ? 11.5 : 13.0);
+        double bw = textAdvance(cr, localSendBadge);
+        if (bw <= reservedRightW - 6.0) {
+            cairo_set_source_rgba(cr, 0.36, 0.74, 0.98, 0.86);
+            cairo_move_to(cr, (x + w - 8.0) - bw, baseY - 0.5);
+            cairo_show_text(cr, localSendBadge.c_str());
+        }
         cairo_restore(cr);
     } else if (allowIdlePreds && !ctrl.mPredictions.empty() && reservedRightW > 40.0) {
         float px = static_cast<float>(x + w - reservedRightW);
@@ -1051,6 +1081,210 @@ void ImePainter::paint9KeySplitLayout(ImeController &ctrl, cairo_t *cr, float W,
     addKey(actX, topY + 3.0f * (kRowH + kGapY), actColW, kRowH, "确定", "__CONFIRM__", 2);
 }
 
+void ImePainter::paintRemoteConfirmOverlay(ImeController &ctrl, cairo_t *cr, float W, float H, bool compact) {
+    auto addKey = [&](float x, float y, float w, float h, const std::string &lbl,
+                      const std::string &act, uint8_t style) {
+        KeyRect kr;
+        kr.x = x; kr.y = y; kr.w = w; kr.h = h;
+        kr.label = lbl;
+        kr.action = act;
+        kr.style = style;
+        bool pressed = (ctrl.mTouchDown && ctrl.mPressedAction == act);
+        drawKeyRect(cr, kr, pressed, compact, false);
+        ctrl.mKeys.push_back(std::move(kr));
+    };
+
+    const float padX = 8.0f;
+    const float topY = compact ? 4.0f : 8.0f;
+    const float hdrH = compact ? 24.0f : 32.0f;
+    const float botPad = compact ? 4.0f : 8.0f;
+    const float btnH = compact ? 34.0f : 44.0f;
+    const float btnY = H - botPad - btnH;
+
+    // 1. Header row: [Source pill] 来自「sender」   ...   <N> 字符 (· 多行)
+    const std::string srcTag = ctrl.mPendingRemote.source.empty() ? "LocalSend" : ctrl.mPendingRemote.source;
+    openfalcon::selectUiFontFace(cr, uiFontFamily().c_str(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, compact ? 12.0 : 14.0);
+    double srcTw = textAdvance(cr, srcTag);
+    float pillW = static_cast<float>(srcTw) + (compact ? 14.0f : 18.0f);
+    roundedPath(cr, padX, topY + 1.0f, pillW, hdrH - 2.0f, compact ? 5.0 : 6.5);
+    cairo_set_source_rgba(cr, 0.06, 0.25, 0.50, 1.0);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 0.20, 0.62, 1.0, 0.95);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+
+    cairo_font_extents_t pfext{};
+    cairo_font_extents(cr, &pfext);
+    cairo_set_source_rgba(cr, 0.94, 0.97, 1.0, 1.0);
+    cairo_move_to(cr, padX + (pillW - srcTw) * 0.5,
+                  topY + 1.0f + ((hdrH - 2.0f) + pfext.ascent - pfext.descent) * 0.5);
+    cairo_show_text(cr, srcTag.c_str());
+
+    size_t cpCount = 0;
+    for (size_t i = 0; i < ctrl.mPendingRemote.text.size(); ++i) {
+        if ((static_cast<unsigned char>(ctrl.mPendingRemote.text[i]) & 0xC0) != 0x80) {
+            ++cpCount;
+        }
+    }
+    const bool multiLine = (ctrl.mPendingRemote.text.find('\n') != std::string::npos);
+    std::string stats = std::to_string(cpCount) + " 字符" + (multiLine ? " · 多行" : "");
+
+    openfalcon::selectUiFontFace(cr, uiFontFamily().c_str(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, compact ? 11.5 : 13.5);
+    cairo_font_extents_t hfext{};
+    cairo_font_extents(cr, &hfext);
+    double statsW = textAdvance(cr, stats);
+    cairo_set_source_rgba(cr, 0.62, 0.68, 0.78, 1.0);
+    cairo_move_to(cr, W - padX - statsW, topY + (hdrH + hfext.ascent - hfext.descent) * 0.5);
+    cairo_show_text(cr, stats.c_str());
+
+    float senderX = padX + pillW + 8.0f;
+    double senderMaxW = std::max(40.0, static_cast<double>(W - padX) - statsW - 10.0 - senderX);
+    std::string senderStr = fitTextEllipsis(cr, "来自「" + ctrl.mPendingRemote.sender + "」", senderMaxW);
+    cairo_set_source_rgba(cr, 0.92, 0.94, 0.98, 1.0);
+    cairo_move_to(cr, senderX, topY + (hdrH + hfext.ascent - hfext.descent) * 0.5);
+    cairo_show_text(cr, senderStr.c_str());
+
+    // 2. Middle preview card
+    const float cardY = topY + hdrH + (compact ? 4.0f : 6.0f);
+    const float cardH = std::max(44.0f, btnY - cardY - (compact ? 5.0f : 8.0f));
+    const float cardW = W - 2.0f * padX;
+
+    roundedPath(cr, padX, cardY, cardW, cardH, compact ? 6.5 : 8.5);
+    cairo_set_source_rgba(cr, 0.055, 0.062, 0.078, 1.0);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 0.16, 0.58, 1.0, 0.90);
+    cairo_set_line_width(cr, 1.25);
+    cairo_stroke(cr);
+
+    std::string dispPreview;
+    dispPreview.reserve(ctrl.mPendingRemote.text.size() + 16);
+    for (char ch : ctrl.mPendingRemote.text) {
+        if (ch == '\n') dispPreview += " ↵ ";
+        else if (ch == '\r') {}
+        else if (ch == '\t') dispPreview.push_back(' ');
+        else dispPreview.push_back(ch);
+    }
+
+    cairo_save(cr);
+    cairo_rectangle(cr, padX + 4.0, cardY + 3.0, cardW - 8.0, cardH - 6.0);
+    cairo_clip(cr);
+
+    openfalcon::selectUiFontFace(cr, uiFontFamily().c_str(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    const double prevFontSz = compact ? 14.0 : 17.0;
+    cairo_set_font_size(cr, prevFontSz);
+    cairo_font_extents_t cfext{};
+    cairo_font_extents(cr, &cfext);
+    const double lineH = std::max(prevFontSz + 4.0, cfext.height + 2.0);
+    const int maxLines = std::clamp<int>(static_cast<int>((cardH - 8.0f) / lineH), 2, 4);
+    const double innerW = std::max(40.0, static_cast<double>(cardW) - 20.0);
+
+    // Collect UTF-8 boundaries of dispPreview
+    std::vector<size_t> bnd;
+    bnd.push_back(0);
+    for (size_t p = 0; p < dispPreview.size();) {
+        unsigned char uc = static_cast<unsigned char>(dispPreview[p]);
+        size_t adv = 1;
+        if (uc < 0x80) adv = 1;
+        else if ((uc & 0xE0) == 0xC0) adv = 2;
+        else if ((uc & 0xF0) == 0xE0) adv = 3;
+        else if ((uc & 0xF8) == 0xF0) adv = 4;
+        p = std::min(dispPreview.size(), p + adv);
+        bnd.push_back(p);
+    }
+
+    // Wrap into lines eagerly; track whether text overflows maxLines
+    std::vector<std::string> lines;
+    size_t curBndIdx = 0;
+    bool overflowed = false;
+    while (curBndIdx + 1 < bnd.size() && static_cast<int>(lines.size()) < maxLines) {
+        size_t startOff = bnd[curBndIdx];
+        size_t lo = curBndIdx + 1;
+        size_t hi = bnd.size() - 1;
+        size_t best = lo;
+        while (lo <= hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            std::string seg = dispPreview.substr(startOff, bnd[mid] - startOff);
+            if (textAdvance(cr, seg) <= innerW) {
+                best = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lines.push_back(dispPreview.substr(startOff, bnd[best] - startOff));
+        curBndIdx = best;
+    }
+    if (curBndIdx + 1 < bnd.size()) {
+        overflowed = true;
+    }
+
+    if (overflowed && maxLines >= 2 && lines.size() == static_cast<size_t>(maxLines)) {
+        // Recompute head boundaries only for lines[0 .. maxLines-2], then fill last line with "… " + tail
+        size_t headEndOff = 0;
+        for (int li = 0; li < maxLines - 1; ++li) {
+            headEndOff += lines[static_cast<size_t>(li)].size();
+        }
+        std::string tailPool = dispPreview.substr(headEndOff);
+        std::vector<size_t> tbnd;
+        tbnd.push_back(0);
+        for (size_t p = 0; p < tailPool.size();) {
+            unsigned char uc = static_cast<unsigned char>(tailPool[p]);
+            size_t adv = 1;
+            if (uc < 0x80) adv = 1;
+            else if ((uc & 0xE0) == 0xC0) adv = 2;
+            else if ((uc & 0xF0) == 0xE0) adv = 3;
+            else if ((uc & 0xF8) == 0xF0) adv = 4;
+            p = std::min(tailPool.size(), p + adv);
+            tbnd.push_back(p);
+        }
+        size_t lo = 0;
+        size_t hi = (tbnd.size() > 1) ? (tbnd.size() - 2) : 0;
+        size_t bestTailStart = hi;
+        while (lo <= hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            std::string cand = "… " + tailPool.substr(tbnd[mid]);
+            if (textAdvance(cr, cand) <= innerW) {
+                bestTailStart = mid;
+                if (mid == 0) break;
+                hi = mid - 1;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lines.back() = "… " + tailPool.substr(tbnd[bestTailStart]);
+    }
+
+    double totalBlockH = static_cast<double>(lines.size()) * lineH;
+    double firstLineBaselineY = cardY + std::max(4.0, (cardH - totalBlockH) * 0.5) + cfext.ascent + 1.0;
+    cairo_set_source_rgba(cr, 0.96, 0.97, 0.99, 1.0);
+    for (size_t i = 0; i < lines.size(); ++i) {
+        cairo_move_to(cr, padX + 10.0, firstLineBaselineY + static_cast<double>(i) * lineH);
+        cairo_show_text(cr, lines[i].c_str());
+    }
+    cairo_restore(cr);
+
+    // 3. Bottom action bar
+    const float btnGap = 8.0f;
+    const float availBtnW = W - 2.0f * padX - 2.0f * btnGap;
+    if (ctrl.mText.empty()) {
+        float wRej = std::round(availBtnW * 0.22f);
+        float wIns = std::round(availBtnW * 0.34f);
+        float wSub = availBtnW - wRej - wIns;
+        addKey(padX, btnY, wRej, btnH, "拒绝", "__REMOTE_REJECT__", 1);
+        addKey(padX + wRej + btnGap, btnY, wIns, btnH, "填入", "__REMOTE_ACCEPT_INSERT__", 4);
+        addKey(padX + wRej + wIns + 2.0f * btnGap, btnY, wSub, btnH, "填入并确定", "__REMOTE_ACCEPT_SUBMIT__", 2);
+    } else {
+        float wRej = std::round(availBtnW * 0.22f);
+        float wIns = std::round(availBtnW * 0.39f);
+        float wRep = availBtnW - wRej - wIns;
+        addKey(padX, btnY, wRej, btnH, "拒绝", "__REMOTE_REJECT__", 1);
+        addKey(padX + wRej + btnGap, btnY, wIns, btnH, "光标处插入", "__REMOTE_ACCEPT_INSERT__", 4);
+        addKey(padX + wRej + wIns + 2.0f * btnGap, btnY, wRep, btnH, "覆盖全部", "__REMOTE_ACCEPT_REPLACE__", 2);
+    }
+}
+
 void ImePainter::paintKeyPopup(const ImeController &ctrl, cairo_t *cr, float W, float H, bool compact) {
     if (!ctrl.mTouchDown || ctrl.mSpaceSlideActive ||
         ctrl.mPressedKeyIdx < 0 || static_cast<size_t>(ctrl.mPressedKeyIdx) >= ctrl.mKeys.size()) {
@@ -1118,6 +1352,11 @@ void ImePainter::paint(ImeController &ctrl, cairo_t *cr, int logicalW, int logic
     cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 1.0);
     cairo_rectangle(cr, 0.0, 0.0, W, H);
     cairo_fill(cr);
+
+    if (ctrl.hasPendingRemoteText()) {
+        paintRemoteConfirmOverlay(ctrl, cr, W, H, compact);
+        return;
+    }
 
     if (ctrl.mMode == KeyboardMode::Pinyin9 || ctrl.mMode == KeyboardMode::NumPad9) {
         paint9KeySplitLayout(ctrl, cr, W, H, compact);

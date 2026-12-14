@@ -8,6 +8,7 @@
 #include "openfalcon/font_manager.h"
 #include "openfalcon/guardrail.h"
 #include "openfalcon/host_audio_mixer.h"
+#include "openfalcon/ime/ime_localsend.h"
 #include "openfalcon/intent_broker.h"
 #include "openfalcon/media_session.h"
 #include "openfalcon/notification_center.h"
@@ -2716,8 +2717,9 @@ public:
         if (mBackend) {
             mBackend->init(mProfile, &mWindow, &mPkgMgr, hostCbs);
         }
-        mWindow.setImeActiveChangedCallback([this](bool /*active*/) {
+        mWindow.setImeActiveChangedCallback([this](bool active) {
             syncImeCaptureState();
+            syncImeLocalSendState(active);
         });
 #if !defined(OF_DISPLAY_SHM_PROXY)
         if (!mIsSubEngine && mProfile.quirks.useStockFalconSidecar) {
@@ -3803,6 +3805,8 @@ public:
         }
         if (!mIsSubEngine) {
             mWindow.setImeActiveChangedCallback(nullptr);
+            mImeLocalSend.stop();
+            mWindow.setImeLocalSendHint("");
             mWindow.setImeVoiceCallback(nullptr);
             mWindow.setHeadsUpActionCallback(nullptr);
             openfalcon::NotificationCenter::instance().setHeadsUpCallback(nullptr);
@@ -10011,6 +10015,14 @@ private:
                         openfalcon::StockOcrVoiceBridge::instance().injectSyntheticOcrForTest(txt);
 #endif
                     }
+                } else if (act == "remote-accept") {
+                    mWindow.triggerImeActionForDiag("__REMOTE_ACCEPT_INSERT__");
+                } else if (act == "remote-replace") {
+                    mWindow.triggerImeActionForDiag("__REMOTE_ACCEPT_REPLACE__");
+                } else if (act == "remote-submit") {
+                    mWindow.triggerImeActionForDiag("__REMOTE_ACCEPT_SUBMIT__");
+                } else if (act == "remote-reject") {
+                    mWindow.triggerImeActionForDiag("__REMOTE_REJECT__");
                 }
                 resp = "{\"ret\":0,\"code\":0,\"imeActive\":" +
                        std::string(mWindow.isImeActive() ? "true" : "false") +
@@ -10018,6 +10030,12 @@ private:
                        std::string(mWindow.isImeVoiceRecording() ? "true" : "false") +
                        ",\"hasVoiceSpan\":" +
                        std::string(mWindow.hasImeVoicePartialSpan() ? "true" : "false") +
+                       ",\"localSendListening\":" +
+                       std::string(mImeLocalSend.isRunning() ? "true" : "false") +
+                       ",\"localSendPort\":" + std::to_string(mImeLocalSend.boundPort()) +
+                       ",\"localSendAddr\":\"" + jsonEscapeStr(mImeLocalSend.addressHint()) + "\"" +
+                       ",\"hasPendingRemote\":" +
+                       std::string(mWindow.hasImePendingRemoteText() ? "true" : "false") +
                        ",\"imeText\":\"" + jsonEscapeStr(mWindow.imeText()) + "\"}";
             });
             if (!ran) return buildBusyMainThreadJson(uri);
@@ -10868,6 +10886,57 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
         }
 #endif
     }
+
+    void syncImeLocalSendState(bool imeActive) {
+        if (mIsSubEngine) return;
+        if (imeActive) {
+            if (!mImeLocalSend.isRunning()) {
+                openfalcon::ime::ImeLocalSendConfig cfg;
+                cfg.alias = (mProfile.shortModel.empty() ? std::string("词典笔") : mProfile.shortModel) + " 输入法";
+                cfg.deviceModel = mProfile.deviceModel.empty() ? std::string("Youdao Dictionary Pen") : mProfile.deviceModel;
+                cfg.port = 53317;
+                cfg.enableMulticast = true;
+                bool ok = mImeLocalSend.start(
+                    cfg,
+                    [this](const std::string &hint) {
+                        postMainCallback([this, hint]() {
+                            if (mWindow.isImeActive()) {
+                                mWindow.setImeLocalSendHint(hint);
+                            }
+                        });
+                    },
+                    [this](const openfalcon::ime::RemoteTextPrompt &prompt) {
+                        postMainCallback([this, prompt]() {
+                            if (!mWindow.isImeActive()) {
+                                mImeLocalSend.resolvePrompt(prompt.requestId, false);
+                                return;
+                            }
+                            mWindow.showImeRemoteTextPrompt(
+                                prompt.requestId,
+                                prompt.source,
+                                prompt.senderAlias,
+                                prompt.text,
+                                [this, reqId = prompt.requestId](bool accepted) {
+                                    mImeLocalSend.resolvePrompt(reqId, accepted);
+                                });
+                        });
+                    },
+                    [this](uint64_t requestId) {
+                        postMainCallback([this, requestId]() {
+                            mWindow.dismissImeRemoteTextPrompt(requestId);
+                        });
+                    });
+                if (!ok) {
+                    mWindow.setImeLocalSendHint("");
+                }
+            }
+        } else {
+            mImeLocalSend.stop();
+            mWindow.setImeLocalSendHint("");
+        }
+    }
+
+    openfalcon::ime::ImeLocalSendReceiver mImeLocalSend;
 
     PanelSlideState mPanelSlide;
     bool mTopPanelPrewarmPending = false;

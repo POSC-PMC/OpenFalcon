@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/ime/ime_controller.h"
+#include "openfalcon/ime/ime_localsend.h"
 #include "openfalcon/ime/ime_painter.h"
 
 #include <algorithm>
@@ -173,6 +174,10 @@ void ImeController::open(const std::string &uuid, const std::string &initialText
         mSuppressActiveChangedNotify = true;
         close("", /*invokeCancel=*/true);
         mSuppressActiveChangedNotify = false;
+    } else if (mPendingRemote.active) {
+        auto rcb = std::move(mPendingRemote.cb);
+        mPendingRemote = PendingRemoteText{};
+        if (rcb) rcb(false);
     }
     loadPreferences();
     mActive = true;
@@ -262,6 +267,11 @@ void ImeController::close(const std::string &uuid, bool invokeCancel) {
     if (!uuid.empty() && mUuid != uuid) return;
     if (mVoiceRecording && mVoiceCb) {
         mVoiceCb(/*cancelOnly=*/true);
+    }
+    if (mPendingRemote.active) {
+        auto rcb = std::move(mPendingRemote.cb);
+        mPendingRemote = PendingRemoteText{};
+        if (rcb) rcb(false);
     }
     auto cb = std::move(mFinishCb);
     std::string id = mUuid;
@@ -461,6 +471,97 @@ void ImeController::cancelVoicePartialText() {
     bumpGeneration();
 }
 
+void ImeController::setLocalSendHint(const std::string &addr) {
+    if (mLocalSendAddr == addr) return;
+    mLocalSendAddr = addr;
+    if (mActive) bumpGeneration();
+}
+
+void ImeController::showRemoteTextPrompt(uint64_t requestId, const std::string &source,
+                                         const std::string &sender, const std::string &text,
+                                         RemoteDecisionCallback cb) {
+    if (!mActive) {
+        if (cb) cb(false);
+        return;
+    }
+    std::string norm = normalizeRemoteText(text);
+    if (norm.empty()) {
+        if (cb) cb(false);
+        return;
+    }
+    if (mPendingRemote.active && mPendingRemote.cb) {
+        auto oldCb = std::move(mPendingRemote.cb);
+        mPendingRemote.cb = nullptr;
+        oldCb(false);
+    }
+    mPendingRemote.active = true;
+    mPendingRemote.requestId = requestId;
+    mPendingRemote.source = source.empty() ? "LocalSend" : source;
+    mPendingRemote.sender = sender.empty() ? "未知设备" : sender;
+    mPendingRemote.text = std::move(norm);
+    mPendingRemote.cb = std::move(cb);
+    mTouchDown = false;
+    mPressedAction.clear();
+    mPressedKeyIdx = -1;
+    mSwipeUpTriggered = false;
+    mSpaceSlideActive = false;
+    mBackspaceRepeatDueMs = -1;
+    bumpGeneration();
+}
+
+void ImeController::dismissRemoteTextPrompt(uint64_t requestId) {
+    if (!mPendingRemote.active) return;
+    if (requestId != 0 && mPendingRemote.requestId != requestId) return;
+    auto cb = std::move(mPendingRemote.cb);
+    mPendingRemote = PendingRemoteText{};
+    if (mActive) bumpGeneration();
+    if (cb) cb(false);
+}
+
+void ImeController::applyRemoteText(const std::string &rawText, bool replaceAll) {
+    if (!mActive) return;
+    std::string norm = normalizeRemoteText(rawText);
+    if (norm.empty()) return;
+
+    detachVoiceSpan();
+    if (replaceAll) {
+        if (!mPreedit.empty() || !mFixedPrefix.empty()) {
+            mPreedit.clear();
+            mDisplayPinyin.clear();
+            mFixedPrefix.clear();
+            mLockedT9Syllable.clear();
+            mCandidates.clear();
+            mSyllableFilters.clear();
+            mCandExpanded = false;
+            mValidNextMask = 0x03FFFFFFu;
+            PinyinEngine::instance().reset26();
+        }
+        mUndoText = mText;
+        mUndoCursorPos = mCursorBytePos;
+        std::string clipped = norm;
+        if (mMaxLen > 0 && static_cast<int>(clipped.size()) > mMaxLen) {
+            int cut = mMaxLen;
+            while (cut > 0 && (static_cast<unsigned char>(clipped[cut]) & 0xC0) == 0x80) --cut;
+            clipped.resize(static_cast<size_t>(cut));
+        }
+        mText = std::move(clipped);
+        mCursorBytePos = mText.size();
+        mHasUndo = true;
+    } else {
+        if (!mPreedit.empty() || !mFixedPrefix.empty()) {
+            commitPendingComposingAsRaw();
+        }
+        std::string snapText = mText;
+        size_t snapCur = mCursorBytePos;
+        insertUtf8AtCursor(norm);
+        mUndoText = std::move(snapText);
+        mUndoCursorPos = snapCur;
+        mHasUndo = true;
+    }
+    refreshPredictions();
+    bumpGeneration();
+}
+
 void ImeController::refreshPredictions() {
     mPredictions.clear();
     if (!mPreedit.empty()) return;
@@ -641,6 +742,11 @@ void ImeController::finishIme(bool confirmed) {
     if (mVoiceRecording && mVoiceCb) {
         mVoiceCb(/*cancelOnly=*/true);
     }
+    if (mPendingRemote.active) {
+        auto rcb = std::move(mPendingRemote.cb);
+        mPendingRemote = PendingRemoteText{};
+        if (rcb) rcb(false);
+    }
     auto cb = std::move(mFinishCb);
     std::string id = mUuid;
     std::string outTxt = confirmed ? mText : mInitialText;
@@ -675,6 +781,38 @@ void ImeController::handleKeyAction(const std::string &act, int64_t nowMs) {
         return;
     }
     if (act == "__CONFIRM__") {
+        finishIme(true);
+        return;
+    }
+    if (act == "__REMOTE_REJECT__") {
+        auto rcb = std::move(mPendingRemote.cb);
+        mPendingRemote = PendingRemoteText{};
+        bumpGeneration();
+        if (rcb) rcb(false);
+        return;
+    }
+    if (act == "__REMOTE_ACCEPT_INSERT__") {
+        std::string txt = mPendingRemote.text;
+        auto rcb = std::move(mPendingRemote.cb);
+        mPendingRemote = PendingRemoteText{};
+        applyRemoteText(txt, /*replaceAll=*/mText.empty());
+        if (rcb) rcb(true);
+        return;
+    }
+    if (act == "__REMOTE_ACCEPT_REPLACE__") {
+        std::string txt = mPendingRemote.text;
+        auto rcb = std::move(mPendingRemote.cb);
+        mPendingRemote = PendingRemoteText{};
+        applyRemoteText(txt, /*replaceAll=*/true);
+        if (rcb) rcb(true);
+        return;
+    }
+    if (act == "__REMOTE_ACCEPT_SUBMIT__") {
+        std::string txt = mPendingRemote.text;
+        auto rcb = std::move(mPendingRemote.cb);
+        mPendingRemote = PendingRemoteText{};
+        applyRemoteText(txt, /*replaceAll=*/true);
+        if (rcb) rcb(true);
         finishIme(true);
         return;
     }

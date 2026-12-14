@@ -390,6 +390,7 @@ set(OF_RUNTIME_SRCS
     src/ime/pinyin_dict_blob.S
     src/ime/pinyin_engine.cpp
     src/ime/ime_controller.cpp
+    src/ime/ime_localsend.cpp
     src/ime/ime_painter.cpp
     src/runtime/audio_player.cpp
     src/media/mpv_addon_runner.cpp
@@ -647,6 +648,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         src/ime/pinyin_dict_blob.S
         src/ime/pinyin_engine.cpp
         src/ime/ime_controller.cpp
+        src/ime/ime_localsend.cpp
         src/ime/ime_painter.cpp
         src/renderer/font_manager.cpp
     )

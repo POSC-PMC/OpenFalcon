@@ -17,6 +17,7 @@ private:
                              bool compact, bool allowIdlePreds);
     static void paint26KeyLayout(ImeController &ctrl, cairo_t *cr, float W, float H, bool compact);
     static void paint9KeySplitLayout(ImeController &ctrl, cairo_t *cr, float W, float H, bool compact);
+    static void paintRemoteConfirmOverlay(ImeController &ctrl, cairo_t *cr, float W, float H, bool compact);
     static void paintKeyPopup(const ImeController &ctrl, cairo_t *cr, float W, float H, bool compact);
 };
 

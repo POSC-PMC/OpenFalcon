@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/ime/ime_controller.h"
+#include "openfalcon/ime/ime_localsend.h"
 #include "openfalcon/ime/pinyin_engine.h"
 #include "openfalcon/platform_config.h"
 
@@ -17,11 +18,18 @@ std::string activeDefaultFontFamily() {
 } // namespace openfalcon
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <cairo/cairo.h>
 #include <cassert>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <future>
+#include <mutex>
+#include <netinet/in.h>
 #include <string>
+#include <sys/socket.h>
+#include <unistd.h>
 
 using namespace openfalcon::ime;
 
@@ -431,6 +439,338 @@ int main() {
         cairo_destroy(cr);
         cairo_surface_destroy(surf);
         std::printf("[PASS] ActiveChangedCallback, voice streaming partial/commit/cancel, maxLen & OCR append\n");
+    }
+
+    // 11. normalizeRemoteText, applyRemoteText, and confirmation overlay UI tests
+    {
+        CHECK(normalizeRemoteText("sk-abc123\r\n") == "sk-abc123");
+        CHECK(normalizeRemoteText("line1\r\nline2\r\n") == "line1\nline2");
+        CHECK(normalizeRemoteText("a\n\n") == "a\n");
+        CHECK(normalizeRemoteText("\xEF\xBB\xBFsk-key") == "sk-key");
+        std::string nulStr("ab\0cd\n", 6);
+        CHECK(normalizeRemoteText(nulStr) == "abcd");
+        std::printf("[PASS] normalizeRemoteText handles BOM, NUL, single trailing CRLF, and multiline\n");
+
+        ImeController ctrl;
+        ctrl.setLocalSendHint("192.168.9.104");
+
+        std::string finalOut;
+        bool finalConfirmed = false;
+        ctrl.open("u12", "sk-", "", -1, [&](const std::string &, const std::string &t, bool ok) {
+            finalOut = t;
+            finalConfirmed = ok;
+        }, 5);
+        // Must NOT insert an extra space between "sk-" and "12345"
+        ctrl.applyRemoteText("12345\r\n", false);
+        CHECK(ctrl.text() == "sk-12345");
+        CHECK(ctrl.hasUndo());
+        ctrl.executeActionForTest("__UNDO_CLEAR__");
+        CHECK(ctrl.text() == "sk-");
+
+        // Paint confirmation overlay on both 960x280 (P5) and 640x172 (R3 compact), non-empty & empty mText
+        cairo_surface_t *s960 = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 960, 280);
+        cairo_t *cr960 = cairo_create(s960);
+        cairo_surface_t *s640 = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 640, 172);
+        cairo_t *cr640 = cairo_create(s640);
+
+        bool decisionCalled = false;
+        bool decisionAcc = false;
+        std::string longKey = "sk-proj-VeryLongOpenFalconLocalSendTestKey_1234567890_abcdefghijklmnopqrstuvwxyz_TAIL9876";
+        ctrl.showRemoteTextPrompt(1, "LocalSend", "Xiaomi 14", longKey, [&](bool acc) {
+            decisionCalled = true;
+            decisionAcc = acc;
+        });
+        CHECK(ctrl.hasPendingRemoteText());
+        ctrl.paint(cr960, 960, 280);
+        ctrl.paint(cr640, 640, 172);
+        CHECK(ctrl.keys().size() == 3);
+        CHECK(ctrl.keys()[0].action == "__REMOTE_REJECT__");
+        CHECK(ctrl.keys()[1].action == "__REMOTE_ACCEPT_INSERT__");
+        CHECK(ctrl.keys()[2].action == "__REMOTE_ACCEPT_REPLACE__");
+
+        // Reject via touch on 640x172
+        float rjx = ctrl.keys()[0].x + ctrl.keys()[0].w * 0.5f;
+        float rjy = ctrl.keys()[0].y + ctrl.keys()[0].h * 0.5f;
+        ctrl.handleTouch(0, rjx, rjy, 100);
+        ctrl.handleTouch(2, rjx, rjy, 130);
+        CHECK(decisionCalled && !decisionAcc);
+        CHECK(!ctrl.hasPendingRemoteText());
+        CHECK(ctrl.text() == "sk-");
+
+        // Replace via action & undo
+        decisionCalled = false;
+        ctrl.showRemoteTextPrompt(2, "网页快传", "Chrome", "https://api.example.com/v1\n", [&](bool acc) {
+            decisionCalled = true;
+            decisionAcc = acc;
+        });
+        ctrl.executeActionForTest("__REMOTE_ACCEPT_REPLACE__");
+        CHECK(decisionCalled && decisionAcc);
+        CHECK(ctrl.text() == "https://api.example.com/v1");
+        CHECK(ctrl.hasUndo());
+        ctrl.executeActionForTest("__UNDO_CLEAR__");
+        CHECK(ctrl.text() == "sk-");
+
+        // Empty field -> buttons are Reject / Insert / Insert+Submit
+        ctrl.open("u13", "", "", -1, [&](const std::string &, const std::string &t, bool ok) {
+            finalOut = t;
+            finalConfirmed = ok;
+        }, 5);
+        decisionCalled = false;
+        ctrl.showRemoteTextPrompt(3, "LocalSend", "MacBook", longKey + "\r\n", [&](bool acc) {
+            decisionCalled = true;
+            decisionAcc = acc;
+        });
+        ctrl.paint(cr960, 960, 280);
+        CHECK(ctrl.keys().size() == 3);
+        CHECK(ctrl.keys()[2].action == "__REMOTE_ACCEPT_SUBMIT__");
+        float sbx = ctrl.keys()[2].x + ctrl.keys()[2].w * 0.5f;
+        float sby = ctrl.keys()[2].y + ctrl.keys()[2].h * 0.5f;
+        ctrl.handleTouch(0, sbx, sby, 200);
+        ctrl.handleTouch(2, sbx, sby, 230);
+        CHECK(decisionCalled && decisionAcc);
+        CHECK(!ctrl.isActive());
+        CHECK(finalConfirmed && finalOut == longKey);
+
+        cairo_destroy(cr960);
+        cairo_surface_destroy(s960);
+        cairo_destroy(cr640);
+        cairo_surface_destroy(s640);
+        std::printf("[PASS] Remote text insert/replace/undo and 960x280 & 640x172 overlay UI\n");
+    }
+
+    // 12. Live ImeLocalSendReceiver loopback tests
+    {
+        auto sendHttpRaw = [](uint16_t port, const std::string &rawReq, int &outFd) -> int {
+            int fd = socket(AF_INET, SOCK_STREAM, 0);
+            if (fd < 0) return -1;
+            struct timeval tv{5, 0};
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            struct sockaddr_in sa{};
+            sa.sin_family = AF_INET;
+            sa.sin_port = htons(port);
+            inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+            if (connect(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) != 0) {
+                close(fd);
+                return -1;
+            }
+            size_t sent = 0;
+            while (sent < rawReq.size()) {
+                ssize_t n = send(fd, rawReq.data() + sent, rawReq.size() - sent, 0);
+                if (n <= 0) { close(fd); return -1; }
+                sent += static_cast<size_t>(n);
+            }
+            outFd = fd;
+            return 0;
+        };
+
+        auto doHttp = [&](uint16_t port, const std::string &method, const std::string &uri,
+                          const std::string &contentType, const std::string &body,
+                          bool chunked = false) -> std::pair<int, std::string> {
+            std::string req = method + " " + uri + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
+            if (!contentType.empty()) req += "Content-Type: " + contentType + "\r\n";
+            if (chunked) {
+                char hexLen[32];
+                std::snprintf(hexLen, sizeof(hexLen), "%zx", body.size());
+                req += "Transfer-Encoding: chunked\r\n\r\n";
+                if (!body.empty()) {
+                    req += std::string(hexLen) + "\r\n" + body + "\r\n";
+                }
+                req += "0\r\n\r\n";
+            } else {
+                req += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+            }
+            int fd = -1;
+            if (sendHttpRaw(port, req, fd) != 0) return {-1, ""};
+            std::string resp;
+            char buf[4096];
+            for (;;) {
+                ssize_t n = recv(fd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                resp.append(buf, static_cast<size_t>(n));
+            }
+            close(fd);
+            int code = -1;
+            size_t sp = resp.find(' ');
+            if (sp != std::string::npos) code = std::atoi(resp.c_str() + sp + 1);
+            size_t sep = resp.find("\r\n\r\n");
+            std::string respBody = (sep != std::string::npos) ? resp.substr(sep + 4) : "";
+            return {code, respBody};
+        };
+
+        ImeController ctrl;
+        ImeLocalSendReceiver rx;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<RemoteTextPrompt> prompts;
+        std::vector<uint64_t> cancels;
+
+        auto setupReceiverForController = [&]() {
+            ctrl.setActiveChangedCallback([&](bool active) {
+                if (active) {
+                    ImeLocalSendConfig cfg;
+                    cfg.alias = "P5-Test";
+                    cfg.deviceModel = "Youdao P5";
+                    cfg.port = 0;
+                    cfg.enableMulticast = false;
+                    bool ok = rx.start(
+                        cfg,
+                        [&](const std::string &hint) {
+                            std::lock_guard<std::mutex> lk(mu);
+                            ctrl.setLocalSendHint(hint);
+                        },
+                        [&](const RemoteTextPrompt &p) {
+                            std::lock_guard<std::mutex> lk(mu);
+                            prompts.push_back(p);
+                            cv.notify_all();
+                        },
+                        [&](uint64_t reqId) {
+                            std::lock_guard<std::mutex> lk(mu);
+                            cancels.push_back(reqId);
+                            cv.notify_all();
+                        });
+                    CHECK(ok);
+                } else {
+                    rx.stop();
+                }
+            });
+        };
+
+        auto waitPrompt = [&](size_t expectedCount) -> RemoteTextPrompt {
+            std::unique_lock<std::mutex> lk(mu);
+            bool ok = cv.wait_for(lk, std::chrono::seconds(3), [&]() {
+                return prompts.size() >= expectedCount;
+            });
+            CHECK(ok);
+            return prompts[expectedCount - 1];
+        };
+
+        setupReceiverForController();
+        std::string finishedOut;
+        bool finishedOk = false;
+        ctrl.open("ls1", "", "", -1, [&](const std::string &, const std::string &t, bool ok) {
+            finishedOut = t;
+            finishedOk = ok;
+        }, 5);
+        uint16_t port = rx.boundPort();
+        CHECK(port > 0);
+
+        // 12a. GET /info & POST /register & GET /
+        auto infoRes = doHttp(port, "GET", "/api/localsend/v2/info", "", "");
+        CHECK(infoRes.first == 200 && infoRes.second.find("P5-Test") != std::string::npos);
+        auto regRes = doHttp(port, "POST", "/api/localsend/v2/register", "application/json",
+                             "{\"alias\":\"Phone\",\"version\":\"2.0\",\"fingerprint\":\"abc\",\"port\":53317,\"protocol\":\"http\"}");
+        CHECK(regRes.first == 200 && regRes.second.find("\"fingerprint\"") != std::string::npos);
+        auto htmlRes = doHttp(port, "GET", "/", "", "");
+        CHECK(htmlRes.first == 200 && htmlRes.second.find("/api/web-send") != std::string::npos);
+
+        // 12b. prepare-upload inline preview + __REMOTE_ACCEPT_SUBMIT__ (must flush 204 before stop!)
+        std::string prepJson =
+            "{\"info\":{\"alias\":\"Xiaomi 14\",\"version\":\"2.0\",\"fingerprint\":\"p1\",\"port\":53317,\"protocol\":\"http\"},"
+            "\"files\":{\"f1\":{\"id\":\"f1\",\"fileName\":\"msg.txt\",\"size\":17,\"fileType\":\"text/plain\",\"preview\":\"sk-live-key-999\\r\\n\"}}}";
+        auto fut1 = std::async(std::launch::async, [&]() {
+            return doHttp(port, "POST", "/api/localsend/v2/prepare-upload", "application/json", prepJson);
+        });
+        RemoteTextPrompt p1 = waitPrompt(1);
+        CHECK(p1.source == "LocalSend" && p1.senderAlias == "Xiaomi 14" && p1.text == "sk-live-key-999");
+        ctrl.showRemoteTextPrompt(p1.requestId, p1.source, p1.senderAlias, p1.text,
+                                  [&](bool acc) { rx.resolvePrompt(p1.requestId, acc); });
+        ctrl.executeActionForTest("__REMOTE_ACCEPT_SUBMIT__");
+        auto r1 = fut1.get();
+        CHECK(r1.first == 204);
+        CHECK(!rx.isRunning());
+        CHECK(finishedOk && finishedOut == "sk-live-key-999");
+
+        // Reopen IME for reject, chunked file upload, disconnect cancel, and web fallback
+        ctrl.open("ls2", "", "", -1, [&](const std::string &, const std::string &t, bool ok) {
+            finishedOut = t;
+            finishedOk = ok;
+        }, 5);
+        port = rx.boundPort();
+        CHECK(port > 0);
+
+        // 12c. prepare-upload reject -> 403
+        auto fut2 = std::async(std::launch::async, [&]() {
+            return doHttp(port, "POST", "/api/localsend/v2/prepare-upload", "application/json", prepJson);
+        });
+        RemoteTextPrompt p2 = waitPrompt(2);
+        ctrl.showRemoteTextPrompt(p2.requestId, p2.source, p2.senderAlias, p2.text,
+                                  [&](bool acc) { rx.resolvePrompt(p2.requestId, acc); });
+        ctrl.executeActionForTest("__REMOTE_REJECT__");
+        auto r2 = fut2.get();
+        CHECK(r2.first == 403);
+        CHECK(ctrl.text().empty());
+
+        // 12d. prepare-upload without preview (key.env, 16 bytes, application/octet-stream) + chunked /upload
+        std::string prepFile =
+            "{\"info\":{\"alias\":\"Laptop\",\"version\":\"2.0\",\"fingerprint\":\"p2\",\"port\":53317,\"protocol\":\"http\"},"
+            "\"files\":{\"f2\":{\"id\":\"f2\",\"fileName\":\"key.env\",\"size\":16,\"fileType\":\"application/octet-stream\"}}}";
+        auto r3Prep = doHttp(port, "POST", "/api/localsend/v2/prepare-upload", "application/json", prepFile);
+        CHECK(r3Prep.first == 200);
+        auto extractVal = [](const std::string &json, const std::string &k) -> std::string {
+            std::string pat = "\"" + k + "\":\"";
+            size_t pos = json.find(pat);
+            if (pos == std::string::npos) return "";
+            pos += pat.size();
+            size_t end = json.find('"', pos);
+            return (end == std::string::npos) ? "" : json.substr(pos, end - pos);
+        };
+        std::string sessId = extractVal(r3Prep.second, "sessionId");
+        std::string tok = extractVal(r3Prep.second, "f2");
+        CHECK(!sessId.empty() && !tok.empty());
+
+        std::string uploadUri = "/api/localsend/v2/upload?sessionId=" + sessId + "&fileId=f2&token=" + tok;
+        auto fut3 = std::async(std::launch::async, [&]() {
+            return doHttp(port, "POST", uploadUri, "application/octet-stream", "API_KEY=chunk99\n", /*chunked=*/true);
+        });
+        RemoteTextPrompt p3 = waitPrompt(3);
+        CHECK(p3.text == "API_KEY=chunk99");
+        ctrl.showRemoteTextPrompt(p3.requestId, p3.source, p3.senderAlias, p3.text,
+                                  [&](bool acc) { rx.resolvePrompt(p3.requestId, acc); });
+        ctrl.executeActionForTest("__REMOTE_ACCEPT_INSERT__");
+        auto r3Up = fut3.get();
+        CHECK(r3Up.first == 200);
+        CHECK(ctrl.text() == "API_KEY=chunk99");
+
+        // 12e. Sender disconnect mid-prompt triggers onCancel
+        std::string rawPrep =
+            "POST /api/localsend/v2/prepare-upload HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+            std::to_string(prepJson.size()) + "\r\n\r\n" + prepJson;
+        int dropFd = -1;
+        CHECK(sendHttpRaw(port, rawPrep, dropFd) == 0);
+        RemoteTextPrompt p4 = waitPrompt(4);
+        ctrl.showRemoteTextPrompt(p4.requestId, p4.source, p4.senderAlias, p4.text,
+                                  [&](bool acc) { rx.resolvePrompt(p4.requestId, acc); });
+        close(dropFd);
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            bool gotCancel = cv.wait_for(lk, std::chrono::seconds(3), [&]() {
+                return std::find(cancels.begin(), cancels.end(), p4.requestId) != cancels.end();
+            });
+            CHECK(gotCancel);
+        }
+        ctrl.dismissRemoteTextPrompt(p4.requestId);
+        CHECK(!ctrl.hasPendingRemoteText());
+
+        // 12f. Same-port web fallback POST /api/web-send
+        ctrl.executeActionForTest("__CLEAR__");
+        auto fut5 = std::async(std::launch::async, [&]() {
+            return doHttp(port, "POST", "/api/web-send", "application/json",
+                          "{\"text\":\"sk-web-fallback\\n\",\"sender\":\"Firefox\"}");
+        });
+        RemoteTextPrompt p5 = waitPrompt(5);
+        CHECK(p5.source == "网页快传" && p5.senderAlias == "Firefox" && p5.text == "sk-web-fallback");
+        ctrl.showRemoteTextPrompt(p5.requestId, p5.source, p5.senderAlias, p5.text,
+                                  [&](bool acc) { rx.resolvePrompt(p5.requestId, acc); });
+        ctrl.executeActionForTest("__REMOTE_ACCEPT_INSERT__");
+        auto r5 = fut5.get();
+        CHECK(r5.first == 200 && r5.second.find("\"ok\":true") != std::string::npos);
+        CHECK(ctrl.text() == "sk-web-fallback");
+
+        ctrl.close("ls2", false);
+        CHECK(!rx.isRunning());
+        std::printf("[PASS] ImeLocalSendReceiver loopback protocol, 204 flush, chunked upload, cancel & web fallback\n");
     }
 
     std::printf("ALL IME TESTS PASSED\n");

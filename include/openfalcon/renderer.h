@@ -165,6 +165,15 @@ public:
     bool isImeVoiceRecording() const;
     std::string imeText() const;
 
+    void setImeLocalSendHint(const std::string &addr);
+    std::string imeLocalSendHint() const;
+    void showImeRemoteTextPrompt(uint64_t requestId, const std::string &source,
+                                 const std::string &sender, const std::string &text,
+                                 std::function<void(bool)> cb);
+    void dismissImeRemoteTextPrompt(uint64_t requestId);
+    bool hasImePendingRemoteText() const;
+    bool triggerImeActionForDiag(const std::string &action);
+
     // Pure-black Hardware Power Menu
     void openPowerMenu(PowerActionCallback cb);
     void closePowerMenu();

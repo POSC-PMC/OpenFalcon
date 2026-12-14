@@ -66,6 +66,7 @@ public:
     using FinishCallback = std::function<void(const std::string &uuid, const std::string &text, bool confirmed)>;
     using VoiceCallback = std::function<void(bool cancelOnly)>;
     using ActiveChangedCallback = std::function<void(bool active)>;
+    using RemoteDecisionCallback = std::function<void(bool accepted)>;
 
     ImeController();
     ~ImeController() = default;
@@ -90,6 +91,16 @@ public:
     void commitVoiceFinalText(const std::string &str);
     void cancelVoicePartialText();
     bool hasNonEmptyVoiceSpan() const { return mHasVoiceSpan && mVoiceSpanLen > 0; }
+
+    // LocalSend / Web fallback integration
+    void setLocalSendHint(const std::string &addr);
+    const std::string &localSendHint() const { return mLocalSendAddr; }
+    void showRemoteTextPrompt(uint64_t requestId, const std::string &source,
+                              const std::string &sender, const std::string &text,
+                              RemoteDecisionCallback cb);
+    void dismissRemoteTextPrompt(uint64_t requestId);
+    bool hasPendingRemoteText() const { return mPendingRemote.active; }
+    void applyRemoteText(const std::string &rawText, bool replaceAll);
 
     // Touch phases: 0=Down, 1=Move, 2=Up, 3=Cancel
     bool handleTouch(int phase, float lx, float ly, int64_t nowMs = -1);
@@ -242,6 +253,17 @@ private:
     FinishCallback mFinishCb;
     VoiceCallback mVoiceCb;
     ActiveChangedCallback mActiveChangedCb;
+
+    struct PendingRemoteText {
+        bool active = false;
+        uint64_t requestId = 0;
+        std::string source;
+        std::string sender;
+        std::string text;
+        RemoteDecisionCallback cb;
+    };
+    PendingRemoteText mPendingRemote;
+    std::string mLocalSendAddr;
 };
 
 } // namespace ime

@@ -4011,6 +4011,49 @@ std::string WlCairoWindow::imeText() const {
     return (mIme && mIme->isActive()) ? mIme->text() : std::string();
 }
 
+void WlCairoWindow::setImeLocalSendHint(const std::string &addr) {
+    if (!mIme) return;
+    bool wasActive = mIme->isActive();
+    std::string before = mIme->modalSignature();
+    mIme->setLocalSendHint(addr);
+    if (wasActive && mIme->modalSignature() != before) mDirty = true;
+}
+
+std::string WlCairoWindow::imeLocalSendHint() const {
+    return mIme ? mIme->localSendHint() : std::string();
+}
+
+void WlCairoWindow::showImeRemoteTextPrompt(uint64_t requestId, const std::string &source,
+                                            const std::string &sender, const std::string &text,
+                                            std::function<void(bool)> cb) {
+    if (!mIme || !mIme->isActive()) {
+        if (cb) cb(false);
+        return;
+    }
+    std::string before = mIme->modalSignature();
+    mIme->showRemoteTextPrompt(requestId, source, sender, text, std::move(cb));
+    if (mIme->modalSignature() != before) mDirty = true;
+}
+
+void WlCairoWindow::dismissImeRemoteTextPrompt(uint64_t requestId) {
+    if (!mIme) return;
+    std::string before = mIme->modalSignature();
+    mIme->dismissRemoteTextPrompt(requestId);
+    if (mIme->modalSignature() != before) mDirty = true;
+}
+
+bool WlCairoWindow::hasImePendingRemoteText() const {
+    return mIme && mIme->isActive() && mIme->hasPendingRemoteText();
+}
+
+bool WlCairoWindow::triggerImeActionForDiag(const std::string &action) {
+    if (!mIme || !mIme->isActive()) return false;
+    std::string before = mIme->modalSignature();
+    bool ok = mIme->executeActionForTest(action);
+    if (mIme->modalSignature() != before) mDirty = true;
+    return ok;
+}
+
 void WlCairoWindow::paintImeOverlay(cairo_t *cr) {
     if (!mIme || !mIme->isActive()) return;
     mIme->paint(cr, mLogicalW, mLogicalH);
