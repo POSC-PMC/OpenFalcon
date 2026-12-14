@@ -233,6 +233,56 @@ void HostAudioMixer::unregisterSubEngineRing(const std::string &appId) {
     g_mixerCv.notify_all();
 }
 
+void HostAudioMixer::unregisterSubEngineRingFd(int shmFd) {
+    if (shmFd < 0) return;
+    ActivityCallback cb;
+    std::vector<std::string> stoppedApps;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        cb = mActivityCb;
+        std::vector<std::string> candidates;
+        for (auto it = mSubRings.begin(); it != mSubRings.end(); ) {
+            if (it->shmFd == shmFd) {
+                if (it->wasOutputting && !it->appId.empty()) {
+                    candidates.push_back(it->appId);
+                }
+                if (it->ring && it->ring != MAP_FAILED) {
+                    ::munmap(it->ring, it->mapSize);
+                }
+                it = mSubRings.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (const auto &appId : candidates) {
+            bool stillActive = false;
+            for (const auto &s : mInternalStreams) {
+                if (s && s->appId == appId && !s->closed && s->wasOutputting) {
+                    stillActive = true;
+                    break;
+                }
+            }
+            if (!stillActive) {
+                for (const auto &sr : mSubRings) {
+                    if (sr.appId == appId && sr.wasOutputting) {
+                        stillActive = true;
+                        break;
+                    }
+                }
+            }
+            if (!stillActive) {
+                stoppedApps.push_back(appId);
+            }
+        }
+    }
+    if (cb) {
+        for (const auto &a : stoppedApps) {
+            cb(a, false);
+        }
+    }
+    g_mixerCv.notify_all();
+}
+
 void HostAudioMixer::setMasterGain(double gain) {
     mMasterGain.store(std::isfinite(gain) ? std::clamp(gain, 0.0, 2.0) : 1.0, std::memory_order_release);
 }
@@ -460,7 +510,7 @@ void HostAudioMixer::mixerThreadLoop() {
                         s->wasOutputting = true;
                         activityEvents.emplace_back(s->appId, true);
                     }
-                } else if (s->wasOutputting && (now - s->lastActiveMs) > kActivityHoldMs) {
+                } else if (!s->paused && s->wasOutputting && (now - s->lastActiveMs) > kActivityHoldMs) {
                     s->wasOutputting = false;
                     activityEvents.emplace_back(s->appId, false);
                 }
@@ -499,7 +549,7 @@ void HostAudioMixer::mixerThreadLoop() {
                     }
                     __atomic_store_n(&sr.ring->readFrame, r + take, __ATOMIC_RELEASE);
                 } else {
-                    if (!activeFlag && sr.wasOutputting && (now - sr.lastActiveMs) > kActivityHoldMs) {
+                    if (!paused && !activeFlag && sr.wasOutputting && (now - sr.lastActiveMs) > kActivityHoldMs) {
                         sr.wasOutputting = false;
                         activityEvents.emplace_back(sr.appId, false);
                     }

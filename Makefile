@@ -260,6 +260,9 @@ install: all
 		install -d $(DESTDIR)/usr/lib/$(MULTIARCH)/alsa-lib; \
 		install -m 0755 $(BUILD_DIR)/libasound_module_pcm_ofshm.so $(DESTDIR)/usr/lib/$(MULTIARCH)/alsa-lib/libasound_module_pcm_ofshm.so; \
 	fi
+	@if [ -f $(BUILD_DIR)/of-mpv-worker ]; then \
+		install -m 0755 $(BUILD_DIR)/of-mpv-worker $(DESTDIR)/usr/bin/of-mpv-worker; \
+	fi
 	install -m 0755 $(BUILD_DIR)/miniapp_cli $(DESTDIR)/usr/bin/miniapp_cli
 	install -m 0755 $(BUILD_DIR)/libquickjs.so $(DESTDIR)/usr/lib/$(MULTIARCH)/libquickjs.so
 	install -m 0755 $(BUILD_DIR)/libJQuickBase.so $(DESTDIR)/usr/lib/$(MULTIARCH)/libJQuickBase.so

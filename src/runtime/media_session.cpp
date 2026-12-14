@@ -169,12 +169,9 @@ void MediaSessionManager::reportImplicitActivity(const std::string &appId,
         } else {
             if (rec.title.empty() && !titleHint.empty()) rec.title = titleHint;
             if (rec.title.empty()) rec.title = rec.appName + " 正在播放";
-            if (!rec.explicitSdk) {
+            if (!rec.explicitSdk || rec.playing != playing || rec.paused != paused) {
                 rec.playing = playing;
                 rec.paused = paused;
-            } else if (playing && !rec.playing) {
-                rec.playing = true;
-                rec.paused = false;
             }
             if (posMs >= 0) rec.positionMs = posMs;
             if (durMs >= 0) rec.durationMs = durMs;

@@ -61,6 +61,7 @@ public:
     std::shared_ptr<InternalStream> createInternalStream(const std::string &appId);
     bool registerSubEngineRing(const std::string &appId, int shmFd);
     void unregisterSubEngineRing(const std::string &appId);
+    void unregisterSubEngineRingFd(int shmFd);
 
     void setMasterGain(double gain);
     double masterGain() const;

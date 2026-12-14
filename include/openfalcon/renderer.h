@@ -130,6 +130,7 @@ public:
     bool isDirty() const { return mDirty.load(std::memory_order_acquire); }
 
     void showToast(const std::string &msg, int64_t durationMs = 2200);
+    void clearToast();
     void showHeadsUpBanner(uint64_t id,
                            const std::string &appName,
                            const std::string &title,

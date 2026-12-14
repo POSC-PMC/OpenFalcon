@@ -14,6 +14,7 @@ struct AudioPlaybackStatus {
     bool active = false;
     bool playing = false;
     bool paused = false;
+    bool loop = false;
     std::string uuid;
     std::string appId;
     std::string source;
@@ -50,6 +51,7 @@ public:
 
     bool seek(int64_t positionMs, const std::string &uuid = "");
     bool setRate(double rate, const std::string &uuid = "");
+    bool setLoop(bool loop, const std::string &uuid = "");
 
     void setVolume(double vol);
     double volume() const;

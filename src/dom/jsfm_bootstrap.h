@@ -1570,6 +1570,64 @@ static const char *const kPreVueBootstrapJs = R"JS(
   DomNodeJS.prototype.getRate = function() {
     return (typeof this._videoRate === "number" && this._videoRate > 0) ? this._videoRate : 1;
   };
+  Object.defineProperty(DomNodeJS.prototype, "playbackRate", {
+    configurable: true,
+    get: function() { return this.getRate(); },
+    set: function(v) { this.setRate(v); }
+  });
+  Object.defineProperty(DomNodeJS.prototype, "currentTime", {
+    configurable: true,
+    get: function() { return Number(this._videoPosSec || 0); },
+    set: function(v) {
+      var s = Math.max(0, Number(v) || 0);
+      this._videoPosSec = s;
+      if (this.localName === "video") this.seekto(s);
+    }
+  });
+  Object.defineProperty(DomNodeJS.prototype, "duration", {
+    configurable: true,
+    get: function() { return Number(this._videoDurationSec || 0); }
+  });
+  Object.defineProperty(DomNodeJS.prototype, "paused", {
+    configurable: true,
+    get: function() { return this._videoPaused !== false; }
+  });
+  Object.defineProperty(DomNodeJS.prototype, "ended", {
+    configurable: true,
+    get: function() { return !!this._videoEnded; }
+  });
+  Object.defineProperty(DomNodeJS.prototype, "volume", {
+    configurable: true,
+    get: function() { return typeof this._videoVolume === "number" ? this._videoVolume : 1; },
+    set: function(v) {
+      var nv = Math.max(0, Math.min(1, Number(v)));
+      if (!isFinite(nv)) nv = 1;
+      this._videoVolume = nv;
+      if (this.localName === "video" && typeof __of_video_cmd === "function") {
+        __of_video_cmd(this._nid, "setVolume", nv);
+      }
+    }
+  });
+  Object.defineProperty(DomNodeJS.prototype, "muted", {
+    configurable: true,
+    get: function() { return !!this._videoMuted; },
+    set: function(v) {
+      this._videoMuted = !!v;
+      if (this.localName === "video" && typeof __of_video_cmd === "function") {
+        __of_video_cmd(this._nid, "setMuted", this._videoMuted ? 1 : 0);
+      }
+    }
+  });
+  Object.defineProperty(DomNodeJS.prototype, "loop", {
+    configurable: true,
+    get: function() { return !!(this._videoLoop || (this._attrs && this._attrs.loop && this._attrs.loop !== "false")); },
+    set: function(v) {
+      this._videoLoop = !!v;
+      if (this.localName === "video" && typeof __of_video_cmd === "function") {
+        __of_video_cmd(this._nid, "setLoop", this._videoLoop ? 1 : 0);
+      }
+    }
+  });
   Object.defineProperty(DomNodeJS.prototype, "width", {
     configurable: true,
     get: function() {
@@ -1650,6 +1708,20 @@ static const char *const kPreVueBootstrapJs = R"JS(
         target._attrs.index = String(extra.index);
       }
       evt.detail = Object.assign({ value: target._attrs.value || "" }, evt.detail || {});
+    }
+
+    if (target.localName === "video" && extra) {
+      if (type === "info" && typeof extra.duration === "number") {
+        target._videoDurationSec = Math.max(0, extra.duration);
+      } else if (type === "position" && typeof extra.position === "number") {
+        target._videoPosSec = Math.max(0, extra.position);
+      } else if (type === "state" && typeof extra.state === "number") {
+        target._videoPaused = (extra.state !== 4);
+        if (extra.state === 4) target._videoEnded = false;
+      } else if (type === "complete" || type === "ended") {
+        target._videoPaused = true;
+        target._videoEnded = true;
+      }
     }
 
     var cur = target;
@@ -3596,6 +3668,231 @@ static const char *const kPostVueBootstrapJs = R"JS(
     };
   }
   if (!g.$fs.fetch) g.$fs.fetch = g.fetch;
+
+  if (typeof g.Audio !== "function") {
+    function AudioElement(src) {
+      g.EventTarget.call(this);
+      this._src = src ? String(src) : "";
+      this._uuid = "";
+      this._paused = true;
+      this._ended = false;
+      this._loop = false;
+      this._volume = 1;
+      this._muted = false;
+      this._playbackRate = 1;
+      this._autoplay = false;
+      this._durationSec = 0;
+      this._positionSec = 0;
+      this.onplay = null;
+      this.onpause = null;
+      this.onended = null;
+      this.ontimeupdate = null;
+      this.onloadedmetadata = null;
+      this.onerror = null;
+
+      var self = this;
+      var sp = g.__of_require_jsapi("soundPlayer");
+      if (sp && typeof sp.on === "function") {
+        var dispatchEv = function(name, payload) {
+          var ev = new g.CustomEvent(name, { detail: payload || {} });
+          var prop = self["on" + name];
+          if (typeof prop === "function") {
+            try { prop.call(self, ev); } catch (e) { g.console.error("Audio handler error:", e); }
+          }
+          self.dispatchEvent(ev);
+        };
+        this._spMeta = function(id, ev) {
+          if (!self._uuid || id !== self._uuid) return;
+          if (ev && typeof ev.durationMs === "number") self._durationSec = ev.durationMs / 1000;
+          dispatchEv("loadedmetadata", ev);
+        };
+        this._spTime = function(id, ev) {
+          if (!self._uuid || id !== self._uuid) return;
+          if (ev && typeof ev.position === "number") self._positionSec = ev.position / 1000;
+          if (ev && typeof ev.durationMs === "number" && ev.durationMs > 0) self._durationSec = ev.durationMs / 1000;
+          dispatchEv("timeupdate", ev);
+        };
+        this._spEnd = function(id, ev) {
+          if (!self._uuid || id !== self._uuid) return;
+          self._paused = true;
+          self._ended = true;
+          dispatchEv("ended", ev);
+        };
+        this._spErr = function(id, ev) {
+          if (self._uuid && id !== self._uuid) return;
+          self._paused = true;
+          dispatchEv("error", ev);
+        };
+        sp.on("loadedmetadata", this._spMeta);
+        sp.on("timeupdate", this._spTime);
+        sp.on("playFinished", this._spEnd);
+        sp.on("playError", this._spErr);
+      }
+      if (this._src && this._autoplay) {
+        this.play().catch(function() {});
+      }
+    }
+    AudioElement.prototype = Object.create(g.EventTarget.prototype);
+    AudioElement.prototype.constructor = AudioElement;
+    Object.defineProperties(AudioElement.prototype, {
+      src: {
+        get: function() { return this._src; },
+        set: function(v) {
+          this._src = v ? String(v) : "";
+          this._durationSec = 0;
+          this._positionSec = 0;
+          this._ended = false;
+          if (!this._paused) {
+            this.pause();
+          }
+          this._uuid = "";
+        }
+      },
+      currentTime: {
+        get: function() {
+          var sp = g.__of_require_jsapi("soundPlayer");
+          if (sp && this._uuid && !this._paused && typeof sp.getStatus === "function") {
+            var st = sp.getStatus();
+            if (st && st.uuid === this._uuid) return Number(st.positionMs || 0) / 1000;
+          }
+          return this._positionSec;
+        },
+        set: function(v) {
+          var sec = Math.max(0, Number(v) || 0);
+          this._positionSec = sec;
+          var sp = g.__of_require_jsapi("soundPlayer");
+          if (sp && this._uuid && typeof sp.seek === "function") {
+            sp.seek(this._uuid, Math.round(sec * 1000));
+          }
+        }
+      },
+      duration: {
+        get: function() {
+          var sp = g.__of_require_jsapi("soundPlayer");
+          if (sp && this._uuid && typeof sp.getStatus === "function") {
+            var st = sp.getStatus();
+            if (st && st.uuid === this._uuid && st.durationMs > 0) return st.durationMs / 1000;
+          }
+          return this._durationSec;
+        }
+      },
+      paused: { get: function() { return this._paused; } },
+      ended: { get: function() { return this._ended; } },
+      loop: {
+        get: function() { return this._loop; },
+        set: function(v) {
+          this._loop = !!v;
+          var sp = g.__of_require_jsapi("soundPlayer");
+          if (sp && this._uuid && typeof sp.setLoop === "function") {
+            sp.setLoop(this._uuid, this._loop);
+          }
+        }
+      },
+      volume: {
+        get: function() { return this._volume; },
+        set: function(v) {
+          var nv = Math.max(0, Math.min(1, Number(v)));
+          if (!isFinite(nv)) nv = 1;
+          this._volume = nv;
+          var sp = g.__of_require_jsapi("soundPlayer");
+          if (sp && typeof sp.setVolume === "function") {
+            sp.setVolume(this._muted ? 0 : this._volume);
+          }
+        }
+      },
+      muted: {
+        get: function() { return this._muted; },
+        set: function(v) {
+          this._muted = !!v;
+          var sp = g.__of_require_jsapi("soundPlayer");
+          if (sp && typeof sp.setVolume === "function") {
+            sp.setVolume(this._muted ? 0 : this._volume);
+          }
+        }
+      },
+      playbackRate: {
+        get: function() { return this._playbackRate; },
+        set: function(v) {
+          var nr = Number(v);
+          if (!isFinite(nr) || nr <= 0) nr = 1;
+          this._playbackRate = Math.max(0.25, Math.min(4.0, nr));
+          var sp = g.__of_require_jsapi("soundPlayer");
+          if (sp && this._uuid && typeof sp.setRate === "function") {
+            sp.setRate(this._uuid, this._playbackRate);
+          }
+        }
+      },
+      autoplay: {
+        get: function() { return this._autoplay; },
+        set: function(v) { this._autoplay = !!v; }
+      }
+    });
+    AudioElement.prototype.play = function() {
+      var self = this;
+      var sp = g.__of_require_jsapi("soundPlayer");
+      if (!sp || typeof sp.playFile !== "function") {
+        return Promise.reject(new Error("soundPlayer unavailable"));
+      }
+      if (!self._src) {
+        return Promise.reject(new Error("Audio src is empty"));
+      }
+      if (self._uuid && self._paused && !self._ended && typeof sp.resume === "function") {
+        var st = typeof sp.getStatus === "function" ? sp.getStatus() : null;
+        if (st && st.active && st.uuid === self._uuid) {
+          sp.resume(self._uuid);
+          self._paused = false;
+          var pev = new g.CustomEvent("play");
+          if (typeof self.onplay === "function") try { self.onplay(pev); } catch (_) {}
+          self.dispatchEvent(pev);
+          return Promise.resolve();
+        }
+      }
+      return new Promise(function(resolve, reject) {
+        var startMs = self._ended ? 0 : Math.round(self._positionSec * 1000);
+        self._ended = false;
+        sp.playFile({
+          src: self._src,
+          startPosition: startMs,
+          rate: self._playbackRate,
+          volume: self._muted ? 0 : self._volume,
+          loop: self._loop,
+          success: function(uuid) {
+            self._uuid = uuid;
+            self._paused = false;
+            var ev = new g.CustomEvent("play");
+            if (typeof self.onplay === "function") try { self.onplay(ev); } catch (_) {}
+            self.dispatchEvent(ev);
+            resolve();
+          },
+          fail: function(err) {
+            self._paused = true;
+            reject(new Error((err && (err.message || err.error)) || "Audio play failed"));
+          }
+        });
+      });
+    };
+    AudioElement.prototype.pause = function() {
+      var sp = g.__of_require_jsapi("soundPlayer");
+      if (sp && this._uuid && typeof sp.pause === "function") {
+        sp.pause(this._uuid);
+      }
+      this._paused = true;
+      var ev = new g.CustomEvent("pause");
+      if (typeof this.onpause === "function") try { this.onpause(ev); } catch (_) {}
+      this.dispatchEvent(ev);
+    };
+    AudioElement.prototype.load = function() {
+      var sp = g.__of_require_jsapi("soundPlayer");
+      if (sp && this._uuid && typeof sp.stop === "function") {
+        sp.stop(this._uuid);
+      }
+      this._uuid = "";
+      this._paused = true;
+      this._ended = false;
+      this._positionSec = 0;
+    };
+    g.Audio = AudioElement;
+  }
 
   g.__of_boot_app_only = async function(entryPage) {
     g.__of_boot_failed = false;

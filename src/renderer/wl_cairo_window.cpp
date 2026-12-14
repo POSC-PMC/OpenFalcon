@@ -2393,6 +2393,13 @@ void WlCairoWindow::showToast(const std::string &msg, int64_t durationMs) {
     mDirty = true;
 }
 
+void WlCairoWindow::clearToast() {
+    if (mToast.text.empty() && mToast.expireMs == 0) return;
+    mToast.text.clear();
+    mToast.expireMs = 0;
+    mDirty = true;
+}
+
 void WlCairoWindow::showHeadsUpBanner(uint64_t id,
                                       const std::string &appName,
                                       const std::string &title,
@@ -3520,6 +3527,22 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
         cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, st.opacity);
         cairo_rectangle(cr, 0.0, 0.0, box.w, box.h);
         cairo_fill(cr);
+        if (auto it = node->attrs.find("poster"); it != node->attrs.end() && !it->second.empty()) {
+            cairo_surface_t *posterImg = resolveImageSurface(it->second, node);
+            if (posterImg) {
+                int iw = cairo_image_surface_get_width(posterImg);
+                int ih = cairo_image_surface_get_height(posterImg);
+                if (iw > 0 && ih > 0) {
+                    double sc = std::min(box.w / static_cast<double>(iw), box.h / static_cast<double>(ih));
+                    double dx = (box.w - iw * sc) * 0.5;
+                    double dy = (box.h - ih * sc) * 0.5;
+                    cairo_translate(cr, dx, dy);
+                    cairo_scale(cr, sc, sc);
+                    cairo_set_source_surface(cr, posterImg, 0, 0);
+                    cairo_paint_with_alpha(cr, st.opacity);
+                }
+            }
+        }
         cairo_restore(cr);
     } else if (node->tag == "seekbar") {
         double minV = 0.0, maxV = 100.0, curV = 0.0;

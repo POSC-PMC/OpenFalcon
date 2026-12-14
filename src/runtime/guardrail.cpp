@@ -712,6 +712,7 @@ std::string formatToastForCategory(const std::string &cat) {
     if (cat == "runtime_kill") return "[护栏] 已拦截终止系统/OpenFalcon 进程的指令";
     if (cat == "boot_or_sys_mutation") return "[护栏] 已拦截修改系统分区/启动项的操作";
     if (cat == "fs_protected") return "[护栏] 已拦截对受保护系统路径的写入/删除";
+    if (cat == "shell_permission") return "[护栏] 缺少系统桌面/控制中心权限 (shell_permission)";
     return "[护栏] 已拦截高危系统调用 (" + cat + ")";
 }
 

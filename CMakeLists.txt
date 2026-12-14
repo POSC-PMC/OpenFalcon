@@ -354,6 +354,22 @@ set_target_properties(googlepinyin_core PROPERTIES
 )
 target_link_libraries(googlepinyin_core PRIVATE m pthread)
 
+# 3.6. Static miniaudio + stb_vorbis offline audio decoders (MIT-0 / Unlicense)
+add_library(miniaudio_core STATIC
+    third_party/miniaudio/miniaudio_impl.c
+    third_party/miniaudio/stb_vorbis.c
+)
+target_include_directories(miniaudio_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniaudio"
+)
+set_target_properties(miniaudio_core PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    C_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    POSITION_INDEPENDENT_CODE ON
+)
+target_link_libraries(miniaudio_core PRIVATE m)
+
 set_source_files_properties(src/ime/pinyin_dict_blob.S PROPERTIES
     COMPILE_OPTIONS "-I${CMAKE_CURRENT_SOURCE_DIR}/third_party/googlepinyin/data"
 )
@@ -376,6 +392,7 @@ set(OF_RUNTIME_SRCS
     src/ime/ime_controller.cpp
     src/ime/ime_painter.cpp
     src/runtime/audio_player.cpp
+    src/media/mpv_addon_runner.cpp
     src/runtime/compat_audit.cpp
     src/runtime/guardrail.cpp
     src/runtime/media_session.cpp
@@ -477,9 +494,9 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
         BUILD_WITH_INSTALL_RPATH TRUE
         INSTALL_RPATH "${OF_FALCON_RPATH}"
     )
-    target_link_options(falcon PRIVATE ${OF_EXTRA_TARGET_LINK_OPTS} "-Wl,--exclude-libs,libgooglepinyin_core.a")
+    target_link_options(falcon PRIVATE ${OF_EXTRA_TARGET_LINK_OPTS} "-Wl,--exclude-libs,libgooglepinyin_core.a" "-Wl,--exclude-libs,libminiaudio_core.a")
     target_link_libraries(falcon PRIVATE
-        jsapi_proxy JQuickBase quickjs googlepinyin_core
+        jsapi_proxy JQuickBase quickjs googlepinyin_core miniaudio_core
         ${OF_DISPLAY_LIBS} ${OF_PLATFORM_LIBS}
         dl pthread m
     )
@@ -585,10 +602,11 @@ else()
         "-rdynamic"
         "-Wl,-rpath,${OF_BIN_RPATH}"
         "-Wl,--exclude-libs,libgooglepinyin_core.a"
+        "-Wl,--exclude-libs,libminiaudio_core.a"
         ${OF_EXTRA_TARGET_LINK_OPTS}
     )
     target_link_libraries(miniapp PRIVATE
-        jsapi_proxy JQuickBase quickjs googlepinyin_core
+        jsapi_proxy JQuickBase quickjs googlepinyin_core miniaudio_core
         ${OF_DISPLAY_LIBS} ${OF_PLATFORM_LIBS}
         dl pthread m
     )
@@ -600,6 +618,17 @@ add_executable(miniapp_cli
     ${OF_COMPAT_SRCS}
 )
 target_link_libraries(miniapp_cli PRIVATE pthread)
+
+# 5b. Pure-C libmpv worker executable (runs under compat-flutter-v1 ld-linux on stock devices)
+add_executable(of-mpv-worker
+    src/media/of_mpv_worker.c
+)
+set_target_properties(of-mpv-worker PROPERTIES
+    C_STANDARD 99
+    C_STANDARD_REQUIRED ON
+)
+target_include_directories(of-mpv-worker PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(of-mpv-worker PRIVATE dl pthread m)
 
 # 6. amr_compat_scan offline zero-execution .amr & ELF compatibility scanner (host tool)
 if(NOT CMAKE_CROSSCOMPILING)

@@ -1747,6 +1747,21 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
         }
     } else if (node->tag == "video") {
         emitSolidRoundedRect(nx, ny, box.w, box.h, radii4, 0.0f, 0.0f, 0.0f, effOpacity);
+        if (auto it = node->attrs.find("poster"); it != node->attrs.end() && !it->second.empty()) {
+            const GlTexEntry *posterImg = resolveImageTex(it->second, node, imgResolver);
+            if (posterImg && posterImg->w > 0 && posterImg->h > 0) {
+                float sc = std::min(box.w / static_cast<float>(posterImg->w),
+                                    box.h / static_cast<float>(posterImg->h));
+                float dx = (box.w - posterImg->w * sc) * 0.5f;
+                float dy = (box.h - posterImg->h * sc) * 0.5f;
+                emitTexturedQuad(posterImg->tex,
+                                 nx + dx, ny + dy,
+                                 posterImg->w * sc, posterImg->h * sc,
+                                 nx, ny, box.w, box.h,
+                                 radii4, effOpacity, st.rotateDeg,
+                                 nx + originPivX, ny + originPivY);
+            }
+        }
     } else if (node->tag == "seekbar") {
         double minV = 0.0, maxV = 100.0, curV = 0.0;
         if (auto it = node->attrs.find("min"); it != node->attrs.end() && !it->second.empty()) minV = std::strtod(it->second.c_str(), nullptr);

@@ -2903,7 +2903,10 @@ public:
                 });
             });
             media.setChangeCallback([this]() {
-                postMainCallback([this]() { mWindow.markDirty(); });
+                postMainCallback([this]() {
+                    updateKeepScreenOnState();
+                    mWindow.markDirty();
+                });
             });
             auto &nc = openfalcon::NotificationCenter::instance();
             nc.setHeadsUpCallback([this](const openfalcon::NotificationItem &item) {
@@ -3464,6 +3467,11 @@ public:
         const auto effGuard = openfalcon::resolveEffectiveGuardrailMode(callerAppId);
         if (effGuard == openfalcon::GuardrailMode::Off) {
             return true;
+        }
+        // Empty apiName indicates a silent capability check (e.g. branching app-local
+        // stop vs global stop, or checking shell privilege alongside self-session ownership).
+        if (apiName.empty()) {
+            return false;
         }
         const bool block = (effGuard == openfalcon::GuardrailMode::Enforce);
         openfalcon::recordGuardrailEvent(
@@ -4678,6 +4686,12 @@ public:
             int64_t nextPowerMs = mBackend ? mBackend->checkTimers(now) : -1;
             drainCustomEnvUpdates();
             const bool screenOff = mBackend && mBackend->isScreenOff();
+            if (screenOff && !mWasScreenOff) {
+                mWindow.clearToast();
+            } else if (!screenOff && mWasScreenOff) {
+                mWindow.markDirty();
+            }
+            mWasScreenOff = screenOff;
             if (screenOff && mPanelSlide.active) {
                 cancelPanelSlide();
             }
@@ -4814,6 +4828,8 @@ public:
             if (!screenOff &&
                 (mWindow.isDirty() || (fgDom && fgDom->hasPendingPreRenderEvents()))) {
                 mergeTimeout(mWindow.canPresentFrame(now) ? 0 : mWindow.nextFrameWaitMs(now));
+            } else if (screenOff && mWindow.isDirty()) {
+                mergeTimeout(250);
             }
 
             std::vector<struct pollfd> pfds;
@@ -7186,14 +7202,25 @@ private:
             return;
         }
         if (m == "media.dispatchControl") {
-            if (!checkCallerShellPermission(mCurrentAppId, "shell.launcher|shell.sysui", m)) {
+            const auto curMs = openfalcon::MediaSessionManager::instance().currentSession();
+            if (!curMs.active) {
+                sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":false}");
+                return;
+            }
+            const bool ownsSession = !mCurrentAppId.empty() && curMs.appId == mCurrentAppId;
+            const bool hasShellPerm = ownsSession
+                ? checkCallerShellPermission(mCurrentAppId, "shell.launcher|shell.sysui", "")
+                : checkCallerShellPermission(mCurrentAppId, "shell.launcher|shell.sysui", m);
+            if (!ownsSession && !hasShellPerm) {
                 sub->sendChannelRpcResp(rpc.reqId, true, "{\"ok\":false}");
                 return;
             }
             std::string actStr = jsonExtractFieldStr(rpc.argsJson, "action");
             int64_t seekMs = jsonExtractFieldInt(rpc.argsJson, "seekMs", 0);
             bool ok = openfalcon::MediaSessionManager::instance().dispatchControl(
-                openfalcon::parseMediaControlAction(actStr), seekMs);
+                openfalcon::parseMediaControlAction(actStr),
+                seekMs,
+                hasShellPerm ? std::string() : mCurrentAppId);
             sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
             return;
         }
@@ -7226,52 +7253,64 @@ private:
                                     openfalcon::MediaControlAction action,
                                     int64_t seekMs) {
         auto &audio = openfalcon::AudioPlayerEngine::instance();
-        const auto st = audio.status();
-        if (st.active && (appId.empty() || st.appId == appId)) {
-            bool handledAudio = true;
+        const auto beforeAudio = audio.status();
+        JsSession *target = appId.empty() ? mSession.get() : findLiveSession(appId);
+        if (target) {
+#if !defined(OF_DISPLAY_SHM_PROXY)
+            if (target->subEngine && target->subEngine->kind() == SubEngineKind::FlutterV1) {
+                std::string raw = std::string("{\"action\":\"") + openfalcon::mediaControlActionToString(action) +
+                                  "\",\"seekMs\":" + std::to_string(seekMs) + "}";
+                target->subEngine->sendAidEvent("media_action", raw);
+                return;
+            }
+#endif
+            if (target->ctx) {
+                withSessionLooperScope(target, [&]() {
+                    std::string js = std::string("if (typeof __of_dispatch_media_action === 'function') { "
+                                                 "__of_dispatch_media_action('") +
+                                     openfalcon::mediaControlActionToString(action) + "'," +
+                                     std::to_string(seekMs) + "); }";
+                    JSValue r = JS_Eval(target->ctx, js.c_str(), js.size(), "<media_action>", JS_EVAL_TYPE_GLOBAL);
+                    JS_FreeValue(target->ctx, r);
+                    if (target->rt) drainRuntimeJobs(target->rt);
+                });
+            }
+        }
+
+        const auto afterAudio = audio.status();
+        const bool matchAudio = beforeAudio.active && (appId.empty() || beforeAudio.appId == appId);
+        const bool jsHandledAudio =
+            (beforeAudio.uuid != afterAudio.uuid) ||
+            (beforeAudio.active != afterAudio.active) ||
+            (beforeAudio.paused != afterAudio.paused) ||
+            (action == openfalcon::MediaControlAction::Seek &&
+             std::llabs(beforeAudio.positionMs - afterAudio.positionMs) > 250);
+
+        if (matchAudio && !jsHandledAudio) {
             switch (action) {
                 case openfalcon::MediaControlAction::Play:
-                    audio.resume(st.uuid);
-                    break;
+                    audio.resume(afterAudio.uuid);
+                    return;
                 case openfalcon::MediaControlAction::Pause:
-                    audio.pause(st.uuid);
-                    break;
+                    audio.pause(afterAudio.uuid);
+                    return;
                 case openfalcon::MediaControlAction::Toggle:
-                    if (st.playing && !st.paused) audio.pause(st.uuid);
-                    else audio.resume(st.uuid);
-                    break;
+                    if (afterAudio.playing && !afterAudio.paused) audio.pause(afterAudio.uuid);
+                    else audio.resume(afterAudio.uuid);
+                    return;
                 case openfalcon::MediaControlAction::Stop:
-                    audio.stop(st.uuid);
-                    break;
+                    audio.stop(afterAudio.uuid);
+                    return;
                 case openfalcon::MediaControlAction::Seek:
-                    audio.seek(seekMs, st.uuid);
-                    break;
+                    audio.seek(seekMs, afterAudio.uuid);
+                    return;
                 default:
-                    handledAudio = false;
                     break;
             }
-            if (handledAudio) return;
         }
-        JsSession *target = appId.empty() ? mSession.get() : findLiveSession(appId);
-        if (!target) return;
-#if !defined(OF_DISPLAY_SHM_PROXY)
-        if (target->subEngine && target->subEngine->kind() == SubEngineKind::FlutterV1) {
-            std::string raw = std::string("{\"action\":\"") + openfalcon::mediaControlActionToString(action) +
-                              "\",\"seekMs\":" + std::to_string(seekMs) + "}";
-            target->subEngine->sendAidEvent("media_action", raw);
-            return;
-        }
-#endif
-        if (target->ctx) {
-            withSessionLooperScope(target, [&]() {
-                std::string js = std::string("if (typeof __of_dispatch_media_action === 'function') { "
-                                             "__of_dispatch_media_action('") +
-                                 openfalcon::mediaControlActionToString(action) + "'," +
-                                 std::to_string(seekMs) + "); }";
-                JSValue r = JS_Eval(target->ctx, js.c_str(), js.size(), "<media_action>", JS_EVAL_TYPE_GLOBAL);
-                JS_FreeValue(target->ctx, r);
-                if (target->rt) drainRuntimeJobs(target->rt);
-            });
+
+        if (target && target->domBridge && target->domBridge->hasActiveVideoPlayer()) {
+            (void)target->domBridge->dispatchVideoMediaControl(action, seekMs);
         }
     }
 
@@ -10423,6 +10462,9 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     bool renderOrCaptureScene(const std::string *captureOutPath) {
         openfalcon::DomBridge *fgDom = activeDom();
         if (!fgDom) return false;
+        if (!captureOutPath) {
+            updateKeepScreenOnState();
+        }
         setCrashBreadcrumb(mCurrentAppId.c_str(), "layout");
         fgDom->ensureLayout();
         setCrashBreadcrumb(mCurrentAppId.c_str(), captureOutPath ? "capture" : "paint");
@@ -10445,11 +10487,14 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
                 if (!appliedOverlay && mWindow.hasSlideOverlay()) {
                     mWindow.clearSlideOverlay();
                 }
+                bool ok = true;
                 if (captureOutPath) {
-                    return mWindow.captureViewportPng(*captureOutPath, fgDom->activeRoot());
+                    ok = mWindow.captureViewportPng(*captureOutPath, fgDom->activeRoot());
+                } else {
+                    mWindow.renderAndPresent(fgDom->activeRoot());
                 }
-                mWindow.renderAndPresent(fgDom->activeRoot());
-                return true;
+                setCrashBreadcrumb(mCurrentAppId.c_str(), "idle");
+                return ok;
             }
             if (!mPanelSlide.pullingToShow && !mProfile.topPanelAppId.empty() &&
                 mCurrentAppId == mProfile.topPanelAppId && mSession) {
@@ -10472,6 +10517,7 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
                     mWindow.setAppWorkspace(mSession->workspaceDir,
                                             mSession->dataDir,
                                             mSession->appId);
+                    setCrashBreadcrumb(mCurrentAppId.c_str(), "idle");
                     return ok;
                 }
             }
@@ -10480,11 +10526,14 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
         if (mWindow.hasSlideOverlay()) {
             mWindow.clearSlideOverlay();
         }
+        bool ok = true;
         if (captureOutPath) {
-            return mWindow.captureViewportPng(*captureOutPath, fgDom->activeRoot());
+            ok = mWindow.captureViewportPng(*captureOutPath, fgDom->activeRoot());
+        } else {
+            mWindow.renderAndPresent(fgDom->activeRoot());
         }
-        mWindow.renderAndPresent(fgDom->activeRoot());
-        return true;
+        setCrashBreadcrumb(mCurrentAppId.c_str(), "idle");
+        return ok;
     }
 
     bool shouldCaptureImeOcr() const {
@@ -10715,8 +10764,11 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     std::vector<PendingHostJsMsg> mPendingHostJsMsgs;
     std::set<std::string> mNormalizedBootServices;
     std::set<std::string> mKeepScreenOnApps;
+    bool mWasScreenOff = false;
     void updateKeepScreenOnState() {
-        const bool active = !mCurrentAppId.empty() && mKeepScreenOnApps.count(mCurrentAppId) > 0;
+        const openfalcon::DomBridge *fgDom = activeDom();
+        const bool videoPlaying = fgDom && fgDom->isPlayingVideo();
+        const bool active = (!mCurrentAppId.empty() && mKeepScreenOnApps.count(mCurrentAppId) > 0) || videoPlaying;
         if (mBackend) mBackend->setAppKeepScreenOn(active);
     }
     std::string serializeDomTreeJson(openfalcon::DomBridge *dom,

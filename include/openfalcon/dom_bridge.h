@@ -3,6 +3,7 @@
 
 #include "jquick/jquick_abi.h"
 #include "openfalcon/dom_node.h"
+#include "openfalcon/media_session.h"
 #include "openfalcon/renderer.h"
 #include "openfalcon/touch_filter.h"
 
@@ -136,6 +137,7 @@ public:
     bool isNodeInActiveTree(int nodeId) const;
     const std::string &appId() const { return mAppId; }
     const std::string &workspaceDir() const { return mWorkspaceDir; }
+    const std::string &dataDir() const { return mDataDir; }
 
     struct CanvasDrawState {
         ColorRGBA fill{1, 1, 1, 1};
@@ -151,6 +153,9 @@ public:
 
     bool handleVideoCommand(int nodeId, const std::string &cmd, double numArg);
     void stopVideoPlayer(int nodeId);
+    bool hasActiveVideoPlayer() const;
+    bool isPlayingVideo() const;
+    bool dispatchVideoMediaControl(MediaControlAction action, int64_t seekMs = 0);
     void emitDomEvent(int nodeId, const char *type, float x, float y, bool bubble, JSValue extraObj = JS_UNDEFINED);
 
 private:

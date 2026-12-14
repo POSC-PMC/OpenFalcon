@@ -62,6 +62,10 @@ bool checkCallerShellPermission(JSContext *ctx, const char *permSpec, const char
     return g_hooks.checkShellPermission(caller, permSpec ? permSpec : "", apiName ? apiName : "");
 }
 
+bool hasCallerShellPermissionSilent(JSContext *ctx, const char *permSpec) {
+    return checkCallerShellPermission(ctx, permSpec, "");
+}
+
 std::string resolveAppLocalPath(JSContext *ctx, const std::string &p);
 std::string resolveFsPath(JSContext *ctx, const std::string &p, bool forWrite = false);
 std::string extractOptStrProp(JSContext *ctx, JSValueConst v, const char *prop, const std::string &def = "");
@@ -1306,14 +1310,31 @@ JSValue js_sound_playFile(JSContext *ctx, JSValueConst, int argc, JSValueConst *
                     JSValue evObj = JS_NewObject(mCtx);
                     JS_SetPropertyStr(mCtx, evObj, "uuid", JS_NewString(mCtx, mUuid.c_str()));
                     JS_SetPropertyStr(mCtx, evObj, "id", JS_NewString(mCtx, mUuid.c_str()));
-                    JS_SetPropertyStr(mCtx, evObj, "position", JS_NewInt64(mCtx, mPosMs));
-                    if (mEvent == "finish") {
+                    if (mEvent == "metadata") {
+                        JS_SetPropertyStr(mCtx, evObj, "durationMs", JS_NewInt64(mCtx, mPosMs));
+                        JS_SetPropertyStr(mCtx, evObj, "duration", JS_NewInt64(mCtx, mPosMs));
+                        JS_SetPropertyStr(mCtx, evObj, "position", JS_NewInt64(mCtx, 0));
+                        for (const char *n : {"loadedmetadata", "info", "durationChanged", "metadata"}) {
+                            emitSoundEventToMap(mCtx, "__of_sound_evmap", n, mUuid, evObj);
+                        }
+                    } else if (mEvent == "timeupdate") {
+                        auto st = AudioPlayerEngine::instance().status();
+                        JS_SetPropertyStr(mCtx, evObj, "position", JS_NewInt64(mCtx, mPosMs));
+                        JS_SetPropertyStr(mCtx, evObj, "positionMs", JS_NewInt64(mCtx, mPosMs));
+                        JS_SetPropertyStr(mCtx, evObj, "durationMs", JS_NewInt64(mCtx, st.durationMs));
+                        JS_SetPropertyStr(mCtx, evObj, "duration", JS_NewInt64(mCtx, st.durationMs));
+                        for (const char *n : {"timeupdate", "positionChanged"}) {
+                            emitSoundEventToMap(mCtx, "__of_sound_evmap", n, mUuid, evObj);
+                        }
+                    } else if (mEvent == "finish") {
+                        JS_SetPropertyStr(mCtx, evObj, "position", JS_NewInt64(mCtx, mPosMs));
                         JS_SetPropertyStr(mCtx, evObj, "state", JS_NewString(mCtx, "stopped"));
                         for (const char *n : {"playFinished", "finish", "ended", "complete", "stateChanged"}) {
                             emitSoundEventToMap(mCtx, "__of_sound_evmap", n, mUuid, evObj);
                         }
                         emitSoundEventToMap(mCtx, "__of_global_evmap", "playFinished", mUuid, evObj);
                     } else if (mEvent == "error") {
+                        JS_SetPropertyStr(mCtx, evObj, "position", JS_NewInt64(mCtx, mPosMs));
                         JS_SetPropertyStr(mCtx, evObj, "state", JS_NewString(mCtx, "error"));
                         JS_SetPropertyStr(mCtx, evObj, "error", JS_NewString(mCtx, mErr.c_str()));
                         JS_SetPropertyStr(mCtx, evObj, "message", JS_NewString(mCtx, mErr.c_str()));
@@ -1391,8 +1412,9 @@ JSValue js_sound_pause(JSContext *ctx, JSValueConst, int argc, JSValueConst *arg
     if (uuid.empty()) {
         std::string callerApp = JQuick::getAppid(ctx);
         auto st = AudioPlayerEngine::instance().status();
-        if (!callerApp.empty() && st.active && st.appId != callerApp &&
-            !checkCallerShellPermission(ctx, "shell.launcher|shell.sysui", "sound.pause")) {
+        if (!st.active) return JS_FALSE;
+        if (!callerApp.empty() && st.appId != callerApp &&
+            !hasCallerShellPermissionSilent(ctx, "shell.launcher|shell.sysui")) {
             return JS_FALSE;
         }
     }
@@ -1405,8 +1427,9 @@ JSValue js_sound_resume(JSContext *ctx, JSValueConst, int argc, JSValueConst *ar
     if (uuid.empty()) {
         std::string callerApp = JQuick::getAppid(ctx);
         auto st = AudioPlayerEngine::instance().status();
-        if (!callerApp.empty() && st.active && st.appId != callerApp &&
-            !checkCallerShellPermission(ctx, "shell.launcher|shell.sysui", "sound.resume")) {
+        if (!st.active) return JS_FALSE;
+        if (!callerApp.empty() && st.appId != callerApp &&
+            !hasCallerShellPermissionSilent(ctx, "shell.launcher|shell.sysui")) {
             return JS_FALSE;
         }
     }
@@ -1420,12 +1443,8 @@ JSValue js_sound_stop(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv
         return JS_NewBool(ctx, AudioPlayerEngine::instance().stop(uuid));
     }
     std::string callerApp = JQuick::getAppid(ctx);
-    if (callerApp.empty() ||
-        checkCallerShellPermission(ctx, "shell.launcher|shell.sysui", "sound.stop")) {
-        auto st = AudioPlayerEngine::instance().status();
-        if (callerApp.empty() || !st.active || st.appId != callerApp) {
-            return JS_NewBool(ctx, AudioPlayerEngine::instance().stop(""));
-        }
+    if (callerApp.empty() || hasCallerShellPermissionSilent(ctx, "shell.launcher|shell.sysui")) {
+        return JS_NewBool(ctx, AudioPlayerEngine::instance().stop(""));
     }
     AudioPlayerEngine::instance().stopForApp(callerApp);
     return JS_TRUE;
@@ -1513,16 +1532,43 @@ JSValue js_sound_getPosition(JSContext *ctx, JSValueConst, int, JSValueConst *) 
     return JS_NewInt64(ctx, st.positionMs);
 }
 
+JSValue js_sound_getDuration(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    auto st = AudioPlayerEngine::instance().status();
+    return JS_NewInt64(ctx, st.durationMs);
+}
+
+JSValue js_sound_setLoop(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string uuid;
+    bool loop = false;
+    if (argc >= 2 && JS_IsString(argv[0])) {
+        const char *s = JS_ToCString(ctx, argv[0]);
+        if (s) { uuid = s; JS_FreeCString(ctx, s); }
+        loop = JS_ToBool(ctx, argv[1]) > 0;
+    } else if (argc >= 1 && JS_IsObject(argv[0])) {
+        uuid = extractOptionalUuidArg(ctx, argc, argv);
+        JSValue lv = JS_GetPropertyStr(ctx, argv[0], "loop");
+        if (!JS_IsUndefined(lv)) loop = JS_ToBool(ctx, lv) > 0;
+        JS_FreeValue(ctx, lv);
+    } else if (argc >= 1) {
+        loop = JS_ToBool(ctx, argv[0]) > 0;
+    }
+    return JS_NewBool(ctx, AudioPlayerEngine::instance().setLoop(loop, uuid));
+}
+
 JSValue js_sound_getStatus(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     auto st = AudioPlayerEngine::instance().status();
     JSValue obj = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, obj, "active", JS_NewBool(ctx, st.active));
     JS_SetPropertyStr(ctx, obj, "playing", JS_NewBool(ctx, st.playing));
     JS_SetPropertyStr(ctx, obj, "paused", JS_NewBool(ctx, st.paused));
+    JS_SetPropertyStr(ctx, obj, "loop", JS_NewBool(ctx, st.loop));
     JS_SetPropertyStr(ctx, obj, "uuid", JS_NewString(ctx, st.uuid.c_str()));
     JS_SetPropertyStr(ctx, obj, "appid", JS_NewString(ctx, st.appId.c_str()));
+    JS_SetPropertyStr(ctx, obj, "source", JS_NewString(ctx, st.source.c_str()));
     JS_SetPropertyStr(ctx, obj, "positionMs", JS_NewInt64(ctx, st.positionMs));
     JS_SetPropertyStr(ctx, obj, "position", JS_NewInt64(ctx, st.positionMs));
+    JS_SetPropertyStr(ctx, obj, "durationMs", JS_NewInt64(ctx, st.durationMs));
+    JS_SetPropertyStr(ctx, obj, "duration", JS_NewInt64(ctx, st.durationMs));
     JS_SetPropertyStr(ctx, obj, "rate", JS_NewFloat64(ctx, st.rate));
     JS_SetPropertyStr(ctx, obj, "volume", JS_NewFloat64(ctx, st.volume));
     invokeSuccessIfPresent(ctx, argc, argv, obj);
@@ -6130,6 +6176,8 @@ JSModuleDef *loadSoundModule(JSContext *ctx, const char *name) {
         {"isPlaying", js_sound_isPlaying, 0},
         {"getPosition", js_sound_getPosition, 0},
         {"getCurrentTime", js_sound_getPosition, 0},
+        {"getDuration", js_sound_getDuration, 0},
+        {"setLoop", js_sound_setLoop, 2},
         {"getStatus", js_sound_getStatus, 1},
         {"getState", js_sound_getStatus, 1},
         {"on", js_sound_on, 2},
@@ -6539,9 +6587,14 @@ JSValue callAidAsync(JSContext *ctx, const std::string &method, const std::strin
 }
 #endif // OF_WITH_BUILTIN_HW_JSAPIS
 
-std::string resolveAppLocalPath(JSContext *ctx, const std::string &p) {
-    if (p.empty()) return {};
-    if (p.rfind("http://", 0) == 0 || p.rfind("https://", 0) == 0) return p;
+std::string resolveAppLocalPath(JSContext *ctx, const std::string &rawP) {
+    if (rawP.empty()) return {};
+    std::string p = rawP;
+    if (p.rfind("bundle://", 0) == 0) {
+        p = std::string("app://") + p.substr(9);
+    }
+    if (p.rfind("http://", 0) == 0 || p.rfind("https://", 0) == 0 ||
+        p.rfind("data:", 0) == 0 || p.rfind("base64://", 0) == 0) return p;
     if (p[0] == '/') return p;
     if (p.rfind("file://", 0) == 0) return p.substr(7);
     auto *op = static_cast<JQuick::AppContextOpaque *>(JS_GetContextOpaque(ctx));
@@ -7561,7 +7614,15 @@ JSValue js_openfalcon_getMediaSession(JSContext *ctx, JSValueConst, int, JSValue
 
 JSValue js_openfalcon_dispatchMediaControl(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     if (argc < 1) return JS_FALSE;
-    if (!checkCallerShellPermission(ctx, "shell.launcher|shell.sysui", "openfalcon.dispatchMediaControl")) {
+    const auto cur = MediaSessionManager::instance().currentSession();
+    if (!cur.active) {
+        return JS_FALSE;
+    }
+    const std::string caller = JQuick::getAppid(ctx);
+    const bool ownsSession = !caller.empty() && cur.appId == caller;
+    const bool isShell = hasCallerShellPermissionSilent(ctx, "shell.launcher|shell.sysui");
+    if (!ownsSession && !isShell) {
+        (void)checkCallerShellPermission(ctx, "shell.launcher|shell.sysui", "openfalcon.dispatchMediaControl");
         return JS_FALSE;
     }
     std::string actStr;
@@ -7573,7 +7634,8 @@ JSValue js_openfalcon_dispatchMediaControl(JSContext *ctx, JSValueConst, int arg
     if (argc >= 2 && JS_IsNumber(argv[1])) {
         JS_ToInt64(ctx, &seekMs, argv[1]);
     }
-    bool ok = MediaSessionManager::instance().dispatchControl(parseMediaControlAction(actStr), seekMs);
+    bool ok = MediaSessionManager::instance().dispatchControl(
+        parseMediaControlAction(actStr), seekMs, isShell ? std::string() : caller);
     return JS_NewBool(ctx, ok);
 }
 
@@ -9013,6 +9075,26 @@ void registerAllSystemJsapis(WlCairoWindow *window,
         registerCModuleLoader(stub, loadStubModule);
     }
 #endif
+}
+
+bool isBuiltinSystemCModuleLoader(JQuickCModuleLoaderFn fn) {
+    if (!fn) return false;
+    if (fn == loadOpenFalconModule || fn == loadPmModule || fn == loadAmModule ||
+        fn == loadFsModule || fn == loadStorageModule || fn == loadCryptoModule ||
+        fn == loadZipModule || fn == loadSqlite3Module || fn == loadHttpModule ||
+        fn == loadUpdaterModule || fn == loadServiceProxyModule || fn == loadServiceModule ||
+        fn == loadImModule || fn == loadStubModule) {
+        return true;
+    }
+#if defined(OF_WITH_BUILTIN_HW_JSAPIS)
+    if (fn == loadGlobalModule || fn == loadSystemInfoModule || fn == loadBatteryModule ||
+        fn == loadVolumeModule || fn == loadSoundModule || fn == loadWifiModule ||
+        fn == loadBrightnessModule || fn == loadOcrModule || fn == loadAsrModule ||
+        fn == loadAiModule) {
+        return true;
+    }
+#endif
+    return false;
 }
 
 #if !defined(OF_WITH_BUILTIN_HW_JSAPIS)
