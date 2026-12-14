@@ -101,4 +101,12 @@ private:
     void wakeMixer();
 };
 
+std::string resolveOfShmAlsaPluginSo(const std::string &modDir = {},
+                                     const std::string &exeDir = {},
+                                     const std::string &fallbackAlsaDir = {});
+bool buildMergedAlsaPluginDir(const std::string &dstDir,
+                              const std::string &baseAlsaDir,
+                              const std::string &ofshmSoPath);
+bool writeOfShmAlsaConf(const char *dstPath);
+
 } // namespace openfalcon

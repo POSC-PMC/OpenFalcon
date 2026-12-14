@@ -69,6 +69,7 @@
 #include <unordered_map>
 #include <vector>
 #if defined(__GLIBC__) && !defined(__UCLIBC__)
+#include <gnu/libc-version.h>
 #include <malloc.h>
 #endif
 #include <sys/resource.h>
@@ -552,6 +553,137 @@ std::string findFirstExisting(const std::vector<std::string> &candidates) {
     return {};
 }
 
+std::string resolveExtraLibsDir() {
+    if (::access("/userdisk/openfalcon/extra-libs", F_OK) == 0) {
+        return "/userdisk/openfalcon/extra-libs";
+    }
+    if (::access("/userdata/openfalcon/extra-libs", F_OK) == 0) {
+        return "/userdata/openfalcon/extra-libs";
+    }
+    return {};
+}
+
+void appendColonPathUnique(std::string &colonList, const std::string &dir) {
+    if (dir.empty() || ::access(dir.c_str(), F_OK) != 0) return;
+    size_t pos = 0;
+    while (pos <= colonList.size()) {
+        size_t colon = colonList.find(':', pos);
+        std::string item = (colon == std::string::npos)
+                               ? colonList.substr(pos)
+                               : colonList.substr(pos, colon - pos);
+        if (item == dir) return;
+        if (colon == std::string::npos) break;
+        pos = colon + 1;
+    }
+    if (!colonList.empty() && colonList.back() != ':') colonList.push_back(':');
+    colonList += dir;
+}
+
+void appendColonEnvUnique(const char *envName, const std::string &dir) {
+    if (!envName || !envName[0] || dir.empty() || ::access(dir.c_str(), F_OK) != 0) return;
+    const char *cur = std::getenv(envName);
+    std::string val = (cur && cur[0]) ? std::string(cur) : std::string();
+    std::string before = val;
+    appendColonPathUnique(val, dir);
+    if (val != before) {
+        ::setenv(envName, val.c_str(), 1);
+    }
+}
+
+struct HostAbiCaps {
+    int glibcMinor = 29;
+    int glibcxxPatch = 28;
+    int cxxabiMinor = 11;
+};
+
+int parseVerSuffixAfter(const std::string &s, const char *prefix) {
+    const size_t pLen = std::strlen(prefix);
+    if (s.rfind(prefix, 0) != 0) return -1;
+    int v = 0;
+    bool hasDigit = false;
+    for (size_t i = pLen; i < s.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c >= '0' && c <= '9') {
+            hasDigit = true;
+            if (v < 100000) v = v * 10 + (c - '0');
+        } else {
+            break;
+        }
+    }
+    return hasDigit ? v : -1;
+}
+
+const HostAbiCaps &getHostAbiCaps() {
+    static HostAbiCaps sCaps;
+    static std::once_flag sOnce;
+    std::call_once(sOnce, []() {
+#if defined(__GLIBC__) && !defined(__UCLIBC__)
+        if (const char *gv = gnu_get_libc_version()) {
+            int minor = parseVerSuffixAfter(gv, "2.");
+            if (minor > 0) sCaps.glibcMinor = minor;
+        }
+#endif
+        std::string libstdPath;
+        if (FILE *fp = std::fopen("/proc/self/maps", "r")) {
+            char line[1024];
+            while (std::fgets(line, sizeof(line), fp)) {
+                char *p = std::strstr(line, "libstdc++.so");
+                if (!p) continue;
+                char *slash = p;
+                while (slash > line && *slash != ' ' && *slash != '\t') --slash;
+                if (*slash == ' ' || *slash == '\t') ++slash;
+                size_t len = std::strcspn(slash, " \t\r\n");
+                if (len > 0) {
+                    libstdPath.assign(slash, len);
+                    break;
+                }
+            }
+            std::fclose(fp);
+        }
+        if (libstdPath.empty()) {
+            libstdPath = findFirstExisting({
+                "/usr/lib/aarch64-linux-gnu/libstdc++.so.6",
+                "/usr/lib/libstdc++.so.6",
+            });
+        }
+        if (!libstdPath.empty()) {
+            std::ifstream ifs(libstdPath, std::ios::binary | std::ios::ate);
+            if (ifs.is_open()) {
+                std::streamoff sz = ifs.tellg();
+                if (sz > 0 && sz <= 16 * 1024 * 1024) {
+                    ifs.seekg(0, std::ios::beg);
+                    std::string buf(static_cast<size_t>(sz), '\0');
+                    if (ifs.read(&buf[0], sz)) {
+                        auto scanMax = [&](const char *pat, int &outMax) {
+                            const size_t plen = std::strlen(pat);
+                            int best = -1;
+                            size_t pos = 0;
+                            while ((pos = buf.find(pat, pos)) != std::string::npos) {
+                                size_t i = pos + plen;
+                                int v = 0;
+                                bool hasD = false;
+                                while (i < buf.size() && buf[i] >= '0' && buf[i] <= '9') {
+                                    hasD = true;
+                                    if (v < 100000) v = v * 10 + (buf[i] - '0');
+                                    ++i;
+                                }
+                                if (hasD && (i >= buf.size() || buf[i] == '\0' || buf[i] == '\n')) {
+                                    if (v > best) best = v;
+                                }
+                                pos = i;
+                            }
+                            if (best >= 0) outMax = best;
+                        };
+                        scanMax("GLIBCXX_3.4.", sCaps.glibcxxPatch);
+                        scanMax("CXXABI_1.3.", sCaps.cxxabiMinor);
+                    }
+                }
+            }
+        }
+    });
+    return sCaps;
+}
+
 std::string jsonEscapeStr(const std::string &s) {
     std::string out;
     for (unsigned char c : s) {
@@ -642,6 +774,9 @@ struct FailedPluginDiag {
     int elfBits = 0;
     std::string libcKind;
     std::vector<std::string> dtNeeded;
+    int maxGlibcMinor = 0;
+    int maxGlibcxxPatch = 0;
+    int maxCxxabiMinor = 0;
     std::string dlError;
     std::string summary;
     std::string uiTitle;
@@ -737,6 +872,7 @@ FailedPluginDiag inspectFailedPluginElf(const std::string &fullPath,
                             std::vector<uint8_t> dynBuf;
                             if (readSlice(dynOff, static_cast<size_t>(dynSz), dynBuf)) {
                                 uint64_t strtabVa = 0, strSz = 0;
+                                uint64_t verneedVa = 0, verneedNum = 0;
                                 std::vector<uint64_t> neededOffs;
                                 size_t entSz = is64 ? 16 : 8;
                                 for (size_t p = 0; p + entSz <= dynBuf.size(); p += entSz) {
@@ -747,6 +883,8 @@ FailedPluginDiag inspectFailedPluginElf(const std::string &fullPath,
                                     if (tag == 1) neededOffs.push_back(val);
                                     else if (tag == 5) strtabVa = val;
                                     else if (tag == 10) strSz = val;
+                                    else if (static_cast<uint32_t>(tag) == 0x6ffffffeU) verneedVa = val;
+                                    else if (static_cast<uint32_t>(tag) == 0x6fffffffU) verneedNum = val;
                                 }
                                 uint64_t strOff = 0;
                                 if (strtabVa != 0 && strSz > 0 && strSz <= 2 * 1024 * 1024 &&
@@ -758,6 +896,40 @@ FailedPluginDiag inspectFailedPluginElf(const std::string &fullPath,
                                                 const char *s = reinterpret_cast<const char *>(&strBuf[no]);
                                                 size_t maxL = strBuf.size() - static_cast<size_t>(no);
                                                 diag.dtNeeded.emplace_back(s, strnlen(s, maxL));
+                                            }
+                                        }
+                                        uint64_t vnOff = 0;
+                                        if (verneedVa != 0 && verneedNum > 0 && verneedNum <= 64 &&
+                                            vaToOff(verneedVa, vnOff)) {
+                                            uint64_t curVnOff = vnOff;
+                                            for (uint64_t vi = 0; vi < verneedNum; ++vi) {
+                                                std::vector<uint8_t> vnBuf;
+                                                if (!readSlice(curVnOff, 16, vnBuf)) break;
+                                                uint16_t vnCnt = rd16(&vnBuf[2]);
+                                                uint32_t vnAux = rd32(&vnBuf[8]);
+                                                uint32_t vnNext = rd32(&vnBuf[12]);
+                                                uint64_t curAuxOff = curVnOff + vnAux;
+                                                for (uint16_t ai = 0; ai < vnCnt && ai < 128; ++ai) {
+                                                    std::vector<uint8_t> auxBuf;
+                                                    if (!readSlice(curAuxOff, 16, auxBuf)) break;
+                                                    uint32_t vnaName = rd32(&auxBuf[8]);
+                                                    uint32_t vnaNext = rd32(&auxBuf[12]);
+                                                    if (vnaName < strBuf.size()) {
+                                                        const char *vs = reinterpret_cast<const char *>(&strBuf[vnaName]);
+                                                        size_t vMaxL = strBuf.size() - static_cast<size_t>(vnaName);
+                                                        std::string vStr(vs, strnlen(vs, vMaxL));
+                                                        int gm = parseVerSuffixAfter(vStr, "GLIBC_2.");
+                                                        if (gm > diag.maxGlibcMinor) diag.maxGlibcMinor = gm;
+                                                        int gp = parseVerSuffixAfter(vStr, "GLIBCXX_3.4.");
+                                                        if (gp > diag.maxGlibcxxPatch) diag.maxGlibcxxPatch = gp;
+                                                        int cm = parseVerSuffixAfter(vStr, "CXXABI_1.3.");
+                                                        if (cm > diag.maxCxxabiMinor) diag.maxCxxabiMinor = cm;
+                                                    }
+                                                    if (vnaNext == 0) break;
+                                                    curAuxOff += vnaNext;
+                                                }
+                                                if (vnNext == 0) break;
+                                                curVnOff += vnNext;
                                             }
                                         }
                                     }
@@ -899,6 +1071,7 @@ enum class SubEngineKind : uint8_t {
     Compat32Glibc = 2,
     FlutterV1 = 3,
     StockFalcon = 4,
+    Compat64Glibc = 5,
 };
 
 struct SubEngineCandidate {
@@ -1044,6 +1217,138 @@ SubEngineCandidate detectSubEngineForApp(const std::string &workspaceDir,
         }
     }
     ::closedir(d);
+
+#if defined(__aarch64__)
+    if (hasElf64) {
+        std::vector<std::string> archSearchDirs;
+        {
+            std::string platStem = profile.platformId;
+            if (platStem.size() > 9 && platStem.compare(platStem.size() - 9, 9, "_platform") == 0) {
+                platStem.erase(platStem.size() - 9);
+            }
+            if (!platStem.empty()) archSearchDirs.push_back(libsDir + "/arm64-" + platStem);
+        }
+        archSearchDirs.push_back(libsDir + "/arm64");
+        archSearchDirs.push_back(libsDir + "/arm64-v8a");
+        if (DIR *ld2 = ::opendir(libsDir.c_str())) {
+            std::vector<std::string> extraArmDirs;
+            struct dirent *e2 = nullptr;
+            while ((e2 = ::readdir(ld2)) != nullptr) {
+                std::string dn = e2->d_name;
+                if (dn.rfind("arm64-", 0) == 0 && dn != "arm64-v8a") {
+                    std::string full = libsDir + "/" + dn;
+                    if (std::find(archSearchDirs.begin(), archSearchDirs.end(), full) == archSearchDirs.end()) {
+                        extraArmDirs.push_back(full);
+                    }
+                }
+            }
+            ::closedir(ld2);
+            std::sort(extraArmDirs.begin(), extraArmDirs.end());
+            archSearchDirs.insert(archSearchDirs.end(), extraArmDirs.begin(), extraArmDirs.end());
+        }
+        archSearchDirs.push_back(libsDir);
+
+        std::set<std::string> seenNames;
+        std::vector<std::pair<std::string, FailedPluginDiag>> jsapi64;
+        std::unordered_map<std::string, FailedPluginDiag> helper64;
+        for (const auto &dirPath : archSearchDirs) {
+            DIR *sd = ::opendir(dirPath.c_str());
+            if (!sd) continue;
+            std::vector<std::string> entries;
+            struct dirent *se = nullptr;
+            while ((se = ::readdir(sd)) != nullptr) {
+                std::string fn = se->d_name;
+                if (fn.size() <= 3 || fn.find(".so") == std::string::npos) continue;
+                entries.push_back(fn);
+            }
+            ::closedir(sd);
+            std::sort(entries.begin(), entries.end());
+            for (const auto &fn : entries) {
+                if (!seenNames.insert(fn).second) continue;
+                std::string full = dirPath + "/" + fn;
+                struct stat st{};
+                if (::stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+                FailedPluginDiag diag = inspectFailedPluginElf(full, "", "");
+                if (diag.elfBits != 64) continue;
+                if (fn.rfind("libjsapi_", 0) == 0) {
+                    jsapi64.emplace_back(fn, std::move(diag));
+                } else {
+                    helper64[fn] = std::move(diag);
+                }
+            }
+        }
+
+        const HostAbiCaps &caps = getHostAbiCaps();
+        auto exceedsHostAbi = [&](const FailedPluginDiag &dg) -> bool {
+            return (dg.maxGlibcMinor > caps.glibcMinor) ||
+                   (dg.maxGlibcxxPatch > caps.glibcxxPatch) ||
+                   (dg.maxCxxabiMinor > caps.cxxabiMinor);
+        };
+        std::string triggerPlugin;
+        int reqGlibc = 0;
+        int reqGlibcxx = 0;
+        for (const auto &kv : jsapi64) {
+            if (exceedsHostAbi(kv.second)) {
+                triggerPlugin = kv.first;
+                reqGlibc = kv.second.maxGlibcMinor;
+                reqGlibcxx = kv.second.maxGlibcxxPatch;
+                break;
+            }
+            for (const auto &dep : kv.second.dtNeeded) {
+                auto hit = helper64.find(dep);
+                if (hit != helper64.end() && exceedsHostAbi(hit->second)) {
+                    triggerPlugin = kv.first + "->" + dep;
+                    reqGlibc = hit->second.maxGlibcMinor;
+                    reqGlibcxx = hit->second.maxGlibcxxPatch;
+                    break;
+                }
+            }
+            if (!triggerPlugin.empty()) break;
+        }
+
+        if (!triggerPlugin.empty()) {
+            cand.needed = true;
+            cand.kind = SubEngineKind::Compat64Glibc;
+            cand.libcKind = "compat64-glibc236";
+
+            const std::string modDir = runtimeModuleDir();
+            const std::string exeDir = executableDir();
+            std::string bin64;
+            if (const char *eb = std::getenv("OPENFALCON_COMPAT64_GLIBC_BIN"); eb && eb[0]) {
+                if (::access(eb, X_OK) == 0) bin64 = eb;
+            }
+            if (bin64.empty()) {
+                bin64 = findFirstExisting({
+                    exeDir + "/miniapp64",
+                    modDir + "/../bin/miniapp64",
+                    modDir + "/miniapp64",
+                    "/userdisk/openfalcon/current/bin/miniapp64",
+                    "/userdata/openfalcon/current/bin/miniapp64",
+                });
+            }
+            std::string bwDir = openfalcon::resolveFlutterV1AddonDir();
+            std::string ldCand = !bwDir.empty() ? (bwDir + "/lib/ld-linux-aarch64.so.1") : std::string();
+            if (!ldCand.empty() && ::access(ldCand.c_str(), F_OK) == 0 && ::access(ldCand.c_str(), X_OK) != 0) {
+                (void)::chmod(ldCand.c_str(), 0755);
+            }
+            if (bin64.empty() || ldCand.empty() || ::access(bin64.c_str(), X_OK) != 0 ||
+                ::access(ldCand.c_str(), X_OK) != 0) {
+                cand.guardTitle = "缺少 64 位高版本运行库扩展";
+                cand.guardDetail = "「" + appNameForUi + "」的原生插件（" + triggerPlugin +
+                                   "）需要 GLIBC_2." + std::to_string(reqGlibc) +
+                                   " / GLIBCXX_3.4." + std::to_string(reqGlibcxx) +
+                                   "，请在 OpenFalcon Hub 更新或安装 compat-flutter-v1 扩展包";
+                cand.binPath.clear();
+                return cand;
+            }
+            cand.binPath = bin64;
+            cand.libDir = bwDir + "/lib";
+            cand.ldLinuxPath = ldCand;
+            cand.compatBaseDir = modDir + "/..";
+            return cand;
+        }
+    }
+#endif
 
     if (hasElf64 || !hasElf32Arm) {
         return cand;
@@ -1200,15 +1505,20 @@ public:
         std::string mediaMpvDir;
         std::string mediaMpvAlsaDir;
         bool enableOfAudioShm = false;
-        if (mKind == SubEngineKind::FlutterV1) {
+        if (mKind == SubEngineKind::FlutterV1 || mKind == SubEngineKind::Compat64Glibc) {
             mediaMpvDir = openfalcon::resolveAddonDir("media-mpv-v1");
-            if (!mediaMpvDir.empty()) {
-                std::string alsaCand = mediaMpvDir + "/lib/alsa-lib";
-                if (::access(alsaCand.c_str(), F_OK) == 0) {
-                    mediaMpvAlsaDir = alsaCand;
-                    std::string ofshmSo = mediaMpvAlsaDir + "/libasound_module_pcm_ofshm.so";
-                    enableOfAudioShm = (::access(ofshmSo.c_str(), R_OK) == 0);
-                }
+            const std::string baseAlsaDir =
+                !mediaMpvDir.empty() ? (mediaMpvDir + "/lib/alsa-lib") : std::string();
+            const std::string ofshmSo =
+                openfalcon::resolveOfShmAlsaPluginSo(runtimeModuleDir(), executableDir(), baseAlsaDir);
+            if (!ofshmSo.empty() &&
+                openfalcon::buildMergedAlsaPluginDir("/tmp/of-flutter-alsa-plugins", baseAlsaDir, ofshmSo)) {
+                mediaMpvAlsaDir = "/tmp/of-flutter-alsa-plugins";
+                enableOfAudioShm = true;
+            } else if (!baseAlsaDir.empty() && ::access(baseAlsaDir.c_str(), F_OK) == 0) {
+                mediaMpvAlsaDir = baseAlsaDir;
+                enableOfAudioShm =
+                    (::access((baseAlsaDir + "/libasound_module_pcm_ofshm.so").c_str(), R_OK) == 0);
             }
             if (enableOfAudioShm) {
                 mAudioShmFd = static_cast<int>(::syscall(SYS_memfd_create, "of-sub-audio", MFD_CLOEXEC));
@@ -1225,27 +1535,10 @@ public:
                         ring->channels = openfalcon::kOfAudioChannels;
                         ring->capacityFrames = openfalcon::kOfAudioRingFrames;
                         ::munmap(amap, sizeof(openfalcon::OfAudioShmRing));
-                        if (FILE *afp = ::fopen("/tmp/of-flutter-alsa.conf", "w")) {
-                            std::fprintf(afp,
-                                         "defaults.namehint.showall on\n"
-                                         "defaults.namehint.basic on\n"
-                                         "defaults.pcm.minperiodtime 2500\n"
-                                         "pcm.ofshm_raw {\n"
-                                         "    type ofshm\n"
-                                         "}\n"
-                                         "pcm.!default {\n"
-                                         "    type plug\n"
-                                         "    slave.pcm \"ofshm_raw\"\n"
-                                         "    hint {\n"
-                                         "        show on\n"
-                                         "        description \"OpenFalcon Shared Audio Output\"\n"
-                                         "    }\n"
-                                         "}\n"
-                                         "ctl.!default {\n"
-                                         "    type hw\n"
-                                         "    card 0\n"
-                                         "}\n");
-                            ::fclose(afp);
+                        if (!openfalcon::writeOfShmAlsaConf("/tmp/of-flutter-alsa.conf")) {
+                            ::close(mAudioShmFd);
+                            mAudioShmFd = -1;
+                            enableOfAudioShm = false;
                         }
                     } else {
                         ::close(mAudioShmFd);
@@ -1279,6 +1572,8 @@ public:
         std::string audioFdEnv = (mAudioShmFd >= 0) ? std::to_string(mAudioShmFd) : std::string("-1");
         std::string ipcFdEnv = std::to_string(sv[1]);
         std::string ldLibPath;
+        std::string childSafeLdLibPath;
+        const std::string extraLibsDir = resolveExtraLibsDir();
         if (mKind == SubEngineKind::FlutterV1) {
             std::vector<std::string> libDirs;
             std::string appLibDir = workspaceDir + "/of_flutter/lib";
@@ -1332,11 +1627,47 @@ public:
                 if (i > 0) ldLibPath.push_back(':');
                 ldLibPath += libDirs[i];
             }
+        } else if (mKind == SubEngineKind::Compat64Glibc) {
+            std::vector<std::string> libDirs;
+            const std::string modDir = runtimeModuleDir();
+            auto pushIfExists = [&](const std::string &d) {
+                if (!d.empty() && ::access(d.c_str(), F_OK) == 0 &&
+                    std::find(libDirs.begin(), libDirs.end(), d) == libDirs.end()) {
+                    libDirs.push_back(d);
+                }
+            };
+            pushIfExists(modDir);
+            pushIfExists(cand.compatBaseDir + "/lib");
+            pushIfExists(cand.libDir);
+            pushIfExists(modDir + "/bookworm-stubs");
+            pushIfExists(cand.compatBaseDir + "/lib/bookworm-stubs");
+            if (!mediaMpvDir.empty()) {
+                pushIfExists(mediaMpvDir + "/lib");
+            }
+            pushIfExists("/usr/lib/aarch64-linux-gnu");
+            pushIfExists("/usr/lib");
+            pushIfExists("/oem/YoudaoDictPen/output/libs");
+            pushIfExists(extraLibsDir);
+            pushIfExists(workspaceDir + "/libs/arm64");
+            pushIfExists(workspaceDir + "/libs/arm64-v8a");
+            pushIfExists(workspaceDir + "/libs");
+            for (size_t i = 0; i < libDirs.size(); ++i) {
+                if (i > 0) ldLibPath.push_back(':');
+                ldLibPath += libDirs[i];
+            }
+            // Keep Bookworm glibc 2.36 out of child process environ LD_LIBRARY_PATH
+            // so system()/popen() invoking /bin/sh (glibc 2.29) never clashes.
+            appendColonPathUnique(childSafeLdLibPath, extraLibsDir);
+            appendColonPathUnique(childSafeLdLibPath, "/oem/YoudaoDictPen/output/libs");
         } else {
             ldLibPath = cand.libDir + ":" + workspaceDir + "/libs:" +
                         workspaceDir + "/libs/armeabi-v7a:" + workspaceDir + "/libs/arm";
         }
-        std::string vuePath = cand.compatBaseDir + "/vue.runtime.common.prod.js";
+        std::string vuePath = findFirstExisting({
+            cand.compatBaseDir + "/vue.runtime.common.prod.js",
+            cand.compatBaseDir + "/lib/vue.runtime.common.prod.js",
+            runtimeModuleDir() + "/vue.runtime.common.prod.js",
+        });
         std::string effectivePage = entryPage.empty() ? std::string("index") : entryPage;
         std::string tmpDirEnv = openfalcon::resolveAppTempDirectory(appId, profile);
         std::string sharedDirEnv = openfalcon::resolveSharedStorageDirectory(profile);
@@ -1390,7 +1721,22 @@ public:
                 ::unsetenv("OPENFALCON_AUDIO_SHM_FD");
             }
             ::setenv("OPENFALCON_IPC_FD", ipcFdEnv.c_str(), 1);
-            ::setenv("LD_LIBRARY_PATH", ldLibPath.c_str(), 1);
+            if (!cand.ldLinuxPath.empty()) {
+                if (!childSafeLdLibPath.empty()) {
+                    ::setenv("LD_LIBRARY_PATH", childSafeLdLibPath.c_str(), 1);
+                } else {
+                    ::unsetenv("LD_LIBRARY_PATH");
+                }
+            } else {
+                ::setenv("LD_LIBRARY_PATH", ldLibPath.c_str(), 1);
+            }
+            if (!extraLibsDir.empty()) {
+                const std::string gstExtraDir = extraLibsDir + "/gstreamer-1.0";
+                if (::access(gstExtraDir.c_str(), F_OK) == 0) {
+                    appendColonEnvUnique("GST_PLUGIN_PATH_1_0", gstExtraDir);
+                    appendColonEnvUnique("GST_PLUGIN_PATH", gstExtraDir);
+                }
+            }
             ::setenv("CURL_CA_BUNDLE", "/etc/ssl/certs/ca-certificates.crt", 1);
             ::setenv("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt", 1);
             ::setenv("OPENFALCON_SOCKET", mSockPath.c_str(), 1);
@@ -1424,8 +1770,18 @@ public:
                 } else if (::access("/tmp/openfalcon_asound.conf", R_OK) == 0) {
                     ::setenv("ALSA_CONFIG_PATH", "/tmp/openfalcon_asound.conf", 1);
                 }
-            } else if (::access(vuePath.c_str(), R_OK) == 0) {
-                ::setenv("OPENFALCON_VUE_RUNTIME", vuePath.c_str(), 1);
+            } else {
+                if (mKind == SubEngineKind::Compat64Glibc) {
+                    if (!mediaMpvAlsaDir.empty()) {
+                        ::setenv("ALSA_PLUGIN_DIR", mediaMpvAlsaDir.c_str(), 1);
+                    }
+                    if (enableOfAudioShm && mAudioShmFd >= 0) {
+                        ::setenv("ALSA_CONFIG_PATH", "/tmp/of-flutter-alsa.conf", 1);
+                    }
+                }
+                if (!vuePath.empty() && ::access(vuePath.c_str(), R_OK) == 0) {
+                    ::setenv("OPENFALCON_VUE_RUNTIME", vuePath.c_str(), 1);
+                }
             }
 
             std::vector<const char *> argv;
@@ -1542,17 +1898,11 @@ public:
             return false;
         }
 
+        std::string ofshmSo = openfalcon::resolveOfShmAlsaPluginSo(modDir, exeDir);
         std::string alsaPlugDir;
-        for (const auto &dir : {
-                 modDir + "/alsa-lib",
-                 exeDir + "/../lib/alsa-lib",
-                 std::string("/userdisk/openfalcon/current/lib/alsa-lib"),
-                 std::string("/userdisk/openfalcon/addons/media-mpv-v1/lib/alsa-lib"),
-             }) {
-            if (::access((dir + "/libasound_module_pcm_ofshm.so").c_str(), R_OK) == 0) {
-                alsaPlugDir = dir;
-                break;
-            }
+        if (!ofshmSo.empty()) {
+            size_t sl = ofshmSo.rfind('/');
+            alsaPlugDir = (sl != std::string::npos) ? ofshmSo.substr(0, sl) : std::string();
         }
 
         mKind = SubEngineKind::StockFalcon;
@@ -1620,28 +1970,9 @@ public:
                     ring->capacityFrames = openfalcon::kOfAudioRingFrames;
                     ::munmap(amap, sizeof(openfalcon::OfAudioShmRing));
                     std::string mergedPlugDir = "/tmp/of-stock-alsa-plugins";
-                    (void)::mkdir(mergedPlugDir.c_str(), 0755);
-                    if (DIR *ad = ::opendir("/usr/lib/alsa-lib")) {
-                        struct dirent *ent = nullptr;
-                        while ((ent = ::readdir(ad)) != nullptr) {
-                            const char *nm = ent->d_name;
-                            if (!nm || nm[0] == '.') continue;
-                            size_t nlen = std::strlen(nm);
-                            if (nlen < 3 || std::strcmp(nm + nlen - 3, ".so") != 0) continue;
-                            std::string src = std::string("/usr/lib/alsa-lib/") + nm;
-                            std::string dst = mergedPlugDir + "/" + nm;
-                            (void)::unlink(dst.c_str());
-                            (void)::symlink(src.c_str(), dst.c_str());
-                        }
-                        ::closedir(ad);
+                    if (openfalcon::buildMergedAlsaPluginDir(mergedPlugDir, "/usr/lib/alsa-lib", ofshmSo)) {
+                        alsaPlugDir = mergedPlugDir;
                     }
-                    {
-                        std::string ofshmSrc = alsaPlugDir + "/libasound_module_pcm_ofshm.so";
-                        std::string ofshmDst = mergedPlugDir + "/libasound_module_pcm_ofshm.so";
-                        (void)::unlink(ofshmDst.c_str());
-                        (void)::symlink(ofshmSrc.c_str(), ofshmDst.c_str());
-                    }
-                    alsaPlugDir = mergedPlugDir;
                     if (FILE *afp = ::fopen("/tmp/of-stock-sidecar-alsa.conf", "w")) {
                         if (::access("/usr/share/alsa/alsa.conf", R_OK) == 0) {
                             std::fprintf(afp, "</usr/share/alsa/alsa.conf>\n");
@@ -1769,10 +2100,21 @@ public:
             ::unsetenv("OPENFALCON_VUE_RUNTIME");
             ::unsetenv("QT_QPA_PLATFORM");
 
-            // Load ONLY genuine stock /usr/lib/libfalcon.so (never modDir)
-            ::setenv("LD_LIBRARY_PATH",
-                     "/oem/YoudaoDictPen/output/libs:/etc/miniapp/jsapis:/oem/secondary/etc/miniapp/jsapis:/etc/miniapp/messageknife:/usr/lib:/lib",
-                     1);
+            // Load ONLY genuine stock /usr/lib/libfalcon.so (never modDir), plus extra-libs if deployed
+            {
+                std::string sidecarLd =
+                    "/oem/YoudaoDictPen/output/libs:/etc/miniapp/jsapis:/oem/secondary/etc/miniapp/jsapis:/etc/miniapp/messageknife:/usr/lib:/lib";
+                const std::string extraLibsDir = resolveExtraLibsDir();
+                if (!extraLibsDir.empty()) {
+                    appendColonPathUnique(sidecarLd, extraLibsDir);
+                    const std::string gstExtraDir = extraLibsDir + "/gstreamer-1.0";
+                    if (::access(gstExtraDir.c_str(), F_OK) == 0) {
+                        appendColonEnvUnique("GST_PLUGIN_PATH_1_0", gstExtraDir);
+                        appendColonEnvUnique("GST_PLUGIN_PATH", gstExtraDir);
+                    }
+                }
+                ::setenv("LD_LIBRARY_PATH", sidecarLd.c_str(), 1);
+            }
             ::setenv("LD_PRELOAD", ldPreload.c_str(), 1);
             ::setenv("LC_ALL", "zh_CN.utf8", 1);
             ::setenv("OPENFALCON_STOCK_SIDECAR", "1", 1);
@@ -2107,6 +2449,20 @@ public:
         msg.param0 = action;
         if (!text.empty()) {
             std::snprintf(msg.text, sizeof(msg.text), "%s", text.c_str());
+        }
+        (void)::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL);
+    }
+
+    void sendSetAudioRoute(uint32_t stockType, const std::string &btMac, const std::string &devName) {
+        if (mIpcFd < 0 || mExited) return;
+        openfalcon::OfSubEngineMsg msg{};
+        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::SetAudioRoute);
+        msg.param0 = stockType;
+        if (!btMac.empty()) {
+            std::snprintf(msg.appId, sizeof(msg.appId), "%s", btMac.c_str());
+        }
+        if (!devName.empty()) {
+            std::snprintf(msg.text, sizeof(msg.text), "%s", devName.c_str());
         }
         (void)::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL);
     }
@@ -2898,11 +3254,51 @@ public:
                 }
                 postMainCallback([this]() { mWindow.markDirty(); });
             });
+            hal.setStockRouteSyncCallback([this](int stockType,
+                                                 const std::string &btMac,
+                                                 const std::string &devName) {
+#if !defined(OF_DISPLAY_SHM_PROXY)
+                if (mProfile.quirks.useStockFalconSidecar) {
+                    if (mStockSidecar || ensureStockSidecarAlive(/*waitFirstFrame=*/false)) {
+                        mStockSidecar->sendSetAudioRoute(static_cast<uint32_t>(stockType), btMac, devName);
+                    }
+                    return;
+                }
+#endif
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+                (void)openfalcon::StockOcrVoiceBridge::instance().selectStockAudioOutput(
+                    stockType, btMac, devName);
+#else
+                (void)stockType;
+                (void)btMac;
+                (void)devName;
+#endif
+            });
             auto &mixer = openfalcon::HostAudioMixer::instance();
             mixer.start();
             mixer.setActivityCallback([this](const std::string &appId, bool outputting) {
                 openfalcon::MediaSessionManager::instance().reportImplicitActivity(appId, outputting, false);
                 postMainCallback([this]() { mWindow.markDirty(); });
+            });
+            hal.setStockRouteSyncCallback([this](int stockType,
+                                                 const std::string &btMac,
+                                                 const std::string &devName) {
+#if !defined(OF_DISPLAY_SHM_PROXY)
+                if (mProfile.quirks.useStockFalconSidecar) {
+                    if (mStockSidecar || ensureStockSidecarAlive(/*waitFirstFrame=*/false)) {
+                        mStockSidecar->sendSetAudioRoute(static_cast<uint32_t>(stockType), btMac, devName);
+                    }
+                    return;
+                }
+#endif
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+                (void)openfalcon::StockOcrVoiceBridge::instance().selectStockAudioOutput(
+                    stockType, btMac, devName);
+#else
+                (void)stockType;
+                (void)btMac;
+                (void)devName;
+#endif
             });
             auto &media = openfalcon::MediaSessionManager::instance();
             media.setMetadataResolver([this](const std::string &appId, std::string &outName, std::string &outIcon) {
@@ -2943,6 +3339,26 @@ public:
             });
             nc.setChangeCallback([this]() {
                 postMainCallback([this]() { mWindow.markDirty(); });
+            });
+            hal.setStockRouteSyncCallback([this](int stockType,
+                                                 const std::string &btMac,
+                                                 const std::string &devName) {
+#if !defined(OF_DISPLAY_SHM_PROXY)
+                if (mProfile.quirks.useStockFalconSidecar) {
+                    if (mStockSidecar || ensureStockSidecarAlive(/*waitFirstFrame=*/false)) {
+                        mStockSidecar->sendSetAudioRoute(static_cast<uint32_t>(stockType), btMac, devName);
+                    }
+                    return;
+                }
+#endif
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+                (void)openfalcon::StockOcrVoiceBridge::instance().selectStockAudioOutput(
+                    stockType, btMac, devName);
+#else
+                (void)stockType;
+                (void)btMac;
+                (void)devName;
+#endif
             });
             mWindow.setHeadsUpActionCallback([this](const std::string &actionUrl) {
                 if (actionUrl.empty()) return;
@@ -3816,6 +4232,7 @@ public:
             openfalcon::MediaSessionManager::instance().setChangeCallback(nullptr);
             openfalcon::HostAudioMixer::instance().setActivityCallback(nullptr);
             openfalcon::HostAudioMixer::instance().shutdown();
+            openfalcon::DeviceHalHub::instance().setStockRouteSyncCallback(nullptr);
             openfalcon::DeviceHalHub::instance().setRouteChangedCallback(nullptr);
             openfalcon::DeviceHalHub::instance().shutdown();
         }
@@ -4412,7 +4829,9 @@ public:
                 }
                 mWindow.showToast(subCand.kind == SubEngineKind::FlutterV1
                                       ? "Flutter子引擎启动失败"
-                                      : "32位子引擎启动失败",
+                                      : (subCand.kind == SubEngineKind::Compat64Glibc
+                                             ? "64位兼容子引擎启动失败"
+                                             : "32位子引擎启动失败"),
                                   2400);
                 if (appId != mHomeAppId) {
                     launchApp(popPreviousAppOrHome(), "index", false, false);
@@ -8506,7 +8925,37 @@ private:
         }
 
         std::vector<std::string> finalFailed = failedPlugins;
-        if (!failedPlugins.empty() && !helperLibs.empty()) {
+        if (!finalFailed.empty()) {
+            const std::string extraDir = resolveExtraLibsDir();
+            if (!extraDir.empty() || ::access("/oem/YoudaoDictPen/output/libs", F_OK) == 0) {
+                std::vector<std::string> retriedFailed;
+                for (const auto &pl : finalFailed) {
+                    FailedPluginDiag diag = inspectFailedPluginElf(pl, "", "");
+                    for (const auto &dep : diag.dtNeeded) {
+                        if (isSystemCoreHelperLib(dep) || dep.find('/') != std::string::npos) continue;
+                        std::string candDep = findFirstExisting({
+                            extraDir.empty() ? std::string() : (extraDir + "/" + dep),
+                            "/oem/YoudaoDictPen/output/libs/" + dep,
+                        });
+                        if (!candDep.empty()) {
+                            (void)dlopen(candDep.c_str(), RTLD_LAZY | RTLD_LOCAL);
+                        }
+                    }
+                    std::string err;
+                    if (JQuick::loadNativeJsapiPlugin(pl.c_str(), &err)) {
+                        openfalcon::installPluginMediaHooks(pl);
+                        loadedAnyPlugin = true;
+                        if (outLoaded) outLoaded->push_back(baseOf(pl));
+                    } else {
+                        lastErrors[pl] = err;
+                        retriedFailed.push_back(pl);
+                    }
+                }
+                finalFailed = std::move(retriedFailed);
+            }
+        }
+        if (!finalFailed.empty() && !helperLibs.empty()) {
+            std::vector<std::string> baseFailed = std::move(finalFailed);
             // Load bundled helper SONAMEs with RTLD_LOCAL first so DT_NEEDED resolves via SONAME
             // without exposing conflicting C++ template symbols (e.g. RapidJSON) into RTLD_GLOBAL.
             for (const auto &hl : helperLibs) {
@@ -8515,7 +8964,7 @@ private:
                 }
             }
             std::vector<std::string> stillFailed;
-            for (const auto &pl : failedPlugins) {
+            for (const auto &pl : baseFailed) {
                 std::string err;
                 if (JQuick::loadNativeJsapiPlugin(pl.c_str(), &err)) {
                     openfalcon::installPluginMediaHooks(pl);
@@ -11048,10 +11497,12 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
         const bool found = findAppFast(appId, info);
         const bool isSystemPreset = found && (info.isSystemPreset || info.isSystem);
         const SubEngineCandidate subCand = detectSubEngineForApp(workspaceDir, ofManifest, appId, mProfile);
-        const bool requires32BitCompat =
-            (subCand.kind == SubEngineKind::Compat32Uclibc || subCand.kind == SubEngineKind::Compat32Glibc);
+        const bool requiresCompatSubEngine =
+            (subCand.kind == SubEngineKind::Compat32Uclibc ||
+             subCand.kind == SubEngineKind::Compat32Glibc ||
+             subCand.kind == SubEngineKind::Compat64Glibc);
         return openfalcon::resolveEffectiveEngine(
-                   appId, isSystemPreset, isOfExclusive, requires32BitCompat, true) ==
+                   appId, isSystemPreset, isOfExclusive, requiresCompatSubEngine, true) ==
                openfalcon::AppEngineChoice::StockSidecar;
     }
 
@@ -11311,6 +11762,20 @@ extern "C" __attribute__((visibility("default"))) int falcon_entry(int argc, cha
             setenv("PATH", pStr.c_str(), 1);
         }
     }
+#if !defined(OF_DISPLAY_SHM_PROXY)
+    {
+        const std::string extraLibsDir = resolveExtraLibsDir();
+        if (!extraLibsDir.empty()) {
+            const std::string gstExtraDir = extraLibsDir + "/gstreamer-1.0";
+            if (::access(gstExtraDir.c_str(), F_OK) == 0) {
+                appendColonEnvUnique("GST_PLUGIN_PATH_1_0", gstExtraDir);
+                appendColonEnvUnique("GST_PLUGIN_PATH", gstExtraDir);
+            }
+            appendColonEnvUnique("LD_LIBRARY_PATH", extraLibsDir);
+        }
+        appendColonEnvUnique("LD_LIBRARY_PATH", "/oem/YoudaoDictPen/output/libs");
+    }
+#endif
     g_quitWakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     struct sigaction sa{};
     sa.sa_handler = onSignal;

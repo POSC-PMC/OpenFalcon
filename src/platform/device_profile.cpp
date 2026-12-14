@@ -1014,7 +1014,7 @@ bool hasRuntimeCapability(const std::string &cap, bool isGpuAccel, const Runtime
         cap == "http" || cap == "kv" || cap == "canvas.2d" ||
         cap == "http.stream" || cap == "http.download" || cap == "zip.pack" ||
         cap == "crypto.sha256" || cap == "crypto.hmac" || cap == "clipboard" ||
-        cap == "wakelock" || cap == "dev.inspector" || cap == "broadcast" ||
+        cap == "wakelock" || cap == "dev.inspector" || cap == "dev.shell" || cap == "broadcast" ||
         cap == "ime.prompt" || cap == "intent" || cap == "storage.public") {
         return true;
     }
@@ -1049,7 +1049,7 @@ std::vector<std::string> listRuntimeCapabilities(bool isGpuAccel, const RuntimeP
         "openfalcon", "spx", "virtual_fs", "fs", "sqlite", "zip",
         "crypto", "http", "kv", "canvas.2d", "http.stream", "http.download",
         "zip.pack", "crypto.sha256", "crypto.hmac", "clipboard",
-        "wakelock", "dev.inspector", "broadcast", "ime.prompt",
+        "wakelock", "dev.inspector", "dev.shell", "broadcast", "ime.prompt",
         "intent", "storage.public",
         "hand.left", "grip.flip180",
         "gpu.gles2", "canvas.glesBatch", "ai.aid", "background.multiTask",

@@ -51,6 +51,7 @@ endif
 
 P5_SYSROOT ?= $(abspath ../build/p5-sysroot)
 P5_BUILD_DIR ?= build/p5-stock
+P5_COMPAT64_BUILD_DIR ?= build/p5-compat64
 
 R3_TOOLCHAIN_BIN ?= $(abspath ../build/r3-toolchain/bin)
 R3_SYSROOT ?= $(abspath ../build/r3-sysroot)
@@ -99,6 +100,32 @@ p5-stock:
 		-DOF_GLIBC_COMPAT_229=ON
 	@cmake --build $(P5_BUILD_DIR) --parallel
 	@cp -f third_party/vue2/vue.runtime.common.prod.js $(P5_BUILD_DIR)/vue.runtime.common.prod.js
+	@cmake -S . -B $(P5_COMPAT64_BUILD_DIR) $(CMAKE_GEN) \
+		-DCMAKE_SYSTEM_NAME=Linux \
+		-DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+		-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+		-DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+		-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
+		-DOF_SYSROOT=$(P5_SYSROOT) \
+		-DOF_PLATFORM=openpenos \
+		-DOF_BUILD_TARGET=miniapp_bin \
+		-DOF_DISPLAY=shm_proxy \
+		-DOF_USE_ASOUND=ON \
+		-DOF_GLIBC_COMPAT_229=ON \
+		-DOF_CUSTOM_RPATH="/userdisk/openfalcon/compat-flutter-v1/lib:/userdisk/openfalcon/current/lib"
+	@cmake --build $(P5_COMPAT64_BUILD_DIR) --target miniapp --parallel
+	@cp -f $(P5_COMPAT64_BUILD_DIR)/miniapp $(P5_BUILD_DIR)/miniapp64
+	@aarch64-linux-gnu-strip --strip-unneeded $(P5_BUILD_DIR)/miniapp64
+	@if [ -f "$(BOOKWORM_SYSROOT)/lib/aarch64-linux-gnu/librt.so.1" ]; then \
+		mkdir -p $(P5_BUILD_DIR)/bookworm-stubs; \
+		for _stub in librt.so.1 libresolv.so.2 libutil.so.1 libanl.so.1; do \
+			if [ -f "$(BOOKWORM_SYSROOT)/lib/aarch64-linux-gnu/$${_stub}" ]; then \
+				cp -f "$(BOOKWORM_SYSROOT)/lib/aarch64-linux-gnu/$${_stub}" $(P5_BUILD_DIR)/bookworm-stubs/$${_stub}; \
+				chmod 0755 $(P5_BUILD_DIR)/bookworm-stubs/$${_stub}; \
+				aarch64-linux-gnu-strip --strip-unneeded $(P5_BUILD_DIR)/bookworm-stubs/$${_stub} || true; \
+			fi; \
+		done; \
+	fi
 
 # X3S stock firmware shares the AArch64 Buildroot glibc 2.29 Wayland runtime binary with P5
 # paired with profiles/youdao-x3s-stock.json at packaging/deployment time.

@@ -59,6 +59,9 @@ public:
     using RouteChangedCallback = std::function<void(const AudioRouteState &prev,
                                                     const AudioRouteState &curr,
                                                     bool hardwareDisconnect)>;
+    using StockRouteSyncCallback = std::function<void(int stockType,
+                                                      const std::string &btMac,
+                                                      const std::string &deviceName)>;
     using ConnectivityToggleHook = std::function<bool(bool enable)>;
     using PowerActionCallback = std::function<void(int actionCode)>;
 
@@ -98,6 +101,7 @@ public:
     bool setBluetoothEnabled(bool enable);
 
     void setRouteChangedCallback(RouteChangedCallback cb);
+    void setStockRouteSyncCallback(StockRouteSyncCallback cb);
     void setWifiToggleHook(ConnectivityToggleHook hook);
     void setBluetoothToggleHook(ConnectivityToggleHook hook);
     void setPowerMenuHandler(std::function<void()> cb);
@@ -125,7 +129,7 @@ private:
     DeviceHalHub(const DeviceHalHub &) = delete;
     DeviceHalHub &operator=(const DeviceHalHub &) = delete;
 
-    AudioRouteState probeAudioRouteLocked() const;
+    AudioRouteState probeAudioRouteLocked();
     void writeDynamicAsoundConf(const std::string &alsaPcm) const;
     bool hasPcmSpeakerInAsoundConf() const;
     std::string probeBluealsaDeviceName(const std::string &mac) const;
@@ -159,6 +163,9 @@ private:
 
     AudioRouteState mRoute;
     bool mManualSpeakerOverride = false;
+    bool mPendingOpenFalconSpeakerOverride = false;
+    int mLastHeadSetFileCode = -1;
+    std::string mLastHeadSetFileMac;
     mutable int mCachedVolumePct = 65;
     mutable int mCachedBtVolumePct = 70;
     mutable int mCachedBrightnessRaw = 80;
@@ -169,6 +176,7 @@ private:
     mutable HalBluetoothSummary mCachedBt;
 
     RouteChangedCallback mRouteChangedCb;
+    StockRouteSyncCallback mStockRouteSyncCb;
     ConnectivityToggleHook mWifiToggleHook;
     ConnectivityToggleHook mBtToggleHook;
     std::function<void()> mPowerMenuHandler;

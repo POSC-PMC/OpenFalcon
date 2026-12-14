@@ -48,6 +48,9 @@ public:
 
     // Diagnostic/test helper to exercise the real YOCRManager hook & lookup-suppression pipeline
     void injectSyntheticOcrForTest(const std::string &text);
+
+    // Syncs stock audio output route (0=speaker, 4=bluetooth) through YHeadSetModule / SoundPlayer
+    bool selectStockAudioOutput(int stockType, const std::string &btMac, const std::string &deviceName);
 };
 
 } // namespace openfalcon

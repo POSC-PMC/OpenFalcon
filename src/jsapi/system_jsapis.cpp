@@ -34,12 +34,15 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <poll.h>
+#include <signal.h>
 #include <sstream>
 #include <unordered_map>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -57,6 +60,9 @@ static SystemSessionHooks g_hooks;
 static uint64_t g_imeSeq = 1;
 static uint64_t g_wifiScanSeq = 1;
 static uint64_t g_httpReqSeq = 1;
+static std::atomic<uint64_t> g_shellReqSeq{1};
+static std::mutex g_shellCancelMtx;
+static std::unordered_map<std::string, std::shared_ptr<std::atomic<bool>>> g_shellCancelFlags;
 
 bool checkCallerShellPermission(JSContext *ctx, const char *permSpec, const char *apiName) {
     if (!g_hooks.checkShellPermission) return true;
@@ -8953,6 +8959,472 @@ JSValue js_openfalcon_captureViewport(JSContext *ctx, JSValueConst, int argc, JS
     return res;
 }
 
+static std::string shellToLowerAscii(const std::string &s) {
+    std::string out = s;
+    for (char &c : out) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+static bool isLethalBrickingCommand(const std::string &cmd, std::string &categoryOut, std::string &reasonOut) {
+    if (cmd.empty()) return false;
+    const std::string low = shellToLowerAscii(cmd);
+
+    if (low.find("of=/dev/mmcblk") != std::string::npos ||
+        low.find("of=/dev/mtd") != std::string::npos ||
+        low.find("flashcp") != std::string::npos ||
+        low.find("nandwrite") != std::string::npos ||
+        low.find("mtd_debug") != std::string::npos ||
+        low.find("mkfs") != std::string::npos ||
+        low.find("fdisk ") != std::string::npos ||
+        low.find("parted ") != std::string::npos) {
+        categoryOut = "boot_or_sys_mutation";
+        reasonOut = "Direct raw block-device / flash / partition write risks permanent device bricking";
+        return true;
+    }
+
+    if ((low.find("rm ") != std::string::npos || low.find("rm\t") != std::string::npos) &&
+        (low.find(" -rf /") != std::string::npos || low.find(" -fr /") != std::string::npos ||
+         low.find(" --no-preserve-root") != std::string::npos ||
+         low.find(" / ") != std::string::npos ||
+         (low.size() >= 2 && low.compare(low.size() - 2, 2, " /") == 0))) {
+        categoryOut = "boot_or_sys_mutation";
+        reasonOut = "Root filesystem recursive deletion risks permanent device bricking";
+        return true;
+    }
+
+    if (((low.find("pkill") != std::string::npos || low.find("killall") != std::string::npos ||
+          low.find("kill ") != std::string::npos) &&
+         (low.find("adbd") != std::string::npos || low.find("sshd") != std::string::npos ||
+          low.find("remote_debug") != std::string::npos)) ||
+        (low.find("rm ") != std::string::npos && low.find(".adb_auth_verified") != std::string::npos)) {
+        categoryOut = "adb_kill";
+        reasonOut = "Terminating ADB/SSH recovery daemon or deleting auth marker severs unbrick recovery";
+        return true;
+    }
+    return false;
+}
+
+static std::shared_ptr<std::atomic<bool>> registerShellCancelFlag(const std::string &key) {
+    auto flag = std::make_shared<std::atomic<bool>>(false);
+    std::lock_guard<std::mutex> lk(g_shellCancelMtx);
+    g_shellCancelFlags[key] = flag;
+    return flag;
+}
+
+static void unregisterShellCancelFlag(const std::string &key) {
+    std::lock_guard<std::mutex> lk(g_shellCancelMtx);
+    g_shellCancelFlags.erase(key);
+}
+
+static bool abortShellRequestById(const std::string &key) {
+    std::lock_guard<std::mutex> lk(g_shellCancelMtx);
+    auto it = g_shellCancelFlags.find(key);
+    if (it == g_shellCancelFlags.end() || !it->second) return false;
+    it->second->store(true, std::memory_order_release);
+    return true;
+}
+
+struct ShellExecSpec {
+    std::string command;
+    std::string cwd;
+    long timeoutMs = 10000L;
+    size_t maxOutputBytes = 32768u;
+    std::shared_ptr<std::atomic<bool>> cancelFlag;
+};
+
+struct ShellExecResult {
+    bool ok = false;
+    int exitCode = -1;
+    int signalNum = 0;
+    std::string stdoutData;
+    std::string stderrData;
+    bool truncated = false;
+    bool timedOut = false;
+    bool aborted = false;
+    double durationMs = 0.0;
+};
+
+static ShellExecResult runShellSubprocess(const ShellExecSpec &spec) {
+    ShellExecResult out;
+    const auto startTp = std::chrono::steady_clock::now();
+
+    int outPipe[2] = {-1, -1};
+    int errPipe[2] = {-1, -1};
+    if (::pipe(outPipe) != 0) {
+        out.stderrData = std::string("pipe(stdout) failed: ") + std::strerror(errno);
+        return out;
+    }
+    if (::pipe(errPipe) != 0) {
+        ::close(outPipe[0]);
+        ::close(outPipe[1]);
+        out.stderrData = std::string("pipe(stderr) failed: ") + std::strerror(errno);
+        return out;
+    }
+
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        out.stderrData = std::string("fork failed: ") + std::strerror(errno);
+        ::close(outPipe[0]);
+        ::close(outPipe[1]);
+        ::close(errPipe[0]);
+        ::close(errPipe[1]);
+        return out;
+    }
+
+    if (pid == 0) {
+        ::setpgid(0, 0);
+        ::signal(SIGINT, SIG_DFL);
+        ::signal(SIGTERM, SIG_DFL);
+        ::signal(SIGPIPE, SIG_DFL);
+
+        int devNull = ::open("/dev/null", O_RDONLY);
+        if (devNull >= 0) {
+            ::dup2(devNull, STDIN_FILENO);
+            if (devNull > 2) ::close(devNull);
+        }
+        ::dup2(outPipe[1], STDOUT_FILENO);
+        ::dup2(errPipe[1], STDERR_FILENO);
+
+        for (int fd = 3; fd < 256; ++fd) {
+            ::close(fd);
+        }
+        if (!spec.cwd.empty()) {
+            (void)::chdir(spec.cwd.c_str());
+        }
+        ::execl("/bin/sh", "sh", "-c", spec.command.c_str(), static_cast<char *>(nullptr));
+        ::_exit(127);
+    }
+
+    ::close(outPipe[1]);
+    ::close(errPipe[1]);
+    ::fcntl(outPipe[0], F_SETFL, O_NONBLOCK);
+    ::fcntl(errPipe[0], F_SETFL, O_NONBLOCK);
+
+    bool outOpen = true;
+    bool errOpen = true;
+    const auto deadline = startTp + std::chrono::milliseconds(spec.timeoutMs);
+
+    auto drainPipeFd = [&](int fd, std::string &dst, bool &openFlag) {
+        char buf[4096];
+        while (true) {
+            ssize_t n = ::read(fd, buf, sizeof(buf));
+            if (n > 0) {
+                const size_t avail = (dst.size() < spec.maxOutputBytes) ? (spec.maxOutputBytes - dst.size()) : 0u;
+                const size_t take = std::min(avail, static_cast<size_t>(n));
+                if (take > 0) dst.append(buf, take);
+                if (take < static_cast<size_t>(n)) out.truncated = true;
+            } else if (n == 0) {
+                openFlag = false;
+                ::close(fd);
+                break;
+            } else {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                openFlag = false;
+                ::close(fd);
+                break;
+            }
+        }
+    };
+
+    bool killedForTimeoutOrAbort = false;
+    while (outOpen || errOpen) {
+        if (spec.cancelFlag && spec.cancelFlag->load(std::memory_order_acquire)) {
+            out.aborted = true;
+            killedForTimeoutOrAbort = true;
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            out.timedOut = true;
+            killedForTimeoutOrAbort = true;
+            break;
+        }
+
+        struct pollfd fds[2];
+        nfds_t nfds = 0;
+        if (outOpen) {
+            fds[nfds].fd = outPipe[0];
+            fds[nfds].events = POLLIN | POLLHUP;
+            fds[nfds].revents = 0;
+            ++nfds;
+        }
+        if (errOpen) {
+            fds[nfds].fd = errPipe[0];
+            fds[nfds].events = POLLIN | POLLHUP;
+            fds[nfds].revents = 0;
+            ++nfds;
+        }
+        if (nfds == 0) break;
+
+        (void)::poll(fds, nfds, 50);
+        if (outOpen) drainPipeFd(outPipe[0], out.stdoutData, outOpen);
+        if (errOpen) drainPipeFd(errPipe[0], out.stderrData, errOpen);
+    }
+
+    int status = 0;
+    if (killedForTimeoutOrAbort) {
+        ::kill(-pid, SIGTERM);
+        for (int i = 0; i < 10; ++i) {
+            pid_t w = ::waitpid(pid, &status, WNOHANG);
+            if (w == pid || w < 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (::waitpid(pid, &status, WNOHANG) == 0) {
+            ::kill(-pid, SIGKILL);
+            (void)::waitpid(pid, &status, 0);
+        }
+    } else {
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
+
+    if (outOpen) ::close(outPipe[0]);
+    if (errOpen) ::close(errPipe[0]);
+
+    if (WIFEXITED(status)) {
+        out.exitCode = WEXITSTATUS(status);
+        out.ok = (!out.aborted && !out.timedOut && out.exitCode == 0);
+    } else if (WIFSIGNALED(status)) {
+        out.signalNum = WTERMSIG(status);
+        out.exitCode = 128 + out.signalNum;
+        out.ok = false;
+    }
+    const auto endTp = std::chrono::steady_clock::now();
+    out.durationMs = std::chrono::duration<double, std::milli>(endTp - startTp).count();
+    return out;
+}
+
+JSValue js_openfalcon_classifyShellRisk(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue res = JS_NewObject(ctx);
+    std::string cmd;
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        const char *cs = JS_ToCString(ctx, argv[0]);
+        if (cs) {
+            cmd = cs;
+            JS_FreeCString(ctx, cs);
+        }
+    }
+    std::string lethalCat, lethalReason;
+    const bool lethal = isLethalBrickingCommand(cmd, lethalCat, lethalReason);
+    const std::string appId = JQuick::getAppid(ctx);
+    const uint32_t allFlags = openfalcon::kGuardProtectInputGrab | openfalcon::kGuardProtectCoreDaemons |
+                              openfalcon::kGuardProtectDisplayHijack | openfalcon::kGuardProtectSystemFs;
+    openfalcon::GuardrailVerdict v = openfalcon::classifyShellCommandForPolicy(cmd, allFlags, appId);
+
+    const bool hazardous = lethal || v.blocked;
+    JS_SetPropertyStr(ctx, res, "hazardous", JS_NewBool(ctx, hazardous));
+    JS_SetPropertyStr(ctx, res, "lethal", JS_NewBool(ctx, lethal));
+    JS_SetPropertyStr(ctx, res, "category", JS_NewString(ctx, lethal ? lethalCat.c_str() : v.category.c_str()));
+    JS_SetPropertyStr(ctx, res, "target", JS_NewString(ctx, v.target.c_str()));
+    JS_SetPropertyStr(ctx, res, "reason", JS_NewString(ctx, lethal ? lethalReason.c_str() : v.reason.c_str()));
+    return res;
+}
+
+JSValue js_openfalcon_abortShell(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1 || !JS_IsString(argv[0])) return JS_FALSE;
+    const char *cs = JS_ToCString(ctx, argv[0]);
+    bool ok = false;
+    if (cs) {
+        ok = abortShellRequestById(cs);
+        JS_FreeCString(ctx, cs);
+    }
+    return JS_NewBool(ctx, ok);
+}
+
+JSValue js_openfalcon_execShell(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    ShellExecSpec spec;
+    std::string rawCwd;
+    std::string customReqId;
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        const char *cs = JS_ToCString(ctx, argv[0]);
+        if (cs) {
+            spec.command = cs;
+            JS_FreeCString(ctx, cs);
+        }
+    } else if (argc >= 1 && JS_IsObject(argv[0])) {
+        spec.command = extractOptStrProp(ctx, argv[0], "command", "");
+        rawCwd = extractOptStrProp(ctx, argv[0], "cwd", "");
+        customReqId = extractOptStrProp(ctx, argv[0], "requestId", "");
+        JSValue tv = JS_GetPropertyStr(ctx, argv[0], "timeoutMs");
+        double tnum = 0;
+        if (JS_IsNumber(tv) && JS_ToFloat64(ctx, &tnum, tv) == 0 && tnum > 0) {
+            spec.timeoutMs = std::clamp<long>(static_cast<long>(tnum), 500L, 60000L);
+        }
+        JS_FreeValue(ctx, tv);
+        JSValue mv = JS_GetPropertyStr(ctx, argv[0], "maxOutputBytes");
+        double mnum = 0;
+        if (JS_IsNumber(mv) && JS_ToFloat64(ctx, &mnum, mv) == 0 && mnum > 0) {
+            spec.maxOutputBytes = std::clamp<size_t>(static_cast<size_t>(mnum), 1024u, 131072u);
+        }
+        JS_FreeValue(ctx, mv);
+    }
+
+    auto makeBlockedPromise = [&](int code, const std::string &errMsg, bool lethal,
+                                  const std::string &cat, const std::string &reason) -> JSValue {
+        JSValue obj = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, obj, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, obj, "blocked", JS_TRUE);
+        JS_SetPropertyStr(ctx, obj, "lethal", JS_NewBool(ctx, lethal));
+        JS_SetPropertyStr(ctx, obj, "exitCode", JS_NewInt32(ctx, code));
+        JS_SetPropertyStr(ctx, obj, "stdout", JS_NewString(ctx, ""));
+        JS_SetPropertyStr(ctx, obj, "stderr", JS_NewString(ctx, errMsg.c_str()));
+        JS_SetPropertyStr(ctx, obj, "category", JS_NewString(ctx, cat.c_str()));
+        JS_SetPropertyStr(ctx, obj, "guardrailReason", JS_NewString(ctx, reason.c_str()));
+        JS_SetPropertyStr(ctx, obj, "truncated", JS_FALSE);
+        JS_SetPropertyStr(ctx, obj, "timedOut", JS_FALSE);
+        JS_SetPropertyStr(ctx, obj, "aborted", JS_FALSE);
+        JS_SetPropertyStr(ctx, obj, "durationMs", JS_NewFloat64(ctx, 0.0));
+        JSValue p = makeResolvedPromise(ctx, obj);
+        if (!customReqId.empty()) {
+            JS_SetPropertyStr(ctx, p, "reqId", JS_NewString(ctx, customReqId.c_str()));
+        }
+        return p;
+    };
+
+    if (!checkCallerShellPermission(ctx, "dev.shell", "openfalcon.execShell")) {
+        return makeBlockedPromise(126, "permission denied: requires dev.shell", false,
+                                  "shell_permission", "Missing manifest permission: dev.shell");
+    }
+    if (spec.command.empty()) {
+        return makeBlockedPromise(2, "missing shell command", false, "invalid_argument", "empty command");
+    }
+
+    const std::string appId = JQuick::getAppid(ctx);
+    std::string lethalCat, lethalReason;
+    if (isLethalBrickingCommand(spec.command, lethalCat, lethalReason)) {
+        openfalcon::recordGuardrailEvent(appId, lethalCat, "openfalcon.execShell", "blocked",
+                                         spec.command.substr(0, 160), lethalReason, "openfalcon");
+        return makeBlockedPromise(126, "[OpenFalcon BrickGuard] Blocked lethal command: " + lethalReason,
+                                  true, lethalCat, lethalReason);
+    }
+
+    openfalcon::GuardrailVerdict v = openfalcon::classifyShellCommand(spec.command, appId);
+    if (v.blocked) {
+        const auto effGuard = openfalcon::resolveEffectiveGuardrailMode(appId);
+        const bool enforcing = (effGuard == openfalcon::GuardrailMode::Enforce);
+        openfalcon::recordGuardrailEvent(appId, v.category, "openfalcon.execShell",
+                                         enforcing ? "blocked" : "warned",
+                                         v.target.empty() ? spec.command.substr(0, 160) : v.target,
+                                         v.reason, "openfalcon");
+        if (enforcing) {
+            return makeBlockedPromise(126, "[OpenFalcon Guardrail] Blocked: " + v.reason,
+                                      false, v.category, v.reason);
+        }
+    }
+
+    if (!rawCwd.empty()) {
+        spec.cwd = resolveFsPath(ctx, rawCwd, false);
+    } else {
+        auto *op = static_cast<JQuick::AppContextOpaque *>(JS_GetContextOpaque(ctx));
+        if (op) {
+            spec.cwd = !op->dataDir.empty() ? op->dataDir : op->workspace;
+        }
+    }
+
+    auto looper = JQuick::getJSLooper(JS_GetRuntime(ctx));
+    if (!looper.get()) {
+        return makeBlockedPromise(-1, "JS looper unavailable", false, "runtime", "looper unavailable");
+    }
+
+    const std::string reqKey = customReqId.empty()
+        ? ("sh" + std::to_string(g_shellReqSeq.fetch_add(1, std::memory_order_relaxed)))
+        : customReqId;
+    spec.cancelFlag = registerShellCancelFlag(reqKey);
+
+    JSValue resolving[2] = {JS_UNDEFINED, JS_UNDEFINED};
+    JSValue promise = JS_NewPromiseCapability(ctx, resolving);
+    if (JS_IsException(promise)) {
+        unregisterShellCancelFlag(reqKey);
+        return promise;
+    }
+    JS_SetPropertyStr(ctx, promise, "reqId", JS_NewString(ctx, reqKey.c_str()));
+
+    DomBridge *domNow = DomBridge::fromContext(ctx);
+    const uint64_t ctxGen = domNow ? domNow->contextGeneration() : 0;
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue map = JS_GetPropertyStr(ctx, global, "__of_shell_cbs");
+    if (!JS_IsObject(map)) {
+        JS_FreeValue(ctx, map);
+        map = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, global, "__of_shell_cbs", JS_DupValue(ctx, map));
+    }
+    JSValue slot = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, slot, "resolve", resolving[0]);
+    JS_SetPropertyStr(ctx, slot, "reject", resolving[1]);
+    JS_SetPropertyStr(ctx, map, reqKey.c_str(), slot);
+    JS_FreeValue(ctx, map);
+    JS_FreeValue(ctx, global);
+
+    std::thread([looper, ctx, ctxGen, reqKey, spec = std::move(spec)]() mutable {
+        ShellExecResult execRes = runShellSubprocess(spec);
+        unregisterShellCancelFlag(reqKey);
+
+        class ShellDoneTask : public JQuick::Task {
+        public:
+            JSContext *mCtx;
+            uint64_t mCtxGen;
+            std::string mKey;
+            ShellExecResult mRes;
+            ShellDoneTask(JSContext *c, uint64_t cg, std::string k, ShellExecResult &&r)
+                : mCtx(c), mCtxGen(cg), mKey(std::move(k)), mRes(std::move(r)) {}
+
+            void run() override {
+                DomBridge *dom = DomBridge::fromContext(mCtx);
+                if (!dom || dom->contextGeneration() != mCtxGen) return;
+
+                JSValue global = JS_GetGlobalObject(mCtx);
+                JSValue map = JS_GetPropertyStr(mCtx, global, "__of_shell_cbs");
+                if (JS_IsObject(map)) {
+                    JSValue slot = JS_GetPropertyStr(mCtx, map, mKey.c_str());
+                    JSAtom prop = JS_NewAtom(mCtx, mKey.c_str());
+                    JS_DeleteProperty(mCtx, map, prop, 0);
+                    JS_FreeAtom(mCtx, prop);
+
+                    if (JS_IsObject(slot)) {
+                        JSValue resolveFn = JS_GetPropertyStr(mCtx, slot, "resolve");
+                        JSValue rejectFn = JS_GetPropertyStr(mCtx, slot, "reject");
+
+                        JSValue resObj = JS_NewObject(mCtx);
+                        JS_SetPropertyStr(mCtx, resObj, "ok", JS_NewBool(mCtx, mRes.ok));
+                        JS_SetPropertyStr(mCtx, resObj, "blocked", JS_FALSE);
+                        JS_SetPropertyStr(mCtx, resObj, "lethal", JS_FALSE);
+                        JS_SetPropertyStr(mCtx, resObj, "exitCode", JS_NewInt32(mCtx, mRes.exitCode));
+                        JS_SetPropertyStr(mCtx, resObj, "signal", JS_NewInt32(mCtx, mRes.signalNum));
+                        JS_SetPropertyStr(mCtx, resObj, "stdout",
+                                          JS_NewStringLen(mCtx, mRes.stdoutData.data(), mRes.stdoutData.size()));
+                        JS_SetPropertyStr(mCtx, resObj, "stderr",
+                                          JS_NewStringLen(mCtx, mRes.stderrData.data(), mRes.stderrData.size()));
+                        JS_SetPropertyStr(mCtx, resObj, "truncated", JS_NewBool(mCtx, mRes.truncated));
+                        JS_SetPropertyStr(mCtx, resObj, "timedOut", JS_NewBool(mCtx, mRes.timedOut));
+                        JS_SetPropertyStr(mCtx, resObj, "aborted", JS_NewBool(mCtx, mRes.aborted));
+                        JS_SetPropertyStr(mCtx, resObj, "durationMs", JS_NewFloat64(mCtx, mRes.durationMs));
+
+                        if (JS_IsFunction(mCtx, resolveFn)) {
+                            JSValue r = JS_Call(mCtx, resolveFn, JS_UNDEFINED, 1, &resObj);
+                            if (JS_IsException(r)) JS_FreeValue(mCtx, JS_GetException(mCtx));
+                            else JS_FreeValue(mCtx, r);
+                        }
+                        JS_FreeValue(mCtx, resObj);
+                        JS_FreeValue(mCtx, resolveFn);
+                        JS_FreeValue(mCtx, rejectFn);
+                    }
+                    JS_FreeValue(mCtx, slot);
+                }
+                JS_FreeValue(mCtx, map);
+                JS_FreeValue(mCtx, global);
+                dom->markWindowDirty();
+            }
+        };
+
+        looper->enqueueAt(new ShellDoneTask(ctx, ctxGen, reqKey, std::move(execRes)),
+                          jquick_get_current_time(), 0);
+    }).detach();
+
+    return promise;
+}
+
 static std::atomic<int64_t> g_nextIntentTicket{1};
 struct PendingIntentPromiseEntry {
     JSContext *ctx = nullptr;
@@ -9269,6 +9741,9 @@ JSModuleDef *loadOpenFalconModule(JSContext *ctx, const char *name) {
         {"cancelIntentChooser", js_openfalcon_cancelIntentChooser, 0},
         {"inspectAppDom", js_openfalcon_inspectAppDom, 1},
         {"captureViewport", js_openfalcon_captureViewport, 1},
+        {"classifyShellRisk", js_openfalcon_classifyShellRisk, 1},
+        {"execShell", js_openfalcon_execShell, 1},
+        {"abortShell", js_openfalcon_abortShell, 1},
         {"on", js_global_on, 2},
         {"off", js_global_off, 2},
     };

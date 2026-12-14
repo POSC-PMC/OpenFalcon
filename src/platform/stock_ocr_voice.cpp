@@ -180,6 +180,7 @@ void *resolveDalSymbol(const char *sym,
     static const char *const kDalLibs[] = {
         "libyddal_business_core.so",
         "libyddal_business.so",
+        "libyddal_common_soundplayer.so",
         "libyddal_common_soundrecord.so",
         "libyddal_adapter_core.so",
         "libyddal_adapter.so",
@@ -1489,6 +1490,82 @@ void StockOcrVoiceBridge::injectSyntheticOcrForTest(const std::string &text) {
     } else {
         notifyOcrCompleteText(text);
     }
+}
+
+bool StockOcrVoiceBridge::selectStockAudioOutput(int stockType,
+                                                 const std::string &btMac,
+                                                 const std::string &deviceName) {
+    bool dispatched = false;
+
+    using InstFn = void *(*)();
+    using SelectHeadsetFn = void (*)(void *, int, const std::string &, const std::string &);
+    auto getHeadSetInst = reinterpret_cast<InstFn>(resolveDalSymbol(
+        "_ZN11YDALBASEAPI10YSingletonIN7YDALAPI14YHeadSetModuleEE8instanceEv"));
+    auto selectHeadset = reinterpret_cast<SelectHeadsetFn>(resolveDalSymbol(
+        "_ZN7YDALAPI14YHeadSetModule13selectHeadsetEiRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES8_"));
+
+    void *hsInst = getHeadSetInst ? getHeadSetInst() : nullptr;
+    if (!hsInst) {
+        if (void **pT = reinterpret_cast<void **>(resolveDalSymbol(
+                "_ZN11YDALBASEAPI10YSingletonIN7YDALAPI14YHeadSetModuleEE1tE"))) {
+            hsInst = *pT;
+        }
+    }
+    if (hsInst && selectHeadset) {
+        selectHeadset(hsInst, stockType, btMac, deviceName);
+        dispatched = true;
+    }
+
+    // Read back /tmp/headSetStatus: if YHeadSetModule coerced type=4 -> 0 (e.g. cached btAddr empty)
+    // or YHeadSetModule was unavailable, invoke YSoundPlayerInterface::onHeadSetStatusChanged directly.
+    int curCode = -1;
+    if (FILE *fp = ::fopen("/tmp/headSetStatus", "rb")) {
+        char buf[96] = {};
+        size_t n = ::fread(buf, 1, sizeof(buf) - 1, fp);
+        ::fclose(fp);
+        if (n > 0) {
+            curCode = std::atoi(buf);
+        }
+    }
+
+    if (curCode != stockType) {
+        using SoundPlayerChangedFn = void (*)(void *, int, std::string);
+        auto getSpInst = reinterpret_cast<InstFn>(resolveDalSymbol(
+            "_ZN11YDALBASEAPI10YSingletonIN13YDALCOMMONAPI21YSoundPlayerInterfaceEE8instanceEv"));
+        auto onSpChanged = reinterpret_cast<SoundPlayerChangedFn>(resolveDalSymbol(
+            "_ZN13YDALCOMMONAPI21YSoundPlayerInterface22onHeadSetStatusChangedEiNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"));
+        void *spInst = getSpInst ? getSpInst() : nullptr;
+        if (!spInst) {
+            if (void **pSp = reinterpret_cast<void **>(resolveDalSymbol(
+                    "_ZN11YDALBASEAPI10YSingletonIN13YDALCOMMONAPI21YSoundPlayerInterfaceEE1tE"))) {
+                spInst = *pSp;
+            }
+        }
+        if (spInst && onSpChanged) {
+            onSpChanged(spInst, stockType, btMac);
+            dispatched = true;
+        }
+
+        using SetOutDevTypeFn = void (*)(void *, int, const std::string &);
+        auto getVolInst = reinterpret_cast<InstFn>(resolveDalSymbol(
+            "_ZN11YDALBASEAPI10YSingletonIN7YDALAPI13YVolumeModuleEE8instanceEv"));
+        auto setOutDevType = reinterpret_cast<SetOutDevTypeFn>(resolveDalSymbol(
+            "_ZN7YDALAPI13YVolumeModule19setOutputDeviceTypeEiRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"));
+        void *volInst = getVolInst ? getVolInst() : nullptr;
+        if (!volInst) {
+            if (void **pVol = reinterpret_cast<void **>(resolveDalSymbol(
+                    "_ZN11YDALBASEAPI10YSingletonIN7YDALAPI13YVolumeModuleEE1tE"))) {
+                volInst = *pVol;
+            }
+        }
+        if (volInst && setOutDevType) {
+            setOutDevType(volInst, stockType, btMac);
+        }
+    }
+
+    std::fprintf(stderr, "[StockOcrVoice] selectStockAudioOutput(type=%d, mac='%s', dispatched=%d)\n",
+                 stockType, btMac.c_str(), dispatched ? 1 : 0);
+    return dispatched;
 }
 
 } // namespace openfalcon

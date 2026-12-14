@@ -82,6 +82,7 @@ public:
                                            snd_pcm_uframes_t val) = nullptr;
     int (*snd_pcm_sw_params)(snd_pcm_t *pcm, snd_pcm_sw_params_t *params) = nullptr;
     const char *(*snd_strerror)(int errnum) = nullptr;
+    int (*snd_config_update_free_global)(void) = nullptr;
 
     int (*snd_mixer_open)(snd_mixer_t **mixer, int mode) = nullptr;
     int (*snd_mixer_close)(snd_mixer_t *mixer) = nullptr;
@@ -133,6 +134,7 @@ private:
         load(snd_pcm_sw_params_set_avail_min, "snd_pcm_sw_params_set_avail_min");
         load(snd_pcm_sw_params, "snd_pcm_sw_params");
         load(snd_strerror, "snd_strerror");
+        load(snd_config_update_free_global, "snd_config_update_free_global");
 
         load(snd_mixer_open, "snd_mixer_open");
         load(snd_mixer_close, "snd_mixer_close");

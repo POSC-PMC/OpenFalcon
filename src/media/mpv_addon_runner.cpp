@@ -97,11 +97,16 @@ MpvLaunchEnv resolveMpvLaunchEnv() {
                 if (i > 0) env.ldLibPath.push_back(':');
                 env.ldLibPath += libs[i];
             }
-            std::string alsaCand = mpvDir + "/lib/alsa-lib";
-            if (::access(alsaCand.c_str(), F_OK) == 0) {
-                env.alsaPluginDir = alsaCand;
+            std::string addonAlsa = mpvDir + "/lib/alsa-lib";
+            std::string ofshmSo = resolveOfShmAlsaPluginSo({}, {}, addonAlsa);
+            if (!ofshmSo.empty() &&
+                buildMergedAlsaPluginDir("/tmp/of-flutter-alsa-plugins", addonAlsa, ofshmSo)) {
+                env.alsaPluginDir = "/tmp/of-flutter-alsa-plugins";
+                env.useOfAudioShm = true;
+            } else if (::access(addonAlsa.c_str(), F_OK) == 0) {
+                env.alsaPluginDir = addonAlsa;
                 env.useOfAudioShm =
-                    (::access((alsaCand + "/libasound_module_pcm_ofshm.so").c_str(), R_OK) == 0);
+                    (::access((addonAlsa + "/libasound_module_pcm_ofshm.so").c_str(), R_OK) == 0);
             }
             env.valid = true;
             return env;
@@ -133,30 +138,7 @@ MpvLaunchEnv resolveMpvLaunchEnv() {
 }
 
 bool writeMpvAlsaConf() {
-    const char *tmpPath = "/tmp/of-mpv-alsa.conf.tmp";
-    FILE *fp = ::fopen(tmpPath, "w");
-    if (!fp) return false;
-    std::fprintf(fp,
-                 "defaults.namehint.showall on\n"
-                 "defaults.namehint.basic on\n"
-                 "defaults.pcm.minperiodtime 2500\n"
-                 "pcm.ofshm_raw {\n"
-                 "    type ofshm\n"
-                 "}\n"
-                 "pcm.!default {\n"
-                 "    type plug\n"
-                 "    slave.pcm \"ofshm_raw\"\n"
-                 "    hint {\n"
-                 "        show on\n"
-                 "        description \"OpenFalcon Shared Audio Output\"\n"
-                 "    }\n"
-                 "}\n"
-                 "ctl.!default {\n"
-                 "    type hw\n"
-                 "    card 0\n"
-                 "}\n");
-    ::fclose(fp);
-    return ::rename(tmpPath, "/tmp/of-mpv-alsa.conf") == 0;
+    return writeOfShmAlsaConf("/tmp/of-mpv-alsa.conf");
 }
 
 void reapChildPid(pid_t pid) {

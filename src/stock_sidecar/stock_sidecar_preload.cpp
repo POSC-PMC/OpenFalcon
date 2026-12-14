@@ -2212,6 +2212,14 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
                 }
                 break;
 
+            case openfalcon::OfSubMsgType::SetAudioRoute: {
+                std::string btMac(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
+                std::string devName(msg.text, strnlen(msg.text, sizeof(msg.text)));
+                (void)openfalcon::StockOcrVoiceBridge::instance().selectStockAudioOutput(
+                    static_cast<int>(msg.param0), btMac, devName);
+                break;
+            }
+
             case openfalcon::OfSubMsgType::CloseStockApp: {
                 std::string targetApp(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
                 callStockCloseApp(targetApp, msg.param0 != 0);

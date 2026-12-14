@@ -3,6 +3,7 @@
 #include "alsa_dyn.h"
 #include "jquick/jquick_abi.h"
 #include "openfalcon/guardrail.h"
+#include "openfalcon/host_audio_mixer.h"
 #include "openfalcon/renderer.h"
 
 #include <algorithm>
@@ -248,6 +249,154 @@ bool writeMixerElementVal(const char *mixerDev,
     }
 
     alsa.snd_mixer_close(mixer);
+    return false;
+}
+
+snd_mixer_elem_t *findBluealsaPlaybackElem(AlsaDyn &alsa, snd_mixer_t *mixer) {
+    snd_mixer_elem_t *matchDashA2dp = nullptr;
+    snd_mixer_elem_t *matchA2dp = nullptr;
+    snd_mixer_elem_t *matchAny = nullptr;
+    for (snd_mixer_elem_t *e = alsa.snd_mixer_first_elem(mixer); e; e = alsa.snd_mixer_elem_next(e)) {
+        if (!alsa.snd_mixer_selem_has_playback_volume(e)) continue;
+        const char *nm = alsa.snd_mixer_selem_get_name(e);
+        if (!nm) continue;
+        if (!matchDashA2dp && std::strstr(nm, " - A2DP") != nullptr) {
+            matchDashA2dp = e;
+            break;
+        }
+        if (!matchA2dp && std::strstr(nm, "A2DP") != nullptr) {
+            matchA2dp = e;
+        }
+        if (!matchAny) {
+            matchAny = e;
+        }
+    }
+    return matchDashA2dp ? matchDashA2dp : (matchA2dp ? matchA2dp : matchAny);
+}
+
+bool readBluealsaA2dpVolume(long &outMin, long &outMax, long &outVal, std::string *outElemName = nullptr) {
+    auto &alsa = AlsaDyn::instance();
+    if (alsa.mixerAvailable()) {
+        snd_mixer_t *mixer = nullptr;
+        if (alsa.snd_mixer_open(&mixer, 0) >= 0 && mixer) {
+            bool ok = false;
+            if (alsa.snd_mixer_attach(mixer, "bluealsa") >= 0 &&
+                alsa.snd_mixer_selem_register(mixer, nullptr, nullptr) >= 0 &&
+                alsa.snd_mixer_load(mixer) >= 0) {
+                if (snd_mixer_elem_t *elem = findBluealsaPlaybackElem(alsa, mixer)) {
+                    long lo = 0, hi = 127, val = 0;
+                    if (alsa.snd_mixer_selem_get_playback_volume_range(elem, &lo, &hi) >= 0 &&
+                        hi > lo &&
+                        alsa.snd_mixer_selem_get_playback_volume(elem, 0, &val) >= 0) {
+                        outMin = lo;
+                        outMax = hi;
+                        outVal = val;
+                        if (outElemName) {
+                            const char *nm = alsa.snd_mixer_selem_get_name(elem);
+                            *outElemName = nm ? nm : "";
+                        }
+                        ok = true;
+                    }
+                }
+            }
+            alsa.snd_mixer_close(mixer);
+            if (ok) return true;
+        }
+    }
+
+    // Fallback: parse raw amixer -D bluealsa controls ("'<DevName> - A2DP Playback Volume'")
+    std::string out = runFastCmdCapture("amixer -D bluealsa contents 2>/dev/null");
+    if (out.empty()) return false;
+    size_t pos = out.find("A2DP Playback Volume");
+    if (pos == std::string::npos) return false;
+    size_t lineStart = out.rfind('\n', pos);
+    lineStart = (lineStart == std::string::npos) ? 0 : lineStart + 1;
+    if (outElemName) {
+        size_t nameQuote1 = out.find("name='", lineStart);
+        if (nameQuote1 != std::string::npos && nameQuote1 < pos) {
+            nameQuote1 += 6;
+            *outElemName = out.substr(nameQuote1, pos - nameQuote1);
+            // trim trailing " - "
+            if (outElemName->size() >= 3 && outElemName->substr(outElemName->size() - 3) == " - ") {
+                outElemName->resize(outElemName->size() - 3);
+            }
+        }
+    }
+    long lo = 0, hi = 127, val = 0;
+    size_t minPos = out.find("min=", pos);
+    size_t maxPos = out.find("max=", pos);
+    size_t valPos = out.find(": values=", pos);
+    if (minPos != std::string::npos) lo = std::atol(out.c_str() + minPos + 4);
+    if (maxPos != std::string::npos) hi = std::atol(out.c_str() + maxPos + 4);
+    if (valPos != std::string::npos) {
+        val = std::atol(out.c_str() + valPos + 9);
+        outMin = lo;
+        outMax = hi;
+        outVal = val;
+        return hi > lo;
+    }
+    return false;
+}
+
+bool writeBluealsaA2dpVolume(int targetPct) {
+    targetPct = std::clamp(targetPct, 0, 100);
+    auto &alsa = AlsaDyn::instance();
+    if (alsa.mixerAvailable()) {
+        snd_mixer_t *mixer = nullptr;
+        if (alsa.snd_mixer_open(&mixer, 0) >= 0 && mixer) {
+            bool ok = false;
+            if (alsa.snd_mixer_attach(mixer, "bluealsa") >= 0 &&
+                alsa.snd_mixer_selem_register(mixer, nullptr, nullptr) >= 0 &&
+                alsa.snd_mixer_load(mixer) >= 0) {
+                if (snd_mixer_elem_t *elem = findBluealsaPlaybackElem(alsa, mixer)) {
+                    long lo = 0, hi = 127;
+                    if (alsa.snd_mixer_selem_get_playback_volume_range(elem, &lo, &hi) >= 0 && hi > lo) {
+                        long targetVal = lo + static_cast<long>(std::llround(
+                                                  (static_cast<double>(hi - lo) * targetPct) / 100.0));
+                        int rc = alsa.snd_mixer_selem_set_playback_volume_all(elem, targetVal);
+                        if (alsa.snd_mixer_selem_has_playback_switch &&
+                            alsa.snd_mixer_selem_has_playback_switch(elem)) {
+                            (void)alsa.snd_mixer_selem_set_playback_switch_all(elem, targetPct > 0 ? 1 : 0);
+                        }
+                        ok = (rc >= 0);
+                    }
+                }
+            }
+            alsa.snd_mixer_close(mixer);
+            if (ok) return true;
+        }
+    }
+
+    // Fallback: locate numid via amixer -D bluealsa controls and write with cset
+    std::string ctls = runFastCmdCapture("amixer -D bluealsa controls 2>/dev/null");
+    int volNumid = -1;
+    int swNumid = -1;
+    size_t pos = 0;
+    while (pos < ctls.size()) {
+        size_t nl = ctls.find('\n', pos);
+        if (nl == std::string::npos) nl = ctls.size();
+        std::string line = ctls.substr(pos, nl - pos);
+        if (line.find("A2DP Playback Volume") != std::string::npos && volNumid < 0) {
+            size_t np = line.find("numid=");
+            if (np != std::string::npos) volNumid = std::atoi(line.c_str() + np + 6);
+        } else if (line.find("A2DP Playback Switch") != std::string::npos && swNumid < 0) {
+            size_t np = line.find("numid=");
+            if (np != std::string::npos) swNumid = std::atoi(line.c_str() + np + 6);
+        }
+        pos = nl + 1;
+    }
+    if (swNumid > 0) {
+        char scmd[128];
+        std::snprintf(scmd, sizeof(scmd), "amixer -D bluealsa -q cset numid=%d %s >/dev/null 2>&1",
+                      swNumid, (targetPct > 0) ? "on" : "off");
+        (void)::system(scmd);
+    }
+    if (volNumid > 0) {
+        char cmd[128];
+        std::snprintf(cmd, sizeof(cmd), "amixer -D bluealsa -q cset numid=%d %d%% >/dev/null 2>&1",
+                      volNumid, targetPct);
+        return ::system(cmd) == 0;
+    }
     return false;
 }
 
@@ -741,9 +890,12 @@ bool DeviceHalHub::hasPcmSpeakerInAsoundConf() const {
 std::string DeviceHalHub::probeBluealsaDeviceName(const std::string &mac) const {
     long lo = 0, hi = 0, val = 0;
     std::string elemName;
-    if (readMixerElementRangeAndVal("bluealsa", {}, "A2DP Playback Volume", lo, hi, val, &elemName) &&
-        !elemName.empty()) {
+    if (readBluealsaA2dpVolume(lo, hi, val, &elemName) && !elemName.empty()) {
         size_t pos = elemName.find(" - A2DP");
+        if (pos != std::string::npos && pos > 0) {
+            return elemName.substr(0, pos);
+        }
+        pos = elemName.find(" Playback Volume");
         if (pos != std::string::npos && pos > 0) {
             return elemName.substr(0, pos);
         }
@@ -755,16 +907,16 @@ std::string DeviceHalHub::probeBluealsaDeviceName(const std::string &mac) const 
     return "蓝牙耳机";
 }
 
-AudioRouteState DeviceHalHub::probeAudioRouteLocked() const {
+AudioRouteState DeviceHalHub::probeAudioRouteLocked() {
     AudioRouteState st;
-    st.manualSpeakerOverride = mManualSpeakerOverride;
     const std::string speakerPcm = hasPcmSpeakerInAsoundConf() ? "speaker" : "default";
 
-    // Parse stock /tmp/headSetStatus (format: "4@0B:4B:EA:29:16:96@" or "1@@" / "2@@")
+    // Parse stock /tmp/headSetStatus (format: "4@0B:4B:EA:29:16:96@", "0@@", "1@@", or "2@@")
     std::string raw = readSmallText("/tmp/headSetStatus");
+    const bool hasHeadSetFile = !raw.empty();
     int code = 0;
     std::string payload;
-    if (!raw.empty()) {
+    if (hasHeadSetFile) {
         size_t at1 = raw.find('@');
         if (at1 != std::string::npos) {
             code = std::atoi(raw.substr(0, at1).c_str());
@@ -779,13 +931,59 @@ AudioRouteState DeviceHalHub::probeAudioRouteLocked() const {
         }
     }
 
+    bool btFound = false;
+    std::string btMac;
     if (code == 4 && isValidMacAddress(payload)) {
+        btFound = true;
+        btMac = payload;
+    } else if (::access("/usr/bin/bluealsa-aplay", X_OK) == 0) {
+        std::string btOut = runFastCmdCapture("bluealsa-aplay -L 2>/dev/null");
+        size_t pos = 0;
+        while ((pos = btOut.find("DEV=", pos)) != std::string::npos) {
+            pos += 4;
+            if (pos + 17 <= btOut.size()) {
+                std::string mac = btOut.substr(pos, 17);
+                size_t lineEnd = btOut.find('\n', pos);
+                std::string lineRest = (lineEnd == std::string::npos)
+                                           ? btOut.substr(pos)
+                                           : btOut.substr(pos, lineEnd - pos);
+                if (isValidMacAddress(mac) && lineRest.find("PROFILE=a2dp") != std::string::npos) {
+                    btFound = true;
+                    btMac = mac;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!btFound) {
+        mManualSpeakerOverride = false;
+        mPendingOpenFalconSpeakerOverride = false;
+    } else if (hasHeadSetFile && (code != mLastHeadSetFileCode || payload != mLastHeadSetFileMac)) {
+        if (code == 4 && isValidMacAddress(payload)) {
+            if (!mPendingOpenFalconSpeakerOverride) {
+                mManualSpeakerOverride = false;
+            }
+        } else if (code == 0) {
+            mPendingOpenFalconSpeakerOverride = false;
+            if (mLastHeadSetFileCode == 4) {
+                // Stock UI (YHeadSetModule::selectHeadset(0)) switched to speaker while BT stays connected
+                mManualSpeakerOverride = true;
+            }
+        }
+    }
+
+    mLastHeadSetFileCode = hasHeadSetFile ? code : -1;
+    mLastHeadSetFileMac = payload;
+
+    st.manualSpeakerOverride = mManualSpeakerOverride;
+    if (btFound) {
         st.btConnected = true;
-        st.btMac = payload;
-        st.deviceName = probeBluealsaDeviceName(payload);
+        st.btMac = btMac;
+        st.deviceName = probeBluealsaDeviceName(btMac);
         if (!mManualSpeakerOverride) {
             st.kind = AudioOutputKind::BluetoothA2dp;
-            st.alsaPcm = "bluealsa:PROFILE=a2dp,DEV=" + payload;
+            st.alsaPcm = "bluealsa:PROFILE=a2dp,DEV=" + btMac;
             return st;
         }
     } else if (code == 2 || (code > 0 && ::access("/proc/asound/card2", F_OK) == 0)) {
@@ -801,30 +999,6 @@ AudioRouteState DeviceHalHub::probeAudioRouteLocked() const {
             st.alsaPcm = "tc_analog";
             st.deviceName = "有线耳机";
             return st;
-        }
-    } else if (::access("/usr/bin/bluealsa-aplay", X_OK) == 0) {
-        std::string btOut = runFastCmdCapture("bluealsa-aplay -L 2>/dev/null");
-        size_t pos = 0;
-        while ((pos = btOut.find("DEV=", pos)) != std::string::npos) {
-            pos += 4;
-            if (pos + 17 <= btOut.size()) {
-                std::string mac = btOut.substr(pos, 17);
-                size_t lineEnd = btOut.find('\n', pos);
-                std::string lineRest = (lineEnd == std::string::npos)
-                                           ? btOut.substr(pos)
-                                           : btOut.substr(pos, lineEnd - pos);
-                if (isValidMacAddress(mac) && lineRest.find("PROFILE=a2dp") != std::string::npos) {
-                    st.btConnected = true;
-                    st.btMac = mac;
-                    st.deviceName = probeBluealsaDeviceName(mac);
-                    if (!mManualSpeakerOverride) {
-                        st.kind = AudioOutputKind::BluetoothA2dp;
-                        st.alsaPcm = "bluealsa:PROFILE=a2dp,DEV=" + mac;
-                        return st;
-                    }
-                    break;
-                }
-            }
         }
     }
 
@@ -915,6 +1089,9 @@ void DeviceHalHub::refreshAudioRoute(bool triggerCallbacks) {
     }
     if (changed) {
         writeDynamicAsoundConf(curr.alsaPcm);
+        if (curr.kind != AudioOutputKind::BluetoothA2dp) {
+            HostAudioMixer::instance().setMasterGain(1.0);
+        }
         std::fprintf(stderr, "[OpenFalcon/HAL] Audio route changed: %s -> %s (pcm='%s', dev='%s', hwDisconnect=%d)\n",
                      audioOutputKindToString(prev.kind),
                      audioOutputKindToString(curr.kind),
@@ -936,8 +1113,24 @@ bool DeviceHalHub::setManualSpeakerOverride(bool forceSpeaker) {
     {
         std::lock_guard<std::mutex> lk(mMutex);
         mManualSpeakerOverride = forceSpeaker;
+        mPendingOpenFalconSpeakerOverride = forceSpeaker;
     }
     refreshAudioRoute(/*triggerCallbacks=*/true);
+
+    AudioRouteState routeCopy;
+    StockRouteSyncCallback syncCb;
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        routeCopy = mRoute;
+        syncCb = mStockRouteSyncCb;
+    }
+    if (syncCb && (routeCopy.btConnected || forceSpeaker)) {
+        if (forceSpeaker) {
+            syncCb(0, std::string(), std::string());
+        } else {
+            syncCb(4, routeCopy.btMac, routeCopy.deviceName);
+        }
+    }
     return true;
 }
 
@@ -952,7 +1145,7 @@ int DeviceHalHub::getVolumePercent() const {
 
     if (route.kind == AudioOutputKind::BluetoothA2dp) {
         long lo = 0, hi = 127, val = 0;
-        if (readMixerElementRangeAndVal("bluealsa", {}, "A2DP Playback Volume", lo, hi, val) && hi > lo) {
+        if (readBluealsaA2dpVolume(lo, hi, val) && hi > lo) {
             int pct = std::clamp(static_cast<int>(std::llround((static_cast<double>(val - lo) * 100.0) / static_cast<double>(hi - lo))), 0, 100);
             mCachedBtVolumePct = pct;
             return pct;
@@ -1009,15 +1202,14 @@ bool DeviceHalHub::setVolumePercent(int pct) {
 
     if (route.kind == AudioOutputKind::BluetoothA2dp) {
         mCachedBtVolumePct = pct;
-        if (writeMixerElementVal("bluealsa", {}, "A2DP Playback Volume", pct, false, hal)) {
+        if (writeBluealsaA2dpVolume(pct)) {
+            HostAudioMixer::instance().setMasterGain(1.0);
             return true;
         }
-        // Fallback to amixer -D bluealsa if AlsaDyn failed
-        char cmd[192];
-        std::snprintf(cmd, sizeof(cmd),
-                      "amixer -D bluealsa -q sset 'A2DP' %d%% >/dev/null 2>&1", pct);
-        return ::system(cmd) == 0;
+        HostAudioMixer::instance().setMasterGain(static_cast<double>(pct) / 100.0);
+        return true;
     }
+    HostAudioMixer::instance().setMasterGain(1.0);
 
     mCachedVolumePct = pct;
     std::vector<std::string> ctrls;
@@ -1283,6 +1475,11 @@ bool DeviceHalHub::setBluetoothEnabled(bool enable) {
 void DeviceHalHub::setRouteChangedCallback(RouteChangedCallback cb) {
     std::lock_guard<std::mutex> lk(mMutex);
     mRouteChangedCb = std::move(cb);
+}
+
+void DeviceHalHub::setStockRouteSyncCallback(StockRouteSyncCallback cb) {
+    std::lock_guard<std::mutex> lk(mMutex);
+    mStockRouteSyncCb = std::move(cb);
 }
 
 void DeviceHalHub::setWifiToggleHook(ConnectivityToggleHook hook) {

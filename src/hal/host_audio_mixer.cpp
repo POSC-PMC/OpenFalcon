@@ -9,8 +9,11 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace openfalcon {
@@ -347,7 +350,8 @@ void HostAudioMixer::mixerThreadLoop() {
     auto &alsa = AlsaDyn::instance();
     snd_pcm_t *pcm = nullptr;
     uint64_t openedRouteEpoch = 0;
-    std::string openedPcmName;
+    std::string openedDesiredPcm;
+    std::string openedActualPcm;
     bool openedIsBt = false;
     int64_t lastAudioWriteMs = 0;
     int64_t lastRealAudioMs = 0;
@@ -362,33 +366,60 @@ void HostAudioMixer::mixerThreadLoop() {
             else if (alsa.snd_pcm_drop) alsa.snd_pcm_drop(pcm);
             alsa.snd_pcm_close(pcm);
             pcm = nullptr;
-            openedPcmName.clear();
+            openedDesiredPcm.clear();
+            openedActualPcm.clear();
             openedIsBt = false;
         }
     };
 
     auto ensurePcmOpen = [&]() -> bool {
+        const char *subShmFd = std::getenv("OPENFALCON_AUDIO_SHM_FD");
+        const bool inAudioSubEngine = (subShmFd && subShmFd[0] && std::atoi(subShmFd) >= 0);
         uint64_t curEpoch = mRouteEpoch.load(std::memory_order_acquire);
-        AudioRouteState route = DeviceHalHub::instance().currentAudioRoute();
-        std::string desired = route.alsaPcm.empty() ? std::string("default") : route.alsaPcm;
-        if (pcm && openedRouteEpoch == curEpoch && openedPcmName == desired) {
-            return true;
-        }
-        closePcm(false);
-        if (!alsa.available()) return false;
-
-        std::vector<std::string> candidates;
+        AudioRouteState route = inAudioSubEngine
+                                    ? AudioRouteState{}
+                                    : DeviceHalHub::instance().currentAudioRoute();
+        std::string desired = inAudioSubEngine
+                                  ? std::string("default")
+                                  : (route.alsaPcm.empty() ? std::string("default") : route.alsaPcm);
         const int64_t now = mixerNowMs();
-        if (route.kind != AudioOutputKind::BluetoothA2dp || now >= btRetryAfterMs) {
-            candidates.push_back(desired);
-            if (desired.rfind("bluealsa:", 0) == 0) {
-                candidates.push_back("plug:" + desired);
+        if (pcm && openedRouteEpoch == curEpoch && openedDesiredPcm == desired) {
+            if (openedActualPcm == desired ||
+                (route.kind == AudioOutputKind::BluetoothA2dp && openedIsBt)) {
+                return true;
+            }
+            if (route.kind == AudioOutputKind::BluetoothA2dp && !openedIsBt && now < btRetryAfterMs) {
+                return true;
             }
         }
-        candidates.emplace_back("speaker");
-        candidates.emplace_back("default");
-        candidates.emplace_back("plughw:1,0");
-        candidates.emplace_back("plughw:0,0");
+        const bool routeChanged = (openedRouteEpoch != curEpoch);
+        closePcm(false);
+        if (!alsa.available()) return false;
+        if (routeChanged && alsa.snd_config_update_free_global) {
+            alsa.snd_config_update_free_global();
+        }
+
+        std::vector<std::string> candidates;
+        if (inAudioSubEngine) {
+            candidates.emplace_back("default");
+        } else {
+            if (route.kind != AudioOutputKind::BluetoothA2dp || now >= btRetryAfterMs) {
+                candidates.push_back(desired);
+                if (desired.rfind("bluealsa:", 0) == 0) {
+                    if (!route.btMac.empty()) {
+                        std::string altBt = "bluealsa:DEV=" + route.btMac + ",PROFILE=a2dp";
+                        if (altBt != desired) {
+                            candidates.push_back(std::move(altBt));
+                        }
+                    }
+                    candidates.push_back("plug:" + desired);
+                }
+            }
+            candidates.emplace_back("speaker");
+            candidates.emplace_back("default");
+            candidates.emplace_back("plughw:1,0");
+            candidates.emplace_back("plughw:0,0");
+        }
 
         for (const auto &cand : candidates) {
             if (cand.empty()) continue;
@@ -399,7 +430,7 @@ void HostAudioMixer::mixerThreadLoop() {
                 if (cand.rfind("bluealsa", 0) == 0 || cand.rfind("plug:bluealsa", 0) == 0) {
                     std::fprintf(stderr, "[OpenFalcon/Audio] snd_pcm_open('%s') failed: %s\n",
                                  cand.c_str(), alsa.errStr(rc));
-                    btRetryAfterMs = now + 2000;
+                    btRetryAfterMs = mixerNowMs() + ((rc == -EBUSY) ? 350 : 1500);
                 }
                 continue;
             }
@@ -424,6 +455,9 @@ void HostAudioMixer::mixerThreadLoop() {
             if (rc < 0) {
                 std::fprintf(stderr, "[OpenFalcon/Audio] snd_pcm_set_params('%s') failed: %s\n",
                              cand.c_str(), alsa.errStr(rc));
+                if (isBt) {
+                    btRetryAfterMs = mixerNowMs() + 1000;
+                }
                 alsa.snd_pcm_close(h);
                 continue;
             }
@@ -485,7 +519,8 @@ void HostAudioMixer::mixerThreadLoop() {
             }
             pcm = h;
             openedRouteEpoch = curEpoch;
-            openedPcmName = desired;
+            openedDesiredPcm = desired;
+            openedActualPcm = cand;
             openedIsBt = isBt;
             const int64_t openElapsedMs = mixerNowMs() - openT0;
             std::fprintf(stderr,
@@ -715,6 +750,118 @@ void HostAudioMixer::mixerThreadLoop() {
     }
 
     closePcm(false);
+}
+
+std::string resolveOfShmAlsaPluginSo(const std::string &modDir,
+                                     const std::string &exeDir,
+                                     const std::string &fallbackAlsaDir) {
+    std::vector<std::string> dirs;
+    auto pushDir = [&](const std::string &d) {
+        if (!d.empty()) dirs.push_back(d);
+    };
+    if (!modDir.empty()) {
+        pushDir(modDir + "/alsa-lib");
+    }
+    Dl_info dli{};
+    if (::dladdr(reinterpret_cast<const void *>(&resolveOfShmAlsaPluginSo), &dli) != 0 && dli.dli_fname) {
+        std::string p(dli.dli_fname);
+        size_t sl = p.rfind('/');
+        if (sl != std::string::npos) {
+            pushDir(p.substr(0, sl) + "/alsa-lib");
+        }
+    }
+    if (!exeDir.empty()) {
+        pushDir(exeDir + "/../lib/alsa-lib");
+        pushDir(exeDir + "/alsa-lib");
+    } else {
+        char exeBuf[512] = {};
+        ssize_t len = ::readlink("/proc/self/exe", exeBuf, sizeof(exeBuf) - 1);
+        if (len > 0) {
+            exeBuf[len] = '\0';
+            std::string p(exeBuf);
+            size_t sl = p.rfind('/');
+            if (sl != std::string::npos) {
+                std::string binDir = p.substr(0, sl);
+                pushDir(binDir + "/../lib/alsa-lib");
+                pushDir(binDir + "/alsa-lib");
+            }
+        }
+    }
+    pushDir("/userdisk/openfalcon/current/lib/alsa-lib");
+    pushDir("/userdata/openfalcon/current/lib/alsa-lib");
+    pushDir(fallbackAlsaDir);
+    pushDir("/userdisk/openfalcon/addons/media-mpv-v1/lib/alsa-lib");
+
+    for (const auto &d : dirs) {
+        std::string cand = d + "/libasound_module_pcm_ofshm.so";
+        if (::access(cand.c_str(), R_OK) == 0) {
+            return cand;
+        }
+    }
+    return {};
+}
+
+bool buildMergedAlsaPluginDir(const std::string &dstDir,
+                              const std::string &baseAlsaDir,
+                              const std::string &ofshmSoPath) {
+    if (dstDir.empty() || ofshmSoPath.empty()) return false;
+    (void)::mkdir(dstDir.c_str(), 0755);
+    if (!baseAlsaDir.empty()) {
+        if (DIR *ad = ::opendir(baseAlsaDir.c_str())) {
+            struct dirent *ent = nullptr;
+            while ((ent = ::readdir(ad)) != nullptr) {
+                const char *nm = ent->d_name;
+                if (!nm || nm[0] == '.') continue;
+                size_t nlen = std::strlen(nm);
+                if (nlen < 3 || std::strcmp(nm + nlen - 3, ".so") != 0) continue;
+                std::string src = baseAlsaDir + "/" + nm;
+                std::string dst = dstDir + "/" + nm;
+                (void)::unlink(dst.c_str());
+                (void)::symlink(src.c_str(), dst.c_str());
+            }
+            ::closedir(ad);
+        }
+    }
+    std::string ofshmDst = dstDir + "/libasound_module_pcm_ofshm.so";
+    (void)::unlink(ofshmDst.c_str());
+    return ::symlink(ofshmSoPath.c_str(), ofshmDst.c_str()) == 0;
+}
+
+bool writeOfShmAlsaConf(const char *dstPath) {
+    if (!dstPath || !dstPath[0]) return false;
+    std::string tmpPath = std::string(dstPath) + ".tmp";
+    FILE *fp = ::fopen(tmpPath.c_str(), "w");
+    if (!fp) return false;
+    std::fprintf(fp,
+                 "defaults.namehint.showall on\n"
+                 "defaults.namehint.basic on\n"
+                 "defaults.pcm.minperiodtime 2500\n"
+                 "defaults.pcm.rate_converter \"speexrate_medium\"\n"
+                 "pcm.ofshm_raw {\n"
+                 "    type ofshm\n"
+                 "}\n"
+                 "pcm.!default {\n"
+                 "    type plug\n"
+                 "    slave.pcm \"ofshm_raw\"\n"
+                 "    hint {\n"
+                 "        show on\n"
+                 "        description \"OpenFalcon Shared Audio Output\"\n"
+                 "    }\n"
+                 "}\n"
+                 "pcm.!sysdefault {\n"
+                 "    type plug\n"
+                 "    slave.pcm \"ofshm_raw\"\n"
+                 "}\n"
+                 "pcm.!speaker {\n"
+                 "    type plug\n"
+                 "    slave.pcm \"ofshm_raw\"\n"
+                 "}\n"
+                 "ctl.!default {\n"
+                 "    type hw\n"
+                 "    card 0\n"
+                 "}\n");
+    ::fclose(fp);
+    return ::rename(tmpPath.c_str(), dstPath) == 0;
 }
 
 } // namespace openfalcon

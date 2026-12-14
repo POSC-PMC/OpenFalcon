@@ -97,6 +97,9 @@ elseif(OF_SYSROOT)
         "-isystem" "${OF_SYSROOT}/usr/include"
         "-isystem" "${OF_SYSROOT}/usr/include/cairo"
     )
+    if(EXISTS "${OF_SYSROOT}/usr/include/freetype2")
+        list(APPEND OF_SYS_INC_FLAGS "-isystem" "${OF_SYSROOT}/usr/include/freetype2")
+    endif()
 
     set(OF_EXTRA_C_FLAGS ${OF_SYS_INC_FLAGS})
     set(OF_CXX_STDLIB_INCS "")
@@ -220,6 +223,14 @@ else()
     add_compile_definitions(OF_TARGET_MINIAPP_BIN=1)
 endif()
 
+set(OF_SHM_PROXY_HAS_FREETYPE FALSE)
+if(OF_STATIC_CAIRO OR
+   (OF_DEPS_DIR AND EXISTS "${OF_DEPS_DIR}/include/freetype2/ft2build.h") OR
+   (OF_SYSROOT AND EXISTS "${OF_SYSROOT}/usr/include/freetype2/ft2build.h") OR
+   (NOT OF_SYSROOT AND EXISTS "/usr/include/freetype2/ft2build.h"))
+    set(OF_SHM_PROXY_HAS_FREETYPE TRUE)
+endif()
+
 if(OF_DISPLAY STREQUAL "wayland")
     add_compile_definitions(OF_DISPLAY_WAYLAND=1)
     if(OF_STATIC_CAIRO)
@@ -234,7 +245,10 @@ elseif(OF_DISPLAY STREQUAL "kms")
         add_compile_definitions(OF_HAVE_TSLIB=1)
     endif()
 elseif(OF_DISPLAY STREQUAL "shm_proxy")
-    add_compile_definitions(OF_DISPLAY_SHM_PROXY=1 OF_USE_FREETYPE_FONTS=1)
+    add_compile_definitions(OF_DISPLAY_SHM_PROXY=1)
+    if(OF_SHM_PROXY_HAS_FREETYPE)
+        add_compile_definitions(OF_USE_FREETYPE_FONTS=1)
+    endif()
 else()
     message(FATAL_ERROR "Unsupported OF_DISPLAY='${OF_DISPLAY}'. Expected 'wayland', 'kms', or 'shm_proxy'.")
 endif()
@@ -468,8 +482,10 @@ elseif(OF_DISPLAY STREQUAL "shm_proxy")
             png16 jpeg z
         )
         list(APPEND OF_EXTRA_TARGET_LINK_OPTS "-Wl,--gc-sections" "-Wl,--exclude-libs,ALL")
-    else()
+    elseif(OF_SHM_PROXY_HAS_FREETYPE)
         list(APPEND OF_DISPLAY_LIBS cairo freetype png16 jpeg z)
+    else()
+        list(APPEND OF_DISPLAY_LIBS cairo jpeg z)
     endif()
 endif()
 
@@ -583,11 +599,10 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
         target_compile_definitions(asound_module_pcm_ofshm PRIVATE PIC=1)
         if(OF_HAS_SYSROOT_ASOUND)
             target_compile_definitions(asound_module_pcm_ofshm PRIVATE OF_HAS_ALSA_HEADERS=1)
-            target_link_libraries(asound_module_pcm_ofshm PRIVATE asound pthread rt)
+            target_link_libraries(asound_module_pcm_ofshm PRIVATE asound)
         else()
             target_compile_definitions(asound_module_pcm_ofshm PRIVATE OF_HAS_ALSA_HEADERS=0)
             target_link_options(asound_module_pcm_ofshm PRIVATE "-Wl,--allow-shlib-undefined")
-            target_link_libraries(asound_module_pcm_ofshm PRIVATE pthread rt)
         endif()
     endif()
 else()
@@ -607,6 +622,9 @@ else()
         "-Wl,--exclude-libs,libminiaudio_core.a"
         ${OF_EXTRA_TARGET_LINK_OPTS}
     )
+    if(OF_SYSROOT)
+        target_link_options(miniapp PRIVATE "-Wl,--allow-shlib-undefined")
+    endif()
     target_link_libraries(miniapp PRIVATE
         jsapi_proxy JQuickBase quickjs googlepinyin_core miniaudio_core
         ${OF_DISPLAY_LIBS} ${OF_PLATFORM_LIBS}
