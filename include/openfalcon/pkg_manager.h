@@ -2,6 +2,7 @@
 #pragma once
 
 #include "jquick/jquick_abi.h"
+#include "openfalcon/platform_config.h"
 
 #include <atomic>
 #include <functional>
@@ -22,6 +23,7 @@ struct MiniAppInfo {
     std::string category;
     std::string propsJson;
     std::vector<std::string> bootupAliases;
+    std::vector<AppIntentFilter> intents;
     int32_t flag = 0;
     bool showOnDesktop = true;
     bool isSystem = false;

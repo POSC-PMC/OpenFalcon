@@ -2,6 +2,7 @@
 #include "openfalcon/pkg_manager.h"
 #include "jquick/jquick_json.h"
 #include "openfalcon/device_identity.h"
+#include "openfalcon/intent_broker.h"
 #include "openfalcon/platform_config.h"
 
 #include <zlib.h>
@@ -1160,6 +1161,7 @@ bool PackageManager::readManifestFile(JSContext *ctx, const std::string &pkgDir,
     }
     JS_FreeValue(ctx, props);
     JS_FreeValue(ctx, m);
+    outInfo.intents = parseAppOpenFalconManifest(pkgDir).intents;
     return !outInfo.appid.empty();
 }
 
@@ -1499,6 +1501,7 @@ std::vector<MiniAppInfo> PackageManager::listInstalledApps(JSContext *parseCtx, 
                     info.appName = regName;
                     info.version = regVer;
                     info.pkgDir = pkgDir;
+                    info.intents = parseAppOpenFalconManifest(pkgDir).intents;
                 } else if (!readManifestFile(parseCtx, pkgDir, info)) {
                     info.appid = id;
                     info.pkgDir = pkgDir;
@@ -1884,6 +1887,7 @@ bool PackageManager::uninstallApp(JSContext *parseCtx, const std::string &appId,
         }
     }
     mCacheValid = false;
+    IntentBroker::instance().onAppUninstalled(appId);
     sync();
     return true;
 }
@@ -2100,6 +2104,7 @@ bool PackageManager::setAppVisibility(JSContext *parseCtx,
     }
 
     mCacheValid = false;
+    IntentBroker::instance().onAppUninstalled(appId);
     sync();
     return true;
 }

@@ -9,8 +9,8 @@
 
 namespace openfalcon {
 
-constexpr int kOpenFalconApiLevel = 2;
-constexpr const char *kOpenFalconVersion = "0.3.0";
+constexpr int kOpenFalconApiLevel = 3;
+constexpr const char *kOpenFalconVersion = "0.4.0";
 
 enum class VolumeCurveKind : uint8_t {
     LinearPercent = 0,
@@ -90,6 +90,7 @@ struct MemoryPolicyConfig {
 struct StoragePathsConfig {
     std::string tempDir = "/tmp";
     std::string sharedDir;
+    std::string userStorageDir;
     std::string fontsXmlPath = "/etc/miniapp/resources/fonts/fonts.xml";
     std::vector<std::string> extraFontsXmlPaths = {
         "/oem/secondary/etc/miniapp/resources/fonts/fonts.xml",
@@ -179,6 +180,16 @@ struct AppSysUiPages {
     std::string settings;
 };
 
+struct AppIntentFilter {
+    std::vector<std::string> actions;    // lowercase, e.g. "view", "edit", "pick", "share"
+    std::vector<std::string> mimeTypes;  // lowercase, e.g. "text/plain", "text/*"
+    std::vector<std::string> extensions; // lowercase with leading '.', e.g. ".txt", ".md"
+    std::vector<std::string> schemes;    // lowercase without "://", e.g. "book"
+    std::string page = "index";
+    std::string label;
+    int priority = 0;
+};
+
 struct AppOpenFalconManifest {
     bool present = false;
     std::string runtime;         // "" | "quickjs" | "flutter-v1"
@@ -192,6 +203,7 @@ struct AppOpenFalconManifest {
     std::vector<std::string> permissions;
     std::vector<std::string> requiresCapabilities;
     std::vector<std::string> optionalCapabilities;
+    std::vector<AppIntentFilter> intents;
 
     bool isLauncherRole() const { return role == "launcher"; }
     bool isSysUiRole() const { return role == "sysui"; }
@@ -224,6 +236,9 @@ std::string resolveAppDataDirectory(const std::string &appId, const std::string 
 std::string resolveAppTempDirectory(const std::string &appId,
                                     const RuntimePlatformProfile &prof = activeDeviceProfile());
 std::string resolveSharedStorageDirectory(const RuntimePlatformProfile &prof = activeDeviceProfile());
+std::string resolveUserStorageDirectory(const RuntimePlatformProfile &prof = activeDeviceProfile());
+std::string resolveConfigStorageDirectory(const RuntimePlatformProfile &prof = activeDeviceProfile());
+bool isBlockedUserStorageTopEntry(const std::string &name);
 std::string resolveVirtualUriPath(const std::string &uriOrPath,
                                   const std::string &workspaceDir,
                                   const std::string &dataDir,

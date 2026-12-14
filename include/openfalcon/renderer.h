@@ -170,6 +170,21 @@ public:
     void closePowerMenu();
     bool isPowerMenuActive() const { return mPowerMenu.active; }
 
+    // Strip-Screen "打开方式" Intent Chooser Overlay
+    struct IntentChooserItem {
+        std::string appId;
+        std::string appName;
+        std::string subtitle;
+        std::string iconPath;
+    };
+    using IntentChooserCallback = std::function<void(int selectedIndex, bool setAsDefault)>;
+    void showIntentChooser(const std::string &title,
+                           const std::vector<IntentChooserItem> &items,
+                           bool allowDefaultToggle,
+                           IntentChooserCallback cb);
+    void closeIntentChooser(bool invokeCancel = false);
+    bool isIntentChooserActive() const { return mIntentChooser.active; }
+
     // Render active DOM tree + overlays into SHM buffer and present to Wayland
     void renderAndPresent(DomNode *root);
 
@@ -252,6 +267,7 @@ private:
     void paintNode(cairo_t *cr, DomNode *node);
     void paintImeOverlay(cairo_t *cr);
     void paintPowerMenuOverlay(cairo_t *cr);
+    void paintIntentChooserOverlay(cairo_t *cr);
     void paintToastOverlay(cairo_t *cr);
     void paintHeadsUpOverlay(cairo_t *cr);
     void paintHudOverlays(cairo_t *cr);
@@ -261,6 +277,7 @@ private:
 
     bool handleImeTouch(TouchPhase phase, float lx, float ly);
     bool handlePowerMenuTouch(TouchPhase phase, float lx, float ly);
+    bool handleIntentChooserTouch(TouchPhase phase, float lx, float ly);
     bool handleHeadsUpTouch(TouchPhase phase, float lx, float ly);
 
     cairo_surface_t *resolveImageSurface(const std::string &src, DomNode *ownerNode);
@@ -454,6 +471,23 @@ private:
         PowerActionCallback cb;
         std::vector<KeyRect> buttons;
     } mPowerMenu;
+
+    struct IntentChooserState {
+        bool active = false;
+        uint64_t openSeq = 0;
+        std::string title;
+        std::vector<IntentChooserItem> items;
+        bool allowDefaultToggle = true;
+        bool alwaysChecked = false;
+        float scrollX = 0.0f;
+        float maxScrollX = 0.0f;
+        float downX = 0.0f;
+        float downY = 0.0f;
+        float lastX = 0.0f;
+        bool dragging = false;
+        int pressedIdx = -1; // >=0 card index, -2 cancel, -3 always
+        IntentChooserCallback cb;
+    } mIntentChooser;
 };
 
 } // namespace openfalcon

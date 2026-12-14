@@ -5,8 +5,10 @@
 #include "jquick/jquick_json.h"
 #include "openfalcon/device_identity.h"
 #include "openfalcon/dom_bridge.h"
+#include "openfalcon/intent_broker.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -646,6 +648,84 @@ std::string resolveSharedStorageDirectory(const RuntimePlatformProfile &prof) {
     return fallback;
 }
 
+static std::string toLowerAsciiLocal(std::string s) {
+    for (char &c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+bool isBlockedUserStorageTopEntry(const std::string &name) {
+    if (name.empty() || name[0] == '.') return true;
+    std::string low = toLowerAsciiLocal(name);
+    static constexpr const char *const kBlocked[] = {
+        "openfalcon",
+        "miniapp",
+        "secondary",
+        "corefile",
+        "database",
+        "pstore",
+        "pstore_perf.log",
+        "swap",
+        "uresource",
+        "lost+found",
+        "denial",
+        "loli",
+        "loliapp",
+        "shota",
+        "shotaapp",
+        "aspchat",
+        "bch",
+        "skip_re",
+        "openpenos-boot.sh",
+    };
+    for (const char *b : kBlocked) {
+        if (low == b) return true;
+    }
+    return false;
+}
+
+std::string resolveUserStorageDirectory(const RuntimePlatformProfile &prof) {
+    if (const char *envDir = std::getenv("OPENFALCON_STORAGE_DIR")) {
+        if (envDir[0]) {
+            std::string d = trimTrailingSlashesLocal(envDir);
+            mkdirsLocal(d);
+            return d;
+        }
+    }
+    if (!prof.storage.userStorageDir.empty()) {
+        std::string d = trimTrailingSlashesLocal(prof.storage.userStorageDir);
+        mkdirsLocal(d);
+        return d;
+    }
+    if (dirExists("/userdisk")) {
+        return "/userdisk";
+    }
+    std::string baseTmp = trimTrailingSlashesLocal(prof.storage.tempDir.empty() ? "/tmp" : prof.storage.tempDir);
+    std::string fallback = baseTmp + "/openfalcon-storage";
+    mkdirsLocal(fallback);
+    return fallback;
+}
+
+std::string resolveConfigStorageDirectory(const RuntimePlatformProfile &prof) {
+    if (const char *envDir = std::getenv("OPENFALCON_CONFIG_DIR")) {
+        if (envDir[0]) {
+            std::string d = trimTrailingSlashesLocal(envDir);
+            mkdirsLocal(d);
+            return d;
+        }
+    }
+    if (dirExists("/userdisk/openfalcon")) {
+        std::string d = "/userdisk/openfalcon/config";
+        mkdirsLocal(d);
+        return d;
+    }
+    std::string baseTmp = trimTrailingSlashesLocal(prof.storage.tempDir.empty() ? "/tmp" : prof.storage.tempDir);
+    std::string fallback = baseTmp + "/openfalcon-config";
+    mkdirsLocal(fallback);
+    return fallback;
+}
+
 std::string resolveVirtualUriPath(const std::string &uriOrPath,
                                   const std::string &workspaceDir,
                                   const std::string &dataDir,
@@ -681,6 +761,26 @@ std::string resolveVirtualUriPath(const std::string &uriOrPath,
     if (uriOrPath.rfind("shared://", 0) == 0) {
         if (outIsVirtual) *outIsVirtual = true;
         return joinRootAndSub(resolveSharedStorageDirectory(), uriOrPath.substr(9));
+    }
+    if (uriOrPath.rfind("storage://", 0) == 0) {
+        if (outIsVirtual) *outIsVirtual = true;
+        std::string normSub;
+        if (!normalizeClampedRelPath(uriOrPath.substr(10), normSub, /*rejectParentEscape=*/true)) {
+            return {};
+        }
+        std::string root = trimTrailingSlashesLocal(resolveUserStorageDirectory());
+        if (normSub.empty()) {
+            return root;
+        }
+        size_t sl = normSub.find('/');
+        std::string topSeg = (sl == std::string::npos) ? normSub : normSub.substr(0, sl);
+        if (isBlockedUserStorageTopEntry(topSeg)) {
+            return {};
+        }
+        return root + "/" + normSub;
+    }
+    if (uriOrPath.rfind("grant://", 0) == 0) {
+        return IntentBroker::instance().resolveGrantUriPath(appId, uriOrPath, outIsVirtual, outReadOnly);
     }
     return uriOrPath;
 }
@@ -765,6 +865,49 @@ AppOpenFalconManifest parseAppOpenFalconManifest(const std::string &workspaceDir
     readJsonStringArray(of["permissions"], out.permissions);
     readJsonStringArray(of["requires"], out.requiresCapabilities);
     readJsonStringArray(of["optionalCapabilities"], out.optionalCapabilities);
+    if (of["intents"].is_array()) {
+        for (const auto &item : of["intents"].array_items()) {
+            if (!item.is_object()) continue;
+            AppIntentFilter flt;
+            std::vector<std::string> rawActions, rawMimes, rawExts, rawSchemes;
+            readJsonStringArray(item["actions"], rawActions);
+            if (rawActions.empty() && item["action"].is_string() && !item["action"].string_value().empty()) {
+                rawActions.push_back(item["action"].string_value());
+            }
+            for (const auto &a : rawActions) {
+                std::string low = toLowerAsciiLocal(a);
+                if (!low.empty()) flt.actions.push_back(std::move(low));
+            }
+            readJsonStringArray(item["mimeTypes"], rawMimes);
+            for (const auto &m : rawMimes) {
+                std::string low = toLowerAsciiLocal(m);
+                if (!low.empty()) flt.mimeTypes.push_back(std::move(low));
+            }
+            readJsonStringArray(item["extensions"], rawExts);
+            for (const auto &e : rawExts) {
+                std::string low = toLowerAsciiLocal(e);
+                if (!low.empty()) {
+                    if (low[0] != '.' && low != "*") low = "." + low;
+                    flt.extensions.push_back(std::move(low));
+                }
+            }
+            readJsonStringArray(item["schemes"], rawSchemes);
+            for (const auto &s : rawSchemes) {
+                std::string low = toLowerAsciiLocal(s);
+                if (!low.empty()) flt.schemes.push_back(std::move(low));
+            }
+            if (item["page"].is_string() && !item["page"].string_value().empty()) {
+                flt.page = normSysUiPage(item["page"].string_value());
+            }
+            if (flt.page.empty()) flt.page = "index";
+            if (item["label"].is_string()) flt.label = item["label"].string_value();
+            if (item["priority"].is_number()) flt.priority = item["priority"].int_value();
+            if (!flt.actions.empty() || !flt.extensions.empty() ||
+                !flt.mimeTypes.empty() || !flt.schemes.empty()) {
+                out.intents.push_back(std::move(flt));
+            }
+        }
+    }
     return out;
 }
 
@@ -872,7 +1015,7 @@ bool hasRuntimeCapability(const std::string &cap, bool isGpuAccel, const Runtime
         cap == "http.stream" || cap == "http.download" || cap == "zip.pack" ||
         cap == "crypto.sha256" || cap == "crypto.hmac" || cap == "clipboard" ||
         cap == "wakelock" || cap == "dev.inspector" || cap == "broadcast" ||
-        cap == "ime.prompt") {
+        cap == "ime.prompt" || cap == "intent" || cap == "storage.public") {
         return true;
     }
     if (cap == "hand.left" || cap == "grip.flip180") {
@@ -907,6 +1050,7 @@ std::vector<std::string> listRuntimeCapabilities(bool isGpuAccel, const RuntimeP
         "crypto", "http", "kv", "canvas.2d", "http.stream", "http.download",
         "zip.pack", "crypto.sha256", "crypto.hmac", "clipboard",
         "wakelock", "dev.inspector", "broadcast", "ime.prompt",
+        "intent", "storage.public",
         "hand.left", "grip.flip180",
         "gpu.gles2", "canvas.glesBatch", "ai.aid", "background.multiTask",
         "display.32bpp", "runtime.flutter.v1", "addon.media.mpv.v1"

@@ -1286,6 +1286,10 @@ void WlCairoWindow::injectLogicalTouch(TouchPhase phase, float lx, float ly, int
         handlePowerMenuTouch(phase, lx, ly);
         return;
     }
+    if (mIntentChooser.active) {
+        handleIntentChooserTouch(phase, lx, ly);
+        return;
+    }
     if (isImeActive()) {
         handleImeTouch(phase, lx, ly);
         return;
@@ -4218,6 +4222,306 @@ bool WlCairoWindow::handlePowerMenuTouch(TouchPhase phase, float lx, float ly) {
     return true;
 }
 
+void WlCairoWindow::showIntentChooser(const std::string &title,
+                                      const std::vector<IntentChooserItem> &items,
+                                      bool allowDefaultToggle,
+                                      IntentChooserCallback cb) {
+    if (mIntentChooser.active && mIntentChooser.cb) {
+        auto oldCb = std::move(mIntentChooser.cb);
+        mIntentChooser.cb = nullptr;
+        oldCb(-1, false);
+    }
+    mIntentChooser.active = true;
+    ++mIntentChooser.openSeq;
+    mIntentChooser.title = title.empty() ? "打开方式" : title;
+    mIntentChooser.items = items;
+    mIntentChooser.allowDefaultToggle = allowDefaultToggle;
+    mIntentChooser.alwaysChecked = false;
+    mIntentChooser.scrollX = 0.0f;
+    mIntentChooser.maxScrollX = 0.0f;
+    mIntentChooser.dragging = false;
+    mIntentChooser.pressedIdx = -1;
+    mIntentChooser.cb = std::move(cb);
+    mDirty = true;
+}
+
+void WlCairoWindow::closeIntentChooser(bool invokeCancel) {
+    if (!mIntentChooser.active) return;
+    auto cb = std::move(mIntentChooser.cb);
+    mIntentChooser.active = false;
+    mIntentChooser.items.clear();
+    mIntentChooser.pressedIdx = -1;
+    mIntentChooser.dragging = false;
+    mIntentChooser.scrollX = 0.0f;
+    mIntentChooser.maxScrollX = 0.0f;
+    mIntentChooser.cb = nullptr;
+    mDirty = true;
+    if (invokeCancel && cb) {
+        cb(-1, false);
+    }
+}
+
+void WlCairoWindow::paintIntentChooserOverlay(cairo_t *cr) {
+    if (!mIntentChooser.active) return;
+
+    cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 1.0);
+    cairo_rectangle(cr, 0, 0, mLogicalW, mLogicalH);
+    cairo_fill(cr);
+
+    const float W = static_cast<float>(std::max(320, mLogicalW));
+    const float H = static_cast<float>(std::max(140, mLogicalH));
+    const bool compact = (H < 210.0f);
+
+    const float padX = 20.0f;
+    const float headerY = compact ? 8.0f : 12.0f;
+    const float pillH = compact ? 30.0f : 34.0f;
+    const float cancelW = 76.0f;
+    const float cancelX = W - padX - cancelW;
+    const float alwaysW = mIntentChooser.allowDefaultToggle ? 88.0f : 0.0f;
+    const float alwaysX = mIntentChooser.allowDefaultToggle ? (cancelX - 10.0f - alwaysW) : cancelX;
+    const float titleMaxW = std::max(80.0f, alwaysX - padX - 12.0f);
+
+    // Header Title (clipped)
+    cairo_save(cr);
+    cairo_rectangle(cr, padX, headerY, titleMaxW, pillH);
+    cairo_clip(cr);
+    selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, compact ? 17.0 : 20.0);
+    cairo_set_source_rgba(cr, 0.96, 0.97, 0.99, 1.0);
+    cairo_move_to(cr, padX, headerY + (compact ? 21.0 : 24.0));
+    cairo_show_text(cr, mIntentChooser.title.c_str());
+    cairo_restore(cr);
+
+    // Optional "[ ] 始终" toggle pill
+    if (mIntentChooser.allowDefaultToggle) {
+        bool on = mIntentChooser.alwaysChecked;
+        bool pressed = (mIntentChooser.pressedIdx == -3);
+        roundedRectPath(cr, alwaysX, headerY, alwaysW, pillH, pillH * 0.5);
+        if (on) {
+            cairo_set_source_rgba(cr, 0.16, 0.28, 0.45, 1.0);
+        } else {
+            cairo_set_source_rgba(cr, pressed ? 0.20 : 0.10, pressed ? 0.22 : 0.11, pressed ? 0.26 : 0.13, 1.0);
+        }
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, on ? 0.52 : 0.26, on ? 0.72 : 0.28, on ? 0.98 : 0.32, 1.0);
+        cairo_set_line_width(cr, 1.0);
+        cairo_stroke(cr);
+
+        selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        cairo_set_font_size(cr, compact ? 13.0 : 14.0);
+        cairo_set_source_rgba(cr, on ? 0.92 : 0.80, on ? 0.96 : 0.82, 0.99, 1.0);
+        cairo_move_to(cr, alwaysX + 14.0f, headerY + (compact ? 20.0 : 22.0));
+        cairo_show_text(cr, on ? "✓ 始终" : "仅这次");
+    }
+
+    // Cancel pill
+    {
+        bool pressed = (mIntentChooser.pressedIdx == -2);
+        roundedRectPath(cr, cancelX, headerY, cancelW, pillH, pillH * 0.5);
+        cairo_set_source_rgba(cr, pressed ? 0.22 : 0.10, pressed ? 0.23 : 0.10, pressed ? 0.26 : 0.12, 1.0);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, pressed ? 0.45 : 0.24, pressed ? 0.46 : 0.24, pressed ? 0.52 : 0.28, 1.0);
+        cairo_set_line_width(cr, 1.0);
+        cairo_stroke(cr);
+
+        selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        cairo_set_font_size(cr, compact ? 14.0 : 15.0);
+        cairo_set_source_rgba(cr, 0.92, 0.93, 0.96, 1.0);
+        cairo_text_extents_t ext{};
+        cairo_text_extents(cr, "取消", &ext);
+        cairo_move_to(cr, cancelX + (cancelW - ext.width) * 0.5, headerY + (compact ? 20.0 : 22.0));
+        cairo_show_text(cr, "取消");
+    }
+
+    const size_t count = mIntentChooser.items.size();
+    const float gap = 12.0f;
+    const float listTop = compact ? 46.0f : 58.0f;
+    const float cardH = std::max(compact ? 74.0f : 112.0f, H - listTop - (compact ? 10.0f : 18.0f));
+    const float visibleW = W - padX * 2.0f;
+    const float cardW = (count <= 3)
+                            ? std::max(140.0f, (visibleW - gap * static_cast<float>(std::max<size_t>(1, count) - 1)) /
+                                                   static_cast<float>(std::max<size_t>(1, count)))
+                            : std::max(168.0f, (visibleW - gap * 2.0f) / 3.2f);
+    const float totalContentW = (count > 0)
+                                    ? (static_cast<float>(count) * cardW + static_cast<float>(count - 1) * gap)
+                                    : 0.0f;
+    mIntentChooser.maxScrollX = std::max(0.0f, totalContentW - visibleW);
+    mIntentChooser.scrollX = std::clamp(mIntentChooser.scrollX, 0.0f, mIntentChooser.maxScrollX);
+
+    cairo_save(cr);
+    cairo_rectangle(cr, padX, listTop, visibleW, cardH);
+    cairo_clip(cr);
+
+    for (size_t i = 0; i < count; ++i) {
+        const auto &it = mIntentChooser.items[i];
+        float cx = padX + static_cast<float>(i) * (cardW + gap) - mIntentChooser.scrollX;
+        if (cx + cardW < padX || cx > W - padX) continue;
+
+        bool pressed = (mIntentChooser.pressedIdx == static_cast<int>(i));
+        double boost = pressed ? 0.08 : 0.0;
+        roundedRectPath(cr, cx, listTop, cardW, cardH, compact ? 12.0 : 16.0);
+        cairo_set_source_rgba(cr, 0.11 + boost, 0.12 + boost, 0.15 + boost, 1.0);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, pressed ? 0.55 : 0.24, pressed ? 0.72 : 0.26, pressed ? 0.98 : 0.30, 1.0);
+        cairo_set_line_width(cr, pressed ? 1.6 : 1.0);
+        cairo_stroke(cr);
+
+        const float iconSz = compact ? 32.0f : 42.0f;
+        const float iconX = cx + (cardW - iconSz) * 0.5f;
+        const float iconY = listTop + (compact ? 10.0f : 14.0f);
+        cairo_surface_t *iconSurf = (!it.iconPath.empty()) ? resolveImageSurface(it.iconPath, nullptr) : nullptr;
+        if (iconSurf && cairo_surface_status(iconSurf) == CAIRO_STATUS_SUCCESS) {
+            int iw = cairo_image_surface_get_width(iconSurf);
+            int ih = cairo_image_surface_get_height(iconSurf);
+            if (iw > 0 && ih > 0) {
+                cairo_save(cr);
+                roundedRectPath(cr, iconX, iconY, iconSz, iconSz, 8.0);
+                cairo_clip(cr);
+                cairo_translate(cr, iconX, iconY);
+                cairo_scale(cr, static_cast<double>(iconSz) / iw, static_cast<double>(iconSz) / ih);
+                cairo_set_source_surface(cr, iconSurf, 0, 0);
+                cairo_paint(cr);
+                cairo_restore(cr);
+            }
+        } else {
+            roundedRectPath(cr, iconX, iconY, iconSz, iconSz, 8.0);
+            cairo_set_source_rgba(cr, 0.22, 0.36, 0.58, 1.0);
+            cairo_fill(cr);
+            selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+            cairo_set_font_size(cr, compact ? 15.0 : 18.0);
+            cairo_set_source_rgba(cr, 0.95, 0.97, 1.0, 1.0);
+            std::string initial = it.appName.empty() ? "A" : it.appName.substr(0, 1);
+            cairo_text_extents_t ext{};
+            cairo_text_extents(cr, initial.c_str(), &ext);
+            cairo_move_to(cr, iconX + (iconSz - ext.width) * 0.5, iconY + (iconSz + ext.height) * 0.5);
+            cairo_show_text(cr, initial.c_str());
+        }
+
+        cairo_save(cr);
+        cairo_rectangle(cr, cx + 8.0f, iconY + iconSz + 4.0f, cardW - 16.0f, cardH - (iconY + iconSz - listTop) - 6.0f);
+        cairo_clip(cr);
+        selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+        cairo_set_font_size(cr, compact ? 14.0 : 16.0);
+        cairo_set_source_rgba(cr, 0.95, 0.96, 0.98, 1.0);
+        cairo_text_extents_t tExt{};
+        cairo_text_extents(cr, it.appName.c_str(), &tExt);
+        float tx = cx + std::max(8.0f, (cardW - static_cast<float>(tExt.width)) * 0.5f);
+        float ty = iconY + iconSz + (compact ? 18.0f : 22.0f);
+        cairo_move_to(cr, tx, ty);
+        cairo_show_text(cr, it.appName.c_str());
+
+        if (!it.subtitle.empty()) {
+            selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+            cairo_set_font_size(cr, compact ? 11.0 : 12.5);
+            cairo_set_source_rgba(cr, 0.68, 0.72, 0.78, 1.0);
+            cairo_text_extents_t sExt{};
+            cairo_text_extents(cr, it.subtitle.c_str(), &sExt);
+            float sx = cx + std::max(8.0f, (cardW - static_cast<float>(sExt.width)) * 0.5f);
+            cairo_move_to(cr, sx, ty + (compact ? 15.0f : 18.0f));
+            cairo_show_text(cr, it.subtitle.c_str());
+        }
+        cairo_restore(cr);
+    }
+    cairo_restore(cr);
+}
+
+bool WlCairoWindow::handleIntentChooserTouch(TouchPhase phase, float lx, float ly) {
+    if (!mIntentChooser.active) return false;
+
+    const float W = static_cast<float>(std::max(320, mLogicalW));
+    const float H = static_cast<float>(std::max(140, mLogicalH));
+    const bool compact = (H < 210.0f);
+    const float padX = 20.0f;
+    const float headerY = compact ? 8.0f : 12.0f;
+    const float pillH = compact ? 30.0f : 34.0f;
+    const float cancelW = 76.0f;
+    const float cancelX = W - padX - cancelW;
+    const float alwaysW = mIntentChooser.allowDefaultToggle ? 88.0f : 0.0f;
+    const float alwaysX = mIntentChooser.allowDefaultToggle ? (cancelX - 10.0f - alwaysW) : cancelX;
+    const float listTop = compact ? 46.0f : 58.0f;
+    const float cardH = std::max(compact ? 74.0f : 112.0f, H - listTop - (compact ? 10.0f : 18.0f));
+    const float visibleW = W - padX * 2.0f;
+    const size_t count = mIntentChooser.items.size();
+    const float gap = 12.0f;
+    const float cardW = (count <= 3)
+                            ? std::max(140.0f, (visibleW - gap * static_cast<float>(std::max<size_t>(1, count) - 1)) /
+                                                   static_cast<float>(std::max<size_t>(1, count)))
+                            : std::max(168.0f, (visibleW - gap * 2.0f) / 3.2f);
+
+    auto hitTarget = [&]() -> int {
+        if (ly >= headerY - 6.0f && ly <= headerY + pillH + 6.0f) {
+            if (lx >= cancelX - 6.0f && lx <= cancelX + cancelW + 6.0f) return -2;
+            if (mIntentChooser.allowDefaultToggle &&
+                lx >= alwaysX - 6.0f && lx <= alwaysX + alwaysW + 6.0f) return -3;
+        }
+        if (lx >= padX && lx <= W - padX && ly >= listTop && ly <= listTop + cardH) {
+            float contentX = (lx - padX) + mIntentChooser.scrollX;
+            for (size_t i = 0; i < count; ++i) {
+                float cx = static_cast<float>(i) * (cardW + gap);
+                if (contentX >= cx && contentX <= cx + cardW) {
+                    return static_cast<int>(i);
+                }
+            }
+        }
+        return -1;
+    };
+
+    if (phase == TouchPhase::Cancel) {
+        mIntentChooser.pressedIdx = -1;
+        mIntentChooser.dragging = false;
+        mDirty = true;
+        return true;
+    }
+    if (phase == TouchPhase::Down) {
+        mIntentChooser.downX = mIntentChooser.lastX = lx;
+        mIntentChooser.downY = ly;
+        mIntentChooser.dragging = false;
+        mIntentChooser.pressedIdx = hitTarget();
+        mDirty = true;
+        return true;
+    }
+    if (phase == TouchPhase::Move) {
+        if (mIntentChooser.maxScrollX > 0.5f &&
+            (mIntentChooser.dragging || std::fabs(lx - mIntentChooser.downX) > 10.0f)) {
+            mIntentChooser.dragging = true;
+            mIntentChooser.pressedIdx = -1;
+            float dx = lx - mIntentChooser.lastX;
+            mIntentChooser.scrollX = std::clamp(mIntentChooser.scrollX - dx, 0.0f, mIntentChooser.maxScrollX);
+            mDirty = true;
+        }
+        mIntentChooser.lastX = lx;
+        return true;
+    }
+    if (phase == TouchPhase::Up) {
+        int target = mIntentChooser.dragging ? -1 : hitTarget();
+        if (target == -1 && !mIntentChooser.dragging &&
+            std::hypot(lx - mIntentChooser.downX, ly - mIntentChooser.downY) <= 18.0f) {
+            target = mIntentChooser.pressedIdx;
+        }
+        mIntentChooser.pressedIdx = -1;
+        mIntentChooser.dragging = false;
+        mDirty = true;
+        if (target == -3 && mIntentChooser.allowDefaultToggle) {
+            mIntentChooser.alwaysChecked = !mIntentChooser.alwaysChecked;
+            return true;
+        }
+        if (target == -2) {
+            closeIntentChooser(/*invokeCancel=*/true);
+            return true;
+        }
+        if (target >= 0 && static_cast<size_t>(target) < count) {
+            bool setDef = mIntentChooser.allowDefaultToggle && mIntentChooser.alwaysChecked;
+            auto cb = std::move(mIntentChooser.cb);
+            mIntentChooser.cb = nullptr;
+            closeIntentChooser(/*invokeCancel=*/false);
+            if (cb) cb(target, setDef);
+            return true;
+        }
+        return true;
+    }
+    return true;
+}
+
 void WlCairoWindow::paintToastOverlay(cairo_t *cr) {
     if (mToast.text.empty()) return;
     selectUiFontFace(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
@@ -4426,6 +4730,8 @@ void WlCairoWindow::paintScene(cairo_t *cr, DomNode *root, bool flip180) {
 
     if (mPowerMenu.active) {
         paintPowerMenuOverlay(cr);
+    } else if (mIntentChooser.active) {
+        paintIntentChooserOverlay(cr);
     } else if (isImeActive()) {
         paintImeOverlay(cr);
     } else {
@@ -4618,10 +4924,15 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
     };
 
     if (mGlRenderer && mGlRenderer->isReady()) {
-        bool hasModal = mPowerMenu.active || isImeActive();
+        bool hasModal = mPowerMenu.active || mIntentChooser.active || isImeActive();
         std::string modalSig;
         if (mPowerMenu.active) {
             modalSig = "PWR:" + std::to_string(mPowerMenu.openSeq) + ":" + mPowerMenu.pressedAction;
+        } else if (mIntentChooser.active) {
+            modalSig = "CHOOSER:" + std::to_string(mIntentChooser.openSeq) + ":" +
+                       std::to_string(mIntentChooser.pressedIdx) + ":" +
+                       (mIntentChooser.alwaysChecked ? "1" : "0") + ":" +
+                       std::to_string(static_cast<int>(std::lround(mIntentChooser.scrollX)));
         } else if (isImeActive()) {
             modalSig = mIme->modalSignature();
         }
@@ -4671,6 +4982,7 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
             modalSig,
             [this](cairo_t *cr) {
                 if (mPowerMenu.active) paintPowerMenuOverlay(cr);
+                else if (mIntentChooser.active) paintIntentChooserOverlay(cr);
                 else if (isImeActive()) paintImeOverlay(cr);
             },
             hudOverlaySignature(),
@@ -4720,10 +5032,15 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
 bool WlCairoWindow::captureViewportPng(const std::string &outPath, DomNode *root) {
 #if defined(OF_DISPLAY_WAYLAND)
     if (mGlRenderer && mGlRenderer->isReady()) {
-        bool hasModal = mPowerMenu.active || isImeActive();
+        bool hasModal = mPowerMenu.active || mIntentChooser.active || isImeActive();
         std::string modalSig;
         if (mPowerMenu.active) {
             modalSig = "PWR:" + std::to_string(mPowerMenu.openSeq) + ":" + mPowerMenu.pressedAction;
+        } else if (mIntentChooser.active) {
+            modalSig = "CHOOSER:" + std::to_string(mIntentChooser.openSeq) + ":" +
+                       std::to_string(mIntentChooser.pressedIdx) + ":" +
+                       (mIntentChooser.alwaysChecked ? "1" : "0") + ":" +
+                       std::to_string(static_cast<int>(std::lround(mIntentChooser.scrollX)));
         } else if (isImeActive()) {
             modalSig = mIme->modalSignature();
         }
@@ -4771,6 +5088,7 @@ bool WlCairoWindow::captureViewportPng(const std::string &outPath, DomNode *root
                 modalSig,
                 [this](cairo_t *cr) {
                     if (mPowerMenu.active) paintPowerMenuOverlay(cr);
+                    else if (mIntentChooser.active) paintIntentChooserOverlay(cr);
                     else if (isImeActive()) paintImeOverlay(cr);
                 },
                 hudOverlaySignature(),

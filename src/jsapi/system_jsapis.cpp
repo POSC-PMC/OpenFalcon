@@ -7,6 +7,7 @@
 #include "openfalcon/device_identity.h"
 #include "openfalcon/dom_bridge.h"
 #include "openfalcon/guardrail.h"
+#include "openfalcon/intent_broker.h"
 #include "openfalcon/media_session.h"
 #include "openfalcon/notification_center.h"
 #include "openfalcon/platform_config.h"
@@ -34,6 +35,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <unordered_map>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -3924,16 +3926,27 @@ JSValue js_fs_stat(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     return makeResolvedPromise(ctx, obj);
 }
 
+static bool isUserStorageRootDir(const std::string &resolvedPath) {
+    if (resolvedPath.empty()) return false;
+    std::string clean = resolvedPath;
+    while (clean.size() > 1 && clean.back() == '/') clean.pop_back();
+    std::string userRoot = resolveUserStorageDirectory();
+    while (userRoot.size() > 1 && userRoot.back() == '/') userRoot.pop_back();
+    return clean == userRoot;
+}
+
 JSValue js_fs_readdirSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     JSValue arr = JS_NewArray(ctx);
     if (argc < 1) return arr;
     std::string p = resolveFsPath(ctx, extractFsPathArg(ctx, argv[0]), false);
+    const bool filterStorageRoot = isUserStorageRootDir(p);
     DIR *d = p.empty() ? nullptr : ::opendir(p.c_str());
     if (!d) return arr;
     uint32_t idx = 0;
     struct dirent *ent = nullptr;
     while ((ent = ::readdir(d)) != nullptr) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        if (filterStorageRoot && isBlockedUserStorageTopEntry(ent->d_name)) continue;
         JS_SetPropertyUint32(ctx, arr, idx++, JS_NewString(ctx, ent->d_name));
     }
     ::closedir(d);
@@ -3944,6 +3957,7 @@ JSValue js_fs_readdir(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv
     if (argc < 1) return makeRejectedPromise(ctx, "readdir: missing path");
     std::string raw = extractFsPathArg(ctx, argv[0]);
     std::string p = resolveFsPath(ctx, raw, false);
+    const bool filterStorageRoot = isUserStorageRootDir(p);
     DIR *d = p.empty() ? nullptr : ::opendir(p.c_str());
     if (!d) return makeRejectedPromise(ctx, "ENOENT: cannot open directory: " + raw);
     JSValue arr = JS_NewArray(ctx);
@@ -3951,6 +3965,7 @@ JSValue js_fs_readdir(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv
     struct dirent *ent = nullptr;
     while ((ent = ::readdir(d)) != nullptr) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        if (filterStorageRoot && isBlockedUserStorageTopEntry(ent->d_name)) continue;
         JS_SetPropertyUint32(ctx, arr, idx++, JS_NewString(ctx, ent->d_name));
     }
     ::closedir(d);
@@ -3972,6 +3987,7 @@ static bool isBinaryReadOpts(JSContext *ctx, int argc, JSValueConst *argv) {
 JSValue js_fs_readFileSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     if (argc < 1) return JS_UNDEFINED;
     std::string p = resolveFsPath(ctx, extractFsPathArg(ctx, argv[0]), false);
+    if (p.empty()) return JS_UNDEFINED;
     std::ifstream ifs(p, std::ios::binary | std::ios::ate);
     if (!ifs) return JS_UNDEFINED;
     std::streamsize sz = ifs.tellg();
@@ -3988,6 +4004,7 @@ JSValue js_fs_readFile(JSContext *ctx, JSValueConst, int argc, JSValueConst *arg
     if (argc < 1) return makeRejectedPromise(ctx, "readFile: missing path");
     std::string raw = extractFsPathArg(ctx, argv[0]);
     std::string p = resolveFsPath(ctx, raw, false);
+    if (p.empty()) return makeRejectedPromise(ctx, "EACCES: access denied or invalid path: " + raw);
     std::ifstream ifs(p, std::ios::binary | std::ios::ate);
     if (!ifs) return makeRejectedPromise(ctx, "ENOENT: cannot read file: " + raw);
     std::streamsize sz = ifs.tellg();
@@ -4071,14 +4088,17 @@ JSValue js_fs_mkdir(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) 
 JSValue js_fs_rmSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     if (argc < 1) return JS_FALSE;
     std::string p = resolveFsPath(ctx, extractFsPathArg(ctx, argv[0]), true);
-    return JS_NewBool(ctx, !p.empty() && removeRecursivePosix(p));
+    if (p.empty() || isUserStorageRootDir(p)) return JS_FALSE;
+    return JS_NewBool(ctx, removeRecursivePosix(p));
 }
 
 JSValue js_fs_rm(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     if (argc < 1) return makeRejectedPromise(ctx, "rm: missing path");
     std::string raw = extractFsPathArg(ctx, argv[0]);
     std::string p = resolveFsPath(ctx, raw, true);
-    if (p.empty() || !removeRecursivePosix(p)) return makeRejectedPromise(ctx, "EIO: rm failed: " + raw);
+    if (p.empty() || isUserStorageRootDir(p) || !removeRecursivePosix(p)) {
+        return makeRejectedPromise(ctx, "EIO: rm failed: " + raw);
+    }
     return makeResolvedPromise(ctx, JS_TRUE);
 }
 
@@ -6645,7 +6665,7 @@ std::string resolveFsPath(JSContext *ctx, const std::string &p, bool forWrite) {
     bool virtReadOnly = false;
     std::string virtResolved = resolveVirtualUriPath(p, base, dataBase, appId, &isVirt, &virtReadOnly);
     if (isVirt) {
-        if (forWrite && virtReadOnly) {
+        if (virtResolved.empty() || (forWrite && virtReadOnly)) {
             return {};
         }
         return enforceWriteGuard(virtResolved);
@@ -8933,6 +8953,244 @@ JSValue js_openfalcon_captureViewport(JSContext *ctx, JSValueConst, int argc, JS
     return res;
 }
 
+static std::atomic<int64_t> g_nextIntentTicket{1};
+struct PendingIntentPromiseEntry {
+    JSContext *ctx = nullptr;
+    JSValue resolveFn = JS_UNDEFINED;
+};
+static std::mutex g_intentPromiseMtx;
+static std::unordered_map<int64_t, PendingIntentPromiseEntry> g_intentPromises;
+
+static std::string stringifyJsArgToJson(JSContext *ctx, JSValueConst val, const std::string &def = "{}") {
+    if (JS_IsUndefined(val) || JS_IsNull(val)) return def;
+    if (JS_IsString(val)) {
+        const char *cs = JS_ToCString(ctx, val);
+        std::string out = cs ? cs : def;
+        if (cs) JS_FreeCString(ctx, cs);
+        return out;
+    }
+    JSValue jv = JS_JSONStringify(ctx, val, JS_UNDEFINED, JS_UNDEFINED);
+    std::string out = def;
+    if (JS_IsString(jv)) {
+        const char *cs = JS_ToCString(ctx, jv);
+        if (cs) { out = cs; JS_FreeCString(ctx, cs); }
+    } else if (JS_IsException(jv)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+    JS_FreeValue(ctx, jv);
+    return out;
+}
+
+static JSValue parseIntentJsonValue(JSContext *ctx, const std::string &json, JSValue fallback) {
+    if (json.empty()) return fallback;
+    JSValue v = JS_ParseJSON(ctx, json.data(), json.size(), "<intent>");
+    if (JS_IsException(v)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return fallback;
+    }
+    JS_FreeValue(ctx, fallback);
+    return v;
+}
+
+JSValue js_openfalcon_queryIntentHandlers(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!g_hooks.queryIntentHandlersJson) return JS_NewArray(ctx);
+    std::string reqJson = (argc >= 1) ? stringifyJsArgToJson(ctx, argv[0], "{}") : "{}";
+    std::string caller = JQuick::getAppid(ctx);
+    std::string resJson = g_hooks.queryIntentHandlersJson(caller, reqJson);
+    return parseIntentJsonValue(ctx, resJson, JS_NewArray(ctx));
+}
+
+JSValue js_openfalcon_startIntent(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue resolving[2] = {JS_UNDEFINED, JS_UNDEFINED};
+    JSValue promise = JS_NewPromiseCapability(ctx, resolving);
+    if (JS_IsException(promise)) return promise;
+
+    auto resolveImm = [&](const std::string &json) {
+        JSValue obj = parseIntentJsonValue(ctx, json, JS_NewObject(ctx));
+        JSValue r = JS_Call(ctx, resolving[0], JS_UNDEFINED, 1, &obj);
+        if (JS_IsException(r)) JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, r);
+        JS_FreeValue(ctx, obj);
+        JS_FreeValue(ctx, resolving[0]);
+        JS_FreeValue(ctx, resolving[1]);
+    };
+
+    if (!g_hooks.startIntentAsync) {
+        resolveImm("{\"ok\":false,\"code\":\"UNSUPPORTED\",\"message\":\"Intent router unavailable\"}");
+        return promise;
+    }
+
+    std::string reqJson = (argc >= 1) ? stringifyJsArgToJson(ctx, argv[0], "{}") : "{}";
+    std::string caller = JQuick::getAppid(ctx);
+    const int64_t ticket = g_nextIntentTicket.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(g_intentPromiseMtx);
+        g_intentPromises[ticket] = PendingIntentPromiseEntry{ctx, resolving[0]};
+    }
+    JS_FreeValue(ctx, resolving[1]);
+    g_hooks.startIntentAsync(caller, reqJson, ticket);
+    return promise;
+}
+
+JSValue js_openfalcon_consumeLaunchIntent(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    std::string appId = JQuick::getAppid(ctx);
+    IntentPayloadSpec payload;
+    if (!IntentBroker::instance().peekOrConsumePendingIntent(appId, true, payload)) {
+        return JS_NULL;
+    }
+    return parseIntentJsonValue(ctx, IntentBroker::payloadToJson(payload), JS_NULL);
+}
+
+JSValue js_openfalcon_getLaunchIntent(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    std::string appId = JQuick::getAppid(ctx);
+    IntentPayloadSpec payload;
+    if (!IntentBroker::instance().peekOrConsumePendingIntent(appId, false, payload)) {
+        return JS_NULL;
+    }
+    return parseIntentJsonValue(ctx, IntentBroker::payloadToJson(payload), JS_NULL);
+}
+
+JSValue js_openfalcon_onIntent(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    static int32_t sNextIntentTok = 1;
+    if (argc < 1 || !JS_IsFunction(ctx, argv[0])) return JS_NewInt32(ctx, 0);
+
+    int32_t tok = sNextIntentTok++;
+    if (sNextIntentTok <= 0) sNextIntentTok = 1;
+    JSValue wrapped = JS_DupValue(ctx, argv[0]);
+    JS_SetPropertyStr(ctx, wrapped, "__of_itok", JS_NewInt32(ctx, tok));
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue arr = JS_GetPropertyStr(ctx, global, "__of_intent_listeners");
+    if (!JS_IsArray(ctx, arr)) {
+        JS_FreeValue(ctx, arr);
+        arr = JS_NewArray(ctx);
+        JS_SetPropertyStr(ctx, global, "__of_intent_listeners", JS_DupValue(ctx, arr));
+    }
+    uint32_t len = 0;
+    JSValue lv = JS_GetPropertyStr(ctx, arr, "length");
+    JS_ToUint32(ctx, &len, lv);
+    JS_FreeValue(ctx, lv);
+    JS_SetPropertyUint32(ctx, arr, len, wrapped);
+    JS_FreeValue(ctx, arr);
+    JS_FreeValue(ctx, global);
+
+    // If app was launched with a pending unconsumed intent, deliver immediately!
+    std::string appId = JQuick::getAppid(ctx);
+    IntentPayloadSpec pending;
+    if (IntentBroker::instance().peekOrConsumePendingIntent(appId, true, pending)) {
+        std::string json = IntentBroker::payloadToJson(pending);
+        JSValue ev = parseIntentJsonValue(ctx, json, JS_NewObject(ctx));
+        JSValue r = JS_Call(ctx, argv[0], JS_UNDEFINED, 1, &ev);
+        if (JS_IsException(r)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+        JS_FreeValue(ctx, r);
+        JS_FreeValue(ctx, ev);
+    }
+    return JS_NewInt32(ctx, tok);
+}
+
+JSValue js_openfalcon_offIntent(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_UNDEFINED;
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue arr = JS_GetPropertyStr(ctx, global, "__of_intent_listeners");
+    if (!JS_IsArray(ctx, arr)) {
+        JS_FreeValue(ctx, arr);
+        JS_FreeValue(ctx, global);
+        return JS_UNDEFINED;
+    }
+    const bool byTok = JS_IsNumber(argv[0]);
+    int32_t targetTok = 0;
+    if (byTok) JS_ToInt32(ctx, &targetTok, argv[0]);
+    JSValue nextArr = JS_NewArray(ctx);
+    uint32_t len = 0, outIdx = 0;
+    JSValue lv = JS_GetPropertyStr(ctx, arr, "length");
+    JS_ToUint32(ctx, &len, lv);
+    JS_FreeValue(ctx, lv);
+    for (uint32_t i = 0; i < len; ++i) {
+        JSValue fn = JS_GetPropertyUint32(ctx, arr, i);
+        bool match = false;
+        if (byTok) {
+            JSValue tv = JS_GetPropertyStr(ctx, fn, "__of_itok");
+            int32_t ft = 0;
+            match = (JS_IsNumber(tv) && JS_ToInt32(ctx, &ft, tv) == 0 && ft == targetTok);
+            JS_FreeValue(ctx, tv);
+        } else if (JS_IsFunction(ctx, argv[0])) {
+            match = (JS_VALUE_GET_PTR(fn) == JS_VALUE_GET_PTR(argv[0]));
+        }
+        if (!match) JS_SetPropertyUint32(ctx, nextArr, outIdx++, fn);
+        else JS_FreeValue(ctx, fn);
+    }
+    JS_SetPropertyStr(ctx, global, "__of_intent_listeners", nextArr);
+    JS_FreeValue(ctx, arr);
+    JS_FreeValue(ctx, global);
+    return JS_UNDEFINED;
+}
+
+JSValue js_openfalcon_finishIntentResult(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!g_hooks.finishIntentResult) return JS_FALSE;
+    std::string caller = JQuick::getAppid(ctx);
+    std::string resJson = (argc >= 1) ? stringifyJsArgToJson(ctx, argv[0], "{}") : "{}";
+    return JS_NewBool(ctx, g_hooks.finishIntentResult(caller, resJson));
+}
+
+JSValue js_openfalcon_persistUriPermission(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_FALSE;
+    std::string uri = extractFsPathArg(ctx, argv[0]);
+    std::string caller = JQuick::getAppid(ctx);
+    return JS_NewBool(ctx, IntentBroker::instance().persistUriPermission(caller, uri));
+}
+
+JSValue js_openfalcon_releaseUriPermission(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_FALSE;
+    std::string uri = extractFsPathArg(ctx, argv[0]);
+    std::string caller = JQuick::getAppid(ctx);
+    return JS_NewBool(ctx, IntentBroker::instance().releaseUriPermission(caller, uri));
+}
+
+JSValue js_openfalcon_getUriGrantInfo(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_NULL;
+    std::string uri = extractFsPathArg(ctx, argv[0]);
+    std::string caller = JQuick::getAppid(ctx);
+    return parseIntentJsonValue(ctx, IntentBroker::instance().getUriGrantInfoJson(caller, uri), JS_NULL);
+}
+
+JSValue js_openfalcon_getIntentDefaults(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    return parseIntentJsonValue(ctx, IntentBroker::instance().getIntentDefaultsJson(), JS_NewObject(ctx));
+}
+
+JSValue js_openfalcon_clearIntentDefaults(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string appId;
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        const char *cs = JS_ToCString(ctx, argv[0]);
+        if (cs) { appId = cs; JS_FreeCString(ctx, cs); }
+    }
+    IntentBroker::instance().clearIntentDefaults(appId);
+    return JS_TRUE;
+}
+
+JSValue js_openfalcon_isIntentChooserActive(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    return JS_NewBool(ctx, g_win && g_win->isIntentChooserActive());
+}
+
+JSValue js_openfalcon_cancelIntentChooser(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    if (g_win && g_win->isIntentChooserActive()) {
+        g_win->closeIntentChooser(/*invokeCancel=*/true);
+        return JS_TRUE;
+    }
+    return JS_FALSE;
+}
+
+JSModuleDef *loadDlinkModule(JSContext *ctx, const char *name) {
+    static const ExportEntry kEntries[] = {
+        {"startIntent", js_openfalcon_startIntent, 1},
+        {"open", js_openfalcon_startIntent, 1},
+        {"queryHandlers", js_openfalcon_queryIntentHandlers, 1},
+        {"startApp", js_am_startApp, 2},
+    };
+    return buildSimpleCModule(ctx, name, kEntries, "DLink");
+}
+
 JSModuleDef *loadOpenFalconModule(JSContext *ctx, const char *name) {
     static const ExportEntry kEntries[] = {
         {"getRuntimeInfo", js_openfalcon_getRuntimeInfo, 1},
@@ -8995,6 +9253,20 @@ JSModuleDef *loadOpenFalconModule(JSContext *ctx, const char *name) {
         {"getAppLogs", js_openfalcon_getAppLogs, 1},
         {"setVerboseLogs", js_openfalcon_setVerboseLogs, 1},
         {"getAppErrors", js_openfalcon_getAppErrors, 1},
+        {"queryIntentHandlers", js_openfalcon_queryIntentHandlers, 1},
+        {"startIntent", js_openfalcon_startIntent, 1},
+        {"consumeLaunchIntent", js_openfalcon_consumeLaunchIntent, 0},
+        {"getLaunchIntent", js_openfalcon_getLaunchIntent, 0},
+        {"onIntent", js_openfalcon_onIntent, 1},
+        {"offIntent", js_openfalcon_offIntent, 1},
+        {"finishIntentResult", js_openfalcon_finishIntentResult, 1},
+        {"persistUriPermission", js_openfalcon_persistUriPermission, 1},
+        {"releaseUriPermission", js_openfalcon_releaseUriPermission, 1},
+        {"getUriGrantInfo", js_openfalcon_getUriGrantInfo, 1},
+        {"getIntentDefaults", js_openfalcon_getIntentDefaults, 0},
+        {"clearIntentDefaults", js_openfalcon_clearIntentDefaults, 1},
+        {"isIntentChooserActive", js_openfalcon_isIntentChooserActive, 0},
+        {"cancelIntentChooser", js_openfalcon_cancelIntentChooser, 0},
         {"inspectAppDom", js_openfalcon_inspectAppDom, 1},
         {"captureViewport", js_openfalcon_captureViewport, 1},
         {"on", js_global_on, 2},
@@ -9033,7 +9305,7 @@ void registerCoreSystemJsapis(WlCairoWindow *window,
     registerCModuleLoader("$service", loadServiceModule);
     registerCModuleLoader("service", loadServiceModule);
     registerCModuleLoader("im", loadImModule);
-    registerCModuleLoader("dlink", loadStubModule);
+    registerCModuleLoader("dlink", loadDlinkModule);
 }
 
 void registerAllSystemJsapis(WlCairoWindow *window,
@@ -9756,6 +10028,87 @@ int dispatchBroadcastToJs(JSContext *ctx,
     }
     JS_FreeValue(ctx, ev);
     return static_cast<int>(listeners.size());
+}
+
+int dispatchIntentToJs(JSContext *ctx, const std::string &intentJson) {
+    if (!ctx || intentJson.empty()) return 0;
+    std::vector<JSValue> listeners;
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue arr = JS_GetPropertyStr(ctx, global, "__of_intent_listeners");
+    if (JS_IsArray(ctx, arr)) {
+        uint32_t len = 0;
+        JSValue lv = JS_GetPropertyStr(ctx, arr, "length");
+        JS_ToUint32(ctx, &len, lv);
+        JS_FreeValue(ctx, lv);
+        for (uint32_t i = 0; i < len; ++i) {
+            JSValue fn = JS_GetPropertyUint32(ctx, arr, i);
+            if (JS_IsFunction(ctx, fn)) {
+                listeners.push_back(fn);
+            } else {
+                JS_FreeValue(ctx, fn);
+            }
+        }
+    }
+    JS_FreeValue(ctx, arr);
+    JS_FreeValue(ctx, global);
+
+    if (listeners.empty()) return 0;
+
+    std::string appId = JQuick::getAppid(ctx);
+    IntentPayloadSpec consumed;
+    (void)IntentBroker::instance().peekOrConsumePendingIntent(appId, true, consumed);
+
+    JSValue ev = parseIntentJsonValue(ctx, intentJson, JS_NewObject(ctx));
+    for (JSValue fn : listeners) {
+        JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &ev);
+        if (JS_IsException(r)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+        JS_FreeValue(ctx, r);
+        JS_FreeValue(ctx, fn);
+    }
+    JS_FreeValue(ctx, ev);
+    return static_cast<int>(listeners.size());
+}
+
+void resolveIntentPromiseTicket(int64_t ticket, const std::string &resultJson) {
+    if (ticket <= 0) return;
+    PendingIntentPromiseEntry entry;
+    {
+        std::lock_guard<std::mutex> lk(g_intentPromiseMtx);
+        auto it = g_intentPromises.find(ticket);
+        if (it == g_intentPromises.end()) return;
+        entry = it->second;
+        g_intentPromises.erase(it);
+    }
+    if (!entry.ctx) return;
+    JSValue resObj = parseIntentJsonValue(entry.ctx, resultJson, JS_NewObject(entry.ctx));
+    JSValue r = JS_Call(entry.ctx, entry.resolveFn, JS_UNDEFINED, 1, &resObj);
+    if (JS_IsException(r)) {
+        JS_FreeValue(entry.ctx, JS_GetException(entry.ctx));
+    }
+    JS_FreeValue(entry.ctx, r);
+    JS_FreeValue(entry.ctx, resObj);
+    JS_FreeValue(entry.ctx, entry.resolveFn);
+}
+
+void cleanupPendingIntentPromisesForContext(JSContext *ctx) {
+    if (!ctx) return;
+    std::vector<JSValue> toFree;
+    {
+        std::lock_guard<std::mutex> lk(g_intentPromiseMtx);
+        for (auto it = g_intentPromises.begin(); it != g_intentPromises.end(); ) {
+            if (it->second.ctx == ctx) {
+                toFree.push_back(it->second.resolveFn);
+                it = g_intentPromises.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (JSValue fn : toFree) {
+        JS_FreeValue(ctx, fn);
+    }
 }
 
 } // namespace openfalcon

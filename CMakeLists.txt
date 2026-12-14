@@ -395,6 +395,7 @@ set(OF_RUNTIME_SRCS
     src/media/mpv_addon_runner.cpp
     src/runtime/compat_audit.cpp
     src/runtime/guardrail.cpp
+    src/runtime/intent_broker.cpp
     src/runtime/media_session.cpp
     src/runtime/notification_center.cpp
     src/runtime/power_manager.cpp

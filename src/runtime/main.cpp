@@ -8,6 +8,7 @@
 #include "openfalcon/font_manager.h"
 #include "openfalcon/guardrail.h"
 #include "openfalcon/host_audio_mixer.h"
+#include "openfalcon/intent_broker.h"
 #include "openfalcon/media_session.h"
 #include "openfalcon/notification_center.h"
 #include "openfalcon/pkg_manager.h"
@@ -2432,6 +2433,9 @@ public:
         mBackend = openfalcon::createPlatformBackend(mProfile);
 
         mWindow.setTouchCallback([this](openfalcon::TouchPhase phase, float lx, float ly, int64_t eventTimeMs) {
+            if (phase == openfalcon::TouchPhase::Down) {
+                mAutoIntentChainDepth = 0;
+            }
             if (mBackend && mBackend->isScreenOff()) {
                 if (mPanelSlide.active) {
                     cancelPanelSlide();
@@ -2749,8 +2753,14 @@ public:
                 });
                 hal.setHomeKeyHandler([this]() {
                     postMainCallback([this]() {
+                        mAutoIntentChainDepth = 0;
                         if (mWindow.isPowerMenuActive()) {
                             mWindow.closePowerMenu();
+                            mWindow.markDirty();
+                            return;
+                        }
+                        if (mWindow.isIntentChooserActive()) {
+                            mWindow.closeIntentChooser(/*invokeCancel=*/true);
                             mWindow.markDirty();
                             return;
                         }
@@ -2791,8 +2801,14 @@ public:
                 });
                 hal.setPowerShortPressHandler([this]() {
                     postMainCallback([this]() {
+                        mAutoIntentChainDepth = 0;
                         if (mWindow.isPowerMenuActive()) {
                             mWindow.closePowerMenu();
+                            mWindow.markDirty();
+                            return;
+                        }
+                        if (mWindow.isIntentChooserActive()) {
+                            mWindow.closeIntentChooser(/*invokeCancel=*/true);
                             mWindow.markDirty();
                             return;
                         }
@@ -3845,6 +3861,13 @@ public:
                 }
                 basePage = targetPage;
             }
+        }
+        if (appId != mCurrentAppId && !mCurrentAppId.empty()) {
+            const std::string leavingApp = mCurrentAppId;
+            if (mWindow.isIntentChooserActive()) {
+                mWindow.closeIntentChooser(/*invokeCancel=*/true);
+            }
+            cancelPendingIntentResultsForExitedApp(leavingApp);
         }
         if (mPanelSlide.active && appId != mCurrentAppId) {
             cancelPanelSlide(/*hideBackgroundPanelIfNotified=*/appId != mProfile.topPanelAppId);
@@ -5628,7 +5651,279 @@ private:
                 }
             });
         };
+        hooks.queryIntentHandlersJson = [this](const std::string &callerAppId,
+                                               const std::string &reqJson) -> std::string {
+            std::string callersWs, callersData;
+            if (JsSession *cs = findLiveSession(callerAppId)) {
+                callersWs = cs->workspaceDir;
+                callersData = cs->dataDir;
+            }
+            openfalcon::IntentRequestSpec req;
+            std::string err;
+            if (!openfalcon::IntentBroker::parseIntentRequestJson(
+                    callerAppId, callersWs, callersData, reqJson, req, err)) {
+                return "[]";
+            }
+            if (openfalcon::hasStockPackageBridgeChangedOnDisk()) {
+                mPkgMgr.invalidateCache();
+                openfalcon::reloadStockPackageBridge();
+            }
+            TempJsParser tmpParser;
+            JSContext *parseCtx = mCtx ? mCtx : tmpParser.ctx;
+            auto installed = mPkgMgr.listInstalledApps(parseCtx, true);
+            auto cands = openfalcon::IntentBroker::instance().queryMatchingHandlers(req, installed);
+            return openfalcon::IntentBroker::candidatesToJson(cands);
+        };
+        hooks.startIntentAsync = [this](const std::string &callerAppId,
+                                        const std::string &reqJson,
+                                        int64_t promiseTicket) {
+            postMainCallback([this, callerAppId, reqJson, promiseTicket]() {
+                handleStartIntentOnMain(callerAppId, reqJson, promiseTicket);
+            });
+        };
+        hooks.finishIntentResult = [this](const std::string &calleeAppId,
+                                          const std::string &resultJson) -> bool {
+            openfalcon::PendingIntentResultCall call;
+            if (!openfalcon::IntentBroker::instance().takePendingResultForCallee(calleeAppId, call)) {
+                return false;
+            }
+            std::string calleeWs, calleeData;
+            if (JsSession *cs = findLiveSession(calleeAppId)) {
+                calleeWs = cs->workspaceDir;
+                calleeData = cs->dataDir;
+            }
+            std::string finalJson;
+            (void)openfalcon::IntentBroker::instance().prepareResultUriForCaller(
+                calleeAppId, calleeWs, calleeData, call.callerAppId, resultJson,
+                /*grantWrite=*/true, /*allowPersist=*/true, finalJson);
+            postMainCallback([this, call, finalJson]() {
+                if (mCurrentAppId == call.targetAppId && !call.callerAppId.empty() &&
+                    call.callerAppId != mCurrentAppId) {
+                    std::string backTarget = popPreviousAppOrHome();
+                    if (backTarget != call.callerAppId && hasLiveSession(call.callerAppId)) {
+                        backTarget = call.callerAppId;
+                    }
+                    launchApp(backTarget, "index", /*forceCloseCurrent=*/false, /*recordBackStack=*/false);
+                }
+                resolveIntentTicketForApp(call.callerAppId, call.promiseTicket, finalJson);
+            });
+            return true;
+        };
         return hooks;
+    }
+
+    void resolveIntentTicketForApp(const std::string &callerAppId,
+                                   int64_t promiseTicket,
+                                   const std::string &resultJson) {
+        if (promiseTicket <= 0) return;
+        JsSession *callerSess = findLiveSession(callerAppId);
+        if (!callerSess || !callerSess->ctx) return;
+        withSessionLooperScope(callerSess, [&]() {
+            openfalcon::resolveIntentPromiseTicket(promiseTicket, resultJson);
+            if (isLiveSession(callerSess) && callerSess->rt) {
+                drainRuntimeJobs(callerSess->rt);
+            }
+        });
+        mWindow.markDirty();
+    }
+
+    void cancelPendingIntentResultsForExitedApp(const std::string &exitedAppId) {
+        auto canceled = openfalcon::IntentBroker::instance().takeCanceledResultsForTargetExit(exitedAppId);
+        if (canceled.empty()) return;
+        for (const auto &call : canceled) {
+            const int64_t t = call.promiseTicket;
+            const std::string caller = call.callerAppId;
+            postMainCallback([this, caller, t]() {
+                resolveIntentTicketForApp(
+                    caller, t, "{\"ok\":false,\"canceled\":true,\"code\":\"CANCELED\"}");
+            });
+        }
+    }
+
+    void executeResolvedIntentLaunch(const std::string &callerAppId,
+                                     const openfalcon::IntentMatchCandidate &cand,
+                                     const openfalcon::IntentRequestSpec &req,
+                                     int64_t promiseTicket) {
+        std::string outUri, outScope, outName, outMime, pErr;
+        bool writableGrant = false;
+        if (!openfalcon::IntentBroker::instance().prepareOutgoingUri(
+                req, cand.appId, outUri, outScope, outName, outMime, writableGrant, pErr)) {
+            resolveIntentTicketForApp(
+                callerAppId, promiseTicket,
+                "{\"ok\":false,\"code\":\"URI_DENIED\",\"message\":\"" + jsonEscapeStr(pErr) + "\"}");
+            return;
+        }
+
+        openfalcon::IntentPayloadSpec payload;
+        payload.requestId = "intent-" + std::to_string(promiseTicket);
+        payload.callerAppId = callerAppId;
+        payload.targetAppId = cand.appId;
+        payload.targetPage = cand.page.empty() ? "index" : cand.page;
+        payload.action = req.action;
+        payload.uri = outUri;
+        payload.uriScope = outScope;
+        payload.fileName = outName;
+        payload.mimeType = outMime;
+        payload.title = !req.title.empty() ? req.title : outName;
+        payload.extrasJson = req.extrasJson;
+        payload.expectResult = req.expectResult;
+        payload.writableGrant = writableGrant;
+        payload.timestampMs = monotonicNowMs();
+
+        if (req.expectResult) {
+            openfalcon::PendingIntentResultCall call;
+            call.requestId = payload.requestId;
+            call.promiseTicket = promiseTicket;
+            call.callerAppId = callerAppId;
+            call.targetAppId = cand.appId;
+            call.createdAtMs = payload.timestampMs;
+            openfalcon::IntentBroker::instance().registerPendingResultCall(call);
+        }
+
+        openfalcon::IntentBroker::instance().pushPendingIntentForTarget(cand.appId, payload);
+        const std::string payloadJson = openfalcon::IntentBroker::payloadToJson(payload);
+
+        const bool wasAlreadyResident = (findLiveSession(cand.appId) != nullptr);
+        ++mAutoIntentChainDepth;
+        bool launched = launchApp(cand.appId, payload.targetPage,
+                                  /*forceCloseCurrent=*/false, /*recordBackStack=*/true);
+        if (!launched) {
+            if (req.expectResult) {
+                openfalcon::PendingIntentResultCall dummy;
+                openfalcon::IntentBroker::instance().takePendingResultForCallee(cand.appId, dummy);
+            }
+            resolveIntentTicketForApp(
+                callerAppId, promiseTicket,
+                "{\"ok\":false,\"code\":\"LAUNCH_FAILED\",\"message\":\"Failed to launch target app\"}");
+            return;
+        }
+
+        // For already-resident QuickJS apps (or self-launch), dispatch immediately to registered onIntent listeners
+        if (wasAlreadyResident) {
+            if (JsSession *targetSess = findLiveSession(cand.appId)) {
+                if (targetSess->ctx) {
+                    withSessionLooperScope(targetSess, [&]() {
+                        (void)openfalcon::dispatchIntentToJs(targetSess->ctx, payloadJson);
+                        if (isLiveSession(targetSess) && targetSess->rt) {
+                            drainRuntimeJobs(targetSess->rt);
+                        }
+                    });
+                }
+            }
+        }
+
+        if (!req.expectResult) {
+            std::string okJson =
+                "{\"ok\":true,\"targetAppId\":\"" + jsonEscapeStr(cand.appId) +
+                "\",\"uri\":\"" + jsonEscapeStr(outUri) +
+                "\",\"uriScope\":\"" + jsonEscapeStr(outScope) + "\"}";
+            resolveIntentTicketForApp(callerAppId, promiseTicket, okJson);
+        }
+    }
+
+    void handleStartIntentOnMain(const std::string &callerAppId,
+                                 const std::string &reqJson,
+                                 int64_t promiseTicket) {
+        const bool isTrustedShell =
+            (!mHomeAppId.empty() && callerAppId == mHomeAppId) ||
+            (!mProfile.topPanelAppId.empty() && callerAppId == mProfile.topPanelAppId) ||
+            callerAppId == "openpen-home" || callerAppId == "openfalcon-sysui";
+        if (!callerAppId.empty() && callerAppId != mCurrentAppId && !isTrustedShell) {
+            resolveIntentTicketForApp(
+                callerAppId, promiseTicket,
+                "{\"ok\":false,\"code\":\"BACKGROUND_DENIED\",\"message\":\"Background intent launch denied\"}");
+            return;
+        }
+        if (mAutoIntentChainDepth >= 3 && !isTrustedShell) {
+            resolveIntentTicketForApp(
+                callerAppId, promiseTicket,
+                "{\"ok\":false,\"code\":\"RATE_LIMITED\",\"message\":\"Intent chain depth limit exceeded\"}");
+            return;
+        }
+
+        std::string callerWs, callerData;
+        if (JsSession *cs = findLiveSession(callerAppId)) {
+            callerWs = cs->workspaceDir;
+            callerData = cs->dataDir;
+        }
+        openfalcon::IntentRequestSpec req;
+        std::string parseErr;
+        if (!openfalcon::IntentBroker::parseIntentRequestJson(
+                callerAppId, callerWs, callerData, reqJson, req, parseErr)) {
+            resolveIntentTicketForApp(
+                callerAppId, promiseTicket,
+                "{\"ok\":false,\"code\":\"INVALID_ARGUMENT\",\"message\":\"" + jsonEscapeStr(parseErr) + "\"}");
+            return;
+        }
+
+        if (openfalcon::hasStockPackageBridgeChangedOnDisk()) {
+            mPkgMgr.invalidateCache();
+            openfalcon::reloadStockPackageBridge();
+        }
+        TempJsParser tmpParser;
+        JSContext *parseCtx = mCtx ? mCtx : tmpParser.ctx;
+        auto installed = mPkgMgr.listInstalledApps(parseCtx, true);
+        std::string defaultAppId;
+        auto cands = openfalcon::IntentBroker::instance().queryMatchingHandlers(req, installed, &defaultAppId);
+        if (cands.empty()) {
+            if (!req.silent) {
+                mWindow.showToast("未找到可处理该内容的应用", 2000);
+            }
+            resolveIntentTicketForApp(
+                callerAppId, promiseTicket,
+                "{\"ok\":false,\"code\":\"NO_HANDLER\",\"message\":\"No matching handler installed\"}");
+            return;
+        }
+
+        if (!req.preferChooser) {
+            if (cands.size() == 1) {
+                executeResolvedIntentLaunch(callerAppId, cands.front(), req, promiseTicket);
+                return;
+            }
+            if (!defaultAppId.empty()) {
+                for (const auto &c : cands) {
+                    if (c.appId == defaultAppId) {
+                        executeResolvedIntentLaunch(callerAppId, c, req, promiseTicket);
+                        return;
+                    }
+                }
+            }
+        }
+
+        std::vector<openfalcon::WlCairoWindow::IntentChooserItem> uiItems;
+        uiItems.reserve(cands.size());
+        for (const auto &c : cands) {
+            openfalcon::WlCairoWindow::IntentChooserItem item;
+            item.appId = c.appId;
+            item.appName = c.appName;
+            item.subtitle = !c.label.empty() ? c.label : c.appId;
+            item.iconPath = c.iconPath;
+            uiItems.push_back(std::move(item));
+        }
+        std::string fileTitle = !req.title.empty()
+                                    ? req.title
+                                    : openfalcon::IntentBroker::extractFileName(req.uri);
+        std::string chooserTitle = fileTitle.empty() ? "打开方式" : ("打开方式 · " + fileTitle);
+        const std::string defKey = openfalcon::IntentBroker::defaultKeyForRequest(req);
+
+        mWindow.showIntentChooser(
+            chooserTitle,
+            uiItems,
+            req.targetAppId.empty(),
+            [this, callerAppId, cands, req, promiseTicket, defKey](int selectedIdx, bool setAsDefault) {
+                mAutoIntentChainDepth = 0;
+                if (selectedIdx < 0 || static_cast<size_t>(selectedIdx) >= cands.size()) {
+                    resolveIntentTicketForApp(
+                        callerAppId, promiseTicket,
+                        "{\"ok\":false,\"canceled\":true,\"code\":\"CANCELED\"}");
+                    return;
+                }
+                const auto &picked = cands[static_cast<size_t>(selectedIdx)];
+                if (setAsDefault) {
+                    openfalcon::IntentBroker::instance().setDefaultHandler(defKey, picked.appId);
+                }
+                executeResolvedIntentLaunch(callerAppId, picked, req, promiseTicket);
+            });
     }
 
     bool isLiveSession(const JsSession *ptr) const {
@@ -7548,6 +7843,12 @@ private:
             }
         }
         if (pendingBack) {
+            mAutoIntentChainDepth = 0;
+            if (mWindow.isIntentChooserActive()) {
+                mWindow.closeIntentChooser(/*invokeCancel=*/true);
+                mWindow.markDirty();
+                return;
+            }
             if (mWindow.isImeActive()) {
                 mWindow.closeIme("", true);
                 return;
@@ -7880,6 +8181,8 @@ private:
             openfalcon::AudioPlayerEngine::instance().stopForApp(s->appId);
             openfalcon::MediaSessionManager::instance().clearSession(s->appId);
             openfalcon::vhalCleanupForSessionClosing(s->appId);
+            cancelPendingIntentResultsForExitedApp(s->appId);
+            openfalcon::IntentBroker::instance().onSessionDestroyed(s->appId);
             if (mLastNativePluginAppId == s->appId) {
                 mLastNativePluginAppId.clear();
             }
@@ -7927,6 +8230,7 @@ private:
         const bool hasExternalNativeRefs =
             s->hasNativeJsapi || (mProfile.quirks.useStockJsapiExport && usedExternalCMod);
         if (s->ctx) {
+            openfalcon::cleanupPendingIntentPromisesForContext(s->ctx);
             openfalcon::cleanupServiceProxiesForContext(s->ctx);
             JQuick::pruneAriverContext(s->ctx);
             for (const std::string &sk : s->activeServices) {
@@ -10764,6 +11068,7 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     std::vector<PendingHostJsMsg> mPendingHostJsMsgs;
     std::set<std::string> mNormalizedBootServices;
     std::set<std::string> mKeepScreenOnApps;
+    int mAutoIntentChainDepth = 0;
     bool mWasScreenOff = false;
     void updateKeepScreenOnState() {
         const openfalcon::DomBridge *fgDom = activeDom();

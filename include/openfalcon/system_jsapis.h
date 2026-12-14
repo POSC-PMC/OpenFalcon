@@ -84,6 +84,12 @@ struct SystemSessionHooks {
     std::function<void(bool enabled)> setVerboseJsLogs;
     std::function<void(const std::string &senderAppId, const std::string &action, const std::string &payloadJson)>
         emitBroadcast;
+    std::function<void(const std::string &callerAppId, const std::string &reqJson, int64_t promiseTicket)>
+        startIntentAsync;
+    std::function<std::string(const std::string &callerAppId, const std::string &reqJson)>
+        queryIntentHandlersJson;
+    std::function<bool(const std::string &calleeAppId, const std::string &resultJson)>
+        finishIntentResult;
 };
 
 void notifyServiceReady(const std::string &serviceKey);
@@ -125,5 +131,9 @@ int dispatchBroadcastToJs(JSContext *ctx,
                           const std::string &senderAppId,
                           const std::string &action,
                           const std::string &payloadJson);
+
+int dispatchIntentToJs(JSContext *ctx, const std::string &intentJson);
+void resolveIntentPromiseTicket(int64_t ticket, const std::string &resultJson);
+void cleanupPendingIntentPromisesForContext(JSContext *ctx);
 
 } // namespace openfalcon
