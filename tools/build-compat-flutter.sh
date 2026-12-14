@@ -274,7 +274,16 @@ def copy_soname(soname):
             needed.append(line.split("[", 1)[1].split("]", 1)[0])
     return needed
 
-queue = ["ld-linux-aarch64.so.1"]
+queue = [
+    "ld-linux-aarch64.so.1",
+    "librt.so.1",
+    "libresolv.so.2",
+    "libutil.so.1",
+    "libanl.so.1",
+]
+for opt_soname in ("libatomic.so.1",):
+    if find_lib(opt_soname):
+        queue.append(opt_soname)
 for seed in (os.path.join(stage_dir, "bin/flutter_subengine"),
              os.path.join(stage_dir, "lib/libflutter_engine.so")):
     out = subprocess.check_output([readelf_bin, "-d", seed], text=True)

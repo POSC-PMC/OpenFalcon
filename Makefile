@@ -277,6 +277,9 @@ install: all
 	@if [ -f $(BUILD_DIR)/miniapp ]; then \
 		install -m 0755 $(BUILD_DIR)/miniapp $(DESTDIR)/usr/bin/miniapp; \
 	fi
+	@if [ -f $(BUILD_DIR)/miniapp64 ]; then \
+		install -m 0755 $(BUILD_DIR)/miniapp64 $(DESTDIR)/usr/bin/miniapp64; \
+	fi
 	@if [ -f $(BUILD_DIR)/libfalcon.so ]; then \
 		install -m 0755 $(BUILD_DIR)/libfalcon.so $(DESTDIR)/usr/lib/$(MULTIARCH)/libfalcon.so; \
 	fi
@@ -286,6 +289,10 @@ install: all
 	@if [ -f $(BUILD_DIR)/libasound_module_pcm_ofshm.so ]; then \
 		install -d $(DESTDIR)/usr/lib/$(MULTIARCH)/alsa-lib; \
 		install -m 0755 $(BUILD_DIR)/libasound_module_pcm_ofshm.so $(DESTDIR)/usr/lib/$(MULTIARCH)/alsa-lib/libasound_module_pcm_ofshm.so; \
+	fi
+	@if [ -d $(BUILD_DIR)/bookworm-stubs ] && ls $(BUILD_DIR)/bookworm-stubs/*.so* >/dev/null 2>&1; then \
+		install -d $(DESTDIR)/usr/lib/$(MULTIARCH)/bookworm-stubs; \
+		install -m 0755 $(BUILD_DIR)/bookworm-stubs/*.so* $(DESTDIR)/usr/lib/$(MULTIARCH)/bookworm-stubs/; \
 	fi
 	@if [ -f $(BUILD_DIR)/of-mpv-worker ]; then \
 		install -m 0755 $(BUILD_DIR)/of-mpv-worker $(DESTDIR)/usr/bin/of-mpv-worker; \

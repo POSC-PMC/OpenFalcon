@@ -553,14 +553,43 @@ std::string findFirstExisting(const std::vector<std::string> &candidates) {
     return {};
 }
 
-std::string resolveExtraLibsDir() {
-    if (::access("/userdisk/openfalcon/extra-libs", F_OK) == 0) {
-        return "/userdisk/openfalcon/extra-libs";
+std::vector<std::string> resolveExtraLibsDirs() {
+    std::vector<std::string> raw;
+    if (const char *env = std::getenv("OPENFALCON_EXTRA_LIBS_DIR"); env && env[0]) {
+        std::string s(env);
+        size_t pos = 0;
+        while (pos <= s.size()) {
+            size_t colon = s.find(':', pos);
+            std::string item =
+                (colon == std::string::npos) ? s.substr(pos) : s.substr(pos, colon - pos);
+            if (!item.empty()) raw.push_back(std::move(item));
+            if (colon == std::string::npos) break;
+            pos = colon + 1;
+        }
     }
-    if (::access("/userdata/openfalcon/extra-libs", F_OK) == 0) {
-        return "/userdata/openfalcon/extra-libs";
+    const std::string modDir = runtimeModuleDir();
+    const std::string exeDir = executableDir();
+    if (!modDir.empty()) raw.push_back(modDir + "/../extra-libs");
+    if (!exeDir.empty()) raw.push_back(exeDir + "/../extra-libs");
+    raw.emplace_back("/userdisk/openfalcon/current/extra-libs");
+    raw.emplace_back("/userdata/openfalcon/current/extra-libs");
+    raw.emplace_back("/userdisk/openfalcon/extra-libs");
+    raw.emplace_back("/userdata/openfalcon/extra-libs");
+
+    std::vector<std::string> out;
+    std::unordered_set<std::string> seen;
+    for (const auto &cand : raw) {
+        if (cand.empty() || ::access(cand.c_str(), F_OK) != 0) continue;
+        std::string key = cand;
+        if (char *rp = ::realpath(cand.c_str(), nullptr)) {
+            key.assign(rp);
+            ::free(rp);
+        }
+        if (seen.insert(key).second) {
+            out.push_back(cand);
+        }
     }
-    return {};
+    return out;
 }
 
 void appendColonPathUnique(std::string &colonList, const std::string &dir) {
@@ -1573,7 +1602,7 @@ public:
         std::string ipcFdEnv = std::to_string(sv[1]);
         std::string ldLibPath;
         std::string childSafeLdLibPath;
-        const std::string extraLibsDir = resolveExtraLibsDir();
+        const std::vector<std::string> extraLibsDirs = resolveExtraLibsDirs();
         if (mKind == SubEngineKind::FlutterV1) {
             std::vector<std::string> libDirs;
             std::string appLibDir = workspaceDir + "/of_flutter/lib";
@@ -1647,7 +1676,9 @@ public:
             pushIfExists("/usr/lib/aarch64-linux-gnu");
             pushIfExists("/usr/lib");
             pushIfExists("/oem/YoudaoDictPen/output/libs");
-            pushIfExists(extraLibsDir);
+            for (const auto &d : extraLibsDirs) {
+                pushIfExists(d);
+            }
             pushIfExists(workspaceDir + "/libs/arm64");
             pushIfExists(workspaceDir + "/libs/arm64-v8a");
             pushIfExists(workspaceDir + "/libs");
@@ -1657,7 +1688,9 @@ public:
             }
             // Keep Bookworm glibc 2.36 out of child process environ LD_LIBRARY_PATH
             // so system()/popen() invoking /bin/sh (glibc 2.29) never clashes.
-            appendColonPathUnique(childSafeLdLibPath, extraLibsDir);
+            for (const auto &d : extraLibsDirs) {
+                appendColonPathUnique(childSafeLdLibPath, d);
+            }
             appendColonPathUnique(childSafeLdLibPath, "/oem/YoudaoDictPen/output/libs");
         } else {
             ldLibPath = cand.libDir + ":" + workspaceDir + "/libs:" +
@@ -1730,8 +1763,8 @@ public:
             } else {
                 ::setenv("LD_LIBRARY_PATH", ldLibPath.c_str(), 1);
             }
-            if (!extraLibsDir.empty()) {
-                const std::string gstExtraDir = extraLibsDir + "/gstreamer-1.0";
+            for (const auto &d : extraLibsDirs) {
+                const std::string gstExtraDir = d + "/gstreamer-1.0";
                 if (::access(gstExtraDir.c_str(), F_OK) == 0) {
                     appendColonEnvUnique("GST_PLUGIN_PATH_1_0", gstExtraDir);
                     appendColonEnvUnique("GST_PLUGIN_PATH", gstExtraDir);
@@ -2104,10 +2137,10 @@ public:
             {
                 std::string sidecarLd =
                     "/oem/YoudaoDictPen/output/libs:/etc/miniapp/jsapis:/oem/secondary/etc/miniapp/jsapis:/etc/miniapp/messageknife:/usr/lib:/lib";
-                const std::string extraLibsDir = resolveExtraLibsDir();
-                if (!extraLibsDir.empty()) {
-                    appendColonPathUnique(sidecarLd, extraLibsDir);
-                    const std::string gstExtraDir = extraLibsDir + "/gstreamer-1.0";
+                const std::vector<std::string> extraLibsDirs = resolveExtraLibsDirs();
+                for (const auto &d : extraLibsDirs) {
+                    appendColonPathUnique(sidecarLd, d);
+                    const std::string gstExtraDir = d + "/gstreamer-1.0";
                     if (::access(gstExtraDir.c_str(), F_OK) == 0) {
                         appendColonEnvUnique("GST_PLUGIN_PATH_1_0", gstExtraDir);
                         appendColonEnvUnique("GST_PLUGIN_PATH", gstExtraDir);
@@ -8926,17 +8959,20 @@ private:
 
         std::vector<std::string> finalFailed = failedPlugins;
         if (!finalFailed.empty()) {
-            const std::string extraDir = resolveExtraLibsDir();
-            if (!extraDir.empty() || ::access("/oem/YoudaoDictPen/output/libs", F_OK) == 0) {
+            const std::vector<std::string> extraDirs = resolveExtraLibsDirs();
+            if (!extraDirs.empty() || ::access("/oem/YoudaoDictPen/output/libs", F_OK) == 0) {
                 std::vector<std::string> retriedFailed;
                 for (const auto &pl : finalFailed) {
                     FailedPluginDiag diag = inspectFailedPluginElf(pl, "", "");
                     for (const auto &dep : diag.dtNeeded) {
                         if (isSystemCoreHelperLib(dep) || dep.find('/') != std::string::npos) continue;
-                        std::string candDep = findFirstExisting({
-                            extraDir.empty() ? std::string() : (extraDir + "/" + dep),
-                            "/oem/YoudaoDictPen/output/libs/" + dep,
-                        });
+                        std::vector<std::string> depCandidates;
+                        depCandidates.reserve(extraDirs.size() + 1);
+                        for (const auto &d : extraDirs) {
+                            depCandidates.push_back(d + "/" + dep);
+                        }
+                        depCandidates.push_back("/oem/YoudaoDictPen/output/libs/" + dep);
+                        std::string candDep = findFirstExisting(depCandidates);
                         if (!candDep.empty()) {
                             (void)dlopen(candDep.c_str(), RTLD_LAZY | RTLD_LOCAL);
                         }
@@ -11764,14 +11800,14 @@ extern "C" __attribute__((visibility("default"))) int falcon_entry(int argc, cha
     }
 #if !defined(OF_DISPLAY_SHM_PROXY)
     {
-        const std::string extraLibsDir = resolveExtraLibsDir();
-        if (!extraLibsDir.empty()) {
-            const std::string gstExtraDir = extraLibsDir + "/gstreamer-1.0";
+        const std::vector<std::string> extraLibsDirs = resolveExtraLibsDirs();
+        for (const auto &d : extraLibsDirs) {
+            const std::string gstExtraDir = d + "/gstreamer-1.0";
             if (::access(gstExtraDir.c_str(), F_OK) == 0) {
                 appendColonEnvUnique("GST_PLUGIN_PATH_1_0", gstExtraDir);
                 appendColonEnvUnique("GST_PLUGIN_PATH", gstExtraDir);
             }
-            appendColonEnvUnique("LD_LIBRARY_PATH", extraLibsDir);
+            appendColonEnvUnique("LD_LIBRARY_PATH", d);
         }
         appendColonEnvUnique("LD_LIBRARY_PATH", "/oem/YoudaoDictPen/output/libs");
     }
