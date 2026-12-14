@@ -108,6 +108,7 @@ public:
     virtual int64_t checkTimers(int64_t nowMs) = 0;
     virtual bool isScreenOff() const = 0;
     virtual void setScreenOff(bool off) = 0;
+    virtual void setAppKeepScreenOn(bool /*on*/) {}
     virtual void notifyUserActivity() = 0;
     virtual void appendPollFds(std::vector<struct pollfd> &pfds) const = 0;
     virtual void processPollEvents(const std::vector<struct pollfd> &pfds, size_t startIdx) = 0;

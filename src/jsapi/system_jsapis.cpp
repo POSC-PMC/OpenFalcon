@@ -31,6 +31,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <sys/socket.h>
@@ -64,6 +65,9 @@ bool checkCallerShellPermission(JSContext *ctx, const char *permSpec, const char
 std::string resolveAppLocalPath(JSContext *ctx, const std::string &p);
 std::string resolveFsPath(JSContext *ctx, const std::string &p, bool forWrite = false);
 std::string extractOptStrProp(JSContext *ctx, JSValueConst v, const char *prop, const std::string &def = "");
+static std::string extractFsPathArg(JSContext *ctx, JSValueConst v);
+static bool extractBinaryData(JSContext *ctx, JSValueConst v, const uint8_t **outPtr, size_t *outLen,
+                              std::string &tmpStr, const char *&cstrToFree);
 void registerAidEventListener(JSContext *ctx, const char *mapProp, int argc, JSValueConst *argv);
 void unregisterAidEventListener(JSContext *ctx, const char *mapProp, int argc, JSValueConst *argv);
 
@@ -1946,17 +1950,60 @@ JSValue js_wifi_disconnect(JSContext *ctx, JSValueConst, int argc, JSValueConst 
 #endif // OF_WITH_BUILTIN_HW_JSAPIS
 
 // ======================= "http" / "$http" / "fetch" module =======================
+static std::mutex g_httpCancelMutex;
+static std::unordered_map<std::string, std::shared_ptr<std::atomic<bool>>> g_httpCancelFlags;
+
+static std::shared_ptr<std::atomic<bool>> registerHttpCancelFlag(const std::string &reqId) {
+    auto flag = std::make_shared<std::atomic<bool>>(false);
+    std::lock_guard<std::mutex> lk(g_httpCancelMutex);
+    g_httpCancelFlags[reqId] = flag;
+    return flag;
+}
+
+static void unregisterHttpCancelFlag(const std::string &reqId) {
+    std::lock_guard<std::mutex> lk(g_httpCancelMutex);
+    g_httpCancelFlags.erase(reqId);
+}
+
+static bool abortHttpRequestById(const std::string &reqId) {
+    std::shared_ptr<std::atomic<bool>> flag;
+    {
+        std::lock_guard<std::mutex> lk(g_httpCancelMutex);
+        auto it = g_httpCancelFlags.find(reqId);
+        if (it == g_httpCancelFlags.end()) return false;
+        flag = it->second;
+    }
+    if (flag) {
+        flag->store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
+
+struct ScopedHttpCancelGuard {
+    std::string reqId;
+    ~ScopedHttpCancelGuard() {
+        if (!reqId.empty()) unregisterHttpCancelFlag(reqId);
+    }
+};
+
 struct HttpRequestSpec {
     std::string url;
     std::string method = "GET";
     std::string body;
     std::vector<std::pair<std::string, std::string>> headers;
     long timeoutMs = 12000;
+    long connectTimeoutMs = 6000;
+    long idleTimeoutSec = 0;
+    size_t maxBytes = 8 * 1024 * 1024;
     bool parseJsonData = false;
+    bool responseBinary = false;
+    std::shared_ptr<std::atomic<bool>> cancelFlag;
 };
 
 struct HttpResponseData {
     bool netOk = false;
+    bool aborted = false;
     int statusCode = 0;
     std::string body;
     std::string errorMsg;
@@ -1989,11 +2036,18 @@ public:
             slist = mSlistAppend(slist, line.c_str());
         }
 
+        struct WriteState {
+            std::string *buf = nullptr;
+            size_t maxBytes = 8 * 1024 * 1024;
+            std::atomic<bool> *cancelFlag = nullptr;
+        } writeState{&out.body, req.maxBytes > 0 ? req.maxBytes : (16u * 1024u * 1024u), req.cancelFlag.get()};
+
         mEasySetopt(curl, 10002 /*CURLOPT_URL*/, req.url.c_str());
         mEasySetopt(curl, 52 /*CURLOPT_FOLLOWLOCATION*/, 1L);
         mEasySetopt(curl, 68 /*CURLOPT_MAXREDIRS*/, 5L);
         mEasySetopt(curl, 99 /*CURLOPT_NOSIGNAL*/, 1L);
-        mEasySetopt(curl, 156 /*CURLOPT_CONNECTTIMEOUT_MS*/, std::min<long>(req.timeoutMs, 6000L));
+        mEasySetopt(curl, 156 /*CURLOPT_CONNECTTIMEOUT_MS*/,
+                    req.connectTimeoutMs > 0 ? req.connectTimeoutMs : std::min<long>(req.timeoutMs, 6000L));
         mEasySetopt(curl, 155 /*CURLOPT_TIMEOUT_MS*/, req.timeoutMs);
         mEasySetopt(curl, 10018 /*CURLOPT_USERAGENT*/, "OpenFalcon/1.0 (Linux; aarch64; X3S)");
         mEasySetopt(curl, 10102 /*CURLOPT_ACCEPT_ENCODING*/, "");
@@ -2009,9 +2063,14 @@ public:
         }
 
         mEasySetopt(curl, 20011 /*CURLOPT_WRITEFUNCTION*/, &HttpCurlApi::writeBodyCb);
-        mEasySetopt(curl, 10001 /*CURLOPT_WRITEDATA*/, &out.body);
+        mEasySetopt(curl, 10001 /*CURLOPT_WRITEDATA*/, &writeState);
         mEasySetopt(curl, 20079 /*CURLOPT_HEADERFUNCTION*/, &HttpCurlApi::writeHeaderCb);
         mEasySetopt(curl, 10029 /*CURLOPT_HEADERDATA*/, &out.headers);
+        if (req.cancelFlag) {
+            mEasySetopt(curl, 43 /*CURLOPT_NOPROGRESS*/, 0L);
+            mEasySetopt(curl, 20056 /*CURLOPT_PROGRESSFUNCTION*/, &HttpCurlApi::progressAbortCb);
+            mEasySetopt(curl, 10057 /*CURLOPT_PROGRESSDATA*/, req.cancelFlag.get());
+        }
 
         int rc = mEasyPerform(curl);
         long httpCode = 0;
@@ -2020,12 +2079,195 @@ public:
         mEasyCleanup(curl);
 
         out.statusCode = static_cast<int>(httpCode);
-        if (rc == 0) {
+        if (req.cancelFlag && req.cancelFlag->load(std::memory_order_acquire)) {
+            out.netOk = false;
+            out.aborted = true;
+            out.errorMsg = "aborted";
+        } else if (rc == 0) {
             out.netOk = true;
         } else {
             out.netOk = false;
             const char *es = mEasyStrerror ? mEasyStrerror(rc) : nullptr;
             out.errorMsg = es ? es : ("curl error " + std::to_string(rc));
+        }
+        return out;
+    }
+
+    using StreamHeadersFn = std::function<void(int statusCode, const std::vector<std::pair<std::string, std::string>> &headers)>;
+    using StreamChunkFn = std::function<bool(const char *data, size_t len, double dltotal, double dlnow)>;
+
+    HttpResponseData performStream(const HttpRequestSpec &req,
+                                   const StreamHeadersFn &onHeaders,
+                                   const StreamChunkFn &onChunk) {
+        HttpResponseData out;
+        if (!mReady) {
+            HttpResponseData fb = performCliFallback(req);
+            if (fb.netOk) {
+                if (onHeaders) onHeaders(fb.statusCode, fb.headers);
+                if (onChunk && !fb.body.empty()) (void)onChunk(fb.body.data(), fb.body.size(), fb.body.size(), fb.body.size());
+                fb.body.clear();
+            }
+            return fb;
+        }
+
+        void *curl = mEasyInit();
+        if (!curl) {
+            out.errorMsg = "curl_easy_init failed";
+            return out;
+        }
+
+        void *slist = nullptr;
+        for (const auto &kv : req.headers) {
+            if (kv.first.empty()) continue;
+            std::string line = kv.first + ": " + kv.second;
+            slist = mSlistAppend(slist, line.c_str());
+        }
+
+        struct StreamState {
+            void *curl = nullptr;
+            EasyGetinfoFn getinfo = nullptr;
+            std::vector<std::pair<std::string, std::string>> headers;
+            int statusCode = 0;
+            bool headersEmitted = false;
+            size_t totalBytes = 0;
+            size_t maxBytes = 0;
+            double contentLength = -1.0;
+            std::atomic<bool> *cancelFlag = nullptr;
+            StreamHeadersFn onHeaders;
+            StreamChunkFn onChunk;
+            bool chunkCallbackFailed = false;
+        };
+        StreamState st;
+        st.curl = curl;
+        st.getinfo = mEasyGetinfo;
+        st.maxBytes = req.maxBytes;
+        st.cancelFlag = req.cancelFlag.get();
+        st.onHeaders = onHeaders;
+        st.onChunk = onChunk;
+
+        auto streamHdrCb = +[](char *ptr, size_t size, size_t nmemb, void *userdata) -> size_t {
+            size_t total = size * nmemb;
+            auto *s = static_cast<StreamState *>(userdata);
+            if (s->cancelFlag && s->cancelFlag->load(std::memory_order_acquire)) return 0;
+            std::string line(ptr, total);
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            if (line.rfind("HTTP/", 0) == 0) {
+                s->headers.clear();
+                s->statusCode = 0;
+                s->contentLength = -1.0;
+                size_t sp = line.find(' ');
+                if (sp != std::string::npos) {
+                    s->statusCode = std::atoi(line.c_str() + sp + 1);
+                }
+                return total;
+            }
+            if (line.empty()) {
+                if (!s->headersEmitted && s->statusCode >= 200 && !(s->statusCode >= 300 && s->statusCode < 400)) {
+                    s->headersEmitted = true;
+                    if (s->onHeaders) s->onHeaders(s->statusCode, s->headers);
+                }
+                return total;
+            }
+            size_t colon = line.find(':');
+            if (colon != std::string::npos && colon > 0) {
+                std::string k = line.substr(0, colon);
+                std::string v = line.substr(colon + 1);
+                size_t b = 0;
+                while (b < v.size() && (v[b] == ' ' || v[b] == '\t')) ++b;
+                v.erase(0, b);
+                std::string low = k;
+                for (char &ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (low == "content-length") {
+                    s->contentLength = std::strtod(v.c_str(), nullptr);
+                }
+                s->headers.emplace_back(std::move(k), std::move(v));
+            }
+            return total;
+        };
+
+        auto streamBodyCb = +[](char *ptr, size_t size, size_t nmemb, void *userdata) -> size_t {
+            size_t total = size * nmemb;
+            auto *s = static_cast<StreamState *>(userdata);
+            if (s->cancelFlag && s->cancelFlag->load(std::memory_order_acquire)) return 0;
+            if (!s->headersEmitted) {
+                long code = 0;
+                if (s->getinfo) s->getinfo(s->curl, 0x200002 /*CURLINFO_RESPONSE_CODE*/, &code);
+                s->statusCode = static_cast<int>(code);
+                s->headersEmitted = true;
+                if (s->onHeaders) s->onHeaders(s->statusCode, s->headers);
+            }
+            if (s->maxBytes > 0 && s->totalBytes + total > s->maxBytes) {
+                s->chunkCallbackFailed = true;
+                return 0;
+            }
+            s->totalBytes += total;
+            if (s->onChunk && total > 0) {
+                if (!s->onChunk(ptr, total, s->contentLength, static_cast<double>(s->totalBytes))) {
+                    s->chunkCallbackFailed = true;
+                    return 0;
+                }
+            }
+            return total;
+        };
+
+        mEasySetopt(curl, 10002 /*CURLOPT_URL*/, req.url.c_str());
+        mEasySetopt(curl, 52 /*CURLOPT_FOLLOWLOCATION*/, 1L);
+        mEasySetopt(curl, 68 /*CURLOPT_MAXREDIRS*/, 5L);
+        mEasySetopt(curl, 99 /*CURLOPT_NOSIGNAL*/, 1L);
+        mEasySetopt(curl, 156 /*CURLOPT_CONNECTTIMEOUT_MS*/,
+                    req.connectTimeoutMs > 0 ? req.connectTimeoutMs : 10000L);
+        mEasySetopt(curl, 155 /*CURLOPT_TIMEOUT_MS*/, req.timeoutMs);
+        if (req.idleTimeoutSec > 0) {
+            mEasySetopt(curl, 19 /*CURLOPT_LOW_SPEED_LIMIT*/, 1L);
+            mEasySetopt(curl, 20 /*CURLOPT_LOW_SPEED_TIME*/, req.idleTimeoutSec);
+        }
+        mEasySetopt(curl, 10018 /*CURLOPT_USERAGENT*/, "OpenFalcon/1.0 (Linux; aarch64; X3S)");
+        mEasySetopt(curl, 10102 /*CURLOPT_ACCEPT_ENCODING*/, "");
+        if (slist) {
+            mEasySetopt(curl, 10023 /*CURLOPT_HTTPHEADER*/, slist);
+        }
+        if (req.method != "GET") {
+            mEasySetopt(curl, 10036 /*CURLOPT_CUSTOMREQUEST*/, req.method.c_str());
+        }
+        if (!req.body.empty() || req.method == "POST" || req.method == "PUT" || req.method == "PATCH") {
+            mEasySetopt(curl, 10015 /*CURLOPT_POSTFIELDS*/, req.body.data());
+            mEasySetopt(curl, 60 /*CURLOPT_POSTFIELDSIZE*/, static_cast<long>(req.body.size()));
+        }
+
+        mEasySetopt(curl, 20011 /*CURLOPT_WRITEFUNCTION*/, static_cast<size_t(*)(char*,size_t,size_t,void*)>(streamBodyCb));
+        mEasySetopt(curl, 10001 /*CURLOPT_WRITEDATA*/, &st);
+        mEasySetopt(curl, 20079 /*CURLOPT_HEADERFUNCTION*/, static_cast<size_t(*)(char*,size_t,size_t,void*)>(streamHdrCb));
+        mEasySetopt(curl, 10029 /*CURLOPT_HEADERDATA*/, &st);
+        if (req.cancelFlag) {
+            mEasySetopt(curl, 43 /*CURLOPT_NOPROGRESS*/, 0L);
+            mEasySetopt(curl, 20056 /*CURLOPT_PROGRESSFUNCTION*/, &HttpCurlApi::progressAbortCb);
+            mEasySetopt(curl, 10057 /*CURLOPT_PROGRESSDATA*/, req.cancelFlag.get());
+        }
+
+        int rc = mEasyPerform(curl);
+        long httpCode = 0;
+        mEasyGetinfo(curl, 0x200002 /*CURLINFO_RESPONSE_CODE*/, &httpCode);
+        if (slist) mSlistFreeAll(slist);
+        mEasyCleanup(curl);
+
+        out.statusCode = static_cast<int>(httpCode != 0 ? httpCode : st.statusCode);
+        out.headers = std::move(st.headers);
+        if (!st.headersEmitted && rc == 0 && !(req.cancelFlag && req.cancelFlag->load(std::memory_order_acquire))) {
+            st.headersEmitted = true;
+            if (onHeaders) onHeaders(out.statusCode, out.headers);
+        }
+
+        if (req.cancelFlag && req.cancelFlag->load(std::memory_order_acquire)) {
+            out.netOk = false;
+            out.aborted = true;
+            out.errorMsg = "aborted";
+        } else if (rc == 0 && !st.chunkCallbackFailed) {
+            out.netOk = true;
+        } else {
+            out.netOk = false;
+            const char *es = mEasyStrerror ? mEasyStrerror(rc) : nullptr;
+            out.errorMsg = st.chunkCallbackFailed ? "stream write limit or handler error"
+                                                  : (es ? es : ("curl error " + std::to_string(rc)));
         }
         return out;
     }
@@ -2068,13 +2310,26 @@ private:
                  mEasyCleanup && mSlistAppend && mSlistFreeAll;
     }
 
+    static int progressAbortCb(void *userdata, double, double, double, double) {
+        auto *flag = static_cast<std::atomic<bool> *>(userdata);
+        return (flag && flag->load(std::memory_order_acquire)) ? 1 : 0;
+    }
+
     static size_t writeBodyCb(char *ptr, size_t size, size_t nmemb, void *userdata) {
         size_t total = size * nmemb;
-        auto *buf = static_cast<std::string *>(userdata);
-        if (buf->size() + total > 8 * 1024 * 1024) {
+        struct WriteState {
+            std::string *buf;
+            size_t maxBytes;
+            std::atomic<bool> *cancelFlag;
+        };
+        auto *ws = static_cast<WriteState *>(userdata);
+        if (ws->cancelFlag && ws->cancelFlag->load(std::memory_order_acquire)) {
             return 0;
         }
-        buf->append(ptr, total);
+        if (ws->buf->size() + total > ws->maxBytes) {
+            return 0;
+        }
+        ws->buf->append(ptr, total);
         return total;
     }
 
@@ -2159,16 +2414,55 @@ std::string urlEncodeComponent(const std::string &s) {
     return out;
 }
 
-JSValue js_http_request_impl(JSContext *ctx, int argc, JSValueConst *argv, const char *forcedMethod) {
-    JSValue resolvingFuncs[2] = {JS_UNDEFINED, JS_UNDEFINED};
-    JSValue promise = JS_NewPromiseCapability(ctx, resolvingFuncs);
+static bool tryExtractRawBytes(JSContext *ctx, JSValueConst v, std::string &out) {
+    if (!JS_IsObject(v)) return false;
+    size_t sz = 0;
+    uint8_t *ab = JS_GetArrayBuffer(ctx, &sz, v);
+    if (ab) {
+        out.assign(reinterpret_cast<const char *>(ab), sz);
+        return true;
+    }
+    JS_FreeValue(ctx, JS_GetException(ctx));
 
-    HttpRequestSpec spec;
+    size_t byteOff = 0, byteLen = 0, bytesPerEl = 0;
+    JSValue backed = JS_GetTypedArrayBuffer(ctx, v, &byteOff, &byteLen, &bytesPerEl);
+    if (!JS_IsException(backed)) {
+        size_t fullSz = 0;
+        uint8_t *buf = JS_GetArrayBuffer(ctx, &fullSz, backed);
+        if (!buf) JS_FreeValue(ctx, JS_GetException(ctx));
+        if (buf && byteOff + byteLen <= fullSz) {
+            out.assign(reinterpret_cast<const char *>(buf + byteOff), byteLen);
+            JS_FreeValue(ctx, backed);
+            return true;
+        }
+        JS_FreeValue(ctx, backed);
+    } else {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+    return false;
+}
+
+static void parseHttpRequestOptions(JSContext *ctx,
+                                    int argc,
+                                    JSValueConst *argv,
+                                    const char *forcedMethod,
+                                    bool isStreamDefault,
+                                    HttpRequestSpec &spec,
+                                    JSValue &optsVal,
+                                    JSValue &cbVal,
+                                    JSValue &errCbVal,
+                                    std::string &customReqId) {
+    optsVal = JS_UNDEFINED;
+    cbVal = JS_UNDEFINED;
+    errCbVal = JS_UNDEFINED;
+    customReqId.clear();
     if (forcedMethod) spec.method = forcedMethod;
-
-    JSValue optsVal = JS_UNDEFINED;
-    JSValue cbVal = JS_UNDEFINED;
-    JSValue errCbVal = JS_UNDEFINED;
+    if (isStreamDefault) {
+        spec.timeoutMs = 0;
+        spec.connectTimeoutMs = 10000L;
+        spec.idleTimeoutSec = 60L;
+        spec.maxBytes = 16u * 1024u * 1024u;
+    }
 
     if (argc >= 1 && JS_IsString(argv[0])) {
         const char *u = JS_ToCString(ctx, argv[0]);
@@ -2195,34 +2489,54 @@ JSValue js_http_request_impl(JSContext *ctx, int argc, JSValueConst *argv, const
 
     bool hasContentType = false;
     if (JS_IsObject(optsVal)) {
-        JSValue uv = JS_GetPropertyStr(ctx, optsVal, "url");
-        if (JS_IsString(uv)) {
-            const char *s = JS_ToCString(ctx, uv);
-            if (s) { spec.url = s; JS_FreeCString(ctx, s); }
-        }
-        JS_FreeValue(ctx, uv);
+        std::string optUrl = extractOptStrProp(ctx, optsVal, "url", "");
+        if (!optUrl.empty()) spec.url = optUrl;
+
+        customReqId = extractOptStrProp(ctx, optsVal, "requestId", "");
 
         if (!forcedMethod) {
-            JSValue mv = JS_GetPropertyStr(ctx, optsVal, "method");
-            if (JS_IsString(mv)) {
-                const char *s = JS_ToCString(ctx, mv);
-                if (s && s[0]) {
-                    spec.method = s;
-                    for (char &ch : spec.method) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-                }
-                if (s) JS_FreeCString(ctx, s);
+            std::string m = extractOptStrProp(ctx, optsVal, "method", "");
+            if (!m.empty()) {
+                for (char &ch : m) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                spec.method = std::move(m);
             }
-            JS_FreeValue(ctx, mv);
         }
 
         JSValue tv = JS_GetPropertyStr(ctx, optsVal, "timeout");
         double tnum = 0;
-        if (JS_IsNumber(tv) && JS_ToFloat64(ctx, &tnum, tv) == 0 && tnum > 0) {
-            // Falcon SDK convention passes timeout in seconds (e.g. 8), while Web/uni-app passes ms (e.g. 8000)
-            long ms = (tnum <= 120.0) ? static_cast<long>(tnum * 1000.0) : static_cast<long>(tnum);
-            spec.timeoutMs = std::clamp<long>(ms, 1000L, 180000L);
+        if (JS_IsNumber(tv) && JS_ToFloat64(ctx, &tnum, tv) == 0) {
+            if (tnum > 0) {
+                long ms = (tnum <= 120.0) ? static_cast<long>(tnum * 1000.0) : static_cast<long>(tnum);
+                spec.timeoutMs = std::clamp<long>(ms, 1000L, 600000L);
+            } else if (tnum == 0 && isStreamDefault) {
+                spec.timeoutMs = 0;
+            }
         }
         JS_FreeValue(ctx, tv);
+
+        JSValue ctv = JS_GetPropertyStr(ctx, optsVal, "connectTimeout");
+        double ctnum = 0;
+        if (JS_IsNumber(ctv) && JS_ToFloat64(ctx, &ctnum, ctv) == 0 && ctnum > 0) {
+            long ms = (ctnum <= 120.0) ? static_cast<long>(ctnum * 1000.0) : static_cast<long>(ctnum);
+            spec.connectTimeoutMs = std::clamp<long>(ms, 500L, 60000L);
+        }
+        JS_FreeValue(ctx, ctv);
+
+        JSValue itv = JS_GetPropertyStr(ctx, optsVal, "idleTimeout");
+        double itnum = 0;
+        if (JS_IsNumber(itv) && JS_ToFloat64(ctx, &itnum, itv) == 0 && itnum >= 0) {
+            long sec = (itnum > 1000.0) ? static_cast<long>(itnum / 1000.0) : static_cast<long>(itnum);
+            spec.idleTimeoutSec = std::clamp<long>(sec, 0L, 600L);
+        }
+        JS_FreeValue(ctx, itv);
+
+        JSValue mbv = JS_GetPropertyStr(ctx, optsVal, "maxBytes");
+        double mbnum = 0;
+        if (JS_IsNumber(mbv) && JS_ToFloat64(ctx, &mbnum, mbv) == 0 && mbnum >= 0) {
+            spec.maxBytes = (mbnum == 0) ? (64u * 1024u * 1024u)
+                                         : static_cast<size_t>(std::min<double>(mbnum, 64.0 * 1024.0 * 1024.0));
+        }
+        JS_FreeValue(ctx, mbv);
 
         for (const char *hk : {"headers", "header"}) {
             JSValue hv = JS_GetPropertyStr(ctx, optsVal, hk);
@@ -2261,6 +2575,8 @@ JSValue js_http_request_impl(JSContext *ctx, int argc, JSValueConst *argv, const
             if (JS_IsString(dv)) {
                 const char *s = JS_ToCString(ctx, dv);
                 if (s) { spec.body = s; JS_FreeCString(ctx, s); }
+            } else if (tryExtractRawBytes(ctx, dv, spec.body)) {
+                // Binary body copied directly into spec.body
             } else if (JS_IsObject(dv)) {
                 if (spec.method == "GET" || spec.method == "HEAD") {
                     JSPropertyEnum *tab = nullptr;
@@ -2306,12 +2622,58 @@ JSValue js_http_request_impl(JSContext *ctx, int argc, JSValueConst *argv, const
             JSValue rv = JS_GetPropertyStr(ctx, optsVal, rk);
             if (JS_IsString(rv)) {
                 const char *s = JS_ToCString(ctx, rv);
-                if (s && strcmp(s, "json") == 0) spec.parseJsonData = true;
-                if (s) JS_FreeCString(ctx, s);
+                if (s) {
+                    if (strcmp(s, "json") == 0) spec.parseJsonData = true;
+                    else if (strcmp(s, "arraybuffer") == 0 || strcmp(s, "binary") == 0 || strcmp(s, "buffer") == 0) {
+                        spec.responseBinary = true;
+                    }
+                    JS_FreeCString(ctx, s);
+                }
             }
             JS_FreeValue(ctx, rv);
         }
     }
+}
+
+static JSValue buildHeadersJsObj(JSContext *ctx, const std::vector<std::pair<std::string, std::string>> &headers) {
+    JSValue hdrObj = JS_NewObject(ctx);
+    for (const auto &kv : headers) {
+        JS_SetPropertyStr(ctx, hdrObj, kv.first.c_str(), JS_NewString(ctx, kv.second.c_str()));
+    }
+    return hdrObj;
+}
+
+static JSValue js_http_abort_bound(JSContext *ctx, JSValueConst, int, JSValueConst *, int, JSValue *funcData) {
+    const char *s = JS_ToCString(ctx, funcData[0]);
+    bool ok = false;
+    if (s) {
+        ok = abortHttpRequestById(s);
+        JS_FreeCString(ctx, s);
+    }
+    return JS_NewBool(ctx, ok);
+}
+
+JSValue js_http_abort(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1 || !JS_IsString(argv[0])) return JS_FALSE;
+    const char *s = JS_ToCString(ctx, argv[0]);
+    bool ok = false;
+    if (s) {
+        ok = abortHttpRequestById(s);
+        JS_FreeCString(ctx, s);
+    }
+    return JS_NewBool(ctx, ok);
+}
+
+JSValue js_http_request_impl(JSContext *ctx, int argc, JSValueConst *argv, const char *forcedMethod) {
+    JSValue resolvingFuncs[2] = {JS_UNDEFINED, JS_UNDEFINED};
+    JSValue promise = JS_NewPromiseCapability(ctx, resolvingFuncs);
+
+    HttpRequestSpec spec;
+    JSValue optsVal = JS_UNDEFINED;
+    JSValue cbVal = JS_UNDEFINED;
+    JSValue errCbVal = JS_UNDEFINED;
+    std::string customReqId;
+    parseHttpRequestOptions(ctx, argc, argv, forcedMethod, false, spec, optsVal, cbVal, errCbVal, customReqId);
 
     auto looper = JQuick::getJSLooper(JS_GetRuntime(ctx));
     if (spec.url.empty() || !looper.get()) {
@@ -2319,6 +2681,7 @@ JSValue js_http_request_impl(JSContext *ctx, int argc, JSValueConst *argv, const
         JS_SetPropertyStr(ctx, errObj, "statusCode", JS_NewInt32(ctx, 0));
         JS_SetPropertyStr(ctx, errObj, "status", JS_NewInt32(ctx, 0));
         JS_SetPropertyStr(ctx, errObj, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, errObj, "aborted", JS_FALSE);
         JS_SetPropertyStr(ctx, errObj, "error", JS_NewString(ctx, "invalid url"));
         JS_SetPropertyStr(ctx, errObj, "message", JS_NewString(ctx, "invalid url"));
         if (JS_IsObject(optsVal)) {
@@ -2352,7 +2715,12 @@ JSValue js_http_request_impl(JSContext *ctx, int argc, JSValueConst *argv, const
         return promise;
     }
 
-    std::string reqKey = "h" + std::to_string(g_httpReqSeq++);
+    std::string reqKey = customReqId.empty() ? ("h" + std::to_string(g_httpReqSeq++)) : customReqId;
+    spec.cancelFlag = registerHttpCancelFlag(reqKey);
+    DomBridge *domNow = DomBridge::fromContext(ctx);
+    const uint64_t ctxGen = domNow ? domNow->contextGeneration() : 0;
+
+    JS_SetPropertyStr(ctx, promise, "reqId", JS_NewString(ctx, reqKey.c_str()));
 
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue map = JS_GetPropertyStr(ctx, global, "__of_http_cbs");
@@ -2368,24 +2736,27 @@ JSValue js_http_request_impl(JSContext *ctx, int argc, JSValueConst *argv, const
     JS_SetPropertyStr(ctx, slot, "resolve", resolvingFuncs[0]);
     JS_SetPropertyStr(ctx, slot, "reject", resolvingFuncs[1]);
     JS_SetPropertyStr(ctx, slot, "parseJson", JS_NewBool(ctx, spec.parseJsonData));
+    JS_SetPropertyStr(ctx, slot, "responseBinary", JS_NewBool(ctx, spec.responseBinary));
     JS_SetPropertyStr(ctx, map, reqKey.c_str(), slot);
     JS_FreeValue(ctx, map);
     JS_FreeValue(ctx, global);
 
-    std::thread([looper, ctx, reqKey, spec = std::move(spec)]() mutable {
+    std::thread([looper, ctx, ctxGen, reqKey, spec = std::move(spec)]() mutable {
+        ScopedHttpCancelGuard cancelGuard{reqKey};
         HttpResponseData resp = HttpCurlApi::instance().perform(spec);
 
         class HttpDoneTask : public JQuick::Task {
         public:
             JSContext *mCtx;
+            uint64_t mCtxGen;
             std::string mKey;
             HttpResponseData mResp;
-            HttpDoneTask(JSContext *c, std::string k, HttpResponseData &&r)
-                : mCtx(c), mKey(std::move(k)), mResp(std::move(r)) {}
+            HttpDoneTask(JSContext *c, uint64_t cg, std::string k, HttpResponseData &&r)
+                : mCtx(c), mCtxGen(cg), mKey(std::move(k)), mResp(std::move(r)) {}
 
             void run() override {
                 DomBridge *dom = DomBridge::fromContext(mCtx);
-                if (!dom) return;
+                if (!dom || dom->contextGeneration() != mCtxGen) return;
 
                 JSValue global = JS_GetGlobalObject(mCtx);
                 JSValue map = JS_GetPropertyStr(mCtx, global, "__of_http_cbs");
@@ -2404,35 +2775,43 @@ JSValue js_http_request_impl(JSContext *ctx, int argc, JSValueConst *argv, const
                         JSValue pjVal = JS_GetPropertyStr(mCtx, slot, "parseJson");
                         bool parseJson = JS_ToBool(mCtx, pjVal) > 0;
                         JS_FreeValue(mCtx, pjVal);
+                        JSValue binVal = JS_GetPropertyStr(mCtx, slot, "responseBinary");
+                        bool responseBinary = JS_ToBool(mCtx, binVal) > 0;
+                        JS_FreeValue(mCtx, binVal);
 
                         JSValue resObj = JS_NewObject(mCtx);
                         JS_SetPropertyStr(mCtx, resObj, "statusCode", JS_NewInt32(mCtx, mResp.statusCode));
                         JS_SetPropertyStr(mCtx, resObj, "status", JS_NewInt32(mCtx, mResp.statusCode));
                         JS_SetPropertyStr(mCtx, resObj, "ok",
                                           JS_NewBool(mCtx, mResp.netOk && mResp.statusCode >= 200 && mResp.statusCode < 300));
+                        JS_SetPropertyStr(mCtx, resObj, "aborted", JS_NewBool(mCtx, mResp.aborted));
 
-                        JSValue hdrObj = JS_NewObject(mCtx);
-                        for (const auto &kv : mResp.headers) {
-                            JS_SetPropertyStr(mCtx, hdrObj, kv.first.c_str(), JS_NewString(mCtx, kv.second.c_str()));
-                        }
+                        JSValue hdrObj = buildHeadersJsObj(mCtx, mResp.headers);
                         JS_SetPropertyStr(mCtx, resObj, "headers", JS_DupValue(mCtx, hdrObj));
                         JS_SetPropertyStr(mCtx, resObj, "header", hdrObj);
 
                         if (mResp.netOk) {
-                            JSValue bodyVal = JS_NewStringLen(mCtx, mResp.body.data(), mResp.body.size());
-                            JS_SetPropertyStr(mCtx, resObj, "body", JS_DupValue(mCtx, bodyVal));
-                            JS_SetPropertyStr(mCtx, resObj, "result", JS_DupValue(mCtx, bodyVal));
-                            if (parseJson && !mResp.body.empty()) {
-                                JSValue parsed = JS_ParseJSON(mCtx, mResp.body.c_str(), mResp.body.size(), "<http_json>");
-                                if (JS_IsException(parsed)) {
-                                    JS_FreeValue(mCtx, JS_GetException(mCtx));
-                                    JS_SetPropertyStr(mCtx, resObj, "data", bodyVal);
-                                } else {
-                                    JS_SetPropertyStr(mCtx, resObj, "data", parsed);
-                                    JS_FreeValue(mCtx, bodyVal);
-                                }
+                            if (responseBinary) {
+                                JSValue ab = JS_NewArrayBufferCopy(
+                                    mCtx, reinterpret_cast<const uint8_t *>(mResp.body.data()), mResp.body.size());
+                                JS_SetPropertyStr(mCtx, resObj, "body", JS_DupValue(mCtx, ab));
+                                JS_SetPropertyStr(mCtx, resObj, "data", ab);
                             } else {
-                                JS_SetPropertyStr(mCtx, resObj, "data", bodyVal);
+                                JSValue bodyVal = JS_NewStringLen(mCtx, mResp.body.data(), mResp.body.size());
+                                JS_SetPropertyStr(mCtx, resObj, "body", JS_DupValue(mCtx, bodyVal));
+                                JS_SetPropertyStr(mCtx, resObj, "result", JS_DupValue(mCtx, bodyVal));
+                                if (parseJson && !mResp.body.empty()) {
+                                    JSValue parsed = JS_ParseJSON(mCtx, mResp.body.c_str(), mResp.body.size(), "<http_json>");
+                                    if (JS_IsException(parsed)) {
+                                        JS_FreeValue(mCtx, JS_GetException(mCtx));
+                                        JS_SetPropertyStr(mCtx, resObj, "data", bodyVal);
+                                    } else {
+                                        JS_SetPropertyStr(mCtx, resObj, "data", parsed);
+                                        JS_FreeValue(mCtx, bodyVal);
+                                    }
+                                } else {
+                                    JS_SetPropertyStr(mCtx, resObj, "data", bodyVal);
+                                }
                             }
 
                             if (JS_IsObject(opts)) {
@@ -2506,11 +2885,532 @@ JSValue js_http_request_impl(JSContext *ctx, int argc, JSValueConst *argv, const
             }
         };
 
-        looper->enqueueAt(new HttpDoneTask(ctx, reqKey, std::move(resp)),
+        looper->enqueueAt(new HttpDoneTask(ctx, ctxGen, reqKey, std::move(resp)),
                           jquick_get_current_time(), 0);
     }).detach();
 
     return promise;
+}
+
+JSValue js_http_requestStream(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue resolvingFuncs[2] = {JS_UNDEFINED, JS_UNDEFINED};
+    JSValue promise = JS_NewPromiseCapability(ctx, resolvingFuncs);
+
+    HttpRequestSpec spec;
+    JSValue optsVal = JS_UNDEFINED;
+    JSValue cbVal = JS_UNDEFINED;
+    JSValue errCbVal = JS_UNDEFINED;
+    std::string customReqId;
+    parseHttpRequestOptions(ctx, argc, argv, nullptr, true, spec, optsVal, cbVal, errCbVal, customReqId);
+
+    bool binaryChunks = true;
+    JSValue cbsObj = (argc >= 2 && JS_IsObject(argv[1]) && JS_IsObject(argv[0])) ? argv[1] : optsVal;
+    auto pickFn = [&](const char *name) -> JSValue {
+        if (JS_IsObject(cbsObj)) {
+            JSValue f = JS_GetPropertyStr(ctx, cbsObj, name);
+            if (JS_IsFunction(ctx, f)) return f;
+            JS_FreeValue(ctx, f);
+        }
+        if (JS_IsObject(optsVal) && JS_VALUE_GET_PTR(cbsObj) != JS_VALUE_GET_PTR(optsVal)) {
+            JSValue f = JS_GetPropertyStr(ctx, optsVal, name);
+            if (JS_IsFunction(ctx, f)) return f;
+            JS_FreeValue(ctx, f);
+        }
+        return JS_UNDEFINED;
+    };
+    if (JS_IsObject(optsVal)) {
+        JSValue bv = JS_GetPropertyStr(ctx, optsVal, "binary");
+        if (JS_IsBool(bv)) binaryChunks = JS_ToBool(ctx, bv) > 0;
+        JS_FreeValue(ctx, bv);
+    }
+
+    JSValue onHeadersFn = pickFn("onHeaders");
+    JSValue onChunkFn = pickFn("onChunk");
+    JSValue onCompleteFn = pickFn("onComplete");
+    JSValue onErrorFn = pickFn("onError");
+
+    std::string reqKey = customReqId.empty() ? ("hs" + std::to_string(g_httpReqSeq++)) : customReqId;
+    auto looper = JQuick::getJSLooper(JS_GetRuntime(ctx));
+    if (spec.url.empty() || !looper.get()) {
+        JSValue errObj = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, errObj, "statusCode", JS_NewInt32(ctx, 0));
+        JS_SetPropertyStr(ctx, errObj, "status", JS_NewInt32(ctx, 0));
+        JS_SetPropertyStr(ctx, errObj, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, errObj, "aborted", JS_FALSE);
+        JS_SetPropertyStr(ctx, errObj, "error", JS_NewString(ctx, "invalid url"));
+        JS_SetPropertyStr(ctx, errObj, "message", JS_NewString(ctx, "invalid url"));
+        if (JS_IsFunction(ctx, onErrorFn)) {
+            JSValue r = JS_Call(ctx, onErrorFn, JS_UNDEFINED, 1, &errObj);
+            JS_FreeValue(ctx, r);
+        }
+        if (JS_IsFunction(ctx, resolvingFuncs[1])) {
+            JSValue r = JS_Call(ctx, resolvingFuncs[1], JS_UNDEFINED, 1, &errObj);
+            JS_FreeValue(ctx, r);
+        }
+        JS_FreeValue(ctx, errObj);
+        JS_FreeValue(ctx, onHeadersFn);
+        JS_FreeValue(ctx, onChunkFn);
+        JS_FreeValue(ctx, onCompleteFn);
+        JS_FreeValue(ctx, onErrorFn);
+        JS_FreeValue(ctx, resolvingFuncs[0]);
+        JS_FreeValue(ctx, resolvingFuncs[1]);
+
+        JSValue handle = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, handle, "id", JS_NewString(ctx, reqKey.c_str()));
+        JS_SetPropertyStr(ctx, handle, "promise", promise);
+        JSValue keyVal = JS_NewString(ctx, reqKey.c_str());
+        JS_SetPropertyStr(ctx, handle, "abort", JS_NewCFunctionData(ctx, js_http_abort_bound, 0, 0, 1, &keyVal));
+        JS_FreeValue(ctx, keyVal);
+        return handle;
+    }
+
+    spec.cancelFlag = registerHttpCancelFlag(reqKey);
+    DomBridge *domNow = DomBridge::fromContext(ctx);
+    const uint64_t ctxGen = domNow ? domNow->contextGeneration() : 0;
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue map = JS_GetPropertyStr(ctx, global, "__of_http_stream_cbs");
+    if (!JS_IsObject(map)) {
+        JS_FreeValue(ctx, map);
+        map = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, global, "__of_http_stream_cbs", JS_DupValue(ctx, map));
+    }
+    JSValue slot = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, slot, "onHeaders", onHeadersFn);
+    JS_SetPropertyStr(ctx, slot, "onChunk", onChunkFn);
+    JS_SetPropertyStr(ctx, slot, "onComplete", onCompleteFn);
+    JS_SetPropertyStr(ctx, slot, "onError", onErrorFn);
+    JS_SetPropertyStr(ctx, slot, "resolve", resolvingFuncs[0]);
+    JS_SetPropertyStr(ctx, slot, "reject", resolvingFuncs[1]);
+    JS_SetPropertyStr(ctx, slot, "binary", JS_NewBool(ctx, binaryChunks));
+    JS_SetPropertyStr(ctx, map, reqKey.c_str(), slot);
+    JS_FreeValue(ctx, map);
+    JS_FreeValue(ctx, global);
+
+    std::thread([looper, ctx, ctxGen, reqKey, spec = std::move(spec)]() mutable {
+        ScopedHttpCancelGuard cancelGuard{reqKey};
+        size_t totalBytes = 0;
+
+        auto onHeaders = [&](int statusCode, const std::vector<std::pair<std::string, std::string>> &hdrs) {
+            class StreamHdrTask : public JQuick::Task {
+            public:
+                JSContext *mCtx;
+                uint64_t mCtxGen;
+                std::string mKey;
+                int mStatus;
+                std::vector<std::pair<std::string, std::string>> mHdrs;
+                StreamHdrTask(JSContext *c, uint64_t cg, std::string k, int st,
+                              std::vector<std::pair<std::string, std::string>> h)
+                    : mCtx(c), mCtxGen(cg), mKey(std::move(k)), mStatus(st), mHdrs(std::move(h)) {}
+                void run() override {
+                    DomBridge *dom = DomBridge::fromContext(mCtx);
+                    if (!dom || dom->contextGeneration() != mCtxGen) return;
+                    JSValue global = JS_GetGlobalObject(mCtx);
+                    JSValue map = JS_GetPropertyStr(mCtx, global, "__of_http_stream_cbs");
+                    if (JS_IsObject(map)) {
+                        JSValue slot = JS_GetPropertyStr(mCtx, map, mKey.c_str());
+                        if (JS_IsObject(slot)) {
+                            JSValue fn = JS_GetPropertyStr(mCtx, slot, "onHeaders");
+                            if (JS_IsFunction(mCtx, fn)) {
+                                JSValue info = JS_NewObject(mCtx);
+                                JS_SetPropertyStr(mCtx, info, "status", JS_NewInt32(mCtx, mStatus));
+                                JS_SetPropertyStr(mCtx, info, "statusCode", JS_NewInt32(mCtx, mStatus));
+                                JS_SetPropertyStr(mCtx, info, "ok",
+                                                  JS_NewBool(mCtx, mStatus >= 200 && mStatus < 300));
+                                JS_SetPropertyStr(mCtx, info, "headers", buildHeadersJsObj(mCtx, mHdrs));
+                                JSValue r = JS_Call(mCtx, fn, JS_UNDEFINED, 1, &info);
+                                if (JS_IsException(r)) JS_FreeValue(mCtx, JS_GetException(mCtx));
+                                JS_FreeValue(mCtx, r);
+                                JS_FreeValue(mCtx, info);
+                            }
+                            JS_FreeValue(mCtx, fn);
+                        }
+                        JS_FreeValue(mCtx, slot);
+                    }
+                    JS_FreeValue(mCtx, map);
+                    JS_FreeValue(mCtx, global);
+                    JSContext *c1 = nullptr;
+                    while (JS_ExecutePendingJob(JS_GetRuntime(mCtx), &c1) > 0) {}
+                }
+            };
+            looper->enqueueAt(new StreamHdrTask(ctx, ctxGen, reqKey, statusCode, hdrs),
+                              jquick_get_current_time(), 0);
+        };
+
+        auto onChunk = [&](const char *data, size_t len, double, double) -> bool {
+            totalBytes += len;
+            std::string chunk(data, len);
+            class StreamChunkTask : public JQuick::Task {
+            public:
+                JSContext *mCtx;
+                uint64_t mCtxGen;
+                std::string mKey;
+                std::string mChunk;
+                StreamChunkTask(JSContext *c, uint64_t cg, std::string k, std::string ch)
+                    : mCtx(c), mCtxGen(cg), mKey(std::move(k)), mChunk(std::move(ch)) {}
+                void run() override {
+                    DomBridge *dom = DomBridge::fromContext(mCtx);
+                    if (!dom || dom->contextGeneration() != mCtxGen) return;
+                    JSValue global = JS_GetGlobalObject(mCtx);
+                    JSValue map = JS_GetPropertyStr(mCtx, global, "__of_http_stream_cbs");
+                    if (JS_IsObject(map)) {
+                        JSValue slot = JS_GetPropertyStr(mCtx, map, mKey.c_str());
+                        if (JS_IsObject(slot)) {
+                            JSValue fn = JS_GetPropertyStr(mCtx, slot, "onChunk");
+                            JSValue bv = JS_GetPropertyStr(mCtx, slot, "binary");
+                            bool isBin = JS_ToBool(mCtx, bv) > 0;
+                            JS_FreeValue(mCtx, bv);
+                            if (JS_IsFunction(mCtx, fn)) {
+                                JSValue arg = isBin
+                                    ? JS_NewArrayBufferCopy(mCtx, reinterpret_cast<const uint8_t *>(mChunk.data()), mChunk.size())
+                                    : JS_NewStringLen(mCtx, mChunk.data(), mChunk.size());
+                                JSValue r = JS_Call(mCtx, fn, JS_UNDEFINED, 1, &arg);
+                                if (JS_IsException(r)) JS_FreeValue(mCtx, JS_GetException(mCtx));
+                                JS_FreeValue(mCtx, r);
+                                JS_FreeValue(mCtx, arg);
+                            }
+                            JS_FreeValue(mCtx, fn);
+                        }
+                        JS_FreeValue(mCtx, slot);
+                    }
+                    JS_FreeValue(mCtx, map);
+                    JS_FreeValue(mCtx, global);
+                    JSContext *c1 = nullptr;
+                    while (JS_ExecutePendingJob(JS_GetRuntime(mCtx), &c1) > 0) {}
+                    dom->markWindowDirty();
+                }
+            };
+            looper->enqueueAt(new StreamChunkTask(ctx, ctxGen, reqKey, std::move(chunk)),
+                              jquick_get_current_time(), 0);
+            return true;
+        };
+
+        HttpResponseData resp = HttpCurlApi::instance().performStream(spec, onHeaders, onChunk);
+
+        class StreamDoneTask : public JQuick::Task {
+        public:
+            JSContext *mCtx;
+            uint64_t mCtxGen;
+            std::string mKey;
+            HttpResponseData mResp;
+            size_t mTotalBytes;
+            StreamDoneTask(JSContext *c, uint64_t cg, std::string k, HttpResponseData &&r, size_t tb)
+                : mCtx(c), mCtxGen(cg), mKey(std::move(k)), mResp(std::move(r)), mTotalBytes(tb) {}
+            void run() override {
+                DomBridge *dom = DomBridge::fromContext(mCtx);
+                if (!dom || dom->contextGeneration() != mCtxGen) return;
+                JSValue global = JS_GetGlobalObject(mCtx);
+                JSValue map = JS_GetPropertyStr(mCtx, global, "__of_http_stream_cbs");
+                if (JS_IsObject(map)) {
+                    JSValue slot = JS_GetPropertyStr(mCtx, map, mKey.c_str());
+                    JSAtom prop = JS_NewAtom(mCtx, mKey.c_str());
+                    JS_DeleteProperty(mCtx, map, prop, 0);
+                    JS_FreeAtom(mCtx, prop);
+                    if (JS_IsObject(slot)) {
+                        JSValue onComp = JS_GetPropertyStr(mCtx, slot, "onComplete");
+                        JSValue onErr = JS_GetPropertyStr(mCtx, slot, "onError");
+                        JSValue resolveFn = JS_GetPropertyStr(mCtx, slot, "resolve");
+                        JSValue rejectFn = JS_GetPropertyStr(mCtx, slot, "reject");
+
+                        JSValue resObj = JS_NewObject(mCtx);
+                        JS_SetPropertyStr(mCtx, resObj, "statusCode", JS_NewInt32(mCtx, mResp.statusCode));
+                        JS_SetPropertyStr(mCtx, resObj, "status", JS_NewInt32(mCtx, mResp.statusCode));
+                        JS_SetPropertyStr(mCtx, resObj, "ok",
+                                          JS_NewBool(mCtx, mResp.netOk && mResp.statusCode >= 200 && mResp.statusCode < 300));
+                        JS_SetPropertyStr(mCtx, resObj, "aborted", JS_NewBool(mCtx, mResp.aborted));
+                        JS_SetPropertyStr(mCtx, resObj, "bytesReceived",
+                                          JS_NewFloat64(mCtx, static_cast<double>(mTotalBytes)));
+                        JS_SetPropertyStr(mCtx, resObj, "headers", buildHeadersJsObj(mCtx, mResp.headers));
+
+                        if (mResp.netOk) {
+                            if (JS_IsFunction(mCtx, onComp)) {
+                                JSValue r = JS_Call(mCtx, onComp, JS_UNDEFINED, 1, &resObj);
+                                if (JS_IsException(r)) JS_FreeValue(mCtx, JS_GetException(mCtx));
+                                JS_FreeValue(mCtx, r);
+                            }
+                            if (JS_IsFunction(mCtx, resolveFn)) {
+                                JSValue r = JS_Call(mCtx, resolveFn, JS_UNDEFINED, 1, &resObj);
+                                JS_FreeValue(mCtx, r);
+                            }
+                        } else {
+                            JS_SetPropertyStr(mCtx, resObj, "error", JS_NewString(mCtx, mResp.errorMsg.c_str()));
+                            JS_SetPropertyStr(mCtx, resObj, "message", JS_NewString(mCtx, mResp.errorMsg.c_str()));
+                            if (JS_IsFunction(mCtx, onErr)) {
+                                JSValue r = JS_Call(mCtx, onErr, JS_UNDEFINED, 1, &resObj);
+                                if (JS_IsException(r)) JS_FreeValue(mCtx, JS_GetException(mCtx));
+                                JS_FreeValue(mCtx, r);
+                            }
+                            if (JS_IsFunction(mCtx, rejectFn)) {
+                                JSValue r = JS_Call(mCtx, rejectFn, JS_UNDEFINED, 1, &resObj);
+                                JS_FreeValue(mCtx, r);
+                            }
+                        }
+                        JS_FreeValue(mCtx, resObj);
+                        JS_FreeValue(mCtx, onComp);
+                        JS_FreeValue(mCtx, onErr);
+                        JS_FreeValue(mCtx, resolveFn);
+                        JS_FreeValue(mCtx, rejectFn);
+                    }
+                    JS_FreeValue(mCtx, slot);
+                }
+                JS_FreeValue(mCtx, map);
+                JS_FreeValue(mCtx, global);
+                JSContext *c1 = nullptr;
+                while (JS_ExecutePendingJob(JS_GetRuntime(mCtx), &c1) > 0) {}
+                dom->markWindowDirty();
+            }
+        };
+        looper->enqueueAt(new StreamDoneTask(ctx, ctxGen, reqKey, std::move(resp), totalBytes),
+                          jquick_get_current_time(), 0);
+    }).detach();
+
+    JSValue handle = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, handle, "id", JS_NewString(ctx, reqKey.c_str()));
+    JS_SetPropertyStr(ctx, handle, "promise", promise);
+    JSValue keyVal = JS_NewString(ctx, reqKey.c_str());
+    JS_SetPropertyStr(ctx, handle, "abort", JS_NewCFunctionData(ctx, js_http_abort_bound, 0, 0, 1, &keyVal));
+    JS_FreeValue(ctx, keyVal);
+    return handle;
+}
+
+JSValue js_http_downloadToFile(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue resolvingFuncs[2] = {JS_UNDEFINED, JS_UNDEFINED};
+    JSValue promise = JS_NewPromiseCapability(ctx, resolvingFuncs);
+
+    HttpRequestSpec spec;
+    JSValue optsVal = JS_UNDEFINED;
+    JSValue cbVal = JS_UNDEFINED;
+    JSValue errCbVal = JS_UNDEFINED;
+    std::string customReqId;
+    parseHttpRequestOptions(ctx, argc, argv, nullptr, true, spec, optsVal, cbVal, errCbVal, customReqId);
+    if (spec.timeoutMs == 0) spec.timeoutMs = 120000L;
+
+    std::string rawDest;
+    JSValue onProgressFn = JS_UNDEFINED;
+    if (JS_IsObject(optsVal)) {
+        rawDest = extractOptStrProp(ctx, optsVal, "dest",
+                                    extractOptStrProp(ctx, optsVal, "path",
+                                                      extractOptStrProp(ctx, optsVal, "filePath", "")));
+        JSValue pf = JS_GetPropertyStr(ctx, optsVal, "onProgress");
+        if (JS_IsFunction(ctx, pf)) onProgressFn = pf;
+        else JS_FreeValue(ctx, pf);
+    }
+
+    std::string resolvedDest = resolveFsPath(ctx, rawDest, true);
+    std::string reqKey = customReqId.empty() ? ("hd" + std::to_string(g_httpReqSeq++)) : customReqId;
+    auto looper = JQuick::getJSLooper(JS_GetRuntime(ctx));
+
+    if (spec.url.empty() || resolvedDest.empty() || !ensureParentDirPosix(resolvedDest) || !looper.get()) {
+        std::string errMsg = spec.url.empty() ? "invalid url" : "EACCES: invalid destination path";
+        JSValue errObj = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, errObj, "statusCode", JS_NewInt32(ctx, 0));
+        JS_SetPropertyStr(ctx, errObj, "status", JS_NewInt32(ctx, 0));
+        JS_SetPropertyStr(ctx, errObj, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, errObj, "aborted", JS_FALSE);
+        JS_SetPropertyStr(ctx, errObj, "error", JS_NewString(ctx, errMsg.c_str()));
+        JS_SetPropertyStr(ctx, errObj, "message", JS_NewString(ctx, errMsg.c_str()));
+        if (JS_IsFunction(ctx, resolvingFuncs[1])) {
+            JSValue r = JS_Call(ctx, resolvingFuncs[1], JS_UNDEFINED, 1, &errObj);
+            JS_FreeValue(ctx, r);
+        }
+        JS_FreeValue(ctx, errObj);
+        JS_FreeValue(ctx, onProgressFn);
+        JS_FreeValue(ctx, resolvingFuncs[0]);
+        JS_FreeValue(ctx, resolvingFuncs[1]);
+
+        JSValue handle = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, handle, "id", JS_NewString(ctx, reqKey.c_str()));
+        JS_SetPropertyStr(ctx, handle, "promise", promise);
+        JSValue keyVal = JS_NewString(ctx, reqKey.c_str());
+        JS_SetPropertyStr(ctx, handle, "abort", JS_NewCFunctionData(ctx, js_http_abort_bound, 0, 0, 1, &keyVal));
+        JS_FreeValue(ctx, keyVal);
+        return handle;
+    }
+
+    spec.cancelFlag = registerHttpCancelFlag(reqKey);
+    DomBridge *domNow = DomBridge::fromContext(ctx);
+    const uint64_t ctxGen = domNow ? domNow->contextGeneration() : 0;
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue map = JS_GetPropertyStr(ctx, global, "__of_http_dl_cbs");
+    if (!JS_IsObject(map)) {
+        JS_FreeValue(ctx, map);
+        map = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, global, "__of_http_dl_cbs", JS_DupValue(ctx, map));
+    }
+    JSValue slot = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, slot, "onProgress", onProgressFn);
+    JS_SetPropertyStr(ctx, slot, "resolve", resolvingFuncs[0]);
+    JS_SetPropertyStr(ctx, slot, "reject", resolvingFuncs[1]);
+    JS_SetPropertyStr(ctx, map, reqKey.c_str(), slot);
+    JS_FreeValue(ctx, map);
+    JS_FreeValue(ctx, global);
+
+    std::thread([looper, ctx, ctxGen, reqKey, rawDest, resolvedDest, spec = std::move(spec)]() mutable {
+        ScopedHttpCancelGuard cancelGuard{reqKey};
+        std::string partPath = resolvedDest + ".part." + std::to_string(getpid());
+        FILE *fp = ::fopen(partPath.c_str(), "wb");
+        size_t bytesWritten = 0;
+        bool ioErr = (fp == nullptr);
+        int64_t lastProgressMs = 0;
+
+        auto postProgress = [&](double received, double total) {
+            class DlProgTask : public JQuick::Task {
+            public:
+                JSContext *mCtx;
+                uint64_t mCtxGen;
+                std::string mKey;
+                double mRecv;
+                double mTotal;
+                DlProgTask(JSContext *c, uint64_t cg, std::string k, double r, double t)
+                    : mCtx(c), mCtxGen(cg), mKey(std::move(k)), mRecv(r), mTotal(t) {}
+                void run() override {
+                    DomBridge *dom = DomBridge::fromContext(mCtx);
+                    if (!dom || dom->contextGeneration() != mCtxGen) return;
+                    JSValue global = JS_GetGlobalObject(mCtx);
+                    JSValue map = JS_GetPropertyStr(mCtx, global, "__of_http_dl_cbs");
+                    if (JS_IsObject(map)) {
+                        JSValue slot = JS_GetPropertyStr(mCtx, map, mKey.c_str());
+                        if (JS_IsObject(slot)) {
+                            JSValue fn = JS_GetPropertyStr(mCtx, slot, "onProgress");
+                            if (JS_IsFunction(mCtx, fn)) {
+                                JSValue ev = JS_NewObject(mCtx);
+                                JS_SetPropertyStr(mCtx, ev, "received", JS_NewFloat64(mCtx, mRecv));
+                                JS_SetPropertyStr(mCtx, ev, "total", JS_NewFloat64(mCtx, mTotal > 0 ? mTotal : 0));
+                                double pct = (mTotal > 0) ? std::min(100.0, (mRecv * 100.0) / mTotal) : -1.0;
+                                JS_SetPropertyStr(mCtx, ev, "percent", JS_NewFloat64(mCtx, pct));
+                                JSValue r = JS_Call(mCtx, fn, JS_UNDEFINED, 1, &ev);
+                                if (JS_IsException(r)) JS_FreeValue(mCtx, JS_GetException(mCtx));
+                                JS_FreeValue(mCtx, r);
+                                JS_FreeValue(mCtx, ev);
+                            }
+                            JS_FreeValue(mCtx, fn);
+                        }
+                        JS_FreeValue(mCtx, slot);
+                    }
+                    JS_FreeValue(mCtx, map);
+                    JS_FreeValue(mCtx, global);
+                    JSContext *c1 = nullptr;
+                    while (JS_ExecutePendingJob(JS_GetRuntime(mCtx), &c1) > 0) {}
+                }
+            };
+            looper->enqueueAt(new DlProgTask(ctx, ctxGen, reqKey, received, total),
+                              jquick_get_current_time(), 0);
+        };
+
+        HttpResponseData resp;
+        if (ioErr) {
+            resp.errorMsg = "EIO: cannot open temporary download file";
+        } else {
+            spec.maxBytes = 0; // allow large downloads up to storage limit
+            resp = HttpCurlApi::instance().performStream(
+                spec,
+                [](int, const std::vector<std::pair<std::string, std::string>> &) {},
+                [&](const char *data, size_t len, double dltotal, double dlnow) -> bool {
+                    if (len > 0 && ::fwrite(data, 1, len, fp) != len) {
+                        ioErr = true;
+                        return false;
+                    }
+                    bytesWritten += len;
+                    struct timespec ts{};
+                    clock_gettime(CLOCK_MONOTONIC, &ts);
+                    int64_t nowMs = static_cast<int64_t>(ts.tv_sec) * 1000LL + ts.tv_nsec / 1000000LL;
+                    if (lastProgressMs == 0 || (nowMs - lastProgressMs) >= 100) {
+                        lastProgressMs = nowMs;
+                        postProgress(dlnow > 0 ? dlnow : static_cast<double>(bytesWritten), dltotal);
+                    }
+                    return true;
+                });
+            ::fflush(fp);
+            ::fsync(fileno(fp));
+            ::fclose(fp);
+            fp = nullptr;
+
+            if (resp.netOk && !ioErr && resp.statusCode >= 200 && resp.statusCode < 300) {
+                if (::rename(partPath.c_str(), resolvedDest.c_str()) != 0) {
+                    resp.netOk = false;
+                    resp.errorMsg = "EIO: failed moving downloaded file into place";
+                    ::unlink(partPath.c_str());
+                } else {
+                    postProgress(static_cast<double>(bytesWritten), static_cast<double>(bytesWritten));
+                }
+            } else {
+                ::unlink(partPath.c_str());
+                if (ioErr && resp.errorMsg.empty()) resp.errorMsg = "EIO: disk write error";
+            }
+        }
+
+        class DlDoneTask : public JQuick::Task {
+        public:
+            JSContext *mCtx;
+            uint64_t mCtxGen;
+            std::string mKey;
+            std::string mRawDest;
+            std::string mResolvedDest;
+            HttpResponseData mResp;
+            size_t mBytesWritten;
+            DlDoneTask(JSContext *c, uint64_t cg, std::string k, std::string rd, std::string resd,
+                       HttpResponseData &&r, size_t bw)
+                : mCtx(c), mCtxGen(cg), mKey(std::move(k)), mRawDest(std::move(rd)),
+                  mResolvedDest(std::move(resd)), mResp(std::move(r)), mBytesWritten(bw) {}
+            void run() override {
+                DomBridge *dom = DomBridge::fromContext(mCtx);
+                if (!dom || dom->contextGeneration() != mCtxGen) return;
+                JSValue global = JS_GetGlobalObject(mCtx);
+                JSValue map = JS_GetPropertyStr(mCtx, global, "__of_http_dl_cbs");
+                if (JS_IsObject(map)) {
+                    JSValue slot = JS_GetPropertyStr(mCtx, map, mKey.c_str());
+                    JSAtom prop = JS_NewAtom(mCtx, mKey.c_str());
+                    JS_DeleteProperty(mCtx, map, prop, 0);
+                    JS_FreeAtom(mCtx, prop);
+                    if (JS_IsObject(slot)) {
+                        JSValue resolveFn = JS_GetPropertyStr(mCtx, slot, "resolve");
+                        JSValue rejectFn = JS_GetPropertyStr(mCtx, slot, "reject");
+                        const bool httpOk = mResp.netOk && mResp.statusCode >= 200 && mResp.statusCode < 300;
+                        JSValue resObj = JS_NewObject(mCtx);
+                        JS_SetPropertyStr(mCtx, resObj, "statusCode", JS_NewInt32(mCtx, mResp.statusCode));
+                        JS_SetPropertyStr(mCtx, resObj, "status", JS_NewInt32(mCtx, mResp.statusCode));
+                        JS_SetPropertyStr(mCtx, resObj, "ok", JS_NewBool(mCtx, httpOk));
+                        JS_SetPropertyStr(mCtx, resObj, "aborted", JS_NewBool(mCtx, mResp.aborted));
+                        JS_SetPropertyStr(mCtx, resObj, "path",
+                                          JS_NewString(mCtx, mRawDest.empty() ? mResolvedDest.c_str() : mRawDest.c_str()));
+                        JS_SetPropertyStr(mCtx, resObj, "resolvedPath", JS_NewString(mCtx, mResolvedDest.c_str()));
+                        JS_SetPropertyStr(mCtx, resObj, "bytesWritten",
+                                          JS_NewFloat64(mCtx, static_cast<double>(mBytesWritten)));
+                        JS_SetPropertyStr(mCtx, resObj, "headers", buildHeadersJsObj(mCtx, mResp.headers));
+                        if (!mResp.netOk) {
+                            JS_SetPropertyStr(mCtx, resObj, "error", JS_NewString(mCtx, mResp.errorMsg.c_str()));
+                            JS_SetPropertyStr(mCtx, resObj, "message", JS_NewString(mCtx, mResp.errorMsg.c_str()));
+                        }
+                        JSValue settleFn = mResp.netOk ? resolveFn : rejectFn;
+                        if (JS_IsFunction(mCtx, settleFn)) {
+                            JSValue r = JS_Call(mCtx, settleFn, JS_UNDEFINED, 1, &resObj);
+                            JS_FreeValue(mCtx, r);
+                        }
+                        JS_FreeValue(mCtx, resObj);
+                        JS_FreeValue(mCtx, resolveFn);
+                        JS_FreeValue(mCtx, rejectFn);
+                    }
+                    JS_FreeValue(mCtx, slot);
+                }
+                JS_FreeValue(mCtx, map);
+                JS_FreeValue(mCtx, global);
+                JSContext *c1 = nullptr;
+                while (JS_ExecutePendingJob(JS_GetRuntime(mCtx), &c1) > 0) {}
+                dom->markWindowDirty();
+            }
+        };
+        looper->enqueueAt(new DlDoneTask(ctx, ctxGen, reqKey, rawDest, resolvedDest, std::move(resp), bytesWritten),
+                          jquick_get_current_time(), 0);
+    }).detach();
+
+    JSValue handle = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, handle, "id", JS_NewString(ctx, reqKey.c_str()));
+    JS_SetPropertyStr(ctx, handle, "promise", promise);
+    JSValue keyVal = JS_NewString(ctx, reqKey.c_str());
+    JS_SetPropertyStr(ctx, handle, "abort", JS_NewCFunctionData(ctx, js_http_abort_bound, 0, 0, 1, &keyVal));
+    JS_FreeValue(ctx, keyVal);
+    return handle;
 }
 
 JSValue js_http_request(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
@@ -3150,14 +4050,168 @@ JSValue js_fs_rmdir(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst
     return js_fs_rm(ctx, thisVal, argc, argv);
 }
 
-JSValue js_fs_rename(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    if (argc < 2) return makeRejectedPromise(ctx, "rename: missing arguments");
+static bool renameFileImpl(JSContext *ctx, int argc, JSValueConst *argv) {
+    if (argc < 2) return false;
     std::string oldP = resolveFsPath(ctx, extractFsPathArg(ctx, argv[0]), true);
     std::string newP = resolveFsPath(ctx, extractFsPathArg(ctx, argv[1]), true);
-    if (oldP.empty() || newP.empty() || !ensureParentDirPosix(newP) || ::rename(oldP.c_str(), newP.c_str()) != 0) {
+    if (oldP.empty() || newP.empty() || !ensureParentDirPosix(newP)) return false;
+    return ::rename(oldP.c_str(), newP.c_str()) == 0;
+}
+
+JSValue js_fs_renameSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    return JS_NewBool(ctx, renameFileImpl(ctx, argc, argv));
+}
+
+JSValue js_fs_rename(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 2) return makeRejectedPromise(ctx, "rename: missing arguments");
+    if (!renameFileImpl(ctx, argc, argv)) {
         return makeRejectedPromise(ctx, "EIO: rename failed");
     }
     return makeResolvedPromise(ctx, JS_TRUE);
+}
+
+static bool copyFileImpl(JSContext *ctx, int argc, JSValueConst *argv, std::string &errOut) {
+    if (argc < 2) { errOut = "copyFile: missing arguments"; return false; }
+    std::string srcP = resolveFsPath(ctx, extractFsPathArg(ctx, argv[0]), false);
+    std::string dstP = resolveFsPath(ctx, extractFsPathArg(ctx, argv[1]), true);
+    if (srcP.empty() || dstP.empty() || !ensureParentDirPosix(dstP)) {
+        errOut = "EACCES: invalid copyFile path";
+        return false;
+    }
+    std::ifstream ifs(srcP, std::ios::binary);
+    if (!ifs) {
+        errOut = "ENOENT: cannot open source file";
+        return false;
+    }
+    std::ofstream ofs(dstP, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        errOut = "EIO: cannot open destination file";
+        return false;
+    }
+    char buf[32768];
+    while (ifs) {
+        ifs.read(buf, sizeof(buf));
+        std::streamsize n = ifs.gcount();
+        if (n > 0) {
+            ofs.write(buf, n);
+            if (!ofs) { errOut = "EIO: copyFile write failed"; return false; }
+        }
+    }
+    ofs.flush();
+    return ofs.good();
+}
+
+JSValue js_fs_copyFileSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string err;
+    return JS_NewBool(ctx, copyFileImpl(ctx, argc, argv, err));
+}
+
+JSValue js_fs_copyFile(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string err;
+    if (!copyFileImpl(ctx, argc, argv, err)) return makeRejectedPromise(ctx, err);
+    return makeResolvedPromise(ctx, JS_TRUE);
+}
+
+static bool readRangeImpl(JSContext *ctx, int argc, JSValueConst *argv, std::vector<uint8_t> &out, std::string &errOut) {
+    out.clear();
+    if (argc < 3) { errOut = "readRange: expected (path, offset, length)"; return false; }
+    std::string raw = extractFsPathArg(ctx, argv[0]);
+    std::string p = resolveFsPath(ctx, raw, false);
+    int64_t offset = 0;
+    int64_t length = 0;
+    JS_ToInt64(ctx, &offset, argv[1]);
+    JS_ToInt64(ctx, &length, argv[2]);
+    if (p.empty() || offset < 0 || length < 0) {
+        errOut = "EINVAL: invalid readRange arguments";
+        return false;
+    }
+    size_t want = static_cast<size_t>(std::min<int64_t>(length, 16LL * 1024LL * 1024LL));
+    int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        errOut = "ENOENT: cannot open file: " + raw;
+        return false;
+    }
+    out.resize(want);
+    size_t got = 0;
+    while (got < want) {
+        ssize_t n = ::pread(fd, out.data() + got, want - got, static_cast<off_t>(offset + static_cast<int64_t>(got)));
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        got += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    out.resize(got);
+    return true;
+}
+
+JSValue js_fs_readRangeSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::vector<uint8_t> buf;
+    std::string err;
+    if (!readRangeImpl(ctx, argc, argv, buf, err)) return JS_UNDEFINED;
+    return JS_NewArrayBufferCopy(ctx, buf.data(), buf.size());
+}
+
+JSValue js_fs_readRange(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::vector<uint8_t> buf;
+    std::string err;
+    if (!readRangeImpl(ctx, argc, argv, buf, err)) return makeRejectedPromise(ctx, err);
+    return makeResolvedPromise(ctx, JS_NewArrayBufferCopy(ctx, buf.data(), buf.size()));
+}
+
+JSValue js_fs_writeRangeSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 3) return JS_NewInt32(ctx, -1);
+    std::string raw = extractFsPathArg(ctx, argv[0]);
+    std::string p = resolveFsPath(ctx, raw, true);
+    int64_t offset = 0;
+    JS_ToInt64(ctx, &offset, argv[1]);
+    if (p.empty() || offset < 0 || !ensureParentDirPosix(p)) return JS_NewInt32(ctx, -1);
+    const uint8_t *ptr = nullptr;
+    size_t len = 0;
+    std::string tmp;
+    const char *cstr = nullptr;
+    if (!extractBinaryData(ctx, argv[2], &ptr, &len, tmp, cstr)) {
+        return JS_NewInt32(ctx, -1);
+    }
+    int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    int64_t written = -1;
+    if (fd >= 0) {
+        size_t done = 0;
+        bool ok = true;
+        while (done < len) {
+            ssize_t n = ::pwrite(fd, ptr + done, len - done, static_cast<off_t>(offset + static_cast<int64_t>(done)));
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
+                ok = false;
+                break;
+            }
+            done += static_cast<size_t>(n);
+        }
+        ::close(fd);
+        if (ok) written = static_cast<int64_t>(done);
+    }
+    if (cstr) JS_FreeCString(ctx, cstr);
+    return JS_NewInt64(ctx, written);
+}
+
+JSValue js_fs_statvfs(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string raw = (argc >= 1) ? extractFsPathArg(ctx, argv[0]) : "data://";
+    if (raw.empty()) raw = "data://";
+    std::string p = resolveFsPath(ctx, raw, false);
+    if (p.empty()) p = "/userdisk";
+    struct statvfs vfs{};
+    if (::statvfs(p.c_str(), &vfs) != 0) {
+        if (::statvfs("/userdisk", &vfs) != 0 && ::statvfs("/", &vfs) != 0) {
+            return JS_NULL;
+        }
+    }
+    const double fr = static_cast<double>(vfs.f_frsize ? vfs.f_frsize : vfs.f_bsize);
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "totalBytes", JS_NewFloat64(ctx, static_cast<double>(vfs.f_blocks) * fr));
+    JS_SetPropertyStr(ctx, obj, "freeBytes", JS_NewFloat64(ctx, static_cast<double>(vfs.f_bfree) * fr));
+    JS_SetPropertyStr(ctx, obj, "availableBytes", JS_NewFloat64(ctx, static_cast<double>(vfs.f_bavail) * fr));
+    return obj;
 }
 
 // ======================= "storage" module =======================
@@ -3339,6 +4393,18 @@ JSValue js_storage_clearSync(JSContext *ctx, JSValueConst, int, JSValueConst *) 
     return JS_UNDEFINED;
 }
 
+JSValue js_storage_keysSync(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    DomBridge *dom = DomBridge::fromContext(ctx);
+    JSValue arr = JS_NewArray(ctx);
+    if (dom) {
+        auto keys = dom->storageKeys();
+        for (uint32_t i = 0; i < keys.size(); ++i) {
+            JS_SetPropertyUint32(ctx, arr, i, JS_NewString(ctx, keys[i].c_str()));
+        }
+    }
+    return arr;
+}
+
 // ======================= "crypto" module (RFC 1321 MD5 + Hash class) =======================
 struct Md5Ctx {
     uint32_t state[4];
@@ -3428,7 +4494,7 @@ struct Md5Ctx {
         }
     }
 
-    std::string finalHex() {
+    void finalRaw(uint8_t out[16]) {
         uint64_t totalBits = countBytes * 8ULL;
         uint8_t pad = 0x80;
         update(&pad, 1);
@@ -3437,22 +4503,303 @@ struct Md5Ctx {
         uint8_t lenBytes[8];
         for (int i = 0; i < 8; ++i) lenBytes[i] = static_cast<uint8_t>((totalBits >> (8 * i)) & 0xffU);
         update(lenBytes, 8);
-        static const char kHex[] = "0123456789abcdef";
-        std::string out(32, '0');
         for (int i = 0; i < 4; ++i) {
             uint32_t w = state[i];
             for (int b = 0; b < 4; ++b) {
-                uint8_t byte = static_cast<uint8_t>((w >> (8 * b)) & 0xffU);
-                out[(i * 4 + b) * 2] = kHex[(byte >> 4) & 0xf];
-                out[(i * 4 + b) * 2 + 1] = kHex[byte & 0xf];
+                out[i * 4 + b] = static_cast<uint8_t>((w >> (8 * b)) & 0xffU);
             }
+        }
+    }
+
+    std::string finalHex() {
+        uint8_t raw[16];
+        finalRaw(raw);
+        static const char kHex[] = "0123456789abcdef";
+        std::string out(32, '0');
+        for (int i = 0; i < 16; ++i) {
+            out[i * 2] = kHex[(raw[i] >> 4) & 0xf];
+            out[i * 2 + 1] = kHex[raw[i] & 0xf];
         }
         return out;
     }
 };
 
+struct Sha1Ctx {
+    uint32_t state[5];
+    uint64_t countBytes;
+    uint8_t buffer[64];
+
+    void init() {
+        state[0] = 0x67452301U;
+        state[1] = 0xEFCDAB89U;
+        state[2] = 0x98BADCFEU;
+        state[3] = 0x10325476U;
+        state[4] = 0xC3D2E1F0U;
+        countBytes = 0;
+        memset(buffer, 0, sizeof(buffer));
+    }
+
+    static uint32_t rotl(uint32_t x, uint32_t n) { return (x << n) | (x >> (32U - n)); }
+
+    void transform(const uint8_t block[64]) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) |
+                   (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+                   (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
+                   static_cast<uint32_t>(block[i * 4 + 3]);
+        }
+        for (int i = 16; i < 80; ++i) {
+            w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        }
+        uint32_t a = state[0], b = state[1], c = state[2], d = state[3], e = state[4];
+        for (int i = 0; i < 80; ++i) {
+            uint32_t f = 0, k = 0;
+            if (i < 20) {
+                f = (b & c) | ((~b) & d);
+                k = 0x5A827999U;
+            } else if (i < 40) {
+                f = b ^ c ^ d;
+                k = 0x6ED9EBA1U;
+            } else if (i < 60) {
+                f = (b & c) | (b & d) | (c & d);
+                k = 0x8F1BBCDCU;
+            } else {
+                f = b ^ c ^ d;
+                k = 0xCA62C1D6U;
+            }
+            uint32_t tmp = rotl(a, 5) + f + e + k + w[i];
+            e = d;
+            d = c;
+            c = rotl(b, 30);
+            b = a;
+            a = tmp;
+        }
+        state[0] += a;
+        state[1] += b;
+        state[2] += c;
+        state[3] += d;
+        state[4] += e;
+    }
+
+    void update(const uint8_t *data, size_t len) {
+        size_t idx = static_cast<size_t>(countBytes & 63U);
+        countBytes += len;
+        size_t i = 0;
+        if (idx > 0 && idx + len >= 64U) {
+            size_t part = 64U - idx;
+            memcpy(buffer + idx, data, part);
+            transform(buffer);
+            i = part;
+            idx = 0;
+        }
+        while (i + 64U <= len) {
+            transform(data + i);
+            i += 64U;
+        }
+        if (i < len) {
+            memcpy(buffer + idx, data + i, len - i);
+        }
+    }
+
+    void finalRaw(uint8_t out[20]) {
+        uint64_t totalBits = countBytes * 8ULL;
+        uint8_t pad = 0x80;
+        update(&pad, 1);
+        uint8_t zero = 0x00;
+        while ((countBytes & 63U) != 56U) update(&zero, 1);
+        uint8_t lenBytes[8];
+        for (int i = 0; i < 8; ++i) lenBytes[i] = static_cast<uint8_t>((totalBits >> (56 - 8 * i)) & 0xffU);
+        update(lenBytes, 8);
+        for (int i = 0; i < 5; ++i) {
+            out[i * 4] = static_cast<uint8_t>((state[i] >> 24) & 0xffU);
+            out[i * 4 + 1] = static_cast<uint8_t>((state[i] >> 16) & 0xffU);
+            out[i * 4 + 2] = static_cast<uint8_t>((state[i] >> 8) & 0xffU);
+            out[i * 4 + 3] = static_cast<uint8_t>(state[i] & 0xffU);
+        }
+    }
+};
+
+struct Sha256Ctx {
+    uint32_t state[8];
+    uint64_t countBytes;
+    uint8_t buffer[64];
+
+    void init() {
+        state[0] = 0x6a09e667U; state[1] = 0xbb67ae85U;
+        state[2] = 0x3c6ef372U; state[3] = 0xa54ff53aU;
+        state[4] = 0x510e527fU; state[5] = 0x9b05688cU;
+        state[6] = 0x1f83d9abU; state[7] = 0x5be0cd19U;
+        countBytes = 0;
+        memset(buffer, 0, sizeof(buffer));
+    }
+
+    static uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32U - n)); }
+
+    void transform(const uint8_t block[64]) {
+        static const uint32_t kK[64] = {
+            0x428a2f98U,0x71374491U,0xb5c0fbcfU,0xe9b5dba5U,0x3956c25bU,0x59f111f1U,0x923f82a4U,0xab1c5ed5U,
+            0xd807aa98U,0x12835b01U,0x243185beU,0x550c7dc3U,0x72be5d74U,0x80deb1feU,0x9bdc06a7U,0xc19bf174U,
+            0xe49b69c1U,0xefbe4786U,0x0fc19dc6U,0x240ca1ccU,0x2de92c6fU,0x4a7484aaU,0x5cb0a9dcU,0x76f988daU,
+            0x983e5152U,0xa831c66dU,0xb00327c8U,0xbf597fc7U,0xc6e00bf3U,0xd5a79147U,0x06ca6351U,0x14292967U,
+            0x27b70a85U,0x2e1b2138U,0x4d2c6dfcU,0x53380d13U,0x650a7354U,0x766a0abbU,0x81c2c92eU,0x92722c85U,
+            0xa2bfe8a1U,0xa81a664bU,0xc24b8b70U,0xc76c51a3U,0xd192e819U,0xd6990624U,0xf40e3585U,0x106aa070U,
+            0x19a4c116U,0x1e376c08U,0x2748774cU,0x34b0bcb5U,0x391c0cb3U,0x4ed8aa4aU,0x5b9cca4fU,0x682e6ff3U,
+            0x748f82eeU,0x78a5636fU,0x84c87814U,0x8cc70208U,0x90befffaU,0xa4506cebU,0xbef9a3f7U,0xc67178f2U,
+        };
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) |
+                   (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+                   (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
+                   static_cast<uint32_t>(block[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t temp1 = h + S1 + ch + kK[i] + w[i];
+            uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t temp2 = S0 + maj;
+            h = g; g = f; f = e; e = d + temp1;
+            d = c; c = b; b = a; a = temp1 + temp2;
+        }
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+    }
+
+    void update(const uint8_t *data, size_t len) {
+        size_t idx = static_cast<size_t>(countBytes & 63U);
+        countBytes += len;
+        size_t i = 0;
+        if (idx > 0 && idx + len >= 64U) {
+            size_t part = 64U - idx;
+            memcpy(buffer + idx, data, part);
+            transform(buffer);
+            i = part;
+            idx = 0;
+        }
+        while (i + 64U <= len) {
+            transform(data + i);
+            i += 64U;
+        }
+        if (i < len) {
+            memcpy(buffer + idx, data + i, len - i);
+        }
+    }
+
+    void finalRaw(uint8_t out[32]) {
+        uint64_t totalBits = countBytes * 8ULL;
+        uint8_t pad = 0x80;
+        update(&pad, 1);
+        uint8_t zero = 0x00;
+        while ((countBytes & 63U) != 56U) update(&zero, 1);
+        uint8_t lenBytes[8];
+        for (int i = 0; i < 8; ++i) lenBytes[i] = static_cast<uint8_t>((totalBits >> (56 - 8 * i)) & 0xffU);
+        update(lenBytes, 8);
+        for (int i = 0; i < 8; ++i) {
+            out[i * 4] = static_cast<uint8_t>((state[i] >> 24) & 0xffU);
+            out[i * 4 + 1] = static_cast<uint8_t>((state[i] >> 16) & 0xffU);
+            out[i * 4 + 2] = static_cast<uint8_t>((state[i] >> 8) & 0xffU);
+            out[i * 4 + 3] = static_cast<uint8_t>(state[i] & 0xffU);
+        }
+    }
+};
+
+static std::string bytesToHex(const uint8_t *data, size_t len) {
+    static const char kHex[] = "0123456789abcdef";
+    std::string out(len * 2, '0');
+    for (size_t i = 0; i < len; ++i) {
+        out[i * 2] = kHex[(data[i] >> 4) & 0xf];
+        out[i * 2 + 1] = kHex[data[i] & 0xf];
+    }
+    return out;
+}
+
+static std::string bytesToBase64(const uint8_t *data, size_t len) {
+    static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t b0 = data[i];
+        bool has1 = (i + 1) < len;
+        bool has2 = (i + 2) < len;
+        uint32_t b1 = has1 ? data[i + 1] : 0;
+        uint32_t b2 = has2 ? data[i + 2] : 0;
+        uint32_t t = (b0 << 16) | (b1 << 8) | b2;
+        out.push_back(kB64[(t >> 18) & 0x3f]);
+        out.push_back(kB64[(t >> 12) & 0x3f]);
+        out.push_back(has1 ? kB64[(t >> 6) & 0x3f] : '=');
+        out.push_back(has2 ? kB64[t & 0x3f] : '=');
+    }
+    return out;
+}
+
+static JSValue encodeDigestValue(JSContext *ctx, const uint8_t *raw, size_t len, const std::string &enc) {
+    if (enc == "buffer" || enc == "arraybuffer" || enc == "binary") {
+        return JS_NewArrayBufferCopy(ctx, raw, len);
+    }
+    if (enc == "base64") {
+        std::string b64 = bytesToBase64(raw, len);
+        return JS_NewStringLen(ctx, b64.data(), b64.size());
+    }
+    std::string hex = bytesToHex(raw, len);
+    return JS_NewStringLen(ctx, hex.data(), hex.size());
+}
+
+static std::string normalizeHashAlg(const std::string &raw) {
+    std::string out;
+    for (unsigned char ch : raw) {
+        if (ch == '-' || ch == '_') continue;
+        out.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    if (out == "sha1" || out == "sha256" || out == "md5") return out;
+    return "md5";
+}
+
 static JSClassID g_hashClassId = 0;
-struct HashWrap { Md5Ctx md5; };
+struct HashWrap {
+    std::string alg = "md5";
+    Md5Ctx md5;
+    Sha1Ctx sha1;
+    Sha256Ctx sha256;
+
+    void init(const std::string &a) {
+        alg = normalizeHashAlg(a);
+        md5.init();
+        sha1.init();
+        sha256.init();
+    }
+
+    void update(const uint8_t *data, size_t len) {
+        if (alg == "sha256") sha256.update(data, len);
+        else if (alg == "sha1") sha1.update(data, len);
+        else md5.update(data, len);
+    }
+
+    size_t finishCopy(uint8_t out[32]) const {
+        if (alg == "sha256") {
+            Sha256Ctx c = sha256;
+            c.finalRaw(out);
+            return 32;
+        }
+        if (alg == "sha1") {
+            Sha1Ctx c = sha1;
+            c.finalRaw(out);
+            return 20;
+        }
+        Md5Ctx c = md5;
+        c.finalRaw(out);
+        return 16;
+    }
+};
 static void hashFinalizer(JSRuntime *, JSValue val) {
     if (auto *hw = static_cast<HashWrap *>(JS_GetOpaque(val, g_hashClassId))) delete hw;
 }
@@ -3466,46 +4813,177 @@ static void ensureHashClassRegistered(JSContext *ctx) {
     }
 }
 
-static bool computeFileMd5Hex(const std::string &path, std::string &outHex) {
+static bool computeFileHashRaw(const std::string &path, const std::string &alg, uint8_t out[32], size_t &outLen) {
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) return false;
-    Md5Ctx md5;
-    md5.init();
+    HashWrap hw;
+    hw.init(alg);
     uint8_t buf[16384];
     while (ifs) {
         ifs.read(reinterpret_cast<char *>(buf), sizeof(buf));
         std::streamsize n = ifs.gcount();
-        if (n > 0) md5.update(buf, static_cast<size_t>(n));
+        if (n > 0) hw.update(buf, static_cast<size_t>(n));
     }
-    outHex = md5.finalHex();
+    outLen = hw.finishCopy(out);
     return true;
 }
 
-JSValue js_crypto_md5(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    Md5Ctx md5;
-    md5.init();
+static void hmacSha256Raw(const uint8_t *key, size_t keyLen, const uint8_t *data, size_t dataLen, uint8_t out[32]) {
+    uint8_t kBlock[64];
+    memset(kBlock, 0, sizeof(kBlock));
+    if (keyLen > 64) {
+        Sha256Ctx kc;
+        kc.init();
+        kc.update(key, keyLen);
+        kc.finalRaw(kBlock);
+    } else if (keyLen > 0) {
+        memcpy(kBlock, key, keyLen);
+    }
+    uint8_t iPad[64], oPad[64];
+    for (int i = 0; i < 64; ++i) {
+        iPad[i] = static_cast<uint8_t>(kBlock[i] ^ 0x36U);
+        oPad[i] = static_cast<uint8_t>(kBlock[i] ^ 0x5cU);
+    }
+    uint8_t inner[32];
+    Sha256Ctx ic;
+    ic.init();
+    ic.update(iPad, 64);
+    if (dataLen > 0) ic.update(data, dataLen);
+    ic.finalRaw(inner);
+
+    Sha256Ctx oc;
+    oc.init();
+    oc.update(oPad, 64);
+    oc.update(inner, 32);
+    oc.finalRaw(out);
+}
+
+static JSValue hashOneShotImpl(JSContext *ctx, const std::string &alg, int argc, JSValueConst *argv) {
+    HashWrap hw;
+    hw.init(alg);
     if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
         const uint8_t *ptr = nullptr;
         size_t len = 0;
         std::string tmp;
         const char *cstr = nullptr;
         if (extractBinaryData(ctx, argv[0], &ptr, &len, tmp, cstr)) {
-            if (len > 0) md5.update(ptr, len);
+            if (len > 0) hw.update(ptr, len);
             if (cstr) JS_FreeCString(ctx, cstr);
         }
     }
-    std::string hex = md5.finalHex();
-    return JS_NewString(ctx, hex.c_str());
+    std::string enc = "hex";
+    if (argc >= 2 && JS_IsString(argv[1])) {
+        const char *es = JS_ToCString(ctx, argv[1]);
+        if (es) { enc = es; JS_FreeCString(ctx, es); }
+    }
+    uint8_t raw[32];
+    size_t rawLen = hw.finishCopy(raw);
+    return encodeDigestValue(ctx, raw, rawLen, enc);
+}
+
+JSValue js_crypto_md5(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    return hashOneShotImpl(ctx, "md5", argc, argv);
+}
+
+JSValue js_crypto_sha1(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    return hashOneShotImpl(ctx, "sha1", argc, argv);
+}
+
+JSValue js_crypto_sha256(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    return hashOneShotImpl(ctx, "sha256", argc, argv);
+}
+
+JSValue js_crypto_hmacSha256(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 2) return JS_NewString(ctx, "");
+    const uint8_t *kPtr = nullptr, *dPtr = nullptr;
+    size_t kLen = 0, dLen = 0;
+    std::string kTmp, dTmp;
+    const char *kCstr = nullptr, *dCstr = nullptr;
+    if (!extractBinaryData(ctx, argv[0], &kPtr, &kLen, kTmp, kCstr)) {
+        return JS_NewString(ctx, "");
+    }
+    if (!extractBinaryData(ctx, argv[1], &dPtr, &dLen, dTmp, dCstr)) {
+        if (kCstr) JS_FreeCString(ctx, kCstr);
+        return JS_NewString(ctx, "");
+    }
+    uint8_t out[32];
+    hmacSha256Raw(kPtr, kLen, dPtr, dLen, out);
+    if (kCstr) JS_FreeCString(ctx, kCstr);
+    if (dCstr) JS_FreeCString(ctx, dCstr);
+
+    std::string enc = "hex";
+    if (argc >= 3 && JS_IsString(argv[2])) {
+        const char *es = JS_ToCString(ctx, argv[2]);
+        if (es) { enc = es; JS_FreeCString(ctx, es); }
+    }
+    return encodeDigestValue(ctx, out, 32, enc);
+}
+
+JSValue js_crypto_randomBytes(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    int32_t n = 16;
+    if (argc >= 1) JS_ToInt32(ctx, &n, argv[0]);
+    n = std::clamp<int32_t>(n, 0, 65536);
+    std::vector<uint8_t> buf(static_cast<size_t>(n), 0);
+    if (n > 0) {
+        int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        size_t got = 0;
+        if (fd >= 0) {
+            while (got < buf.size()) {
+                ssize_t r = ::read(fd, buf.data() + got, buf.size() - got);
+                if (r <= 0) break;
+                got += static_cast<size_t>(r);
+            }
+            ::close(fd);
+        }
+        if (got < buf.size()) {
+            uint64_t seed = static_cast<uint64_t>(std::time(nullptr)) ^
+                            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ctx));
+            for (size_t i = got; i < buf.size(); ++i) {
+                seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+                buf[i] = static_cast<uint8_t>((seed >> 32) & 0xffU);
+            }
+        }
+    }
+    return JS_NewArrayBufferCopy(ctx, buf.data(), buf.size());
+}
+
+JSValue js_crypto_randomUUID(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    uint8_t b[16] = {};
+    int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        size_t got = 0;
+        while (got < sizeof(b)) {
+            ssize_t r = ::read(fd, b + got, sizeof(b) - got);
+            if (r <= 0) break;
+            got += static_cast<size_t>(r);
+        }
+        ::close(fd);
+    }
+    b[6] = static_cast<uint8_t>((b[6] & 0x0fU) | 0x40U);
+    b[8] = static_cast<uint8_t>((b[8] & 0x3fU) | 0x80U);
+    char out[40];
+    snprintf(out, sizeof(out),
+             "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+             b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    return JS_NewString(ctx, out);
 }
 
 JSValue js_crypto_hashFile(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     if (argc < 1) return makeRejectedPromise(ctx, "hashFile: missing path");
     std::string raw = extractFsPathArg(ctx, argv[0]);
     std::string p = resolveFsPath(ctx, raw, false);
-    std::string hex;
-    if (!computeFileMd5Hex(p, hex)) {
+    std::string alg = "md5";
+    if (argc >= 2 && JS_IsString(argv[1])) {
+        const char *as = JS_ToCString(ctx, argv[1]);
+        if (as) { alg = as; JS_FreeCString(ctx, as); }
+    }
+    uint8_t rawHash[32];
+    size_t rawLen = 0;
+    if (!computeFileHashRaw(p, alg, rawHash, rawLen)) {
         return makeRejectedPromise(ctx, "ENOENT: cannot hash file: " + raw);
     }
+    std::string hex = bytesToHex(rawHash, rawLen);
     return makeResolvedPromise(ctx, JS_NewString(ctx, hex.c_str()));
 }
 
@@ -3517,22 +4995,27 @@ JSValue js_hash_update(JSContext *ctx, JSValueConst thisVal, int argc, JSValueCo
         std::string tmp;
         const char *cstr = nullptr;
         if (extractBinaryData(ctx, argv[0], &ptr, &len, tmp, cstr)) {
-            if (len > 0) hw->md5.update(ptr, len);
+            if (len > 0) hw->update(ptr, len);
             if (cstr) JS_FreeCString(ctx, cstr);
         }
     }
     return JS_DupValue(ctx, thisVal);
 }
 
-JSValue js_hash_digest(JSContext *ctx, JSValueConst thisVal, int, JSValueConst *) {
+JSValue js_hash_digest(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
     auto *hw = static_cast<HashWrap *>(JS_GetOpaque(thisVal, g_hashClassId));
     if (!hw) return JS_NewString(ctx, "");
-    Md5Ctx copy = hw->md5;
-    std::string hex = copy.finalHex();
-    return JS_NewString(ctx, hex.c_str());
+    std::string enc = "hex";
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        const char *es = JS_ToCString(ctx, argv[0]);
+        if (es) { enc = es; JS_FreeCString(ctx, es); }
+    }
+    uint8_t raw[32];
+    size_t rawLen = hw->finishCopy(raw);
+    return encodeDigestValue(ctx, raw, rawLen, enc);
 }
 
-JSValue js_hash_ctor(JSContext *ctx, JSValueConst newTarget, int, JSValueConst *) {
+JSValue js_hash_ctor(JSContext *ctx, JSValueConst newTarget, int argc, JSValueConst *argv) {
     ensureHashClassRegistered(ctx);
     JSValue proto = JS_IsUndefined(newTarget) ? JS_UNDEFINED : JS_GetPropertyStr(ctx, newTarget, "prototype");
     JSValue obj = JS_IsObject(proto)
@@ -3540,12 +5023,17 @@ JSValue js_hash_ctor(JSContext *ctx, JSValueConst newTarget, int, JSValueConst *
         : JS_NewObjectClass(ctx, g_hashClassId);
     JS_FreeValue(ctx, proto);
     if (JS_IsException(obj)) return obj;
+    std::string alg = "md5";
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        const char *as = JS_ToCString(ctx, argv[0]);
+        if (as) { alg = as; JS_FreeCString(ctx, as); }
+    }
     auto *hw = new HashWrap();
-    hw->md5.init();
+    hw->init(alg);
     JS_SetOpaque(obj, hw);
     JS_SetPropertyStr(ctx, obj, "update", JS_NewCFunction(ctx, js_hash_update, "update", 1));
     JS_SetPropertyStr(ctx, obj, "digest", JS_NewCFunction(ctx, js_hash_digest, "digest", 1));
-    JS_SetPropertyStr(ctx, obj, "hashFile", JS_NewCFunction(ctx, js_crypto_hashFile, "hashFile", 1));
+    JS_SetPropertyStr(ctx, obj, "hashFile", JS_NewCFunction(ctx, js_crypto_hashFile, "hashFile", 2));
     return obj;
 }
 
@@ -3607,6 +5095,48 @@ JSValue js_zip_ctor(JSContext *ctx, JSValueConst newTarget, int argc, JSValueCon
 JSValue js_zip_unzip(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     if (argc < 2) return makeRejectedPromise(ctx, "unzip: missing zipPath or destDir");
     return extractZipPromise(ctx, extractFsPathArg(ctx, argv[0]), extractFsPathArg(ctx, argv[1]));
+}
+
+JSValue js_zip_packDir(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 2) return makeRejectedPromise(ctx, "packDir: missing srcDir or outZipPath");
+    std::string srcDir = resolveFsPath(ctx, extractFsPathArg(ctx, argv[0]), false);
+    std::string outZip = resolveFsPath(ctx, extractFsPathArg(ctx, argv[1]), true);
+    if (srcDir.empty() || outZip.empty()) {
+        return makeRejectedPromise(ctx, "EACCES: invalid packDir path");
+    }
+    int fileCount = 0;
+    size_t byteSize = 0;
+    std::string err;
+    if (!PackageManager::packDirectoryToZip(srcDir, outZip, fileCount, byteSize, err)) {
+        return makeRejectedPromise(ctx, err.empty() ? "zip: packDir failed" : err);
+    }
+    JSValue res = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, res, "ok", JS_TRUE);
+    JS_SetPropertyStr(ctx, res, "fileCount", JS_NewInt32(ctx, fileCount));
+    JS_SetPropertyStr(ctx, res, "byteSize", JS_NewFloat64(ctx, static_cast<double>(byteSize)));
+    return makeResolvedPromise(ctx, res);
+}
+
+JSValue js_zip_list(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return makeRejectedPromise(ctx, "zip.list: missing zipPath");
+    std::string zipPath = resolveFsPath(ctx, extractFsPathArg(ctx, argv[0]), false);
+    if (zipPath.empty()) return makeRejectedPromise(ctx, "zip.list: invalid path");
+    std::vector<PackageManager::ZipEntrySummary> entries;
+    std::string err;
+    if (!PackageManager::listZipEntries(zipPath, entries, err)) {
+        return makeRejectedPromise(ctx, err.empty() ? "zip.list failed" : err);
+    }
+    JSValue arr = JS_NewArray(ctx);
+    for (uint32_t i = 0; i < entries.size(); ++i) {
+        const auto &e = entries[i];
+        JSValue item = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, item, "name", JS_NewString(ctx, e.name.c_str()));
+        JS_SetPropertyStr(ctx, item, "size", JS_NewFloat64(ctx, static_cast<double>(e.uncompressedSize)));
+        JS_SetPropertyStr(ctx, item, "compressedSize", JS_NewFloat64(ctx, static_cast<double>(e.compressedSize)));
+        JS_SetPropertyStr(ctx, item, "isDirectory", JS_NewBool(ctx, e.isDirectory));
+        JS_SetPropertyUint32(ctx, arr, i, item);
+    }
+    return makeResolvedPromise(ctx, arr);
 }
 
 // ======================= "sqlite3" module (dlopen libsqlite3.so.0) =======================
@@ -4688,6 +6218,13 @@ JSModuleDef *loadFsModule(JSContext *ctx, const char *name) {
         {"unlinkSync", js_fs_unlinkSync, 1},
         {"rmdir", js_fs_rmdir, 2},
         {"rename", js_fs_rename, 2},
+        {"renameSync", js_fs_renameSync, 2},
+        {"copyFile", js_fs_copyFile, 2},
+        {"copyFileSync", js_fs_copyFileSync, 2},
+        {"readRange", js_fs_readRange, 3},
+        {"readRangeSync", js_fs_readRangeSync, 3},
+        {"writeRangeSync", js_fs_writeRangeSync, 3},
+        {"statvfs", js_fs_statvfs, 1},
     };
     return buildSimpleCModule(ctx, name, kEntries, "FS");
 }
@@ -4703,6 +6240,8 @@ JSModuleDef *loadStorageModule(JSContext *ctx, const char *name) {
         {"setItem", js_storage_setItemSync, 2},
         {"removeItem", js_storage_removeItemSync, 1},
         {"clear", js_storage_clearSync, 0},
+        {"keysSync", js_storage_keysSync, 0},
+        {"getKeysSync", js_storage_keysSync, 0},
     };
     return buildSimpleCModule(ctx, name, kEntries, "Storage");
 }
@@ -4710,6 +6249,11 @@ JSModuleDef *loadStorageModule(JSContext *ctx, const char *name) {
 JSModuleDef *loadCryptoModule(JSContext *ctx, const char *name) {
     static const ExportEntry kEntries[] = {
         {"md5", js_crypto_md5, 1},
+        {"sha1", js_crypto_sha1, 2},
+        {"sha256", js_crypto_sha256, 2},
+        {"hmacSha256", js_crypto_hmacSha256, 3},
+        {"randomBytes", js_crypto_randomBytes, 1},
+        {"randomUUID", js_crypto_randomUUID, 0},
         {"hashFile", js_crypto_hashFile, 2},
         {"createHash", js_crypto_createHash, 1},
     };
@@ -4720,6 +6264,9 @@ JSModuleDef *loadZipModule(JSContext *ctx, const char *name) {
     static const ExportEntry kEntries[] = {
         {"unzip", js_zip_unzip, 2},
         {"extract", js_zip_unzip, 2},
+        {"packDir", js_zip_packDir, 2},
+        {"zip", js_zip_packDir, 2},
+        {"list", js_zip_list, 1},
     };
     return buildSimpleCModule(ctx, name, kEntries, "ZipFile", js_zip_ctor, 1);
 }
@@ -4751,6 +6298,9 @@ JSModuleDef *loadHttpModule(JSContext *ctx, const char *name) {
         {"fetch", js_http_request, 2},
         {"get", js_http_get, 2},
         {"post", js_http_post, 3},
+        {"requestStream", js_http_requestStream, 2},
+        {"downloadToFile", js_http_downloadToFile, 1},
+        {"abort", js_http_abort, 1},
         {"on", js_noop_stub, 2},
         {"off", js_noop_stub, 2},
     };
@@ -6752,6 +8302,575 @@ JSValue js_openfalcon_switchToStockRuntime(JSContext *ctx, JSValueConst, int, JS
     return obj;
 }
 
+// ---------- Clipboard / WakeLock / IME / Memory / Broadcast / Dev Inspector ----------
+
+static std::mutex g_clipboardMutex;
+static std::string g_clipboardText;
+static constexpr const char *kClipboardMirrorPath = "/tmp/openfalcon_clipboard.txt";
+static constexpr size_t kClipboardMaxBytes = 65536;
+
+static std::string readClipboardLocked() {
+    std::ifstream ifs(kClipboardMirrorPath, std::ios::binary);
+    if (ifs) {
+        std::string buf(kClipboardMaxBytes, '\0');
+        ifs.read(&buf[0], static_cast<std::streamsize>(kClipboardMaxBytes));
+        buf.resize(static_cast<size_t>(ifs.gcount()));
+        g_clipboardText = buf;
+    }
+    return g_clipboardText;
+}
+
+static bool writeClipboardLocked(const std::string &text) {
+    g_clipboardText = text.size() > kClipboardMaxBytes ? text.substr(0, kClipboardMaxBytes) : text;
+    std::ofstream ofs(kClipboardMirrorPath, std::ios::binary | std::ios::trunc);
+    if (ofs) {
+        ofs.write(g_clipboardText.data(), static_cast<std::streamsize>(g_clipboardText.size()));
+    }
+    return true;
+}
+
+JSValue js_openfalcon_getClipboardText(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    std::lock_guard<std::mutex> lk(g_clipboardMutex);
+    const std::string txt = readClipboardLocked();
+    return JS_NewStringLen(ctx, txt.data(), txt.size());
+}
+
+JSValue js_openfalcon_setClipboardText(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_FALSE;
+    const char *cs = JS_ToCString(ctx, argv[0]);
+    if (!cs) return JS_FALSE;
+    std::string text(cs);
+    JS_FreeCString(ctx, cs);
+    std::lock_guard<std::mutex> lk(g_clipboardMutex);
+    return JS_NewBool(ctx, writeClipboardLocked(text));
+}
+
+JSValue js_openfalcon_clearClipboard(JSContext *, JSValueConst, int, JSValueConst *) {
+    std::lock_guard<std::mutex> lk(g_clipboardMutex);
+    g_clipboardText.clear();
+    std::remove(kClipboardMirrorPath);
+    return JS_TRUE;
+}
+
+JSValue js_openfalcon_setKeepScreenOn(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!g_hooks.setKeepScreenOn) return JS_FALSE;
+    const bool keepOn = (argc > 0) ? (JS_ToBool(ctx, argv[0]) > 0) : true;
+    std::string caller = JQuick::getAppid(ctx);
+    if (caller.empty()) caller = "app";
+    return JS_NewBool(ctx, g_hooks.setKeepScreenOn(caller, keepOn));
+}
+
+JSValue js_openfalcon_isKeepScreenOn(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    if (!g_hooks.isKeepScreenOn) return JS_FALSE;
+    std::string caller = JQuick::getAppid(ctx);
+    if (caller.empty()) caller = "app";
+    return JS_NewBool(ctx, g_hooks.isKeepScreenOn(caller));
+}
+
+static int parseImeInitialPage(JSContext *ctx, JSValueConst opts) {
+    int initialPage = 0;
+    JSValue caps = JS_GetPropertyStr(ctx, opts, "capsLockSwitchOn");
+    if (JS_ToBool(ctx, caps) > 0) initialPage = 1;
+    JS_FreeValue(ctx, caps);
+
+    JSValue itv = JS_GetPropertyStr(ctx, opts, "inputType");
+    if (JS_IsString(itv)) {
+        const char *s = JS_ToCString(ctx, itv);
+        if (s) {
+            if (std::strcmp(s, "number") == 0 || std::strcmp(s, "digit") == 0 ||
+                std::strcmp(s, "phone") == 0 || std::strcmp(s, "tel") == 0) {
+                initialPage = 2;
+            } else if (std::strcmp(s, "password") == 0 || std::strcmp(s, "ascii") == 0 ||
+                       std::strcmp(s, "email") == 0 || std::strcmp(s, "url") == 0) {
+                initialPage = 3;
+            }
+            JS_FreeCString(ctx, s);
+        }
+    }
+    JS_FreeValue(ctx, itv);
+
+    JSValue kmv = JS_GetPropertyStr(ctx, opts, "keyboardMode");
+    if (JS_IsString(kmv)) {
+        const char *s = JS_ToCString(ctx, kmv);
+        if (s) {
+            if (std::strcmp(s, "pinyin9") == 0) initialPage = 4;
+            else if (std::strcmp(s, "pinyin26") == 0) initialPage = 5;
+            JS_FreeCString(ctx, s);
+        }
+    }
+    JS_FreeValue(ctx, kmv);
+    return initialPage;
+}
+
+JSValue js_openfalcon_openIme(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *domCheck = DomBridge::fromContext(ctx);
+    if (!g_win || !domCheck || !domCheck->isForeground()) {
+        return makeRejectedPromise(ctx, "openIme: foreground window unavailable");
+    }
+    const uint64_t ctxGen = domCheck->contextGeneration();
+
+    std::string initText;
+    std::string placeholder = "输入文字...";
+    int32_t maxLen = -1;
+    int initialPage = 0;
+    if (argc > 0 && JS_IsObject(argv[0])) {
+        initText = extractOptStrProp(ctx, argv[0], "text", "");
+        placeholder = extractOptStrProp(ctx, argv[0], "placeholder", placeholder.c_str());
+        JSValue mv = JS_GetPropertyStr(ctx, argv[0], "maxLength");
+        if (!JS_IsNumber(mv)) {
+            JS_FreeValue(ctx, mv);
+            mv = JS_GetPropertyStr(ctx, argv[0], "maxlength");
+        }
+        if (JS_IsNumber(mv)) JS_ToInt32(ctx, &maxLen, mv);
+        JS_FreeValue(ctx, mv);
+        initialPage = parseImeInitialPage(ctx, argv[0]);
+    }
+
+    char uuidBuf[40];
+    snprintf(uuidBuf, sizeof(uuidBuf), "pime0000-0000-4000-8000-%012llx",
+             static_cast<unsigned long long>(g_imeSeq++));
+    std::string uuid(uuidBuf);
+
+    JSValue resolving[2] = {JS_UNDEFINED, JS_UNDEFINED};
+    JSValue promise = JS_NewPromiseCapability(ctx, resolving);
+    if (JS_IsException(promise)) {
+        return promise;
+    }
+
+    JSValue gObj = JS_GetGlobalObject(ctx);
+    JSValue cbMap = JS_GetPropertyStr(ctx, gObj, "__of_ime_promise_cb");
+    if (!JS_IsObject(cbMap)) {
+        JS_FreeValue(ctx, cbMap);
+        cbMap = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, gObj, "__of_ime_promise_cb", JS_DupValue(ctx, cbMap));
+    }
+    JS_SetPropertyStr(ctx, cbMap, uuid.c_str(), resolving[0]);
+    JS_FreeValue(ctx, resolving[1]);
+    JS_FreeValue(ctx, cbMap);
+    JS_FreeValue(ctx, gObj);
+
+    g_win->openIme(
+        uuid, initText, placeholder, maxLen,
+        [ctx, ctxGen](const std::string &id, const std::string &finalText, bool confirmed) {
+            DomBridge *dom = DomBridge::fromContext(ctx);
+            if (!dom || dom->contextGeneration() != ctxGen) return;
+            JSValue global = JS_GetGlobalObject(ctx);
+            JSValue cbMapLocal = JS_GetPropertyStr(ctx, global, "__of_ime_promise_cb");
+            if (JS_IsObject(cbMapLocal)) {
+                JSValue resolveFn = JS_GetPropertyStr(ctx, cbMapLocal, id.c_str());
+                if (JS_IsFunction(ctx, resolveFn)) {
+                    JSValue res = JS_NewObject(ctx);
+                    JS_SetPropertyStr(ctx, res, "confirmed", JS_NewBool(ctx, confirmed));
+                    JS_SetPropertyStr(ctx, res, "text",
+                                      JS_NewStringLen(ctx, finalText.data(), finalText.size()));
+                    JSValue callRet = JS_Call(ctx, resolveFn, JS_UNDEFINED, 1, &res);
+                    if (JS_IsException(callRet)) {
+                        JS_FreeValue(ctx, JS_GetException(ctx));
+                    } else {
+                        JS_FreeValue(ctx, callRet);
+                    }
+                    JS_FreeValue(ctx, res);
+                }
+                JS_FreeValue(ctx, resolveFn);
+                JSAtom idAtom = JS_NewAtom(ctx, id.c_str());
+                JS_DeleteProperty(ctx, cbMapLocal, idAtom, 0);
+                JS_FreeAtom(ctx, idAtom);
+            }
+            JS_FreeValue(ctx, cbMapLocal);
+            JS_FreeValue(ctx, global);
+        },
+        initialPage, nullptr);
+    return promise;
+}
+
+JSValue js_openfalcon_getMemoryInfo(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    JSMemoryUsage mu{};
+    JS_ComputeMemoryUsage(JS_GetRuntime(ctx), &mu);
+
+    long pageSize = sysconf(_SC_PAGESIZE);
+    if (pageSize <= 0) pageSize = 4096;
+    uint64_t vmBytes = 0;
+    uint64_t rssBytes = 0;
+    {
+        std::ifstream statm("/proc/self/statm");
+        uint64_t totalPages = 0, rssPages = 0;
+        if (statm >> totalPages >> rssPages) {
+            vmBytes = totalPages * static_cast<uint64_t>(pageSize);
+            rssBytes = rssPages * static_cast<uint64_t>(pageSize);
+        }
+    }
+
+    uint64_t sysTotalBytes = 0;
+    uint64_t sysAvailBytes = 0;
+    {
+        std::ifstream meminfo("/proc/meminfo");
+        std::string line;
+        uint64_t memFreeBytes = 0;
+        while (std::getline(meminfo, line)) {
+            unsigned long long kb = 0;
+            if (std::sscanf(line.c_str(), "MemTotal: %llu kB", &kb) == 1) {
+                sysTotalBytes = static_cast<uint64_t>(kb) * 1024ULL;
+            } else if (std::sscanf(line.c_str(), "MemAvailable: %llu kB", &kb) == 1) {
+                sysAvailBytes = static_cast<uint64_t>(kb) * 1024ULL;
+            } else if (std::sscanf(line.c_str(), "MemFree: %llu kB", &kb) == 1) {
+                memFreeBytes = static_cast<uint64_t>(kb) * 1024ULL;
+            }
+        }
+        if (sysAvailBytes == 0) sysAvailBytes = memFreeBytes;
+    }
+
+    const auto &prof = activeDeviceProfile();
+    int64_t heapLimit = mu.malloc_limit > 0 ? mu.malloc_limit : static_cast<int64_t>(prof.memory.jsHeapLimitBytes);
+    int32_t deviceRamMb = static_cast<int32_t>(sysTotalBytes / (1024ULL * 1024ULL));
+
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "jsHeapUsedBytes", JS_NewInt64(ctx, mu.memory_used_size));
+    JS_SetPropertyStr(ctx, obj, "jsHeapLimitBytes", JS_NewInt64(ctx, heapLimit));
+    JS_SetPropertyStr(ctx, obj, "jsMallocSizeBytes", JS_NewInt64(ctx, mu.malloc_size));
+    JS_SetPropertyStr(ctx, obj, "jsObjectCount", JS_NewInt64(ctx, mu.obj_count));
+    JS_SetPropertyStr(ctx, obj, "jsMemoryUsedCount", JS_NewInt64(ctx, mu.memory_used_count));
+    JS_SetPropertyStr(ctx, obj, "processRssBytes", JS_NewFloat64(ctx, static_cast<double>(rssBytes)));
+    JS_SetPropertyStr(ctx, obj, "processVmBytes", JS_NewFloat64(ctx, static_cast<double>(vmBytes)));
+    JS_SetPropertyStr(ctx, obj, "systemTotalBytes", JS_NewFloat64(ctx, static_cast<double>(sysTotalBytes)));
+    JS_SetPropertyStr(ctx, obj, "systemAvailableBytes", JS_NewFloat64(ctx, static_cast<double>(sysAvailBytes)));
+    JS_SetPropertyStr(ctx, obj, "deviceRamMb", JS_NewInt32(ctx, deviceRamMb));
+    return obj;
+}
+
+JSValue js_openfalcon_emitBroadcast(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_FALSE;
+    const char *actCs = JS_ToCString(ctx, argv[0]);
+    if (!actCs) return JS_FALSE;
+    std::string action(actCs);
+    JS_FreeCString(ctx, actCs);
+    if (action.empty()) return JS_FALSE;
+
+    std::string payloadJson = "null";
+    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
+        JSValue jsonVal = JS_JSONStringify(ctx, argv[1], JS_UNDEFINED, JS_UNDEFINED);
+        if (JS_IsString(jsonVal)) {
+            const char *js = JS_ToCString(ctx, jsonVal);
+            if (js) {
+                payloadJson = js;
+                JS_FreeCString(ctx, js);
+            }
+        } else if (JS_IsException(jsonVal)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+        JS_FreeValue(ctx, jsonVal);
+    }
+
+    if (!g_hooks.emitBroadcast) return JS_FALSE;
+    std::string caller = JQuick::getAppid(ctx);
+    if (caller.empty()) caller = "app";
+    g_hooks.emitBroadcast(caller, action, payloadJson);
+    return JS_TRUE;
+}
+
+JSValue js_openfalcon_onBroadcast(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    static int32_t sNextBroadcastTok = 1;
+    std::string action = "*";
+    JSValueConst fn = JS_UNDEFINED;
+    if (argc >= 1 && JS_IsFunction(ctx, argv[0])) {
+        fn = argv[0];
+    } else if (argc >= 2 && JS_IsString(argv[0]) && JS_IsFunction(ctx, argv[1])) {
+        const char *cs = JS_ToCString(ctx, argv[0]);
+        if (cs) {
+            action = cs;
+            JS_FreeCString(ctx, cs);
+        }
+        if (action.empty()) action = "*";
+        fn = argv[1];
+    } else {
+        return JS_NewInt32(ctx, 0);
+    }
+
+    int32_t tok = sNextBroadcastTok++;
+    if (sNextBroadcastTok <= 0) sNextBroadcastTok = 1;
+    JSValue wrapped = JS_DupValue(ctx, fn);
+    JS_SetPropertyStr(ctx, wrapped, "__of_btok", JS_NewInt32(ctx, tok));
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue map = JS_GetPropertyStr(ctx, global, "__of_broadcast_evmap");
+    if (!JS_IsObject(map)) {
+        JS_FreeValue(ctx, map);
+        map = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, global, "__of_broadcast_evmap", JS_DupValue(ctx, map));
+    }
+    JSValue arr = JS_GetPropertyStr(ctx, map, action.c_str());
+    if (!JS_IsArray(ctx, arr)) {
+        JS_FreeValue(ctx, arr);
+        arr = JS_NewArray(ctx);
+        JS_SetPropertyStr(ctx, map, action.c_str(), JS_DupValue(ctx, arr));
+    }
+    uint32_t len = 0;
+    JSValue lv = JS_GetPropertyStr(ctx, arr, "length");
+    JS_ToUint32(ctx, &len, lv);
+    JS_FreeValue(ctx, lv);
+    JS_SetPropertyUint32(ctx, arr, len, wrapped);
+
+    JS_FreeValue(ctx, arr);
+    JS_FreeValue(ctx, map);
+    JS_FreeValue(ctx, global);
+    return JS_NewInt32(ctx, tok);
+}
+
+JSValue js_openfalcon_offBroadcast(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_UNDEFINED;
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue map = JS_GetPropertyStr(ctx, global, "__of_broadcast_evmap");
+    if (!JS_IsObject(map)) {
+        JS_FreeValue(ctx, map);
+        JS_FreeValue(ctx, global);
+        return JS_UNDEFINED;
+    }
+
+    const bool byTok = (argc == 1 && JS_IsNumber(argv[0]));
+    int32_t targetTok = 0;
+    if (byTok) JS_ToInt32(ctx, &targetTok, argv[0]);
+
+    const bool fnOnly = (argc == 1 && JS_IsFunction(ctx, argv[0]));
+    std::string targetAction;
+    JSValueConst targetFn = fnOnly ? argv[0] : JS_UNDEFINED;
+    bool clearActionAll = false;
+    if (!byTok && !fnOnly && JS_IsString(argv[0])) {
+        const char *cs = JS_ToCString(ctx, argv[0]);
+        if (cs) {
+            targetAction = cs;
+            JS_FreeCString(ctx, cs);
+        }
+        if (argc >= 2 && JS_IsFunction(ctx, argv[1])) {
+            targetFn = argv[1];
+        } else {
+            clearActionAll = true;
+        }
+    }
+
+    auto filterArray = [&](const char *key) {
+        JSValue arr = JS_GetPropertyStr(ctx, map, key);
+        if (JS_IsArray(ctx, arr)) {
+            if (clearActionAll) {
+                JSAtom a = JS_NewAtom(ctx, key);
+                JS_DeleteProperty(ctx, map, a, 0);
+                JS_FreeAtom(ctx, a);
+            } else {
+                JSValue nextArr = JS_NewArray(ctx);
+                uint32_t len = 0, outIdx = 0;
+                JSValue lv = JS_GetPropertyStr(ctx, arr, "length");
+                JS_ToUint32(ctx, &len, lv);
+                JS_FreeValue(ctx, lv);
+                for (uint32_t i = 0; i < len; ++i) {
+                    JSValue fn = JS_GetPropertyUint32(ctx, arr, i);
+                    bool match = false;
+                    if (byTok) {
+                        JSValue tv = JS_GetPropertyStr(ctx, fn, "__of_btok");
+                        int32_t ft = 0;
+                        match = (JS_IsNumber(tv) && JS_ToInt32(ctx, &ft, tv) == 0 && ft == targetTok);
+                        JS_FreeValue(ctx, tv);
+                    } else if (JS_IsFunction(ctx, targetFn)) {
+                        match = (JS_VALUE_GET_PTR(fn) == JS_VALUE_GET_PTR(targetFn));
+                    }
+                    if (!match) {
+                        JS_SetPropertyUint32(ctx, nextArr, outIdx++, fn);
+                    } else {
+                        JS_FreeValue(ctx, fn);
+                    }
+                }
+                JS_SetPropertyStr(ctx, map, key, nextArr);
+            }
+        }
+        JS_FreeValue(ctx, arr);
+    };
+
+    if (!targetAction.empty()) {
+        filterArray(targetAction.c_str());
+    } else {
+        JSPropertyEnum *tab = nullptr;
+        uint32_t tabLen = 0;
+        if (JS_GetOwnPropertyNames(ctx, &tab, &tabLen, map, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0 && tab) {
+            for (uint32_t i = 0; i < tabLen; ++i) {
+                const char *k = JS_AtomToCString(ctx, tab[i].atom);
+                if (k) {
+                    filterArray(k);
+                    JS_FreeCString(ctx, k);
+                }
+                JS_FreeAtom(ctx, tab[i].atom);
+            }
+            js_free(ctx, tab);
+        }
+    }
+
+    JS_FreeValue(ctx, map);
+    JS_FreeValue(ctx, global);
+    return JS_UNDEFINED;
+}
+
+JSValue js_openfalcon_installPackage(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue res = JS_NewObject(ctx);
+    if (!checkCallerShellPermission(ctx, "pm.install|dev.inspector|shell.launcher|shell.settings",
+                                    "openfalcon.installPackage")) {
+        JS_SetPropertyStr(ctx, res, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, res, "appId", JS_NewString(ctx, ""));
+        JS_SetPropertyStr(ctx, res, "error", JS_NewString(ctx, "permission denied: requires pm.install"));
+        return res;
+    }
+    if (!g_pkg || argc < 1) {
+        JS_SetPropertyStr(ctx, res, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, res, "appId", JS_NewString(ctx, ""));
+        JS_SetPropertyStr(ctx, res, "error", JS_NewString(ctx, "missing .amr path"));
+        return res;
+    }
+    const std::string rawPath = extractFsPathArg(ctx, argv[0]);
+    const std::string resolved = resolveFsPath(ctx, rawPath, false);
+    if (resolved.empty()) {
+        JS_SetPropertyStr(ctx, res, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, res, "appId", JS_NewString(ctx, ""));
+        JS_SetPropertyStr(ctx, res, "error", JS_NewString(ctx, "cannot resolve .amr path"));
+        return res;
+    }
+    std::string outAppId, outErr;
+    const bool ok = g_pkg->installAmr(ctx, resolved, outAppId, outErr);
+    JS_SetPropertyStr(ctx, res, "ok", JS_NewBool(ctx, ok));
+    JS_SetPropertyStr(ctx, res, "appId", JS_NewString(ctx, outAppId.c_str()));
+    JS_SetPropertyStr(ctx, res, "error", JS_NewString(ctx, outErr.c_str()));
+    return res;
+}
+
+static JSValue parseInspectorJsonOrFallback(JSContext *ctx, const std::string &json, JSValue fallback) {
+    if (json.empty()) return fallback;
+    JSValue parsed = JS_ParseJSON(ctx, json.data(), json.size(), "<inspector>");
+    if (JS_IsException(parsed)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return fallback;
+    }
+    JS_FreeValue(ctx, fallback);
+    return parsed;
+}
+
+JSValue js_openfalcon_getAppLogs(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!checkCallerShellPermission(ctx, "dev.inspector", "openfalcon.getAppLogs")) {
+        return JS_NULL;
+    }
+    size_t tail = 100;
+    bool clear = false;
+    if (argc >= 1 && JS_IsObject(argv[0])) {
+        int32_t tv = 100;
+        JSValue jv = JS_GetPropertyStr(ctx, argv[0], "tail");
+        if (JS_IsNumber(jv) && JS_ToInt32(ctx, &tv, jv) == 0 && tv > 0) {
+            tail = static_cast<size_t>(std::min<int32_t>(tv, 2000));
+        }
+        JS_FreeValue(ctx, jv);
+        JSValue cv = JS_GetPropertyStr(ctx, argv[0], "clear");
+        if (JS_IsBool(cv)) clear = (JS_ToBool(ctx, cv) > 0);
+        JS_FreeValue(ctx, cv);
+    } else if (argc >= 1 && JS_IsNumber(argv[0])) {
+        int32_t tv = 100;
+        if (JS_ToInt32(ctx, &tv, argv[0]) == 0 && tv > 0) {
+            tail = static_cast<size_t>(std::min<int32_t>(tv, 2000));
+        }
+        if (argc >= 2 && JS_IsBool(argv[1])) clear = (JS_ToBool(ctx, argv[1]) > 0);
+    }
+    const std::string json = openfalcon::exportJsLogRingJson(tail, clear);
+    JSValue fallback = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, fallback, "verbose", JS_NewBool(ctx, openfalcon::isVerboseJsLogEnabled()));
+    JS_SetPropertyStr(ctx, fallback, "entries", JS_NewArray(ctx));
+    return parseInspectorJsonOrFallback(ctx, json, fallback);
+}
+
+JSValue js_openfalcon_setVerboseLogs(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!checkCallerShellPermission(ctx, "dev.inspector", "openfalcon.setVerboseLogs")) {
+        return JS_FALSE;
+    }
+    const bool enabled = (argc > 0) ? (JS_ToBool(ctx, argv[0]) > 0) : true;
+    openfalcon::setVerboseJsLogEnabled(enabled);
+    if (g_hooks.setVerboseJsLogs) g_hooks.setVerboseJsLogs(enabled);
+    return JS_NewBool(ctx, openfalcon::isVerboseJsLogEnabled());
+}
+
+JSValue js_openfalcon_getAppErrors(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!checkCallerShellPermission(ctx, "dev.inspector", "openfalcon.getAppErrors")) {
+        return JS_NULL;
+    }
+    size_t tail = 32;
+    bool clear = false;
+    if (argc >= 1 && JS_IsObject(argv[0])) {
+        int32_t tv = 32;
+        JSValue jv = JS_GetPropertyStr(ctx, argv[0], "tail");
+        if (JS_IsNumber(jv) && JS_ToInt32(ctx, &tv, jv) == 0 && tv > 0) {
+            tail = static_cast<size_t>(std::min<int32_t>(tv, 500));
+        }
+        JS_FreeValue(ctx, jv);
+        JSValue cv = JS_GetPropertyStr(ctx, argv[0], "clear");
+        if (JS_IsBool(cv)) clear = (JS_ToBool(ctx, cv) > 0);
+        JS_FreeValue(ctx, cv);
+    } else if (argc >= 1 && JS_IsNumber(argv[0])) {
+        int32_t tv = 32;
+        if (JS_ToInt32(ctx, &tv, argv[0]) == 0 && tv > 0) {
+            tail = static_cast<size_t>(std::min<int32_t>(tv, 500));
+        }
+        if (argc >= 2 && JS_IsBool(argv[1])) clear = (JS_ToBool(ctx, argv[1]) > 0);
+    }
+    const std::string json = openfalcon::exportJsErrorDiagJson(tail, clear);
+    JSValue fallback = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, fallback, "entries", JS_NewArray(ctx));
+    return parseInspectorJsonOrFallback(ctx, json, fallback);
+}
+
+JSValue js_openfalcon_inspectAppDom(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!checkCallerShellPermission(ctx, "dev.inspector", "openfalcon.inspectAppDom")) {
+        return JS_NULL;
+    }
+    std::string targetAppId;
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        const char *cs = JS_ToCString(ctx, argv[0]);
+        if (cs) {
+            targetAppId = cs;
+            JS_FreeCString(ctx, cs);
+        }
+    }
+    if (!g_hooks.inspectAppDom) {
+        JSValue empty = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, empty, "error", JS_NewString(ctx, "inspectAppDom hook unavailable"));
+        return empty;
+    }
+    const std::string json = g_hooks.inspectAppDom(targetAppId);
+    JSValue fallback = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, fallback, "error", JS_NewString(ctx, "empty dom report"));
+    return parseInspectorJsonOrFallback(ctx, json, fallback);
+}
+
+JSValue js_openfalcon_captureViewport(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue res = JS_NewObject(ctx);
+    if (!checkCallerShellPermission(ctx, "dev.inspector", "openfalcon.captureViewport")) {
+        JS_SetPropertyStr(ctx, res, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, res, "path", JS_NewString(ctx, ""));
+        JS_SetPropertyStr(ctx, res, "error", JS_NewString(ctx, "permission denied: requires dev.inspector"));
+        return res;
+    }
+    std::string rawOut = "internal://screenshots/viewport.png";
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        rawOut = extractFsPathArg(ctx, argv[0]);
+    }
+    std::string resolvedOut = resolveFsPath(ctx, rawOut, true);
+    if (resolvedOut.empty()) {
+        JS_SetPropertyStr(ctx, res, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, res, "path", JS_NewString(ctx, ""));
+        JS_SetPropertyStr(ctx, res, "error", JS_NewString(ctx, "cannot resolve output path"));
+        return res;
+    }
+    if (!g_hooks.captureViewport) {
+        JS_SetPropertyStr(ctx, res, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, res, "path", JS_NewString(ctx, resolvedOut.c_str()));
+        JS_SetPropertyStr(ctx, res, "error", JS_NewString(ctx, "captureViewport hook unavailable"));
+        return res;
+    }
+    const bool ok = g_hooks.captureViewport(resolvedOut);
+    JS_SetPropertyStr(ctx, res, "ok", JS_NewBool(ctx, ok));
+    JS_SetPropertyStr(ctx, res, "path", JS_NewString(ctx, resolvedOut.c_str()));
+    JS_SetPropertyStr(ctx, res, "uri", JS_NewString(ctx, rawOut.c_str()));
+    return res;
+}
+
 JSModuleDef *loadOpenFalconModule(JSContext *ctx, const char *name) {
     static const ExportEntry kEntries[] = {
         {"getRuntimeInfo", js_openfalcon_getRuntimeInfo, 1},
@@ -6800,6 +8919,22 @@ JSModuleDef *loadOpenFalconModule(JSContext *ctx, const char *name) {
         {"reapInputGrabs", js_openfalcon_reapInputGrabs, 0},
         {"clearGuardrailEvents", js_openfalcon_clearGuardrailEvents, 0},
         {"switchToStockRuntime", js_openfalcon_switchToStockRuntime, 0},
+        {"getClipboardText", js_openfalcon_getClipboardText, 0},
+        {"setClipboardText", js_openfalcon_setClipboardText, 1},
+        {"clearClipboard", js_openfalcon_clearClipboard, 0},
+        {"setKeepScreenOn", js_openfalcon_setKeepScreenOn, 1},
+        {"isKeepScreenOn", js_openfalcon_isKeepScreenOn, 0},
+        {"openIme", js_openfalcon_openIme, 1},
+        {"getMemoryInfo", js_openfalcon_getMemoryInfo, 0},
+        {"emitBroadcast", js_openfalcon_emitBroadcast, 2},
+        {"onBroadcast", js_openfalcon_onBroadcast, 2},
+        {"offBroadcast", js_openfalcon_offBroadcast, 2},
+        {"installPackage", js_openfalcon_installPackage, 1},
+        {"getAppLogs", js_openfalcon_getAppLogs, 1},
+        {"setVerboseLogs", js_openfalcon_setVerboseLogs, 1},
+        {"getAppErrors", js_openfalcon_getAppErrors, 1},
+        {"inspectAppDom", js_openfalcon_inspectAppDom, 1},
+        {"captureViewport", js_openfalcon_captureViewport, 1},
         {"on", js_global_on, 2},
         {"off", js_global_off, 2},
     };
@@ -7467,6 +9602,72 @@ int dispatchStockPackageEventToJs(JSContext *ctx,
         if (JS_IsException(r)) {
             JSValue exc = JS_GetException(ctx);
             JS_FreeValue(ctx, exc);
+        }
+        JS_FreeValue(ctx, r);
+        JS_FreeValue(ctx, fn);
+    }
+    JS_FreeValue(ctx, ev);
+    return static_cast<int>(listeners.size());
+}
+
+int dispatchBroadcastToJs(JSContext *ctx,
+                          const std::string &senderAppId,
+                          const std::string &action,
+                          const std::string &payloadJson) {
+    if (!ctx || action.empty()) return 0;
+    std::vector<JSValue> listeners;
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue map = JS_GetPropertyStr(ctx, global, "__of_broadcast_evmap");
+    if (JS_IsObject(map)) {
+        auto collectKey = [&](const char *key) {
+            JSValue arr = JS_GetPropertyStr(ctx, map, key);
+            if (JS_IsArray(ctx, arr)) {
+                uint32_t len = 0;
+                JSValue lv = JS_GetPropertyStr(ctx, arr, "length");
+                JS_ToUint32(ctx, &len, lv);
+                JS_FreeValue(ctx, lv);
+                for (uint32_t i = 0; i < len; ++i) {
+                    JSValue fn = JS_GetPropertyUint32(ctx, arr, i);
+                    if (JS_IsFunction(ctx, fn)) {
+                        listeners.push_back(fn);
+                    } else {
+                        JS_FreeValue(ctx, fn);
+                    }
+                }
+            }
+            JS_FreeValue(ctx, arr);
+        };
+        collectKey(action.c_str());
+        if (action != "*") collectKey("*");
+    }
+    JS_FreeValue(ctx, map);
+    JS_FreeValue(ctx, global);
+
+    if (listeners.empty()) return 0;
+
+    JSValue payload = JS_NULL;
+    if (!payloadJson.empty()) {
+        JSValue parsed = JS_ParseJSON(ctx, payloadJson.data(), payloadJson.size(), "<broadcast>");
+        if (JS_IsException(parsed)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            payload = JS_NewStringLen(ctx, payloadJson.data(), payloadJson.size());
+        } else {
+            payload = parsed;
+        }
+    }
+
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    JSValue ev = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, ev, "action", JS_NewString(ctx, action.c_str()));
+    JS_SetPropertyStr(ctx, ev, "senderAppId", JS_NewString(ctx, senderAppId.c_str()));
+    JS_SetPropertyStr(ctx, ev, "payload", payload);
+    JS_SetPropertyStr(ctx, ev, "timestampMs", JS_NewInt64(ctx, nowMs));
+
+    for (JSValue fn : listeners) {
+        JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &ev);
+        if (JS_IsException(r)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
         }
         JS_FreeValue(ctx, r);
         JS_FreeValue(ctx, fn);

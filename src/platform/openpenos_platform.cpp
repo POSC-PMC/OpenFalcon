@@ -181,6 +181,14 @@ public:
         if (mPowerMgr) mPowerMgr->setScreenOff(off);
     }
 
+    void setAppKeepScreenOn(bool on) override {
+#if !defined(OF_DISPLAY_SHM_PROXY)
+        if (mPowerMgr) mPowerMgr->setAppKeepScreenOn(on);
+#else
+        (void)on;
+#endif
+    }
+
     void notifyUserActivity() override {
         if (mPowerMgr) mPowerMgr->notifyUserActivity();
     }

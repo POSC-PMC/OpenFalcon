@@ -34,6 +34,8 @@ public:
     void notifyUserActivity();
     bool isScreenOff() const { return mScreenOff; }
     void setScreenOff(bool off);
+    void setAppKeepScreenOn(bool on);
+    bool appKeepScreenOn() const { return mAppKeepScreenOn; }
 
     int brightness() const { return mActiveBrightness; }
     void setBrightness(int level);
@@ -60,6 +62,7 @@ private:
     int mActiveBrightness = 65;
     bool mDimmed = false;
     bool mScreenOff = false;
+    bool mAppKeepScreenOn = false;
     int64_t mLastActivityMs = 0;
 
     int mHeldKeyCode = 0;

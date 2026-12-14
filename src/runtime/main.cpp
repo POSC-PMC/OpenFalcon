@@ -3733,6 +3733,8 @@ public:
         JQuick::Looper::setMainLooper(JQuick::sp<JQuick::Looper>());
         mExtraControlServer.stop();
         mControlServer.stop();
+        mKeepScreenOnApps.clear();
+        updateKeepScreenOnState();
         {
             std::deque<std::shared_ptr<ControlSyncTask>> leftover;
             JQuick::sp<JQuick::Looper> oldActiveLooper;
@@ -3987,6 +3989,7 @@ public:
                     openfalcon::vhalSetCurrentAppId(mCurrentAppId);
                     openfalcon::vhalSetForegroundAppId(mCurrentAppId);
                     if (mBackend) mBackend->onActiveDomChanged(mSession->domBridge.get());
+                    updateKeepScreenOnState();
                     mSession->domBridge->setForeground(true);
                     syncStockSidecarCanvas();
                     mStockSidecar->sendLifecycleShow(true);
@@ -4021,6 +4024,7 @@ public:
                     openfalcon::vhalSetCurrentAppId(mCurrentAppId);
                     openfalcon::vhalSetForegroundAppId(mCurrentAppId);
                     if (mBackend) mBackend->onActiveDomChanged(mSession->domBridge.get());
+                    updateKeepScreenOnState();
                     mSession->domBridge->setForeground(true);
                     mSession->subEngine->sendRotate180(mWindow.isRotated180());
                     {
@@ -4064,6 +4068,7 @@ public:
                     openfalcon::resolveEffectiveGuardrailMode(mCurrentAppId),
                     openfalcon::getRuntimeGuardrailPolicy().categoryFlags);
                 if (mBackend) mBackend->onActiveDomChanged(mSession->domBridge.get());
+                updateKeepScreenOnState();
                 mSession->domBridge->setForeground(true);
                 if (mCtx) {
                     openfalcon::flushDeferredServiceMessagesForContext(mCtx);
@@ -4262,6 +4267,7 @@ public:
                 JQuick::setTopApp(appId);
                 JQuick::Looper::setMainLooper(mBootstrapLooper);
                 if (mBackend) mBackend->onActiveDomChanged(mSession->domBridge.get());
+                updateKeepScreenOnState();
                 mStockSidecar->sendLifecycleShow(true);
                 if (entryPage != "__stock_resumed__") {
                     mStockSidecar->sendLaunchStockApp(
@@ -4338,6 +4344,7 @@ public:
                     JQuick::setTopApp(appId);
                     JQuick::Looper::setMainLooper(mBootstrapLooper);
                     if (mBackend) mBackend->onActiveDomChanged(mSession->domBridge.get());
+                    updateKeepScreenOnState();
                     if (!startupToast.empty()) mWindow.showToast(startupToast, 2600);
                     updateLastLaunchSnapshot();
                     const bool screenOffAtLaunch = mBackend && mBackend->isScreenOff();
@@ -4431,6 +4438,7 @@ public:
         JQuick::setTopApp(appId);
         JQuick::Looper::setMainLooper(mSession->rtOpaque.mainLooper);
         if (mBackend) mBackend->onActiveDomChanged(mSession->domBridge.get());
+        updateKeepScreenOnState();
 
         // Register system JSAPIs + app's native libs/libjsapi_*.so plugins
         JQuick::clearCModuleLoaders();
@@ -5533,6 +5541,75 @@ private:
 #else
                 (void)changedAppId;
 #endif
+            });
+        };
+        hooks.setKeepScreenOn = [this](const std::string &callerAppId, bool keepOn) {
+            std::string app = callerAppId.empty() ? mCurrentAppId : callerAppId;
+            if (app.empty()) return false;
+            if (keepOn) mKeepScreenOnApps.insert(app);
+            else mKeepScreenOnApps.erase(app);
+            updateKeepScreenOnState();
+            return true;
+        };
+        hooks.isKeepScreenOn = [this](const std::string &callerAppId) {
+            std::string app = callerAppId.empty() ? mCurrentAppId : callerAppId;
+            return !app.empty() && mKeepScreenOnApps.count(app) > 0;
+        };
+        hooks.inspectAppDom = [this](const std::string &targetAppId) -> std::string {
+            std::string resp;
+            runOnMainThreadTimed([&]() {
+                openfalcon::DomBridge *dom = nullptr;
+                std::string resolvedApp = targetAppId.empty() ? mCurrentAppId : resolveAppAlias(targetAppId);
+                if (targetAppId.empty() || (mSession && mSession->appId == resolvedApp)) {
+                    dom = activeDom();
+                    if (mSession) resolvedApp = mSession->appId;
+                } else if (JsSession *sess = findLiveSession(resolvedApp)) {
+                    dom = sess->domBridge.get();
+                }
+                resp = serializeDomTreeJson(dom, resolvedApp, true);
+            });
+            return resp.empty() ? "{\"ret\":0,\"code\":0,\"root\":null,\"overflowNodes\":[]}" : resp;
+        };
+        hooks.captureViewport = [this](const std::string &outPath) -> bool {
+            if (outPath.empty()) return false;
+            bool ok = false;
+            runOnMainThreadTimed([&]() {
+                ok = renderOrCaptureScene(&outPath);
+            });
+            return ok;
+        };
+        hooks.setVerboseJsLogs = [this](bool enabled) {
+            openfalcon::setVerboseJsLogEnabled(enabled);
+            runOnMainThreadTimed([&]() {
+                auto syncCtx = [&](JSContext *c) {
+                    if (!c) return;
+                    JSValue g = JS_GetGlobalObject(c);
+                    JS_SetPropertyStr(c, g, "__of_js_log_verbose", JS_NewBool(c, enabled));
+                    JS_FreeValue(c, g);
+                };
+                if (mSession) syncCtx(mSession->ctx);
+                for (const auto &bg : mBackgroundSessions) {
+                    if (bg) syncCtx(bg->ctx);
+                }
+            });
+        };
+        hooks.emitBroadcast = [this](const std::string &senderAppId,
+                                     const std::string &action,
+                                     const std::string &payloadJson) {
+            if (action.empty()) return;
+            postMainCallback([this, senderAppId, action, payloadJson]() {
+                std::vector<JsSession *> targets;
+                if (mSession && mSession->ctx) targets.push_back(mSession.get());
+                for (const auto &bg : mBackgroundSessions) {
+                    if (bg && bg->ctx) targets.push_back(bg.get());
+                }
+                for (JsSession *sess : targets) {
+                    if (!isLiveSession(sess) || !sess->ctx) continue;
+                    withSessionLooperScope(sess, [&]() {
+                        (void)openfalcon::dispatchBroadcastToJs(sess->ctx, senderAppId, action, payloadJson);
+                        if (isLiveSession(sess) && sess->rt) drainRuntimeJobs(sess->rt);
+                    });
+                }
             });
         };
         return hooks;
@@ -7758,6 +7835,8 @@ private:
         setCrashBreadcrumb(s->appId.c_str(), "destroy");
         if (mBackend) mBackend->onSessionClosing(s->domBridge.get(), s->appId);
         if (!s->appId.empty()) {
+            mKeepScreenOnApps.erase(s->appId);
+            updateKeepScreenOnState();
             if (mBackend) mBackend->stopAudioForApp(s->appId);
             openfalcon::AudioPlayerEngine::instance().stopForApp(s->appId);
             openfalcon::MediaSessionManager::instance().clearSession(s->appId);
@@ -8646,72 +8725,7 @@ private:
         if (uri == "/dumpDom") {
             std::string resp;
             bool ran = runOnMainThreadTimed([&]() {
-                openfalcon::DomBridge *fgDom = activeDom();
-                if (!fgDom || !fgDom->activeRoot()) {
-                    resp = "{\"ret\":0,\"code\":0,\"root\":null}";
-                    return;
-                }
-                fgDom->ensureLayout();
-                std::string out = "{\"ret\":0,\"code\":0,\"app\":\"" + jsonEscapeStr(mCurrentAppId) + "\",\"root\":";
-                int emitted = 0;
-                constexpr int kMaxNodes = 600;
-                auto dumpNode = [&](auto &self, openfalcon::DomNode *n) -> void {
-                    if (!n || emitted >= kMaxNodes) {
-                        out += "null";
-                        return;
-                    }
-                    ++emitted;
-                    const auto &l = n->layout;
-                    const auto &s = n->style;
-                    char buf[384];
-                    snprintf(buf, sizeof(buf),
-                             "{\"id\":%d,\"tag\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"w\":%.1f,\"h\":%.1f,"
-                             "\"cw\":%.1f,\"ch\":%.1f,\"sx\":%.1f,\"sy\":%.1f,\"fs\":%.1f,\"lh\":%.1f,"
-                             "\"dir\":\"%s\",\"none\":%s,\"ov\":%s,\"clk\":%s,\"iclk\":%s",
-                             n->id, jsonEscapeStr(n->tag).c_str(),
-                             l.x, l.y, l.w, l.h, l.contentW, l.contentH, n->scrollX, n->scrollY,
-                             s.fontSize, s.lineHeight,
-                             (s.flexDirection == openfalcon::FlexDir::Row) ? "row" : "col",
-                             s.displayNone ? "true" : "false",
-                             s.overflowHidden ? "true" : "false",
-                             n->hasEventClick ? "true" : "false",
-                             n->hasEventItemClick ? "true" : "false");
-                    out += buf;
-                    std::string txt = n->text;
-                    if (txt.empty() && n->attrs.count("value")) txt = n->attrs.at("value");
-                    if (!txt.empty()) {
-                        if (txt.size() > 80) {
-                            size_t cut = 80;
-                            while (cut > 0 && (static_cast<unsigned char>(txt[cut]) & 0xC0) == 0x80) {
-                                --cut;
-                            }
-                            txt.resize(cut);
-                        }
-                        out += ",\"txt\":\"" + jsonEscapeStr(txt) + "\"";
-                    }
-                    if (auto itSrc = n->attrs.find("src"); itSrc != n->attrs.end() && !itSrc->second.empty()) {
-                        out += ",\"src\":\"" + jsonEscapeStr(itSrc->second) + "\"";
-                    }
-                    if (auto itPr = n->attrs.find("pseudoRef"); itPr != n->attrs.end() && !itPr->second.empty()) {
-                        out += ",\"pseudoRef\":\"" + jsonEscapeStr(itPr->second) + "\"";
-                    }
-                    if (!n->children.empty() && emitted < kMaxNodes) {
-                        out += ",\"children\":[";
-                        for (size_t i = 0; i < n->children.size(); ++i) {
-                            if (i > 0) out += ",";
-                            if (emitted >= kMaxNodes) {
-                                out += "{\"truncated\":true}";
-                                break;
-                            }
-                            self(self, n->children[i]);
-                        }
-                        out += "]";
-                    }
-                    out += "}";
-                };
-                dumpNode(dumpNode, fgDom->activeRoot());
-                out += ",\"nodeCount\":" + std::to_string(emitted) + "}";
-                resp = std::move(out);
+                resp = serializeDomTreeJson(activeDom(), mCurrentAppId, true);
             });
             if (!ran) return buildBusyMainThreadJson(uri);
             return resp;
@@ -10700,6 +10714,118 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     };
     std::vector<PendingHostJsMsg> mPendingHostJsMsgs;
     std::set<std::string> mNormalizedBootServices;
+    std::set<std::string> mKeepScreenOnApps;
+    void updateKeepScreenOnState() {
+        const bool active = !mCurrentAppId.empty() && mKeepScreenOnApps.count(mCurrentAppId) > 0;
+        if (mBackend) mBackend->setAppKeepScreenOn(active);
+    }
+    std::string serializeDomTreeJson(openfalcon::DomBridge *dom,
+                                     const std::string &appId,
+                                     bool includeOverflow) {
+        const int sw = mWindow.logicalWidth();
+        const int sh = mWindow.logicalHeight();
+        if (!dom || !dom->activeRoot()) {
+            return "{\"ret\":0,\"code\":0,\"app\":\"" + jsonEscapeStr(appId) +
+                   "\",\"screenWidth\":" + std::to_string(sw) +
+                   ",\"screenHeight\":" + std::to_string(sh) +
+                   ",\"root\":null,\"nodeCount\":0,\"overflowNodes\":[]}";
+        }
+        dom->ensureLayout();
+        std::string out = "{\"ret\":0,\"code\":0,\"app\":\"" + jsonEscapeStr(appId) +
+                          "\",\"screenWidth\":" + std::to_string(sw) +
+                          ",\"screenHeight\":" + std::to_string(sh) + ",\"root\":";
+        int emitted = 0;
+        constexpr int kMaxNodes = 600;
+        struct OverflowRec {
+            int id;
+            std::string tag;
+            float x, y, w, h;
+            std::string reason;
+        };
+        std::vector<OverflowRec> overflows;
+        auto dumpNode = [&](auto &self, openfalcon::DomNode *n, bool insideScroller) -> void {
+            if (!n || emitted >= kMaxNodes) {
+                out += "null";
+                return;
+            }
+            ++emitted;
+            const auto &l = n->layout;
+            const auto &s = n->style;
+            char buf[384];
+            snprintf(buf, sizeof(buf),
+                     "{\"id\":%d,\"tag\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"w\":%.1f,\"h\":%.1f,"
+                     "\"cw\":%.1f,\"ch\":%.1f,\"sx\":%.1f,\"sy\":%.1f,\"fs\":%.1f,\"lh\":%.1f,"
+                     "\"dir\":\"%s\",\"none\":%s,\"ov\":%s,\"clk\":%s,\"iclk\":%s",
+                     n->id, jsonEscapeStr(n->tag).c_str(),
+                     l.x, l.y, l.w, l.h, l.contentW, l.contentH, n->scrollX, n->scrollY,
+                     s.fontSize, s.lineHeight,
+                     (s.flexDirection == openfalcon::FlexDir::Row) ? "row" : "col",
+                     s.displayNone ? "true" : "false",
+                     s.overflowHidden ? "true" : "false",
+                     n->hasEventClick ? "true" : "false",
+                     n->hasEventItemClick ? "true" : "false");
+            out += buf;
+            if (includeOverflow && !s.displayNone && !insideScroller && overflows.size() < 64) {
+                std::string reason;
+                if (l.x < -1.0f) reason = "left_clip";
+                else if (l.y < -1.0f) reason = "top_clip";
+                else if (l.x + l.w > static_cast<float>(sw) + 1.0f) reason = "right_overflow";
+                else if (l.y + l.h > static_cast<float>(sh) + 1.0f) reason = "bottom_overflow";
+                if (!reason.empty()) {
+                    overflows.push_back(OverflowRec{n->id, n->tag, l.x, l.y, l.w, l.h, reason});
+                }
+            }
+            std::string txt = n->text;
+            if (txt.empty() && n->attrs.count("value")) txt = n->attrs.at("value");
+            if (!txt.empty()) {
+                if (txt.size() > 80) {
+                    size_t cut = 80;
+                    while (cut > 0 && (static_cast<unsigned char>(txt[cut]) & 0xC0) == 0x80) {
+                        --cut;
+                    }
+                    txt.resize(cut);
+                }
+                out += ",\"txt\":\"" + jsonEscapeStr(txt) + "\"";
+            }
+            if (auto itSrc = n->attrs.find("src"); itSrc != n->attrs.end() && !itSrc->second.empty()) {
+                out += ",\"src\":\"" + jsonEscapeStr(itSrc->second) + "\"";
+            }
+            if (auto itPr = n->attrs.find("pseudoRef"); itPr != n->attrs.end() && !itPr->second.empty()) {
+                out += ",\"pseudoRef\":\"" + jsonEscapeStr(itPr->second) + "\"";
+            }
+            const bool nextInsideScroller = insideScroller || n->tag == "scroller" || n->tag == "list";
+            if (!n->children.empty() && emitted < kMaxNodes) {
+                out += ",\"children\":[";
+                for (size_t i = 0; i < n->children.size(); ++i) {
+                    if (i > 0) out += ",";
+                    if (emitted >= kMaxNodes) {
+                        out += "{\"truncated\":true}";
+                        break;
+                    }
+                    self(self, n->children[i], nextInsideScroller);
+                }
+                out += "]";
+            }
+            out += "}";
+        };
+        dumpNode(dumpNode, dom->activeRoot(), false);
+        out += ",\"nodeCount\":" + std::to_string(emitted);
+        if (includeOverflow) {
+            out += ",\"overflowNodes\":[";
+            for (size_t i = 0; i < overflows.size(); ++i) {
+                const auto &ov = overflows[i];
+                if (i > 0) out += ",";
+                char obuf[256];
+                snprintf(obuf, sizeof(obuf),
+                         "{\"id\":%d,\"tag\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"w\":%.1f,\"h\":%.1f,\"reason\":\"%s\"}",
+                         ov.id, jsonEscapeStr(ov.tag).c_str(), ov.x, ov.y, ov.w, ov.h, ov.reason.c_str());
+                out += obuf;
+            }
+            out += "]";
+        }
+        out += "}";
+        return out;
+    }
     bool mIsSubEngine = false;
     std::string mActiveProfilePath;
     pid_t mActiveSubEnginePid = 0;

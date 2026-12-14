@@ -98,7 +98,22 @@ public:
     bool installAmr(JSContext *parseCtx, const std::string &amrPath, std::string &outAppId, std::string &outErr);
     bool uninstallApp(JSContext *parseCtx, const std::string &appId, std::string &outErr);
 
+    struct ZipEntrySummary {
+        std::string name;
+        uint64_t uncompressedSize = 0;
+        uint64_t compressedSize = 0;
+        bool isDirectory = false;
+    };
+
     static bool extractZipArchive(const std::string &zipPath, const std::string &destDir, std::string &outErr);
+    static bool packDirectoryToZip(const std::string &srcDir,
+                                   const std::string &outZipPath,
+                                   int &outFileCount,
+                                   size_t &outByteSize,
+                                   std::string &outErr);
+    static bool listZipEntries(const std::string &zipPath,
+                               std::vector<ZipEntrySummary> &outEntries,
+                               std::string &outErr);
 
 private:
     bool readManifestFile(JSContext *ctx, const std::string &pkgDir, MiniAppInfo &outInfo);

@@ -7,6 +7,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -797,6 +798,339 @@ bool PackageManager::extractZipArchive(const std::string &zipPath, const std::st
         if (entryName.size() > 3 && entryName.substr(entryName.size() - 3) == ".so") {
             chmod(outPath.c_str(), 0755);
         }
+    }
+    return true;
+}
+
+namespace {
+
+void writeLe16(std::vector<uint8_t> &buf, size_t off, uint16_t v) {
+    buf[off] = static_cast<uint8_t>(v & 0xffu);
+    buf[off + 1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+}
+
+void writeLe32(std::vector<uint8_t> &buf, size_t off, uint32_t v) {
+    buf[off] = static_cast<uint8_t>(v & 0xffu);
+    buf[off + 1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+    buf[off + 2] = static_cast<uint8_t>((v >> 16) & 0xffu);
+    buf[off + 3] = static_cast<uint8_t>((v >> 24) & 0xffu);
+}
+
+struct CollectedPackFile {
+    std::string relPath;
+    std::string fullPath;
+    bool executable = false;
+};
+
+void collectPackFilesRecursive(const std::string &rootDir,
+                               const std::string &relDir,
+                               const std::string &skipAbsOut,
+                               std::vector<CollectedPackFile> &out) {
+    const std::string curDir = relDir.empty() ? rootDir : (rootDir + "/" + relDir);
+    DIR *d = opendir(curDir.c_str());
+    if (!d) return;
+    struct dirent *ent = nullptr;
+    while ((ent = readdir(d)) != nullptr) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        std::string rel = relDir.empty() ? std::string(ent->d_name) : (relDir + "/" + ent->d_name);
+        std::string full = rootDir + "/" + rel;
+        struct stat st{};
+        if (lstat(full.c_str(), &st) != 0) continue;
+        if (S_ISLNK(st.st_mode)) continue;
+        if (S_ISDIR(st.st_mode)) {
+            collectPackFilesRecursive(rootDir, rel, skipAbsOut, out);
+        } else if (S_ISREG(st.st_mode)) {
+            if (!skipAbsOut.empty()) {
+                char resolvedBuf[PATH_MAX];
+                if (realpath(full.c_str(), resolvedBuf) != nullptr && skipAbsOut == resolvedBuf) {
+                    continue;
+                }
+                if (full == skipAbsOut) continue;
+            }
+            bool isExec = (st.st_mode & S_IXUSR) != 0 ||
+                          (rel.size() > 3 && rel.compare(rel.size() - 3, 3, ".so") == 0);
+            out.push_back(CollectedPackFile{std::move(rel), std::move(full), isExec});
+        }
+    }
+    closedir(d);
+}
+
+bool deflateRawBytes(const std::vector<uint8_t> &src, std::vector<uint8_t> &dst) {
+    z_stream zs{};
+    if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+        return false;
+    }
+    uLong bound = deflateBound(&zs, static_cast<uLong>(src.size()));
+    dst.resize(static_cast<size_t>(bound));
+    zs.next_in = const_cast<Bytef *>(src.data());
+    zs.avail_in = static_cast<uInt>(src.size());
+    zs.next_out = dst.data();
+    zs.avail_out = static_cast<uInt>(dst.size());
+    int rc = deflate(&zs, Z_FINISH);
+    size_t outLen = static_cast<size_t>(zs.total_out);
+    deflateEnd(&zs);
+    if (rc != Z_STREAM_END) {
+        dst.clear();
+        return false;
+    }
+    dst.resize(outLen);
+    return true;
+}
+
+} // namespace
+
+bool PackageManager::packDirectoryToZip(const std::string &srcDir,
+                                        const std::string &outZipPath,
+                                        int &outFileCount,
+                                        size_t &outByteSize,
+                                        std::string &outErr) {
+    outFileCount = 0;
+    outByteSize = 0;
+    struct stat srcSt{};
+    if (srcDir.empty() || stat(srcDir.c_str(), &srcSt) != 0 || !S_ISDIR(srcSt.st_mode)) {
+        outErr = "Source directory does not exist: " + srcDir;
+        return false;
+    }
+    if (outZipPath.empty()) {
+        outErr = "Empty output ZIP path";
+        return false;
+    }
+
+    std::string cleanSrc = stripTrailingSlashes(srcDir);
+    std::string absOut = outZipPath;
+    {
+        size_t sl = outZipPath.rfind('/');
+        std::string parentDir = (sl == std::string::npos) ? std::string(".") : outZipPath.substr(0, sl);
+        if (!parentDir.empty()) mkdirp(parentDir);
+        char parentReal[PATH_MAX];
+        if (realpath(parentDir.c_str(), parentReal) != nullptr) {
+            std::string base = (sl == std::string::npos) ? outZipPath : outZipPath.substr(sl + 1);
+            absOut = std::string(parentReal) + "/" + base;
+        }
+    }
+
+    std::vector<CollectedPackFile> files;
+    collectPackFilesRecursive(cleanSrc, "", absOut, files);
+    std::sort(files.begin(), files.end(), [](const CollectedPackFile &a, const CollectedPackFile &b) {
+        return a.relPath < b.relPath;
+    });
+    if (files.size() > 65535u) {
+        outErr = "Too many files for ZIP archive";
+        return false;
+    }
+
+    std::string tmpPath = outZipPath + ".tmp." + std::to_string(getpid());
+    FILE *fp = fopen(tmpPath.c_str(), "wb");
+    if (!fp) {
+        outErr = "Cannot open output ZIP for writing: " + outZipPath;
+        return false;
+    }
+
+    std::vector<uint8_t> centralDir;
+    uint64_t offset = 0;
+    bool writeOk = true;
+
+    for (const auto &f : files) {
+        std::ifstream ifs(f.fullPath, std::ios::binary | std::ios::ate);
+        if (!ifs) {
+            outErr = "Cannot read file: " + f.fullPath;
+            writeOk = false;
+            break;
+        }
+        std::streamsize sz = ifs.tellg();
+        if (sz < 0 || static_cast<uint64_t>(sz) > 0xffffffffULL) {
+            outErr = "File size out of ZIP32 range: " + f.relPath;
+            writeOk = false;
+            break;
+        }
+        ifs.seekg(0, std::ios::beg);
+        std::vector<uint8_t> raw(static_cast<size_t>(sz));
+        if (sz > 0 && !ifs.read(reinterpret_cast<char *>(raw.data()), sz)) {
+            outErr = "Failed reading file: " + f.relPath;
+            writeOk = false;
+            break;
+        }
+
+        uint32_t fileCrc = static_cast<uint32_t>(
+            crc32(0L, raw.empty() ? Z_NULL : raw.data(), static_cast<uInt>(raw.size())));
+        std::vector<uint8_t> compressed;
+        bool useDeflate = !raw.empty() && deflateRawBytes(raw, compressed) && compressed.size() < raw.size();
+        const uint8_t *bodyPtr = useDeflate ? compressed.data() : raw.data();
+        const uint32_t bodySize = static_cast<uint32_t>(useDeflate ? compressed.size() : raw.size());
+        const uint32_t rawSize = static_cast<uint32_t>(raw.size());
+        const uint16_t method = useDeflate ? 8u : 0u;
+
+        if (f.relPath.size() > 65535u || offset > 0xffffffffULL) {
+            outErr = "ZIP offset or filename overflow";
+            writeOk = false;
+            break;
+        }
+        const uint16_t nameLen = static_cast<uint16_t>(f.relPath.size());
+
+        std::vector<uint8_t> lfh(30 + nameLen, 0);
+        writeLe32(lfh, 0, 0x04034b50u);
+        writeLe16(lfh, 4, 20u);
+        writeLe16(lfh, 6, 0x0800u); // UTF-8 filename flag
+        writeLe16(lfh, 8, method);
+        writeLe16(lfh, 10, 0u);
+        writeLe16(lfh, 12, 0x0021u);
+        writeLe32(lfh, 14, fileCrc);
+        writeLe32(lfh, 18, bodySize);
+        writeLe32(lfh, 22, rawSize);
+        writeLe16(lfh, 26, nameLen);
+        writeLe16(lfh, 28, 0u);
+        memcpy(lfh.data() + 30, f.relPath.data(), nameLen);
+
+        if (fwrite(lfh.data(), 1, lfh.size(), fp) != lfh.size() ||
+            (bodySize > 0 && fwrite(bodyPtr, 1, bodySize, fp) != bodySize)) {
+            outErr = "Failed writing ZIP entry: " + f.relPath;
+            writeOk = false;
+            break;
+        }
+
+        const size_t cdBase = centralDir.size();
+        centralDir.resize(cdBase + 46 + nameLen, 0);
+        uint8_t *cdh = centralDir.data() + cdBase;
+        cdh[0] = 0x50; cdh[1] = 0x4b; cdh[2] = 0x01; cdh[3] = 0x02;
+        cdh[4] = 0x1e; cdh[5] = 0x03; // Unix, 3.0
+        cdh[6] = 20; cdh[7] = 0;
+        cdh[8] = 0x00; cdh[9] = 0x08; // UTF-8 flag
+        cdh[10] = static_cast<uint8_t>(method & 0xffu);
+        cdh[11] = static_cast<uint8_t>((method >> 8) & 0xffu);
+        cdh[14] = 0x21; cdh[15] = 0x00;
+        // Write CRC, sizes, nameLen, extAttr, localOffset
+        auto set32 = [&](size_t p, uint32_t v) {
+            cdh[p] = static_cast<uint8_t>(v & 0xffu);
+            cdh[p + 1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+            cdh[p + 2] = static_cast<uint8_t>((v >> 16) & 0xffu);
+            cdh[p + 3] = static_cast<uint8_t>((v >> 24) & 0xffu);
+        };
+        auto set16 = [&](size_t p, uint16_t v) {
+            cdh[p] = static_cast<uint8_t>(v & 0xffu);
+            cdh[p + 1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+        };
+        set16(12, 0u);
+        set16(14, 0x0021u);
+        set32(16, fileCrc);
+        set32(20, bodySize);
+        set32(24, rawSize);
+        set16(28, nameLen);
+        const uint32_t mode = f.executable ? 0100755u : 0100644u;
+        set32(38, mode << 16);
+        set32(42, static_cast<uint32_t>(offset));
+        memcpy(cdh + 46, f.relPath.data(), nameLen);
+
+        offset += lfh.size() + bodySize;
+    }
+
+    if (writeOk) {
+        if (offset > 0xffffffffULL || centralDir.size() > 0xffffffffULL) {
+            outErr = "ZIP archive exceeds 4GB ZIP32 limit";
+            writeOk = false;
+        }
+    }
+
+    if (writeOk) {
+        std::vector<uint8_t> eocd(22, 0);
+        writeLe32(eocd, 0, 0x06054b50u);
+        writeLe16(eocd, 8, static_cast<uint16_t>(files.size()));
+        writeLe16(eocd, 10, static_cast<uint16_t>(files.size()));
+        writeLe32(eocd, 12, static_cast<uint32_t>(centralDir.size()));
+        writeLe32(eocd, 16, static_cast<uint32_t>(offset));
+        if ((!centralDir.empty() && fwrite(centralDir.data(), 1, centralDir.size(), fp) != centralDir.size()) ||
+            fwrite(eocd.data(), 1, eocd.size(), fp) != eocd.size()) {
+            outErr = "Failed writing ZIP central directory";
+            writeOk = false;
+        } else {
+            outFileCount = static_cast<int>(files.size());
+            outByteSize = static_cast<size_t>(offset) + centralDir.size() + eocd.size();
+        }
+    }
+
+    fflush(fp);
+    fsync(fileno(fp));
+    fclose(fp);
+
+    if (!writeOk || rename(tmpPath.c_str(), outZipPath.c_str()) != 0) {
+        if (writeOk) outErr = "Failed moving ZIP into place: " + outZipPath;
+        unlink(tmpPath.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool PackageManager::listZipEntries(const std::string &zipPath,
+                                    std::vector<ZipEntrySummary> &outEntries,
+                                    std::string &outErr) {
+    outEntries.clear();
+    FILE *fp = fopen(zipPath.c_str(), "rb");
+    if (!fp) {
+        outErr = "Cannot open archive: " + zipPath;
+        return false;
+    }
+    fseek(fp, 0, SEEK_END);
+    long fileSize = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (fileSize < 22 || fileSize > 256L * 1024L * 1024L) {
+        fclose(fp);
+        outErr = "Invalid archive size";
+        return false;
+    }
+    std::vector<uint8_t> data(static_cast<size_t>(fileSize));
+    if (fread(data.data(), 1, data.size(), fp) != data.size()) {
+        fclose(fp);
+        outErr = "Failed reading archive";
+        return false;
+    }
+    fclose(fp);
+
+    long eocdPos = -1;
+    long minSearch = std::max(0L, fileSize - 65558L);
+    for (long p = fileSize - 22; p >= minSearch; --p) {
+        if (rdLe32(&data[p]) == 0x06054b50u) {
+            eocdPos = p;
+            break;
+        }
+    }
+    if (eocdPos < 0) {
+        outErr = "Not a valid ZIP/.amr archive (missing EOCD)";
+        return false;
+    }
+
+    uint16_t totalEntries = rdLe16(&data[eocdPos + 10]);
+    uint32_t cdSize = rdLe32(&data[eocdPos + 12]);
+    uint32_t cdOffset = rdLe32(&data[eocdPos + 16]);
+    if (cdOffset > data.size() || cdSize > data.size() - cdOffset) {
+        outErr = "Corrupt ZIP central directory";
+        return false;
+    }
+
+    size_t pos = cdOffset;
+    for (uint16_t i = 0; i < totalEntries && data.size() >= 46 && pos <= data.size() - 46; ++i) {
+        if (rdLe32(&data[pos]) != 0x02014b50u) {
+            outErr = "Corrupt central directory entry";
+            return false;
+        }
+        uint32_t compSize = rdLe32(&data[pos + 20]);
+        uint32_t uncompSize = rdLe32(&data[pos + 24]);
+        uint16_t nameLen = rdLe16(&data[pos + 28]);
+        uint16_t extraLen = rdLe16(&data[pos + 30]);
+        uint16_t commentLen = rdLe16(&data[pos + 32]);
+        const size_t entryMetaLen = static_cast<size_t>(nameLen) +
+                                    static_cast<size_t>(extraLen) +
+                                    static_cast<size_t>(commentLen);
+        if (entryMetaLen > data.size() - 46 - pos) break;
+        std::string entryName(reinterpret_cast<const char *>(&data[pos + 46]), nameLen);
+        pos += 46 + entryMetaLen;
+        while (!entryName.empty() && entryName[0] == '/') entryName.erase(0, 1);
+        if (entryName.empty() || !isSafeRelativePath(entryName)) continue;
+
+        ZipEntrySummary sum;
+        sum.isDirectory = (!entryName.empty() && entryName.back() == '/');
+        sum.name = std::move(entryName);
+        sum.uncompressedSize = uncompSize;
+        sum.compressedSize = compSize;
+        outEntries.push_back(std::move(sum));
     }
     return true;
 }

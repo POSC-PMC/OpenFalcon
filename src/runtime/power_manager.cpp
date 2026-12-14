@@ -61,6 +61,17 @@ void PowerManager::writeBacklight(int val) {
     fclose(fp);
 }
 
+void PowerManager::setAppKeepScreenOn(bool on) {
+    if (mAppKeepScreenOn == on) return;
+    mAppKeepScreenOn = on;
+    if (on) {
+        if (mScreenOff) setScreenOff(false);
+        notifyUserActivity();
+    } else {
+        mLastActivityMs = nowMonotonicMs();
+    }
+}
+
 void PowerManager::init() {
     const auto &hal = activeDeviceProfile().hal;
     int maxBl = std::max(1, hal.backlightMax);
@@ -325,9 +336,10 @@ int64_t PowerManager::checkIdleAndHoldTimers(int64_t nowMs) {
         }
     }
 
-    // Screen idle dim / off policy (skip when remote debug keep-awake flag is active)
+    // Screen idle dim / off policy (skip when remote debug keep-awake flag or app wakelock is active)
     const char *keepEnv = std::getenv("OPENFALCON_KEEP_AWAKE");
-    const bool keepAwake = (keepEnv && std::strcmp(keepEnv, "1") == 0) ||
+    const bool keepAwake = mAppKeepScreenOn ||
+                           (keepEnv && std::strcmp(keepEnv, "1") == 0) ||
                            (::access("/tmp/of_keep_awake", F_OK) == 0);
     if (!mScreenOff && !keepAwake) {
         int64_t idle = nowMs - mLastActivityMs;

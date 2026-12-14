@@ -9,8 +9,8 @@
 
 namespace openfalcon {
 
-constexpr int kOpenFalconApiLevel = 1;
-constexpr const char *kOpenFalconVersion = "0.2.0";
+constexpr int kOpenFalconApiLevel = 2;
+constexpr const char *kOpenFalconVersion = "0.3.0";
 
 enum class VolumeCurveKind : uint8_t {
     LinearPercent = 0,

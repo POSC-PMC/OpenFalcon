@@ -77,6 +77,13 @@ struct SystemSessionHooks {
     std::function<bool(const std::string &callerAppId, const std::string &perm, const std::string &apiName)>
         checkShellPermission;
     std::function<void(const std::string &appId)> onAppRuntimePolicyChanged;
+    std::function<bool(const std::string &appId, bool keepOn)> setKeepScreenOn;
+    std::function<bool(const std::string &appId)> isKeepScreenOn;
+    std::function<std::string(const std::string &appId)> inspectAppDom;
+    std::function<bool(const std::string &outPath)> captureViewport;
+    std::function<void(bool enabled)> setVerboseJsLogs;
+    std::function<void(const std::string &senderAppId, const std::string &action, const std::string &payloadJson)>
+        emitBroadcast;
 };
 
 void notifyServiceReady(const std::string &serviceKey);
@@ -111,5 +118,10 @@ int dispatchStockPackageEventToJs(JSContext *ctx,
                                   JQuick::ObserverType type,
                                   const JQuick::PackageInfo &info);
 size_t countJsPackageListeners(JSContext *ctx);
+
+int dispatchBroadcastToJs(JSContext *ctx,
+                          const std::string &senderAppId,
+                          const std::string &action,
+                          const std::string &payloadJson);
 
 } // namespace openfalcon

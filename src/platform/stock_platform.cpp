@@ -14,16 +14,20 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <fstream>
 #include <limits.h>
 #include <map>
 #include <memory>
 #include <set>
+#include <signal.h>
 #include <string>
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace openfalcon {
 
@@ -282,6 +286,7 @@ public:
     }
 
     void shutdown() override {
+        setAppKeepScreenOn(false);
         if (mWindow && mProfile.quirks.useStockJsapiExport && !mProfile.quirks.useStockFalconSidecar) {
             mWindow->setImeVoiceCallback(nullptr);
             StockOcrVoiceBridge::instance().shutdown();
@@ -340,6 +345,10 @@ public:
 
     int64_t checkTimers(int64_t nowMs) override {
         int64_t nextBridgeMs = -1;
+        if (mAppKeepScreenOn && (mLastWakePingMs == 0 || (nowMs - mLastWakePingMs) >= 25000)) {
+            mLastWakePingMs = nowMs;
+            pingStockInputEventDaemon();
+        }
         if (mProfile.quirks.useStockJsapiExport && !mProfile.quirks.useStockFalconSidecar) {
             nextBridgeMs = StockOcrVoiceBridge::instance().tick(nowMs);
         }
@@ -348,6 +357,10 @@ public:
             if (nextBridgeMs < 0) return cand;
             return std::min(nextBridgeMs, cand);
         };
+        if (mAppKeepScreenOn) {
+            int64_t remWake = 25000 - (nowMs - mLastWakePingMs);
+            if (remWake > 0) nextBridgeMs = mergeNext(remWake);
+        }
 #if defined(OF_DISPLAY_WAYLAND)
         const int64_t spinIntervalMs = 1000;
 #else
@@ -389,6 +402,29 @@ public:
         if (mWindow) mWindow->setScreenPower(!off);
         (void)DeviceHalHub::instance().setScreenOff(off);
         if (!off && mWindow) mWindow->markDirty();
+    }
+    void setAppKeepScreenOn(bool on) override {
+        if (mAppKeepScreenOn == on) return;
+        mAppKeepScreenOn = on;
+        if (on) {
+            int wfd = open("/tmp/of_app_wakelock", O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+            if (wfd >= 0) close(wfd);
+            if (!fileExists("/tmp/mp3playing")) {
+                int mfd = open("/tmp/mp3playing", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
+                if (mfd >= 0) {
+                    close(mfd);
+                    mCreatedStockMp3Flag = true;
+                }
+            }
+            mLastWakePingMs = 0;
+            pingStockInputEventDaemon();
+        } else {
+            unlink("/tmp/of_app_wakelock");
+            if (mCreatedStockMp3Flag) {
+                unlink("/tmp/mp3playing");
+                mCreatedStockMp3Flag = false;
+            }
+        }
     }
     void notifyUserActivity() override {}
     void appendPollFds(std::vector<struct pollfd> & /*pfds*/) const override {}
@@ -644,6 +680,26 @@ private:
         }
     }
 
+    static void pingStockInputEventDaemon() {
+        DIR *d = opendir("/proc");
+        if (!d) return;
+        struct dirent *ent = nullptr;
+        while ((ent = readdir(d)) != nullptr) {
+            if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+            std::string commPath = std::string("/proc/") + ent->d_name + "/comm";
+            std::ifstream ifs(commPath);
+            std::string comm;
+            if (ifs && std::getline(ifs, comm)) {
+                while (!comm.empty() && (comm.back() == '\n' || comm.back() == '\r')) comm.pop_back();
+                if (comm == "input-event-dae" || comm == "input-event-daemon") {
+                    long pid = std::strtol(ent->d_name, nullptr, 10);
+                    if (pid > 1) (void)kill(static_cast<pid_t>(pid), SIGUSR1);
+                }
+            }
+        }
+        closedir(d);
+    }
+
     RuntimePlatformProfile mProfile;
     WlCairoWindow *mWindow = nullptr;
     PackageManager *mPkgMgr = nullptr;
@@ -652,6 +708,9 @@ private:
     std::vector<std::string> mDeferredSecondaryLibs;
     std::set<std::string> mLoadedRealPaths;
     bool mSecondaryInitialized = false;
+    bool mAppKeepScreenOn = false;
+    bool mCreatedStockMp3Flag = false;
+    int64_t mLastWakePingMs = 0;
     int64_t mLastPollCheckMs = 0;
     int64_t mWestonSpinMtimeSec = -1;
     int64_t mWestonSpinMtimeNsec = -1;

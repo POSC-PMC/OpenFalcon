@@ -434,6 +434,13 @@ JSValue js_of_log(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     return JS_UNDEFINED;
 }
 
+JSValue js_of_monotonic_ms(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    double ms = static_cast<double>(ts.tv_sec) * 1000.0 + static_cast<double>(ts.tv_nsec) / 1000000.0;
+    return JS_NewFloat64(ctx, ms);
+}
+
 JSValue js_of_schedule_timer(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     DomBridge *bridge = DomBridge::fromContext(ctx);
     if (!bridge) return JS_UNDEFINED;
@@ -2168,6 +2175,7 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
         JS_SetPropertyStr(ctx, global, name, JS_NewCFunction(ctx, fn, name, nargs));
     };
     regFn("__of_log", js_of_log, 2);
+    regFn("__of_monotonic_ms", js_of_monotonic_ms, 0);
     regFn("__of_schedule_timer", js_of_schedule_timer, 4);
     regFn("__of_cancel_timer", js_of_cancel_timer, 1);
     regFn("__of_create_node", js_of_create_node, 1);

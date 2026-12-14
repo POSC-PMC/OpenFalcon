@@ -868,7 +868,11 @@ bool isMediaMpvV1AddonInstalled() {
 bool hasRuntimeCapability(const std::string &cap, bool isGpuAccel, const RuntimePlatformProfile &prof) {
     if (cap == "openfalcon" || cap == "spx" || cap == "virtual_fs" ||
         cap == "fs" || cap == "sqlite" || cap == "zip" || cap == "crypto" ||
-        cap == "http" || cap == "kv" || cap == "canvas.2d") {
+        cap == "http" || cap == "kv" || cap == "canvas.2d" ||
+        cap == "http.stream" || cap == "http.download" || cap == "zip.pack" ||
+        cap == "crypto.sha256" || cap == "crypto.hmac" || cap == "clipboard" ||
+        cap == "wakelock" || cap == "dev.inspector" || cap == "broadcast" ||
+        cap == "ime.prompt") {
         return true;
     }
     if (cap == "hand.left" || cap == "grip.flip180") {
@@ -900,7 +904,10 @@ bool hasRuntimeCapability(const std::string &cap, bool isGpuAccel, const Runtime
 std::vector<std::string> listRuntimeCapabilities(bool isGpuAccel, const RuntimePlatformProfile &prof) {
     static const char *const kKnownCaps[] = {
         "openfalcon", "spx", "virtual_fs", "fs", "sqlite", "zip",
-        "crypto", "http", "kv", "canvas.2d", "hand.left", "grip.flip180",
+        "crypto", "http", "kv", "canvas.2d", "http.stream", "http.download",
+        "zip.pack", "crypto.sha256", "crypto.hmac", "clipboard",
+        "wakelock", "dev.inspector", "broadcast", "ime.prompt",
+        "hand.left", "grip.flip180",
         "gpu.gles2", "canvas.glesBatch", "ai.aid", "background.multiTask",
         "display.32bpp", "runtime.flutter.v1", "addon.media.mpv.v1"
     };
