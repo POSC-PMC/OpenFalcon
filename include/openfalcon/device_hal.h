@@ -64,6 +64,7 @@ public:
                                                       const std::string &deviceName)>;
     using ConnectivityToggleHook = std::function<bool(bool enable)>;
     using PowerActionCallback = std::function<void(int actionCode)>;
+    using RawKeyCallback = std::function<void(const std::string &keyName, bool down, uint32_t rawCode)>;
 
     static DeviceHalHub &instance();
 
@@ -111,6 +112,7 @@ public:
     void setMediaKeyHandler(std::function<void(const char *action)> cb);
     void setPowerShortPressHandler(std::function<void()> cb);
     void setScreenWakeHandler(std::function<void()> cb);
+    void setRawKeyHandler(RawKeyCallback cb);
 
     bool isScreenOff() const;
     bool isScreenDimmed() const;
@@ -185,6 +187,7 @@ private:
     std::function<void()> mHomeKeyHandler;
     std::function<void()> mHomeLongPressHandler;
     std::function<void(const char *)> mMediaKeyHandler;
+    RawKeyCallback mRawKeyCb;
 };
 
 } // namespace openfalcon

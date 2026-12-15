@@ -3611,9 +3611,18 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
         int cw = cairo_image_surface_get_width(node->canvasSurface);
         int ch = cairo_image_surface_get_height(node->canvasSurface);
         if (cw > 0 && ch > 0) {
+            bool wantNearest = false;
+            if (auto it = node->attrs.find("imageRendering"); it != node->attrs.end() && it->second == "pixelated") {
+                wantNearest = true;
+            } else if (auto it2 = node->attrs.find("image-rendering"); it2 != node->attrs.end() && it2->second == "pixelated") {
+                wantNearest = true;
+            }
             cairo_save(cr);
             cairo_scale(cr, box.w / cw, box.h / ch);
             cairo_set_source_surface(cr, node->canvasSurface, 0, 0);
+            if (wantNearest) {
+                cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
+            }
             cairo_paint(cr);
             cairo_restore(cr);
         }

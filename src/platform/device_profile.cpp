@@ -869,6 +869,9 @@ AppOpenFalconManifest parseAppOpenFalconManifest(const std::string &workspaceDir
     }
     readJsonStringArray(of["permissions"], out.permissions);
     readJsonStringArray(of["requires"], out.requiresCapabilities);
+    if (out.requiresCapabilities.empty()) {
+        readJsonStringArray(of["requiresCapabilities"], out.requiresCapabilities);
+    }
     readJsonStringArray(of["optionalCapabilities"], out.optionalCapabilities);
     if (of["intents"].is_array()) {
         for (const auto &item : of["intents"].array_items()) {
@@ -1013,6 +1016,55 @@ bool isMediaMpvV1AddonInstalled() {
     return !resolveAddonDir("media-mpv-v1").empty();
 }
 
+long readDeviceMemTotalKB() {
+    static long sCached = -2;
+    if (sCached != -2) return sCached;
+    sCached = -1;
+    FILE *fp = ::fopen("/proc/meminfo", "re");
+    if (!fp) return -1;
+    char line[128] = {};
+    while (::fgets(line, sizeof(line), fp)) {
+        long kb = 0;
+        if (std::sscanf(line, "MemTotal: %ld kB", &kb) == 1 && kb > 0) {
+            sCached = kb;
+            break;
+        }
+    }
+    ::fclose(fp);
+    return sCached;
+}
+
+bool hasHeadlessEglRuntime() {
+    if (const char *envDir = std::getenv("OPENFALCON_GPU_RUNTIME"); envDir && envDir[0]) {
+        const std::string p = std::string(envDir) + "/mali/lib/libEGL.so.1";
+        if (::access(p.c_str(), R_OK) == 0) return true;
+    }
+    static const char *const kEglPaths[] = {
+        "/usr/lib/libEGL.so.1",
+        "/usr/lib/aarch64-linux-gnu/libEGL.so.1",
+        "/usr/lib/x86_64-linux-gnu/libEGL.so.1",
+        "/usr/lib/arm-linux-gnueabihf/libEGL.so.1",
+        "/userdisk/openfalcon/gpu-runtime/mali/lib/libEGL.so.1",
+        "/userdata/openfalcon/gpu-runtime/mali/lib/libEGL.so.1",
+    };
+    for (const char *p : kEglPaths) {
+        if (::access(p, R_OK) == 0) return true;
+    }
+    return false;
+}
+
+bool supportsNativeGameV1(const RuntimePlatformProfile &prof) {
+#if defined(__UCLIBC__)
+    (void)prof;
+    return false;
+#else
+    if (prof.boardId == "youdao-r3") return false;
+    const long memKb = readDeviceMemTotalKB();
+    if (memKb > 0 && memKb < 200 * 1024) return false;
+    return true;
+#endif
+}
+
 bool hasRuntimeCapability(const std::string &cap, bool isGpuAccel, const RuntimePlatformProfile &prof) {
     if (cap == "openfalcon" || cap == "spx" || cap == "virtual_fs" ||
         cap == "fs" || cap == "sqlite" || cap == "zip" || cap == "crypto" ||
@@ -1028,8 +1080,14 @@ bool hasRuntimeCapability(const std::string &cap, bool isGpuAccel, const Runtime
     if (cap == "hand.left" || cap == "grip.flip180") {
         return prof.supportsLeftHandMode;
     }
-    if (cap == "gpu.gles2" || cap == "canvas.glesBatch") {
+    if (cap == "gpu.gles2") {
+        return isGpuAccel || hasHeadlessEglRuntime();
+    }
+    if (cap == "canvas.glesBatch") {
         return isGpuAccel;
+    }
+    if (cap == "gfx.2d_accel") {
+        return false;
     }
     if (cap == "ai.aid") {
         return !prof.quirks.useStockJsapiExport;
@@ -1046,8 +1104,7 @@ bool hasRuntimeCapability(const std::string &cap, bool isGpuAccel, const Runtime
                isFlutterV1AddonInstalled();
     }
     if (cap == "runtime.native_game.v1") {
-        return (sizeof(void *) == 8) &&
-               (runtimeDeviceTier(prof) == "pro" || prof.boardId == "host");
+        return supportsNativeGameV1(prof);
     }
     if (cap == "addon.media.mpv.v1") {
         return (sizeof(void *) == 8) && isMediaMpvV1AddonInstalled();
@@ -1063,7 +1120,7 @@ std::vector<std::string> listRuntimeCapabilities(bool isGpuAccel, const RuntimeP
         "wakelock", "dev.inspector", "dev.shell", "broadcast", "ime.prompt",
         "intent", "storage.public",
         "hand.left", "grip.flip180",
-        "gpu.gles2", "canvas.glesBatch", "ai.aid", "background.multiTask",
+        "gpu.gles2", "canvas.glesBatch", "gfx.2d_accel", "ai.aid", "background.multiTask",
         "canvas.framebuffer", "input.multitouch", "audio.sfx", "game.immersive",
         "display.32bpp", "runtime.flutter.v1", "runtime.native_game.v1", "addon.media.mpv.v1"
     };

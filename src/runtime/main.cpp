@@ -1214,10 +1214,9 @@ SubEngineCandidate detectSubEngineForApp(const std::string &workspaceDir,
         cand.kind = SubEngineKind::NativeGameV1;
         cand.libcKind = "native-game-v1";
 
-        if (sizeof(void *) != 8 ||
-            (openfalcon::runtimeDeviceTier(profile) != "pro" && profile.boardId != "host")) {
+        if (!openfalcon::hasRuntimeCapability("runtime.native_game.v1", false, profile)) {
             cand.guardTitle = "当前机型不支持此原生游戏";
-            cand.guardDetail = "「" + appNameForUi + "」需要 64 位高配机型，无法在 " +
+            cand.guardDetail = "「" + appNameForUi + "」需要至少 256MB 内存机型（不支持 uClibc），无法在 " +
                                profile.shortModel + " 上运行";
             return cand;
         }
@@ -1228,10 +1227,14 @@ SubEngineCandidate detectSubEngineForApp(const std::string &workspaceDir,
 #elif defined(__aarch64__)
         gameBin = gameDir + "/bin/game_arm64";
 #elif defined(__arm__)
+#if defined(__UCLIBC__)
+        gameBin = gameDir + "/bin/game_arm32_uclibc";
+#else
         gameBin = findFirstExisting({
             gameDir + "/bin/game_arm32",
             gameDir + "/bin/game_arm32_uclibc",
         });
+#endif
 #endif
         if (gameBin.empty() || ::access(gameBin.c_str(), F_OK) != 0) {
             cand.guardTitle = "缺少当前架构游戏二进制";
@@ -1622,6 +1625,9 @@ public:
         mHdr->uiOffset[1] = static_cast<uint32_t>(openfalcon::kOfSubEngineShmPageAlign + frameBytes);
         __atomic_store_n(&mHdr->rotate180, initialRotate180 ? 1u : 0u, __ATOMIC_RELEASE);
 
+        mSlotRenderW[0] = mSlotRenderW[1] = logicalW;
+        mSlotRenderH[0] = mSlotRenderH[1] = logicalH;
+        mSlotNearest[0] = mSlotNearest[1] = false;
         for (int i = 0; i < 2; ++i) {
             mSlotSurfaces[i] = cairo_image_surface_create_for_data(
                 mUiShmMap + mHdr->uiOffset[i],
@@ -1748,6 +1754,7 @@ public:
             if (::access("/usr/lib/libEGL.so.1", R_OK) != 0) {
                 const char* gpuRuntimeEnv = std::getenv("OPENFALCON_GPU_RUNTIME");
                 const std::string hostBinDir = executableDir();
+                const std::string hostModDir = runtimeModuleDir();
                 std::vector<std::string> gpuCandidates;
                 if (gpuRuntimeEnv && *gpuRuntimeEnv) {
                     gpuCandidates.emplace_back(gpuRuntimeEnv);
@@ -1755,6 +1762,10 @@ public:
                 if (!hostBinDir.empty()) {
                     gpuCandidates.push_back(hostBinDir + "/../gpu-runtime");
                     gpuCandidates.push_back(hostBinDir + "/gpu-runtime");
+                }
+                if (!hostModDir.empty()) {
+                    gpuCandidates.push_back(hostModDir + "/../gpu-runtime");
+                    gpuCandidates.push_back(hostModDir + "/gpu-runtime");
                 }
                 gpuCandidates.emplace_back("/userdisk/openfalcon/gpu-runtime");
                 gpuCandidates.emplace_back("/userdata/openfalcon/gpu-runtime");
@@ -1829,16 +1840,22 @@ public:
                 pushIfExists(cand.compatBaseDir + "/lib");
             }
             pushIfExists("/usr/lib/aarch64-linux-gnu");
+            pushIfExists("/usr/lib/arm-linux-gnueabihf");
             pushIfExists("/usr/lib/x86_64-linux-gnu");
             pushIfExists("/usr/lib");
             if (::access("/usr/lib/libEGL.so.1", R_OK) != 0) {
                 const char *gpuRuntimeEnv = std::getenv("OPENFALCON_GPU_RUNTIME");
                 const std::string hostBinDir = executableDir();
+                const std::string hostModDir = runtimeModuleDir();
                 std::vector<std::string> gpuCandidates;
                 if (gpuRuntimeEnv && *gpuRuntimeEnv) gpuCandidates.emplace_back(gpuRuntimeEnv);
                 if (!hostBinDir.empty()) {
                     gpuCandidates.push_back(hostBinDir + "/../gpu-runtime");
                     gpuCandidates.push_back(hostBinDir + "/gpu-runtime");
+                }
+                if (!hostModDir.empty()) {
+                    gpuCandidates.push_back(hostModDir + "/../gpu-runtime");
+                    gpuCandidates.push_back(hostModDir + "/gpu-runtime");
                 }
                 gpuCandidates.emplace_back("/userdisk/openfalcon/gpu-runtime");
                 gpuCandidates.emplace_back("/userdata/openfalcon/gpu-runtime");
@@ -2518,6 +2535,9 @@ public:
                 cairo_surface_destroy(mSlotSurfaces[i]);
                 mSlotSurfaces[i] = nullptr;
             }
+            mSlotRenderW[i] = 0;
+            mSlotRenderH[i] = 0;
+            mSlotNearest[i] = false;
         }
         if (mUiShmMap && mUiShmSize > 0) {
             ::munmap(mUiShmMap, mUiShmSize);
@@ -2733,7 +2753,7 @@ public:
                 case openfalcon::OfSubMsgType::FramePresented:
                     mLastFrameSeq = msg.param0;
                     mFrameAckPending = true;
-                    bindFrameSlot(msg.param1);
+                    bindFrameSlot(msg.param1, msg.reserved, msg.x >= 0.5f);
                     outDirty = true;
                     break;
                 case openfalcon::OfSubMsgType::ToastRequest:
@@ -2823,11 +2843,44 @@ public:
     }
 
 private:
-    void bindFrameSlot(uint32_t slot) {
-        if (!mDom || mCanvasNodeId <= 0) return;
+    void bindFrameSlot(uint32_t slot, uint32_t packedRenderSize = 0, bool nearest = false) {
+        if (!mDom || mCanvasNodeId <= 0 || !mHdr || !mUiShmMap) return;
+        const uint32_t idx = slot & 1u;
+        int rw = mLogicalW;
+        int rh = mLogicalH;
+        if (packedRenderSize != 0) {
+            const int cw = static_cast<int>((packedRenderSize >> 16) & 0xFFFFu);
+            const int ch = static_cast<int>(packedRenderSize & 0xFFFFu);
+            if (cw >= 16 && cw <= mLogicalW && ch >= 16 && ch <= mLogicalH) {
+                rw = cw;
+                rh = ch;
+            }
+        }
+        const int rStride = rw * 4;
+        if (static_cast<size_t>(rStride) * static_cast<size_t>(rh) > mHdr->frameBytes) {
+            rw = mLogicalW;
+            rh = mLogicalH;
+        }
+        if (!mSlotSurfaces[idx] || mSlotRenderW[idx] != rw || mSlotRenderH[idx] != rh) {
+            if (mSlotSurfaces[idx]) {
+                cairo_surface_destroy(mSlotSurfaces[idx]);
+                mSlotSurfaces[idx] = nullptr;
+            }
+            mSlotSurfaces[idx] = cairo_image_surface_create_for_data(
+                mUiShmMap + mHdr->uiOffset[idx],
+                CAIRO_FORMAT_ARGB32, rw, rh, rw * 4);
+            mSlotRenderW[idx] = rw;
+            mSlotRenderH[idx] = rh;
+        }
+        mSlotNearest[idx] = nearest;
         openfalcon::DomNode *node = mDom->getNode(mCanvasNodeId);
-        cairo_surface_t *surf = mSlotSurfaces[slot & 1u];
-        if (!node || !surf) return;
+        cairo_surface_t *surf = mSlotSurfaces[idx];
+        if (!node || !surf || cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) return;
+        if (packedRenderSize != 0 && nearest && (rw != mLogicalW || rh != mLogicalH)) {
+            node->attrs["imageRendering"] = "pixelated";
+        } else {
+            node->attrs.erase("imageRendering");
+        }
         cairo_surface_t *old = node->canvasSurface;
         node->canvasSurface = cairo_surface_reference(surf);
         ++node->canvasGen;
@@ -2844,6 +2897,9 @@ private:
     size_t mUiShmSize = 0;
     openfalcon::OfSubEngineShmHeader *mHdr = nullptr;
     cairo_surface_t *mSlotSurfaces[2] = {nullptr, nullptr};
+    int mSlotRenderW[2] = {0, 0};
+    int mSlotRenderH[2] = {0, 0};
+    bool mSlotNearest[2] = {false, false};
     openfalcon::DomBridge *mDom = nullptr;
     int mCanvasNodeId = 0;
     int mLogicalW = 0;
@@ -3479,6 +3535,25 @@ public:
                     openfalcon::MediaSessionManager::instance().dispatchControl(act);
                 });
             }
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+            if (!mProfile.quirks.enableStockEdgeGestures && mProfile.quirks.useStockFalconSidecar) {
+                // Keep sidecar raw key handler active on stock firmware as well
+            }
+            hal.setRawKeyHandler([this](const std::string &keyName, bool down, uint32_t rawCode) {
+                postMainCallback([this, keyName, down, rawCode]() {
+                    if (auto *dom = activeDom()) {
+                        dom->dispatchHardwareKey(keyName, down ? 1 : 0);
+                    }
+#if !defined(OF_DISPLAY_SHM_PROXY)
+                    if (mSession && mSession->subEngine) {
+                        mSession->subEngine->sendKeyEvent(keyName, down, rawCode);
+                    }
+#else
+                    (void)rawCode;
+#endif
+                });
+            });
+#endif
             hal.setRouteChangedCallback([this](const openfalcon::AudioRouteState &prev,
                                                const openfalcon::AudioRouteState &curr,
                                                bool hardwareDisconnect) {
@@ -5000,11 +5075,34 @@ public:
             basePage = "index";
         }
         {
-            SubEngineCandidate subCand = detectSubEngineForApp(workspaceDir, ofManifest, appNameForUi, mProfile);
+            if (ofManifest.minApiLevel > openfalcon::kOpenFalconApiLevel) {
+                precomputedGuardTitle = "请升级 OpenFalcon";
+                precomputedGuardDetail = "「" + appNameForUi + "」需要 OpenFalcon API Level " +
+                                       std::to_string(ofManifest.minApiLevel) + "（当前为 Level " +
+                                       std::to_string(openfalcon::kOpenFalconApiLevel) + "）";
+            } else {
+                const bool gpuOk = mWindow.isGpuAccelerated();
+                for (const std::string &reqCap : ofManifest.requiresCapabilities) {
+                    if (!openfalcon::hasRuntimeCapability(reqCap, gpuOk, mProfile)) {
+                        precomputedGuardTitle = "当前机型不支持此应用";
+                        precomputedGuardDetail = "「" + appNameForUi + "」依赖能力 [" + reqCap + "]，无法在 " +
+                                               mProfile.shortModel + " 上运行";
+                        break;
+                    }
+                }
+            }
+            SubEngineCandidate subCand;
+            if (precomputedGuardTitle.empty()) {
+                subCand = detectSubEngineForApp(workspaceDir, ofManifest, appNameForUi, mProfile);
+            }
             if (subCand.needed && subCand.binPath.empty() && !subCand.guardTitle.empty()) {
                 precomputedGuardTitle = subCand.guardTitle;
                 precomputedGuardDetail = subCand.guardDetail;
             } else if (subCand.needed && !subCand.binPath.empty()) {
+                if (subCand.kind == SubEngineKind::FlutterV1 ||
+                    subCand.kind == SubEngineKind::NativeGameV1) {
+                    evictIdleUnpinnedHeavySubEngines();
+                }
                 mRt = nullptr;
                 mCtx = nullptr;
                 mSession = std::make_unique<JsSession>();
@@ -8710,7 +8808,9 @@ private:
             return;
         }
         if (mSession->subEngine) {
-            const bool isFlutter = (mSession->subEngine->kind() == SubEngineKind::FlutterV1);
+            const bool isHeavySub =
+                (mSession->subEngine->kind() == SubEngineKind::FlutterV1 ||
+                 mSession->subEngine->kind() == SubEngineKind::NativeGameV1);
             if (mWindow.isImeActive()) mWindow.closeIme("", false);
             if (mBackend) mBackend->onSessionClosing(mSession->domBridge.get(), mSession->appId);
             if (mSession->domBridge) mSession->domBridge->setForeground(false);
@@ -8720,26 +8820,22 @@ private:
                 mActiveSubEnginePid = 0;
                 mActiveSubEngineSockPath.clear();
             }
-            if (isFlutter) {
-                const long memAvailKb = readMemAvailableKB();
-                const bool lowMem = (memAvailKb >= 0 && memAvailKb < 220 * 1024);
-                bool hasOtherFlutterBg = false;
-                for (const auto &bg : mBackgroundSessions) {
-                    if (bg && bg->subEngine && bg->subEngine->kind() == SubEngineKind::FlutterV1) {
-                        hasOtherFlutterBg = true;
-                        break;
+            if (isHeavySub) {
+                evictIdleUnpinnedHeavySubEngines();
+                if (!isSessionPinnedFromEviction(mSession->appId)) {
+                    const long memAvailKb = readMemAvailableKB();
+                    const bool lowMem = (memAvailKb >= 0 && memAvailKb < 220 * 1024);
+                    if (lowMem || mProfile.memory.maxIdleBackgroundApps <= 1) {
+                        fprintf(stderr,
+                                "[OpenFalcon] Evicting idle heavy sub-engine session '%s' on suspend (MemAvailable=%ld KB)\n",
+                                mSession->appId.c_str(), memAvailKb);
+                        destroySession(std::move(mSession));
+                        mRt = nullptr;
+                        mCtx = nullptr;
+                        syncImeCaptureState();
+                        scheduleDeferredLaunchCleanup();
+                        return;
                     }
-                }
-                if (lowMem || hasOtherFlutterBg || mProfile.memory.maxIdleBackgroundApps <= 1) {
-                    fprintf(stderr,
-                            "[OpenFalcon] Evicting flutter-v1 session '%s' on suspend (MemAvailable=%ld KB)\n",
-                            mSession->appId.c_str(), memAvailKb);
-                    destroySession(std::move(mSession));
-                    mRt = nullptr;
-                    mCtx = nullptr;
-                    syncImeCaptureState();
-                    scheduleDeferredLaunchCleanup();
-                    return;
                 }
             }
             mSession->lastActiveMs = monotonicNowMs();
@@ -8791,7 +8887,40 @@ private:
         scheduleDeferredLaunchCleanup();
     }
 
+    bool isSessionPinnedFromEviction(const std::string &id) const {
+        if (id.empty()) return false;
+        if (isProtectedResidentApp(id)) return true;
+        if (isAppPlayingAudio(id)) return true;
+        return std::find(mAppBackStack.begin(), mAppBackStack.end(), id) != mAppBackStack.end();
+    }
+
+    void evictIdleUnpinnedHeavySubEngines() {
+#if !defined(OF_DISPLAY_SHM_PROXY)
+        for (size_t i = 0; i < mBackgroundSessions.size();) {
+            const auto &bg = mBackgroundSessions[i];
+            if (bg && bg->subEngine &&
+                (bg->subEngine->kind() == SubEngineKind::FlutterV1 ||
+                 bg->subEngine->kind() == SubEngineKind::NativeGameV1) &&
+                !isSessionPinnedFromEviction(bg->appId)) {
+                fprintf(stderr, "[OpenFalcon] Reclaiming idle background sub-engine '%s'\n",
+                        bg->appId.c_str());
+                auto victim = std::move(mBackgroundSessions[i]);
+                mBackgroundSessions.erase(mBackgroundSessions.begin() + static_cast<std::ptrdiff_t>(i));
+                destroySession(std::move(victim));
+                continue;
+            }
+            ++i;
+        }
+#endif
+    }
+
     void pruneBackgroundSessions() {
+#if !defined(OF_DISPLAY_SHM_PROXY)
+        const long memAvailKb = readMemAvailableKB();
+        if ((memAvailKb >= 0 && memAvailKb < 220 * 1024) || mProfile.memory.maxIdleBackgroundApps <= 1) {
+            evictIdleUnpinnedHeavySubEngines();
+        }
+#endif
         const size_t kMaxIdleMiniApps = mProfile.memory.maxIdleBackgroundApps;
         for (;;) {
             size_t idleCount = 0;
@@ -11750,7 +11879,8 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
              openfalcon::isOpenFalconExclusiveManifest(appId, workspaceDir) ||
              ::access((workspaceDir + "/of_app/app.js").c_str(), R_OK) == 0 ||
              ::access((workspaceDir + "/of_app/app.js.bin").c_str(), R_OK) == 0 ||
-             ::access((workspaceDir + "/of_flutter").c_str(), F_OK) == 0);
+             ::access((workspaceDir + "/of_flutter").c_str(), F_OK) == 0 ||
+             ::access((workspaceDir + "/of_game").c_str(), F_OK) == 0);
         if (isOfExclusive) return false;
 
         openfalcon::MiniAppInfo info;

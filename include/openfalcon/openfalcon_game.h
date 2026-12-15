@@ -162,6 +162,10 @@ typedef struct OfGameContext {
     int width;
     int height;
     int stride;
+    int renderW;
+    int renderH;
+    int renderStride;
+    bool nearestScale;
     int curSlot;
     bool visible;
     bool rotate180;
@@ -235,7 +239,7 @@ static inline
 #endif
 OfGameContext *of_game_global_ctx(void) {
     static OfGameContext s_ctx = {
-        -1, -1, -1, NULL, 0, NULL, NULL, 0, 0, 0, 0, 0, true, false, false
+        -1, -1, -1, NULL, 0, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, true, 0, true, false, false
 #ifdef OF_GAME_ENABLE_EGL
         , NULL, NULL, NULL, NULL, -1, NULL, NULL, NULL, OF_GAME_GL_AUTO,
         0, 0, 0, 0, 0, NULL, 0, false,
@@ -337,6 +341,10 @@ static inline bool of_game_init(void) {
     ctx->width = (int)ctx->hdr->width;
     ctx->height = (int)ctx->hdr->height;
     ctx->stride = (int)ctx->hdr->stride;
+    ctx->renderW = ctx->width;
+    ctx->renderH = ctx->height;
+    ctx->renderStride = ctx->stride;
+    ctx->nearestScale = true;
     ctx->curSlot = (int)(__atomic_load_n(&ctx->hdr->uiReadySlot, __ATOMIC_ACQUIRE) & 1u);
     ctx->rotate180 = (__atomic_load_n(&ctx->hdr->rotate180, __ATOMIC_ACQUIRE) != 0);
     ctx->visible = true;
@@ -376,6 +384,33 @@ static inline int of_game_height(void) { return of_game_global_ctx()->height; }
 static inline int of_game_stride(void) { return of_game_global_ctx()->stride; }
 static inline bool of_game_is_visible(void) { return of_game_global_ctx()->visible; }
 static inline bool of_game_is_rotate180(void) { return of_game_global_ctx()->rotate180; }
+static inline int of_game_render_width(void) {
+    OfGameContext *ctx = of_game_global_ctx();
+    return (ctx->renderW > 0) ? ctx->renderW : ctx->width;
+}
+static inline int of_game_render_height(void) {
+    OfGameContext *ctx = of_game_global_ctx();
+    return (ctx->renderH > 0) ? ctx->renderH : ctx->height;
+}
+static inline int of_game_render_stride(void) {
+    OfGameContext *ctx = of_game_global_ctx();
+    return (ctx->renderStride > 0) ? ctx->renderStride : ctx->stride;
+}
+static inline bool of_game_set_render_size(int renderW, int renderH, bool nearestFilter) {
+    OfGameContext *ctx = of_game_global_ctx();
+    if (!ctx->hdr && !of_game_init()) return false;
+    if (renderW <= 0) renderW = ctx->width;
+    if (renderH <= 0) renderH = ctx->height;
+    if (renderW < 16) renderW = 16;
+    if (renderH < 16) renderH = 16;
+    if (renderW > ctx->width) renderW = ctx->width;
+    if (renderH > ctx->height) renderH = ctx->height;
+    ctx->renderW = renderW;
+    ctx->renderH = renderH;
+    ctx->renderStride = renderW * 4;
+    ctx->nearestScale = nearestFilter;
+    return true;
+}
 static inline bool of_game_should_quit(void) { return of_game_global_ctx()->shutdownRequested; }
 
 static inline uint32_t *of_game_backbuffer_argb32(void) {
@@ -394,11 +429,16 @@ static inline bool of_game_present_software(void) {
     uint32_t seq = __atomic_add_fetch(&ctx->hdr->uiFrameSeq, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&ctx->hdr->bootDone, 1u, __ATOMIC_RELEASE);
 
+    const uint32_t rw = (uint32_t)((ctx->renderW > 0) ? ctx->renderW : ctx->width);
+    const uint32_t rh = (uint32_t)((ctx->renderH > 0) ? ctx->renderH : ctx->height);
+
     OfGameIpcMsg msg;
     memset(&msg, 0, sizeof(msg));
     msg.type = OF_GAME_IPC_FRAME_PRESENTED;
     msg.param0 = seq;
     msg.param1 = (uint32_t)nextSlot;
+    msg.reserved = ((rw & 0xFFFFu) << 16) | (rh & 0xFFFFu);
+    msg.x = ctx->nearestScale ? 1.0f : 0.0f;
     return of_game_send_ipc(&msg);
 }
 
@@ -428,8 +468,15 @@ static inline bool of_game_poll_event(OfGameEvent *ev) {
                 ev->type = OF_GAME_EVENT_TOUCH;
                 ev->touchPhase = (OfGameTouchPhase)msg.param0;
                 ev->pointerSlot = msg.param1;
-                ev->x = msg.x;
-                ev->y = msg.y;
+                if (ctx->width > 0 && ctx->height > 0 &&
+                    ctx->renderW > 0 && ctx->renderH > 0 &&
+                    (ctx->renderW != ctx->width || ctx->renderH != ctx->height)) {
+                    ev->x = msg.x * ((float)ctx->renderW / (float)ctx->width);
+                    ev->y = msg.y * ((float)ctx->renderH / (float)ctx->height);
+                } else {
+                    ev->x = msg.x;
+                    ev->y = msg.y;
+                }
                 return true;
             case OF_GAME_IPC_KEY_EVENT:
                 ev->type = OF_GAME_EVENT_KEY;
@@ -589,18 +636,30 @@ static inline bool of_game_elf_module_references_symbol(void *symAddr, const cha
     int fd = open(dlInfo.dli_fname, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
 
-    Elf64_Ehdr ehdr;
+#if UINTPTR_MAX > 0xffffffffULL
+    typedef Elf64_Ehdr OfElfEhdr;
+    typedef Elf64_Phdr OfElfPhdr;
+    typedef Elf64_Dyn  OfElfDyn;
+    enum { OF_ELFCLASS = ELFCLASS64 };
+#else
+    typedef Elf32_Ehdr OfElfEhdr;
+    typedef Elf32_Phdr OfElfPhdr;
+    typedef Elf32_Dyn  OfElfDyn;
+    enum { OF_ELFCLASS = ELFCLASS32 };
+#endif
+
+    OfElfEhdr ehdr;
     if (!of_game_pread_exact(fd, &ehdr, sizeof(ehdr), 0) ||
         memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
-        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
-        ehdr.e_phentsize != sizeof(Elf64_Phdr) ||
+        ehdr.e_ident[EI_CLASS] != OF_ELFCLASS ||
+        ehdr.e_phentsize != sizeof(OfElfPhdr) ||
         ehdr.e_phnum == 0 || ehdr.e_phnum > 64) {
         close(fd);
         return false;
     }
 
-    Elf64_Phdr *phdrs = (Elf64_Phdr *)calloc(ehdr.e_phnum, sizeof(Elf64_Phdr));
-    if (!phdrs || !of_game_pread_exact(fd, phdrs, ehdr.e_phnum * sizeof(Elf64_Phdr), (off_t)ehdr.e_phoff)) {
+    OfElfPhdr *phdrs = (OfElfPhdr *)calloc(ehdr.e_phnum, sizeof(OfElfPhdr));
+    if (!phdrs || !of_game_pread_exact(fd, phdrs, ehdr.e_phnum * sizeof(OfElfPhdr), (off_t)ehdr.e_phoff)) {
         free(phdrs);
         close(fd);
         return false;
@@ -609,20 +668,20 @@ static inline bool of_game_elf_module_references_symbol(void *symAddr, const cha
     uint64_t dynOff = 0, dynSz = 0;
     for (uint16_t i = 0; i < ehdr.e_phnum; ++i) {
         if (phdrs[i].p_type == PT_DYNAMIC) {
-            dynOff = phdrs[i].p_offset;
-            dynSz = phdrs[i].p_filesz;
+            dynOff = (uint64_t)phdrs[i].p_offset;
+            dynSz = (uint64_t)phdrs[i].p_filesz;
             break;
         }
     }
-    if (dynSz == 0 || dynSz > (1024ULL * 1024ULL) || (dynSz % sizeof(Elf64_Dyn)) != 0) {
+    if (dynSz == 0 || dynSz > (1024ULL * 1024ULL) || (dynSz % sizeof(OfElfDyn)) != 0) {
         free(phdrs);
         close(fd);
         return false;
     }
 
-    size_t dynCount = (size_t)(dynSz / sizeof(Elf64_Dyn));
-    Elf64_Dyn *dyns = (Elf64_Dyn *)calloc(dynCount, sizeof(Elf64_Dyn));
-    if (!dyns || !of_game_pread_exact(fd, dyns, dynCount * sizeof(Elf64_Dyn), (off_t)dynOff)) {
+    size_t dynCount = (size_t)(dynSz / sizeof(OfElfDyn));
+    OfElfDyn *dyns = (OfElfDyn *)calloc(dynCount, sizeof(OfElfDyn));
+    if (!dyns || !of_game_pread_exact(fd, dyns, dynCount * sizeof(OfElfDyn), (off_t)dynOff)) {
         free(dyns);
         free(phdrs);
         close(fd);
@@ -632,8 +691,8 @@ static inline bool of_game_elf_module_references_symbol(void *symAddr, const cha
     uint64_t strtabVa = 0, strtabSz = 0;
     for (size_t i = 0; i < dynCount; ++i) {
         if (dyns[i].d_tag == DT_NULL) break;
-        if (dyns[i].d_tag == DT_STRTAB) strtabVa = dyns[i].d_un.d_ptr;
-        else if (dyns[i].d_tag == DT_STRSZ) strtabSz = dyns[i].d_un.d_val;
+        if (dyns[i].d_tag == DT_STRTAB) strtabVa = (uint64_t)dyns[i].d_un.d_ptr;
+        else if (dyns[i].d_tag == DT_STRSZ) strtabSz = (uint64_t)dyns[i].d_un.d_val;
     }
     free(dyns);
 
@@ -724,8 +783,8 @@ static inline void of_game_destroy_gl_fbo(void) {
 static inline unsigned int of_game_ensure_gl_fbo(int w, int h) {
     OfGameContext *ctx = of_game_global_ctx();
     if (!ctx->eglReady || !ctx->glGenFramebuffers || !ctx->glBindFramebuffer) return 0;
-    if (w <= 0) w = ctx->width;
-    if (h <= 0) h = ctx->height;
+    if (w <= 0) w = of_game_render_width();
+    if (h <= 0) h = of_game_render_height();
     if (ctx->fboId != 0 && ctx->fboW == w && ctx->fboH == h) {
         ctx->glBindFramebuffer(0x8D40u, ctx->fboId);
         return ctx->fboId;
@@ -1081,13 +1140,16 @@ static inline bool of_game_present_gl_fbo(void) {
 
     int nextSlot = 1 - (ctx->curSlot & 1);
     uint8_t *dstBase = ctx->shmMap + ctx->hdr->uiOffset[nextSlot];
-    size_t copyRows = (size_t)(ctx->fboH < ctx->height ? ctx->fboH : ctx->height);
-    size_t copyPixels = (size_t)(ctx->fboW < ctx->width ? ctx->fboW : ctx->width);
+    int outW = (ctx->fboW < ctx->width) ? ctx->fboW : ctx->width;
+    int outH = (ctx->fboH < ctx->height) ? ctx->fboH : ctx->height;
+    size_t copyRows = (size_t)outH;
+    size_t copyPixels = (size_t)outW;
+    size_t dstStride = (size_t)outW * 4u;
 
     for (size_t y = 0; y < copyRows; ++y) {
         size_t srcY = (size_t)ctx->fboH - 1u - y;
         const uint32_t *src32 = (const uint32_t *)(ctx->readBuf + srcY * rowBytes);
-        uint32_t *dst32 = (uint32_t *)(dstBase + y * (size_t)ctx->stride);
+        uint32_t *dst32 = (uint32_t *)(dstBase + y * dstStride);
         for (size_t x = 0; x < copyPixels; ++x) {
             uint32_t px = src32[x];
             dst32[x] = (px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) | ((px & 0x000000FFu) << 16);
@@ -1104,6 +1166,8 @@ static inline bool of_game_present_gl_fbo(void) {
     msg.type = OF_GAME_IPC_FRAME_PRESENTED;
     msg.param0 = seq;
     msg.param1 = (uint32_t)nextSlot;
+    msg.reserved = (((uint32_t)outW & 0xFFFFu) << 16) | ((uint32_t)outH & 0xFFFFu);
+    msg.x = ctx->nearestScale ? 1.0f : 0.0f;
     return of_game_send_ipc(&msg);
 }
 

@@ -1020,12 +1020,29 @@ const Gles2Renderer::CanvasTexEntry *Gles2Renderer::resolveCanvasTex(DomNode *no
     int ch = cairo_image_surface_get_height(node->canvasSurface);
     if (cw <= 0 || ch <= 0) return nullptr;
 
+    bool wantNearest = false;
+    if (auto it = node->attrs.find("imageRendering"); it != node->attrs.end() && it->second == "pixelated") {
+        wantNearest = true;
+    } else if (auto it2 = node->attrs.find("image-rendering"); it2 != node->attrs.end() && it2->second == "pixelated") {
+        wantNearest = true;
+    }
+
     uintptr_t surfId = reinterpret_cast<uintptr_t>(node->canvasSurface);
     auto &entry = mCanvasTexCache[node->id];
-    if (!entry.tex || entry.surfacePtr != surfId || entry.gen != node->canvasGen || entry.w != cw || entry.h != ch) {
+    const bool reuploaded =
+        (!entry.tex || entry.surfacePtr != surfId || entry.gen != node->canvasGen || entry.w != cw || entry.h != ch);
+    if (reuploaded) {
         entry.tex = uploadCairoSurface(node->canvasSurface, entry.tex, &entry.w, &entry.h);
         entry.gen = node->canvasGen;
         entry.surfacePtr = surfId;
+        entry.nearest = false;
+    }
+    if (entry.tex && (reuploaded || entry.nearest != wantNearest)) {
+        GLenum filter = wantNearest ? GL_NEAREST : GL_LINEAR;
+        glBindTexture(GL_TEXTURE_2D, entry.tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, static_cast<GLint>(filter));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(filter));
+        entry.nearest = wantNearest;
     }
     return entry.tex ? &entry : nullptr;
 }

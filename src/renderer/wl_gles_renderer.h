@@ -118,6 +118,7 @@ private:
         int h = 0;
         uint32_t gen = 0;
         uintptr_t surfacePtr = 0;
+        bool nearest = false;
     };
 
     void renderTargetPass(int targetW,

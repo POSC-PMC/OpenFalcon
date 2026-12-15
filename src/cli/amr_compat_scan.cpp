@@ -171,12 +171,13 @@ bool loadZipInMemory(const std::string &zipPath, VirtualFileMap &outMap, std::st
         while (!entryName.empty() && entryName[0] == '/') entryName.erase(0, 1);
         if (entryName.empty() || entryName.back() == '/') continue;
 
-        // Only decompress manifest.json, .js, .js.bin, .bin, and .so files to keep batch scanning blazingly fast!
+        // Only decompress manifest.json, .js, .js.bin, .so, and of_game/bin/* files to keep scanning fast!
         const bool isTarget = (entryName == "manifest.json" ||
                                endsWith(entryName, "/manifest.json") ||
                                endsWith(entryName, ".js.bin") ||
                                endsWith(entryName, ".js") ||
-                               endsWith(entryName, ".so"));
+                               endsWith(entryName, ".so") ||
+                               startsWith(entryName, "of_game/bin/"));
         if (!isTarget) continue;
 
         if (data.size() < 30 || localHdrOff > data.size() - 30 ||
@@ -230,7 +231,8 @@ void collectDirFilesRec(const std::string &rootDir, const std::string &relDir, V
             collectDirFilesRec(rootDir, rel, outMap);
         } else if (S_ISREG(st.st_mode)) {
             if (rel == "manifest.json" || endsWith(rel, "/manifest.json") ||
-                endsWith(rel, ".js.bin") || endsWith(rel, ".js") || endsWith(rel, ".so")) {
+                endsWith(rel, ".js.bin") || endsWith(rel, ".js") ||
+                endsWith(rel, ".so") || startsWith(rel, "of_game/bin/")) {
                 std::vector<uint8_t> buf;
                 if (readBinaryFile(full, buf)) {
                     outMap.files[rel] = std::move(buf);
@@ -1146,59 +1148,75 @@ PackageReport analyzeVirtualPackage(JSContext *ctx, const VirtualFileMap &vmap,
         }
     }
 
-    // 2. Analyze bundled native libjsapi_*.so ELF binaries first to discover bundled C modules
+    // 2. Analyze bundled native ELF binaries (.so plugins + standalone sub-engine binaries)
     std::set<std::string> bundledPluginNames;
+    std::set<std::string> bundledSubEngineLibs;
+    for (const auto &kv : vmap.files) {
+        if ((startsWith(kv.first, "of_game/lib/") || startsWith(kv.first, "of_flutter/lib/")) &&
+            (endsWith(kv.first, ".so") || kv.first.find(".so.") != std::string::npos)) {
+            bundledSubEngineLibs.insert(baseNameOf(kv.first));
+        }
+    }
     bool has32BitPlugin = false;
     bool has64BitPlugin = false;
     bool hasUclibcPlugin = false;
     for (const auto &kv : vmap.files) {
-        if (!endsWith(kv.first, ".so")) continue;
+        if (!endsWith(kv.first, ".so") && !startsWith(kv.first, "of_game/bin/")) continue;
         ElfAnalysis ea;
         if (!parseElfDynamic(kv.first, kv.second, /*collectAllExports=*/false, ea)) continue;
-        if (ea.is64Bit) has64BitPlugin = true;
-        else has32BitPlugin = true;
-        if (ea.libcKind == "uClibc") hasUclibcPlugin = true;
+        const bool isStandaloneSubEngineElf =
+            startsWith(kv.first, "of_game/") || startsWith(kv.first, "of_flutter/");
+        if (!isStandaloneSubEngineElf) {
+            if (ea.is64Bit) has64BitPlugin = true;
+            else has32BitPlugin = true;
+            if (ea.libcKind == "uClibc") hasUclibcPlugin = true;
+        }
         rep.nativePluginSummaries.insert(
             kv.first + " [" + (ea.is64Bit ? std::string("ELF64 ") : std::string("ELF32 ")) +
             ea.arch + ", " + ea.libcKind + "]");
 
         std::string fn = baseNameOf(kv.first);
-        if (startsWith(fn, "libjsapi_") && endsWith(fn, ".so") && fn.size() > 12) {
-            std::string stem = fn.substr(9, fn.size() - 12);
-            bundledPluginNames.insert(stem);
-            size_t u = stem.rfind('_');
-            if (u != std::string::npos && u + 1 < stem.size() &&
-                std::all_of(stem.begin() + static_cast<std::ptrdiff_t>(u + 1), stem.end(),
-                            [](unsigned char c) { return std::isdigit(c); })) {
-                bundledPluginNames.insert(stem.substr(0, u));
-            }
-        } else if (startsWith(fn, "lib") && endsWith(fn, ".so") && fn.size() > 6) {
-            std::string stem = fn.substr(3, fn.size() - 6);
-            bundledPluginNames.insert(stem);
-            size_t u = stem.rfind('_');
-            if (u != std::string::npos && u + 1 < stem.size() &&
-                std::all_of(stem.begin() + static_cast<std::ptrdiff_t>(u + 1), stem.end(),
-                            [](unsigned char c) { return std::isdigit(c); })) {
-                bundledPluginNames.insert(stem.substr(0, u));
+        if (!isStandaloneSubEngineElf) {
+            if (startsWith(fn, "libjsapi_") && endsWith(fn, ".so") && fn.size() > 12) {
+                std::string stem = fn.substr(9, fn.size() - 12);
+                bundledPluginNames.insert(stem);
+                size_t u = stem.rfind('_');
+                if (u != std::string::npos && u + 1 < stem.size() &&
+                    std::all_of(stem.begin() + static_cast<std::ptrdiff_t>(u + 1), stem.end(),
+                                [](unsigned char c) { return std::isdigit(c); })) {
+                    bundledPluginNames.insert(stem.substr(0, u));
+                }
+            } else if (startsWith(fn, "lib") && endsWith(fn, ".so") && fn.size() > 6) {
+                std::string stem = fn.substr(3, fn.size() - 6);
+                bundledPluginNames.insert(stem);
+                size_t u = stem.rfind('_');
+                if (u != std::string::npos && u + 1 < stem.size() &&
+                    std::all_of(stem.begin() + static_cast<std::ptrdiff_t>(u + 1), stem.end(),
+                                [](unsigned char c) { return std::isdigit(c); })) {
+                    bundledPluginNames.insert(stem.substr(0, u));
+                }
             }
         }
 
         for (const auto &lib : ea.dtNeeded) {
-            if (!safeSystemLibs().count(lib)) {
+            if (!safeSystemLibs().count(lib) &&
+                !(isStandaloneSubEngineElf && bundledSubEngineLibs.count(lib))) {
                 rep.riskySystemLibs.insert(lib + " (in " + kv.first + ")");
             }
         }
 
-        const auto &refExports = ea.is64Bit ? hostExports.exports64 : hostExports.exports32;
-        for (const auto &sym : ea.undefinedHostSymbols) {
-            if (!refExports.empty()) {
-                if (!refExports.count(sym)) {
-                    rep.unresolvedAbiSymbols.insert(sym + " [" + ea.arch + "]");
-                }
-            } else if (!hostExports.exports64.empty() && startsWith(sym, "JS_")) {
-                // C symbols have identical names across 32-bit and 64-bit targets
-                if (!hostExports.exports64.count(sym)) {
-                    rep.unresolvedAbiSymbols.insert(sym + " [" + ea.arch + "]");
+        if (!isStandaloneSubEngineElf) {
+            const auto &refExports = ea.is64Bit ? hostExports.exports64 : hostExports.exports32;
+            for (const auto &sym : ea.undefinedHostSymbols) {
+                if (!refExports.empty()) {
+                    if (!refExports.count(sym)) {
+                        rep.unresolvedAbiSymbols.insert(sym + " [" + ea.arch + "]");
+                    }
+                } else if (!hostExports.exports64.empty() && startsWith(sym, "JS_")) {
+                    // C symbols have identical names across 32-bit and 64-bit targets
+                    if (!hostExports.exports64.count(sym)) {
+                        rep.unresolvedAbiSymbols.insert(sym + " [" + ea.arch + "]");
+                    }
                 }
             }
         }

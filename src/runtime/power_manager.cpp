@@ -213,8 +213,7 @@ void PowerManager::processPollEvents(const std::vector<struct pollfd> &pfds, siz
 
             auto keyNameForCode = [&](int c) -> std::string {
                 if (hal.isPenTipKey(c)) {
-                    const bool isPrimaryTip = !hal.penTipKeyCodes.empty() && c == hal.penTipKeyCodes.front();
-                    return isPrimaryTip ? "PEN_TIP" : "PEN_BTN";
+                    return (c == 184) ? "PEN_BTN" : "PEN_TIP";
                 }
                 if (c == hal.powerKeyCode) return "POWER";
                 if (hal.isFuncKey(c)) return "FUNC";

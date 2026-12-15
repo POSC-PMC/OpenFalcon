@@ -502,14 +502,14 @@ void DeviceHalHub::init(const RuntimePlatformProfile &profile, WlCairoWindow *wi
                 mInotifyWd = ::inotify_add_watch(
                     mInotifyFd, "/tmp",
                     IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE);
-                if (mEnableKeyMonitor) {
+                if (mEnableKeyMonitor || mRawKeyCb) {
                     mInputInotifyWd = ::inotify_add_watch(
                         mInotifyFd, "/dev/input",
                         IN_CREATE | IN_DELETE | IN_ATTRIB);
                 }
             }
         }
-        if (mEnableKeyMonitor) {
+        if (mEnableKeyMonitor || mRawKeyCb) {
             rescanInputKeyDevicesLocked();
         } else {
             closeInputKeyDevicesLocked();
@@ -571,7 +571,7 @@ void DeviceHalHub::closeInputKeyDevicesLocked() {
 }
 
 void DeviceHalHub::rescanInputKeyDevicesLocked() {
-    if (!mEnableKeyMonitor) return;
+    if (!mEnableKeyMonitor && !mRawKeyCb) return;
     DIR *dir = ::opendir("/dev/input");
     if (!dir) return;
     struct dirent *ent = nullptr;
@@ -610,7 +610,7 @@ void DeviceHalHub::appendPollFds(std::vector<struct pollfd> &pfds) const {
     if (mInotifyFd >= 0) {
         pfds.push_back(pollfd{mInotifyFd, POLLIN, 0});
     }
-    if (mEnableKeyMonitor) {
+    if (mEnableKeyMonitor || mRawKeyCb) {
         for (const auto &d : mKeyEvdevDevs) {
             if (d.fd >= 0) {
                 pfds.push_back(pollfd{d.fd, POLLIN, 0});
@@ -624,6 +624,7 @@ void DeviceHalHub::processPollEvents(const std::vector<struct pollfd> &pfds, siz
     int tmpWd = -1;
     int inputWd = -1;
     bool keyMon = false;
+    bool hasRawKey = false;
     std::vector<int> keyFds;
     {
         std::lock_guard<std::mutex> lk(mMutex);
@@ -631,6 +632,7 @@ void DeviceHalHub::processPollEvents(const std::vector<struct pollfd> &pfds, siz
         tmpWd = mInotifyWd;
         inputWd = mInputInotifyWd;
         keyMon = mEnableKeyMonitor;
+        hasRawKey = static_cast<bool>(mRawKeyCb);
         for (const auto &d : mKeyEvdevDevs) {
             keyFds.push_back(d.fd);
         }
@@ -677,15 +679,29 @@ void DeviceHalHub::processPollEvents(const std::vector<struct pollfd> &pfds, siz
     bool fireHome = false;
     bool firePowerShort = false;
     std::vector<const char *> mediaActions;
+    struct RawKeyEvItem {
+        std::string keyName;
+        bool down;
+        uint32_t rawCode;
+    };
+    std::vector<RawKeyEvItem> rawKeyEvents;
     std::vector<int> deadFds;
 
-    if (keyMon) {
+    if (keyMon || hasRawKey) {
         HardwareHalConfig hal;
         {
             std::lock_guard<std::mutex> lk(mMutex);
             hal = mProfile.hal;
         }
         const int64_t now = halNowMs();
+        auto rawKeyNameForCode = [&](int c) -> std::string {
+            if (hal.isPenTipKey(c)) return (c == 184) ? "PEN_BTN" : "PEN_TIP";
+            if (c == hal.powerKeyCode) return "POWER";
+            if (hal.isFuncKey(c) || hal.isHomeKey(c)) return "FUNC";
+            if (c == 114) return "VOLUMEDOWN";
+            if (c == 115) return "VOLUMEUP";
+            return "KEY_" + std::to_string(c);
+        };
         for (size_t k = 0; k < keyFds.size() && (idx + k) < pfds.size(); ++k) {
             int fd = keyFds[k];
             if (pfds[idx + k].fd != fd) continue;
@@ -707,6 +723,10 @@ void DeviceHalHub::processPollEvents(const std::vector<struct pollfd> &pfds, siz
 
                 const int code = ev.code;
                 const bool down = (ev.value == 1);
+                if (hasRawKey && !isScreenOff() && code != hal.powerKeyCode) {
+                    rawKeyEvents.push_back(RawKeyEvItem{rawKeyNameForCode(code), down, static_cast<uint32_t>(code)});
+                }
+                if (!keyMon) continue;
                 if (hal.isPenTipKey(code)) continue;
 
                 if (hal.isHomeKey(code)) {
@@ -816,11 +836,13 @@ void DeviceHalHub::processPollEvents(const std::vector<struct pollfd> &pfds, siz
     std::function<void()> homeCb;
     std::function<void()> powerShortCb;
     std::function<void(const char *)> mediaCb;
+    RawKeyCallback rawKeyCb;
     {
         std::lock_guard<std::mutex> lk(mMutex);
         homeCb = mHomeKeyHandler;
         powerShortCb = mPowerShortPressHandler;
         mediaCb = mMediaKeyHandler;
+        rawKeyCb = mRawKeyCb;
     }
     if (firePowerShort) {
         if (powerShortCb) {
@@ -835,6 +857,11 @@ void DeviceHalHub::processPollEvents(const std::vector<struct pollfd> &pfds, siz
     if (mediaCb) {
         for (const char *act : mediaActions) {
             mediaCb(act);
+        }
+    }
+    if (rawKeyCb) {
+        for (const auto &rk : rawKeyEvents) {
+            rawKeyCb(rk.keyName, rk.down, rk.rawCode);
         }
     }
 }
@@ -1509,6 +1536,21 @@ void DeviceHalHub::triggerPowerMenu() {
 void DeviceHalHub::setHomeKeyHandler(std::function<void()> cb) {
     std::lock_guard<std::mutex> lk(mMutex);
     mHomeKeyHandler = std::move(cb);
+}
+
+void DeviceHalHub::setRawKeyHandler(RawKeyCallback cb) {
+    std::lock_guard<std::mutex> lk(mMutex);
+    mRawKeyCb = std::move(cb);
+    if (mInitialized && mRawKeyCb) {
+        if (mInotifyFd >= 0 && mInputInotifyWd < 0) {
+            mInputInotifyWd = ::inotify_add_watch(
+                mInotifyFd, "/dev/input",
+                IN_CREATE | IN_DELETE | IN_ATTRIB);
+        }
+        if (mKeyEvdevDevs.empty()) {
+            rescanInputKeyDevicesLocked();
+        }
+    }
 }
 
 void DeviceHalHub::setHomeLongPressHandler(std::function<void()> cb) {
