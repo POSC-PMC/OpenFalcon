@@ -29,6 +29,7 @@ struct PlatformHostCallbacks {
     std::function<void()> onFontsReloaded;
     std::function<void(bool pullingToShow, float ly, int64_t eventTimeMs)> onPanelPullMove;
     std::function<void(bool pullingToShow, float ly, float vyPxPerSec, bool cancelled, int64_t eventTimeMs)> onPanelPullRelease;
+    std::function<void(const std::string &keyName, bool down, uint32_t rawCode)> onRawKey;
 };
 
 struct BackendAudioStatus {
@@ -53,7 +54,8 @@ public:
                  const std::string &homeAppId,
                  DomBridge *dom,
                  const PlatformHostCallbacks &hostCbs,
-                 bool allowLeftSwipeBack = true);
+                 bool allowLeftSwipeBack = true,
+                 bool immersiveMode = false);
 
     bool isTrackingPanelGesture() const {
         return mKind == Kind::TopOpenPanel || mKind == Kind::BottomClosePanel;
@@ -102,7 +104,8 @@ public:
                                   const std::string &currentAppId,
                                   const std::string &homeAppId,
                                   DomBridge *dom,
-                                  bool allowLeftSwipeBack = true) = 0;
+                                  bool allowLeftSwipeBack = true,
+                                  bool immersiveMode = false) = 0;
     virtual bool isTrackingPanelGesture() const = 0;
 
     virtual int64_t checkTimers(int64_t nowMs) = 0;

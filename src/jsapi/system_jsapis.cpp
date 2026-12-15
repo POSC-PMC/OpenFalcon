@@ -11,6 +11,7 @@
 #include "openfalcon/media_session.h"
 #include "openfalcon/notification_center.h"
 #include "openfalcon/platform_config.h"
+#include "openfalcon/sfx_mixer.h"
 #include "openfalcon/vhal.h"
 #if defined(OF_WITH_BUILTIN_HW_JSAPIS)
 #include "openfalcon/aid_client.h"
@@ -8455,6 +8456,117 @@ JSValue js_openfalcon_isKeepScreenOn(JSContext *ctx, JSValueConst, int, JSValueC
     return JS_NewBool(ctx, g_hooks.isKeepScreenOn(caller));
 }
 
+JSValue js_openfalcon_setImmersiveMode(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *dom = DomBridge::fromContext(ctx);
+    if (!dom) return JS_FALSE;
+    bool on = (argc > 0) ? (JS_ToBool(ctx, argv[0]) > 0) : true;
+    dom->setImmersiveMode(on);
+    return JS_TRUE;
+}
+
+JSValue js_openfalcon_isImmersiveMode(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    DomBridge *dom = DomBridge::fromContext(ctx);
+    return JS_NewBool(ctx, dom && dom->isImmersiveMode());
+}
+
+JSValue js_openfalcon_sfxLoad(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_NewInt32(ctx, -1);
+    std::string raw = extractFsPathArg(ctx, argv[0]);
+    std::string resolved = resolveAppLocalPath(ctx, raw);
+    std::string caller = JQuick::getAppid(ctx);
+    if (caller.empty()) caller = "app";
+    int id = SfxMixer::instance().load(caller, resolved);
+    return JS_NewInt32(ctx, id);
+}
+
+JSValue js_openfalcon_sfxUnload(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_FALSE;
+    int32_t sfxId = -1;
+    JS_ToInt32(ctx, &sfxId, argv[0]);
+    std::string caller = JQuick::getAppid(ctx);
+    if (caller.empty()) caller = "app";
+    return JS_NewBool(ctx, SfxMixer::instance().unload(caller, sfxId));
+}
+
+JSValue js_openfalcon_sfxPlay(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_NewInt32(ctx, -1);
+    int32_t sfxId = -1;
+    JS_ToInt32(ctx, &sfxId, argv[0]);
+    double volume = 1.0, rate = 1.0, pan = 0.0;
+    bool loop = false;
+    if (argc >= 2 && JS_IsObject(argv[1])) {
+        JSValue v;
+        v = JS_GetPropertyStr(ctx, argv[1], "volume");
+        if (JS_IsNumber(v)) JS_ToFloat64(ctx, &volume, v);
+        JS_FreeValue(ctx, v);
+        v = JS_GetPropertyStr(ctx, argv[1], "rate");
+        if (JS_IsNumber(v)) JS_ToFloat64(ctx, &rate, v);
+        JS_FreeValue(ctx, v);
+        v = JS_GetPropertyStr(ctx, argv[1], "pan");
+        if (JS_IsNumber(v)) JS_ToFloat64(ctx, &pan, v);
+        JS_FreeValue(ctx, v);
+        v = JS_GetPropertyStr(ctx, argv[1], "loop");
+        loop = (JS_ToBool(ctx, v) > 0);
+        JS_FreeValue(ctx, v);
+    } else {
+        if (argc >= 2 && JS_IsNumber(argv[1])) JS_ToFloat64(ctx, &volume, argv[1]);
+        if (argc >= 3 && JS_IsNumber(argv[2])) JS_ToFloat64(ctx, &rate, argv[2]);
+        if (argc >= 4 && JS_IsNumber(argv[3])) JS_ToFloat64(ctx, &pan, argv[3]);
+        if (argc >= 5) loop = (JS_ToBool(ctx, argv[4]) > 0);
+    }
+    std::string caller = JQuick::getAppid(ctx);
+    if (caller.empty()) caller = "app";
+    return JS_NewInt32(ctx, SfxMixer::instance().play(caller, sfxId, volume, rate, pan, loop));
+}
+
+JSValue js_openfalcon_sfxStop(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    int32_t voiceId = -1;
+    if (argc >= 1 && JS_IsNumber(argv[0])) JS_ToInt32(ctx, &voiceId, argv[0]);
+    std::string caller = JQuick::getAppid(ctx);
+    if (caller.empty()) caller = "app";
+    return JS_NewBool(ctx, SfxMixer::instance().stop(caller, voiceId));
+}
+
+JSValue js_openfalcon_sfxTone(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    double freqHz = 440.0;
+    int32_t durMs = 120;
+    std::string waveType = "square";
+    double volume = 0.35;
+    double slideToHz = 0.0;
+    if (argc >= 1 && JS_IsObject(argv[0])) {
+        JSValue v = JS_GetPropertyStr(ctx, argv[0], "freqHz");
+        if (JS_IsNumber(v)) JS_ToFloat64(ctx, &freqHz, v);
+        JS_FreeValue(ctx, v);
+        v = JS_GetPropertyStr(ctx, argv[0], "durationMs");
+        if (JS_IsNumber(v)) JS_ToInt32(ctx, &durMs, v);
+        JS_FreeValue(ctx, v);
+        v = JS_GetPropertyStr(ctx, argv[0], "volume");
+        if (JS_IsNumber(v)) JS_ToFloat64(ctx, &volume, v);
+        JS_FreeValue(ctx, v);
+        v = JS_GetPropertyStr(ctx, argv[0], "slideToHz");
+        if (JS_IsNumber(v)) JS_ToFloat64(ctx, &slideToHz, v);
+        JS_FreeValue(ctx, v);
+        v = JS_GetPropertyStr(ctx, argv[0], "wave");
+        if (JS_IsString(v)) {
+            const char *ws = JS_ToCString(ctx, v);
+            if (ws) { waveType = ws; JS_FreeCString(ctx, ws); }
+        }
+        JS_FreeValue(ctx, v);
+    } else {
+        if (argc >= 1 && JS_IsNumber(argv[0])) JS_ToFloat64(ctx, &freqHz, argv[0]);
+        if (argc >= 2 && JS_IsNumber(argv[1])) JS_ToInt32(ctx, &durMs, argv[1]);
+        if (argc >= 3 && JS_IsString(argv[2])) {
+            const char *ws = JS_ToCString(ctx, argv[2]);
+            if (ws) { waveType = ws; JS_FreeCString(ctx, ws); }
+        }
+        if (argc >= 4 && JS_IsNumber(argv[3])) JS_ToFloat64(ctx, &volume, argv[3]);
+        if (argc >= 5 && JS_IsNumber(argv[4])) JS_ToFloat64(ctx, &slideToHz, argv[4]);
+    }
+    std::string caller = JQuick::getAppid(ctx);
+    if (caller.empty()) caller = "app";
+    return JS_NewInt32(ctx, SfxMixer::instance().playTone(caller, freqHz, durMs, waveType, volume, slideToHz));
+}
+
 static int parseImeInitialPage(JSContext *ctx, JSValueConst opts) {
     int initialPage = 0;
     JSValue caps = JS_GetPropertyStr(ctx, opts, "capsLockSwitchOn");
@@ -9716,6 +9828,13 @@ JSModuleDef *loadOpenFalconModule(JSContext *ctx, const char *name) {
         {"clearClipboard", js_openfalcon_clearClipboard, 0},
         {"setKeepScreenOn", js_openfalcon_setKeepScreenOn, 1},
         {"isKeepScreenOn", js_openfalcon_isKeepScreenOn, 0},
+        {"setImmersiveMode", js_openfalcon_setImmersiveMode, 1},
+        {"isImmersiveMode", js_openfalcon_isImmersiveMode, 0},
+        {"sfxLoad", js_openfalcon_sfxLoad, 1},
+        {"sfxUnload", js_openfalcon_sfxUnload, 1},
+        {"sfxPlay", js_openfalcon_sfxPlay, 5},
+        {"sfxStop", js_openfalcon_sfxStop, 1},
+        {"sfxTone", js_openfalcon_sfxTone, 5},
         {"openIme", js_openfalcon_openIme, 1},
         {"getMemoryInfo", js_openfalcon_getMemoryInfo, 0},
         {"emitBroadcast", js_openfalcon_emitBroadcast, 2},

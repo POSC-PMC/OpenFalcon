@@ -19,7 +19,7 @@ enum class TouchPhase : uint8_t;
 
 class KmsDisplayBackend {
 public:
-    using TouchCallback = std::function<void(TouchPhase phase, double sx, double sy, int64_t eventTimeMs)>;
+    using TouchCallback = std::function<void(TouchPhase phase, double sx, double sy, int64_t eventTimeMs, uint32_t pointerSlot)>;
 
     KmsDisplayBackend() = default;
     ~KmsDisplayBackend();
@@ -82,7 +82,7 @@ private:
     void shutdownTouch();
     void drainTslibEvents();
     void drainEvdevEvents();
-    void emitMappedTouch(TouchPhase phase, int rawX, int rawY, int64_t eventTimeMs);
+    void emitMappedTouch(TouchPhase phase, int rawX, int rawY, int64_t eventTimeMs, uint32_t pointerSlot = 0);
 
     void blitCanvasToTarget(uint8_t *dst, uint32_t dstPitch, int dstW, int dstH, int dstBpp) const;
 
@@ -148,6 +148,14 @@ private:
     bool mEvdevMtActive = false;
     bool mEvdevHasCoords = false;
     int mEvdevSlot = 0;
+    struct EvdevSlotState {
+        bool down = false;
+        bool hasCoords = false;
+        bool syntheticFrame = false;
+        int lastRawX = 0;
+        int lastRawY = 0;
+    };
+    EvdevSlotState mEvdevSlots[5]{};
     int mEvdevMinX = 0;
     int mEvdevMaxX = 0;
     int mEvdevMinY = 0;

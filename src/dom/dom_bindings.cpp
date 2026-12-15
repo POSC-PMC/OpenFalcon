@@ -1069,37 +1069,45 @@ JSValue js_of_scroll_to_node(JSContext *ctx, JSValueConst, int argc, JSValueCons
     return JS_NewBool(ctx, bridge->scrollToNode(id, static_cast<float>(offset)));
 }
 
-JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    DomBridge *bridge = DomBridge::fromContext(ctx);
-    if (!bridge || argc < 2) return JS_UNDEFINED;
-    int32_t id = 0;
-    JS_ToInt32(ctx, &id, argv[0]);
-    const char *opCstr = JS_ToCString(ctx, argv[1]);
+static JSValue execCanvasOp(DomBridge *bridge, JSContext *ctx, int32_t id, int opArgc, JSValueConst *opArgv) {
+    if (!bridge || opArgc < 1) return JS_UNDEFINED;
+    const char *opCstr = JS_ToCString(ctx, opArgv[0]);
     if (!opCstr) return JS_UNDEFINED;
     std::string opStr(opCstr);
     JS_FreeCString(ctx, opCstr);
 
     // Extract all JS arguments before fetching DomNode * / CanvasDrawState & so
     // getter/GC re-entrancy cannot invalidate the node pointer mid-call.
-    double dArgs[8] = {0.0};
-    for (int i = 2; i < argc && i < 8; ++i) {
-        if (JS_IsNumber(argv[i]) || JS_IsBool(argv[i]) || JS_IsString(argv[i])) {
-            JS_ToFloat64(ctx, &dArgs[i], argv[i]);
+    double dArgs[12] = {0.0};
+    for (int i = 1; i < opArgc && i < 12; ++i) {
+        if (JS_IsNumber(opArgv[i]) || JS_IsBool(opArgv[i]) || JS_IsString(opArgv[i])) {
+            JS_ToFloat64(ctx, &dArgs[i], opArgv[i]);
         }
     }
-    bool arcNeg = (opStr == "arc" && argc > 7 && JS_ToBool(ctx, argv[7]) > 0);
-    std::string fsStr, ssStr, fntStr, txtStr;
-    bool hasFs = false, hasSs = false, hasFnt = false, hasTxt = false;
-    if (opStr == "state" && argc >= 8) {
-        const char *fs = JS_ToCString(ctx, argv[2]);
-        const char *ss = JS_ToCString(ctx, argv[3]);
-        const char *fnt = JS_ToCString(ctx, argv[5]);
+    bool arcNeg = (opStr == "arc" && opArgc > 6 && JS_ToBool(ctx, opArgv[6]) > 0);
+    bool smoothVal = (opStr == "imageSmoothing" && opArgc > 1 && JS_ToBool(ctx, opArgv[1]) > 0);
+    std::string fsStr, ssStr, fntStr, taStr, txtStr, imgSrcStr;
+    bool hasFs = false, hasSs = false, hasFnt = false, hasTa = false, hasTxt = false, hasImgSrc = false;
+    int32_t imgSrcNodeId = 0;
+    if (opStr == "state" && opArgc >= 7) {
+        const char *fs = JS_ToCString(ctx, opArgv[1]);
+        const char *ss = JS_ToCString(ctx, opArgv[2]);
+        const char *fnt = JS_ToCString(ctx, opArgv[4]);
+        const char *ta = JS_ToCString(ctx, opArgv[5]);
         if (fs) { fsStr = fs; hasFs = true; JS_FreeCString(ctx, fs); }
         if (ss) { ssStr = ss; hasSs = true; JS_FreeCString(ctx, ss); }
         if (fnt) { fntStr = fnt; hasFnt = true; JS_FreeCString(ctx, fnt); }
-    } else if ((opStr == "fillText" && argc >= 5) || (opStr == "measureText" && argc >= 3)) {
-        const char *txt = JS_ToCString(ctx, argv[2]);
+        if (ta) { taStr = ta; hasTa = true; JS_FreeCString(ctx, ta); }
+    } else if ((opStr == "fillText" && opArgc >= 4) || (opStr == "measureText" && opArgc >= 2)) {
+        const char *txt = JS_ToCString(ctx, opArgv[1]);
         if (txt) { txtStr = txt; hasTxt = true; JS_FreeCString(ctx, txt); }
+    } else if (opStr == "drawImage" && opArgc >= 4) {
+        if (JS_IsNumber(opArgv[1])) {
+            JS_ToInt32(ctx, &imgSrcNodeId, opArgv[1]);
+        } else if (JS_IsString(opArgv[1])) {
+            const char *src = JS_ToCString(ctx, opArgv[1]);
+            if (src) { imgSrcStr = src; hasImgSrc = true; JS_FreeCString(ctx, src); }
+        }
     }
 
     DomNode *n = bridge->getNode(id);
@@ -1123,13 +1131,18 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
     }
     cairo_t *cr = st.cr;
     auto argD = [&](int idx) -> double {
-        return (idx >= 0 && idx < 8) ? dArgs[idx] : 0.0;
+        return (idx >= 0 && idx < 12) ? dArgs[idx] : 0.0;
     };
 
-    if (opStr == "state" && argc >= 8) {
+    if (opStr == "state" && opArgc >= 7) {
         if (hasFs) st.fill = parseCssColor(fsStr);
         if (hasSs) st.stroke = parseCssColor(ssStr);
-        st.lineWidth = argD(4);
+        st.lineWidth = argD(3);
+        if (hasTa) {
+            if (taStr == "center") st.textAlign = 1;
+            else if (taStr == "right" || taStr == "end") st.textAlign = 2;
+            else st.textAlign = 0;
+        }
         if (hasFnt) {
             std::string fsLower = fntStr;
             for (char &c : fsLower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -1160,33 +1173,47 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
             }
             if (parsedPx > 1.0) st.fontSize = parsedPx;
         }
-        st.alpha = std::clamp(argD(7), 0.0, 1.0);
+        st.alpha = std::clamp(argD(6), 0.0, 1.0);
+    } else if (opStr == "imageSmoothing") {
+        st.imageSmoothing = smoothVal;
     } else if (opStr == "save") {
         cairo_save(cr);
     } else if (opStr == "restore") {
         cairo_restore(cr);
     } else if (opStr == "scale") {
-        cairo_scale(cr, argD(2), argD(3));
+        cairo_scale(cr, argD(1), argD(2));
     } else if (opStr == "translate") {
-        cairo_translate(cr, argD(2), argD(3));
+        cairo_translate(cr, argD(1), argD(2));
+    } else if (opStr == "rotate") {
+        cairo_rotate(cr, argD(1));
+    } else if (opStr == "transform" && opArgc >= 7) {
+        cairo_matrix_t m;
+        cairo_matrix_init(&m, argD(1), argD(2), argD(3), argD(4), argD(5), argD(6));
+        cairo_transform(cr, &m);
+    } else if (opStr == "setTransform" && opArgc >= 7) {
+        cairo_matrix_t m;
+        cairo_matrix_init(&m, argD(1), argD(2), argD(3), argD(4), argD(5), argD(6));
+        cairo_set_matrix(cr, &m);
+    } else if (opStr == "resetTransform") {
+        cairo_identity_matrix(cr);
     } else if (opStr == "clearRect") {
         cairo_save(cr);
         cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
-        cairo_rectangle(cr, argD(2), argD(3), argD(4), argD(5));
+        cairo_rectangle(cr, argD(1), argD(2), argD(3), argD(4));
         cairo_fill(cr);
         cairo_restore(cr);
         ++n->canvasGen;
         bridge->markWindowDirty();
     } else if (opStr == "fillRect") {
         cairo_set_source_rgba(cr, st.fill.r, st.fill.g, st.fill.b, st.fill.a * st.alpha);
-        cairo_rectangle(cr, argD(2), argD(3), argD(4), argD(5));
+        cairo_rectangle(cr, argD(1), argD(2), argD(3), argD(4));
         cairo_fill(cr);
         ++n->canvasGen;
         bridge->markWindowDirty();
     } else if (opStr == "strokeRect") {
         cairo_set_source_rgba(cr, st.stroke.r, st.stroke.g, st.stroke.b, st.stroke.a * st.alpha);
         cairo_set_line_width(cr, st.lineWidth);
-        cairo_rectangle(cr, argD(2), argD(3), argD(4), argD(5));
+        cairo_rectangle(cr, argD(1), argD(2), argD(3), argD(4));
         cairo_stroke(cr);
         ++n->canvasGen;
         bridge->markWindowDirty();
@@ -1195,14 +1222,14 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
     } else if (opStr == "closePath") {
         cairo_close_path(cr);
     } else if (opStr == "moveTo") {
-        cairo_move_to(cr, argD(2), argD(3));
+        cairo_move_to(cr, argD(1), argD(2));
     } else if (opStr == "lineTo") {
-        cairo_line_to(cr, argD(2), argD(3));
+        cairo_line_to(cr, argD(1), argD(2));
     } else if (opStr == "arc") {
         if (arcNeg)
-            cairo_arc_negative(cr, argD(2), argD(3), argD(4), argD(5), argD(6));
+            cairo_arc_negative(cr, argD(1), argD(2), argD(3), argD(4), argD(5));
         else
-            cairo_arc(cr, argD(2), argD(3), argD(4), argD(5), argD(6));
+            cairo_arc(cr, argD(1), argD(2), argD(3), argD(4), argD(5));
     } else if (opStr == "fill") {
         cairo_set_source_rgba(cr, st.fill.r, st.fill.g, st.fill.b, st.fill.a * st.alpha);
         cairo_fill(cr);
@@ -1214,19 +1241,28 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
         cairo_stroke(cr);
         ++n->canvasGen;
         bridge->markWindowDirty();
-    } else if (opStr == "fillText" && argc >= 5) {
+    } else if (opStr == "fillText" && opArgc >= 4) {
         if (hasTxt) {
             selectUiFontFace(cr, defaultUiFontFamily(),
                              st.fontItalic ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL,
                              st.fontBold ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
             cairo_set_font_size(cr, st.fontSize);
             cairo_set_source_rgba(cr, st.fill.r, st.fill.g, st.fill.b, st.fill.a * st.alpha);
-            cairo_move_to(cr, argD(3), argD(4));
+            double tx = argD(2);
+            double ty = argD(3);
+            if (st.textAlign != 0) {
+                cairo_text_extents_t ext{};
+                cairo_text_extents(cr, txtStr.c_str(), &ext);
+                double adv = ext.x_advance > 0.0 ? ext.x_advance : ext.width;
+                if (st.textAlign == 1) tx -= adv * 0.5;
+                else if (st.textAlign == 2) tx -= adv;
+            }
+            cairo_move_to(cr, tx, ty);
             cairo_show_text(cr, txtStr.c_str());
             ++n->canvasGen;
             bridge->markWindowDirty();
         }
-    } else if (opStr == "measureText" && argc >= 3) {
+    } else if (opStr == "measureText" && opArgc >= 2) {
         double w = 0.0;
         if (hasTxt) {
             selectUiFontFace(cr, defaultUiFontFamily(),
@@ -1238,8 +1274,118 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
             w = ext.x_advance > 0.0 ? ext.x_advance : ext.width;
         }
         return JS_NewFloat64(ctx, w);
+    } else if (opStr == "drawImage" && opArgc >= 4) {
+        cairo_surface_t *srcSurf = nullptr;
+        if (imgSrcNodeId > 0) {
+            DomNode *srcNode = bridge->getNode(imgSrcNodeId);
+            if (srcNode && srcNode->canvasSurface) {
+                cairo_surface_flush(srcNode->canvasSurface);
+                srcSurf = srcNode->canvasSurface;
+            } else if (srcNode && bridge->window()) {
+                auto itSrc = srcNode->attrs.find("src");
+                if (itSrc != srcNode->attrs.end() && !itSrc->second.empty()) {
+                    srcSurf = bridge->window()->resolveCanvasImageSurface(itSrc->second);
+                }
+            }
+        } else if (hasImgSrc && !imgSrcStr.empty() && bridge->window()) {
+            srcSurf = bridge->window()->resolveCanvasImageSurface(imgSrcStr);
+        }
+        if (srcSurf) {
+            const int iw = cairo_image_surface_get_width(srcSurf);
+            const int ih = cairo_image_surface_get_height(srcSurf);
+            if (iw > 0 && ih > 0) {
+                double sx = 0.0, sy = 0.0, sw = static_cast<double>(iw), sh = static_cast<double>(ih);
+                double dx = 0.0, dy = 0.0, dw = sw, dh = sh;
+                if (opArgc >= 10) {
+                    sx = argD(2); sy = argD(3); sw = argD(4); sh = argD(5);
+                    dx = argD(6); dy = argD(7); dw = argD(8); dh = argD(9);
+                } else if (opArgc >= 6) {
+                    dx = argD(2); dy = argD(3); dw = argD(4); dh = argD(5);
+                } else {
+                    dx = argD(2); dy = argD(3);
+                }
+                if (sw > 0.0 && sh > 0.0 && dw > 0.0 && dh > 0.0) {
+                    cairo_save(cr);
+                    cairo_rectangle(cr, dx, dy, dw, dh);
+                    cairo_clip(cr);
+                    cairo_translate(cr, dx, dy);
+                    cairo_scale(cr, dw / sw, dh / sh);
+                    cairo_set_source_surface(cr, srcSurf, -sx, -sy);
+                    if (cairo_pattern_t *pat = cairo_get_source(cr)) {
+                        cairo_pattern_set_filter(pat, st.imageSmoothing ? CAIRO_FILTER_BILINEAR : CAIRO_FILTER_NEAREST);
+                    }
+                    cairo_paint_with_alpha(cr, st.alpha);
+                    cairo_restore(cr);
+                    ++n->canvasGen;
+                    bridge->markWindowDirty();
+                }
+            }
+        }
     }
     return JS_UNDEFINED;
+}
+
+JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge || argc < 2) return JS_UNDEFINED;
+    int32_t id = 0;
+    JS_ToInt32(ctx, &id, argv[0]);
+    return execCanvasOp(bridge, ctx, id, argc - 1, argv + 1);
+}
+
+JSValue js_of_canvas_batch(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge || argc < 2 || !JS_IsArray(ctx, argv[1])) return JS_UNDEFINED;
+    int32_t id = 0;
+    JS_ToInt32(ctx, &id, argv[0]);
+    JSValue lenVal = JS_GetPropertyStr(ctx, argv[1], "length");
+    uint32_t batchLen = 0;
+    JS_ToUint32(ctx, &batchLen, lenVal);
+    JS_FreeValue(ctx, lenVal);
+
+    for (uint32_t i = 0; i < batchLen; ++i) {
+        JSValue cmdArr = JS_GetPropertyUint32(ctx, argv[1], i);
+        if (JS_IsArray(ctx, cmdArr)) {
+            JSValue cLenVal = JS_GetPropertyStr(ctx, cmdArr, "length");
+            uint32_t cLen = 0;
+            JS_ToUint32(ctx, &cLen, cLenVal);
+            JS_FreeValue(ctx, cLenVal);
+            if (cLen > 0) {
+                uint32_t clamped = std::min<uint32_t>(cLen, 12u);
+                JSValue opArgs[12];
+                for (uint32_t k = 0; k < clamped; ++k) {
+                    opArgs[k] = JS_GetPropertyUint32(ctx, cmdArr, k);
+                }
+                JSValue r = execCanvasOp(bridge, ctx, id, static_cast<int>(clamped), opArgs);
+                JS_FreeValue(ctx, r);
+                for (uint32_t k = 0; k < clamped; ++k) {
+                    JS_FreeValue(ctx, opArgs[k]);
+                }
+            }
+        }
+        JS_FreeValue(ctx, cmdArr);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_of_image_probe(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    JSValue res = JS_NewObject(ctx);
+    int w = 0, h = 0;
+    bool ok = false;
+    if (bridge && bridge->window() && argc >= 1 && JS_IsString(argv[0])) {
+        const char *src = JS_ToCString(ctx, argv[0]);
+        if (src) {
+            if (bridge->window()->resolveCanvasImageSurface(src, &w, &h) != nullptr && w > 0 && h > 0) {
+                ok = true;
+            }
+            JS_FreeCString(ctx, src);
+        }
+    }
+    JS_SetPropertyStr(ctx, res, "ok", JS_NewBool(ctx, ok));
+    JS_SetPropertyStr(ctx, res, "width", JS_NewInt32(ctx, w));
+    JS_SetPropertyStr(ctx, res, "height", JS_NewInt32(ctx, h));
+    return res;
 }
 
 JSValue js_of_canvas_get_image_data(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
@@ -2237,7 +2383,9 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     regFn("__of_get_rect", js_of_get_rect, 1);
     regFn("__of_set_active_root", js_of_set_active_root, 2);
     regFn("__of_scroll_to_node", js_of_scroll_to_node, 2);
-    regFn("__of_canvas_cmd", js_of_canvas_cmd, 8);
+    regFn("__of_canvas_cmd", js_of_canvas_cmd, 11);
+    regFn("__of_canvas_batch", js_of_canvas_batch, 2);
+    regFn("__of_image_probe", js_of_image_probe, 1);
     regFn("__of_canvas_get_image_data", js_of_canvas_get_image_data, 5);
     regFn("__of_canvas_put_image_data", js_of_canvas_put_image_data, 7);
     regFn("__of_video_cmd", js_of_video_cmd, 3);
@@ -3951,8 +4099,93 @@ int64_t DomBridge::tickAnimations(int64_t nowMs) {
     return nextWakeMs;
 }
 
-void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeMs) {
-    if (!mActiveRoot) return;
+void DomBridge::emitTouchSlotEvent(uint32_t slot, int nodeId, const char *type, float x, float y, bool bubble) {
+    if (!mCtx || nodeId <= 0) return;
+    float evScale = pxScale();
+    if (evScale <= 0.0f) evScale = 1.0f;
+
+    JSValue extra = JS_NewObject(mCtx);
+    JS_SetPropertyStr(mCtx, extra, "pointerId", JS_NewUint32(mCtx, slot));
+
+    JSValue touchesArr = JS_NewArray(mCtx);
+    uint32_t arrIdx = 0;
+    for (uint32_t s = 0; s < kOfMaxTouchSlots; ++s) {
+        if (!mTouchSlots[s].active) continue;
+        float sx = mTouchSlots[s].lx / evScale;
+        float sy = mTouchSlots[s].ly / evScale;
+        JSValue pt = JS_NewObject(mCtx);
+        JS_SetPropertyStr(mCtx, pt, "identifier", JS_NewUint32(mCtx, s));
+        JS_SetPropertyStr(mCtx, pt, "clientX", JS_NewFloat64(mCtx, sx));
+        JS_SetPropertyStr(mCtx, pt, "clientY", JS_NewFloat64(mCtx, sy));
+        JS_SetPropertyStr(mCtx, pt, "pageX", JS_NewFloat64(mCtx, sx));
+        JS_SetPropertyStr(mCtx, pt, "pageY", JS_NewFloat64(mCtx, sy));
+        JS_SetPropertyStr(mCtx, pt, "screenX", JS_NewFloat64(mCtx, sx));
+        JS_SetPropertyStr(mCtx, pt, "screenY", JS_NewFloat64(mCtx, sy));
+        JS_SetPropertyUint32(mCtx, touchesArr, arrIdx++, pt);
+    }
+    JS_SetPropertyStr(mCtx, extra, "touches", touchesArr);
+    emitDomEvent(nodeId, type, x, y, bubble, extra);
+}
+
+void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeMs, uint32_t pointerSlot) {
+    if (!mActiveRoot || pointerSlot >= kOfMaxTouchSlots) return;
+    if (pointerSlot > 0) {
+        auto &slot = mTouchSlots[pointerSlot];
+        if (phase == TouchPhase::Down) {
+            ensureLayout();
+            DomNode *rawHit = nullptr;
+            DomNode *hit = hitTestTouchAdjusted(lx, ly, rawHit);
+            slot.active = true;
+            slot.targetNodeId = hit ? hit->id : 0;
+            slot.clickTargetId = findClickTargetIdInChain(hit);
+            slot.hasTouchListener = hasTouchListenerInChain(hit);
+            slot.clickValid = true;
+            slot.downX = slot.lx = lx;
+            slot.downY = slot.ly = ly;
+            if (slot.targetNodeId > 0 && slot.hasTouchListener) {
+                emitTouchSlotEvent(pointerSlot, slot.targetNodeId, "touchstart", lx, ly, true);
+            }
+        } else if (phase == TouchPhase::Move) {
+            if (!slot.active) return;
+            slot.lx = lx;
+            slot.ly = ly;
+            if (std::hypot(lx - slot.downX, ly - slot.downY) > 24.0f) {
+                slot.clickValid = false;
+            }
+            if (slot.targetNodeId > 0 && slot.hasTouchListener) {
+                emitTouchSlotEvent(pointerSlot, slot.targetNodeId, "touchmove", lx, ly, true);
+            }
+        } else if (phase == TouchPhase::Up) {
+            if (!slot.active) return;
+            slot.lx = lx;
+            slot.ly = ly;
+            int targetId = slot.targetNodeId;
+            int clickId = slot.clickTargetId;
+            bool hasTouch = slot.hasTouchListener;
+            bool doClick = slot.clickValid && std::hypot(lx - slot.downX, ly - slot.downY) <= 24.0f;
+            slot = TouchSlotState{};
+            if (targetId > 0 && hasTouch) {
+                emitTouchSlotEvent(pointerSlot, targetId, "touchend", lx, ly, true);
+            }
+            if (doClick) {
+                int cid = (clickId > 0) ? clickId : targetId;
+                if (DomNode *cn = getNode(cid); cn && isNodeAttachedToActiveRoot(cn, mActiveRoot) && cn->hasEventClick) {
+                    emitDomEvent(cid, "click", lx, ly, true);
+                }
+            }
+        } else if (phase == TouchPhase::Cancel) {
+            if (!slot.active) return;
+            slot.lx = lx;
+            slot.ly = ly;
+            int targetId = slot.targetNodeId;
+            bool hasTouch = slot.hasTouchListener;
+            slot = TouchSlotState{};
+            if (targetId > 0 && hasTouch) {
+                emitTouchSlotEvent(pointerSlot, targetId, "touchcancel", lx, ly, true);
+            }
+        }
+        return;
+    }
     const auto &prof = activeDeviceProfile();
     const float vw = mWindow ? static_cast<float>(mWindow->logicalWidth()) : static_cast<float>(prof.screenWidth);
     const float vh = mWindow ? static_cast<float>(mWindow->logicalHeight()) : static_cast<float>(prof.screenHeight);
@@ -4090,8 +4323,14 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                         : ((mLongPressNodeId > 0) ? mLongPressNodeId : findActiveStyledAncestorId(hit));
         activatePressForTarget(pressRootId, nowMs);
 
+        mTouchSlots[0].active = true;
+        mTouchSlots[0].downX = mTouchSlots[0].lx = lx;
+        mTouchSlots[0].downY = mTouchSlots[0].ly = ly;
+        mTouchSlots[0].targetNodeId = mDownNodeId;
+        mTouchSlots[0].hasTouchListener = mDownHasTouchListener;
+
         if (mDownNodeId > 0 && mDownHasTouchListener) {
-            emitDomEvent(mDownNodeId, "touchstart", lx, ly, true);
+            emitTouchSlotEvent(0, mDownNodeId, "touchstart", lx, ly, true);
         }
     } else if (phase == TouchPhase::Move) {
         if (!mPointerDown) return;
@@ -4105,7 +4344,8 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
             std::hypot(lx - mDownX, ly - mDownY) > (mSeekbarNodeId == 0 ? 95.0f : 110.0f)) {
             // Re-anchor touch-down if the controller emitted a stale slot position just before the real coordinate
             if (mDownNodeId > 0 && mDownHasTouchListener && !mTouchCancelledToChild) {
-                emitDomEvent(mDownNodeId, "touchcancel", lx, ly, true);
+                mTouchSlots[0].active = false;
+                emitTouchSlotEvent(0, mDownNodeId, "touchcancel", lx, ly, true);
             }
             resetGestureState();
             mPointerDown = true;
@@ -4386,8 +4626,10 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                 }
             }
         }
+        mTouchSlots[0].lx = fx;
+        mTouchSlots[0].ly = fy;
         if (mDownNodeId > 0 && mDownHasTouchListener && !mTouchCancelledToChild) {
-            emitDomEvent(mDownNodeId, "touchmove", fx, fy, true);
+            emitTouchSlotEvent(0, mDownNodeId, "touchmove", fx, fy, true);
         }
     } else if (phase == TouchPhase::Up) {
         if (!mPointerDown) return;
@@ -4517,8 +4759,9 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                 }
             }
         }
+        mTouchSlots[0] = TouchSlotState{};
         if (mDownNodeId > 0 && mDownHasTouchListener && !mTouchCancelledToChild) {
-            emitDomEvent(mDownNodeId, "touchend", ux, uy, true);
+            emitTouchSlotEvent(0, mDownNodeId, "touchend", ux, uy, true);
         }
         if (!mDragging && (mClickValid || wasPeelJump) && !mLongPressFired && !mAbsorbedFlingTap) {
             ensureLayout();
@@ -4683,8 +4926,9 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
                 }
             }
         }
+        mTouchSlots[0] = TouchSlotState{};
         if (mDownNodeId > 0 && mDownHasTouchListener && !mTouchCancelledToChild) {
-            emitDomEvent(mDownNodeId, "touchcancel", lx, ly, true);
+            emitTouchSlotEvent(0, mDownNodeId, "touchcancel", lx, ly, true);
         }
         resetGestureState();
     }

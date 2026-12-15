@@ -8,6 +8,7 @@
 #include "openfalcon/guardrail.h"
 #include "openfalcon/media_session.h"
 #include "openfalcon/renderer.h"
+#include "openfalcon/sfx_mixer.h"
 #include "openfalcon/stock_ocr_voice.h"
 #include "jquick/jquick_pkg_bridge.h"
 
@@ -334,9 +335,10 @@ public:
                           const std::string &currentAppId,
                           const std::string &homeAppId,
                           DomBridge *dom,
-                          bool allowLeftSwipeBack = true) override {
+                          bool allowLeftSwipeBack = true,
+                          bool immersiveMode = false) override {
         return mEdgeGestures.onTouch(activeDeviceProfile(), mWindow, phase, lx, ly, eventTimeMs,
-                                     currentAppId, homeAppId, dom, mHostCbs, allowLeftSwipeBack);
+                                     currentAppId, homeAppId, dom, mHostCbs, allowLeftSwipeBack, immersiveMode);
     }
 
     bool isTrackingPanelGesture() const override {
@@ -433,6 +435,7 @@ public:
     void stopAudioForApp(const std::string &appId) override {
         if (!appId.empty()) {
             AudioPlayerEngine::instance().stopForApp(appId);
+            SfxMixer::instance().unloadAllForApp(appId);
             MediaSessionManager::instance().clearSession(appId);
         }
     }

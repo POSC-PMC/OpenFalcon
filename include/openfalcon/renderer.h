@@ -68,6 +68,8 @@ enum class TouchPhase : uint8_t {
     Cancel = 3
 };
 
+constexpr uint32_t kOfMaxTouchSlots = 5;
+
 enum class PowerAction : uint8_t {
     Cancel = 0,
     ScreenOff = 1,
@@ -85,7 +87,7 @@ public:
         int naturalH = 0;
     };
 
-    using TouchCallback = std::function<void(TouchPhase phase, float lx, float ly, int64_t eventTimeMs)>;
+    using TouchCallback = std::function<void(TouchPhase phase, float lx, float ly, int64_t eventTimeMs, uint32_t pointerSlot)>;
     using PreTouchCallback = std::function<bool(TouchPhase phase)>;
     using ImeFinishCallback = std::function<void(const std::string &uuid, const std::string &text, bool confirmed)>;
     using ImeVoiceCallback = std::function<void(bool cancelOnly)>;
@@ -215,6 +217,7 @@ public:
     // Image cache management (for miniapp_cli trimImageCache & <image>.reload())
     void trimImageCache();
     void invalidateCachedImage(const std::string &src);
+    cairo_surface_t *resolveCanvasImageSurface(const std::string &src, int *outW = nullptr, int *outH = nullptr);
     void invalidateFontCaches();
     size_t imageCacheCount() const { return mImageCache.size(); }
     size_t imageCacheBytes() const { return mImageCacheBytes; }
@@ -243,8 +246,8 @@ public:
     // Public display listener hooks
     void onGlobal(uint32_t name, const char *interface, uint32_t version);
     void onSeatCapabilities(uint32_t caps);
-    void onSurfaceInput(TouchPhase phase, double sx, double sy, int64_t eventTimeMs = -1);
-    void injectLogicalTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeMs = -1);
+    void onSurfaceInput(TouchPhase phase, double sx, double sy, int64_t eventTimeMs = -1, uint32_t pointerSlot = 0);
+    void injectLogicalTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeMs = -1, uint32_t pointerSlot = 0);
 
 #if defined(OF_DISPLAY_WAYLAND)
     struct xdg_wm_base *wmBase() const { return mWmBase; }
@@ -264,7 +267,7 @@ private:
     void initWaylandEvdevFallback();
     void closeWaylandEvdevFallback();
     void drainWaylandEvdevEvents();
-    void emitMappedWaylandEvdevTouch(TouchPhase phase, int rawX, int rawY, int64_t eventTimeMs);
+    void emitMappedWaylandEvdevTouch(TouchPhase phase, int rawX, int rawY, int64_t eventTimeMs, uint32_t pointerSlot = 0);
 #endif
     void paintScene(cairo_t *cr, DomNode *root, bool flip180 = false);
 #if !defined(OF_DISPLAY_SHM_PROXY)
@@ -398,6 +401,15 @@ private:
     int mWlTpDirection = 0;
     int mWlTpXOffset = 0;
     int mWlTpYOffset = 0;
+    struct WlEvdevSlotState {
+        bool down = false;
+        bool hasCoords = false;
+        bool syntheticFrame = false;
+        bool hasExplicitMt = false;
+        int lastRawX = 0;
+        int lastRawY = 0;
+    };
+    WlEvdevSlotState mWlEvdevSlots[kOfMaxTouchSlots]{};
     bool mWlTouchDown = false;
     bool mWlEvdevHasCoords = false;
     bool mWlEvdevSyntheticFrame = false;

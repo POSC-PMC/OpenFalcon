@@ -192,11 +192,12 @@ struct AppIntentFilter {
 
 struct AppOpenFalconManifest {
     bool present = false;
-    std::string runtime;         // "" | "quickjs" | "flutter-v1"
+    std::string runtime;         // "" | "quickjs" | "flutter-v1" | "native-game-v1"
     std::string entry;           // Normalized relative path, e.g. "of_app/app.js" (empty => default "app.js")
     std::string role;            // "" | "app" | "launcher" | "sysui"
     AppSysUiPages sysui;
     int minApiLevel = 0;
+    bool immersive = false;
     float designWidth = 0.0f;
     float designHeight = 240.0f; // Default strip design height for `spx` units
     std::string scaleMode;       // "" | "fixed-height" | "fit"

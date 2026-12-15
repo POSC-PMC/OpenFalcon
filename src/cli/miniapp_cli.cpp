@@ -84,6 +84,7 @@ void printUsage() {
         "  logs [on|off|clear] [--tail N] Control verbose JS console logs & dump JS log ring buffer\n"
         "  doctor                       Print process memory, stack limit, font fallback & crash summary\n"
         "  tap <x> <y>               Inject logical viewport tap\n"
+        "  touch <down|move|up|cancel> <x> <y> [slot] Inject raw multi-touch slot event\n"
         "  swipe <x1> <y1> <x2> <y2> Inject logical viewport swipe\n"
         "  grip [left|right]         Query or set pen grip hand (180-deg screen + OCR stitch)\n"
         "  memoryUsage               Query QuickJS and process memory statistics\n"
@@ -300,6 +301,13 @@ int main(int argc, char **argv) {
     } else if (cmd == "tap" && argc >= argStart + 3) {
         uri = "/touch";
         body = std::string("{\"action\":\"tap\",\"x\":") + argv[argStart + 1] + ",\"y\":" + argv[argStart + 2] + "}";
+    } else if (cmd == "touch" && argc >= argStart + 4) {
+        uri = "/touch";
+        std::string slotStr = (argc >= argStart + 5) ? argv[argStart + 4] : "0";
+        body = std::string("{\"action\":\"") + jsonEsc(argv[argStart + 1]) +
+               "\",\"x\":" + argv[argStart + 2] +
+               ",\"y\":" + argv[argStart + 3] +
+               ",\"slot\":" + slotStr + "}";
     } else if (cmd == "swipe" && argc >= argStart + 5) {
         uri = "/touch";
         body = std::string("{\"action\":\"swipe\",\"x1\":") + argv[argStart + 1] + ",\"y1\":" + argv[argStart + 2] +

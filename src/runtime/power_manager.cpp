@@ -211,6 +211,18 @@ void PowerManager::processPollEvents(const std::vector<struct pollfd> &pfds, siz
             int code = ev.code;
             bool down = (ev.value == 1);
 
+            auto keyNameForCode = [&](int c) -> std::string {
+                if (hal.isPenTipKey(c)) {
+                    const bool isPrimaryTip = !hal.penTipKeyCodes.empty() && c == hal.penTipKeyCodes.front();
+                    return isPrimaryTip ? "PEN_TIP" : "PEN_BTN";
+                }
+                if (c == hal.powerKeyCode) return "POWER";
+                if (hal.isFuncKey(c)) return "FUNC";
+                if (c == KEY_VOLUMEDOWN) return "VOLUMEDOWN";
+                if (c == KEY_VOLUMEUP) return "VOLUMEUP";
+                return "KEY_" + std::to_string(c);
+            };
+
             // Pen-tip micro-switch: handled by openpen-aid for scan stitching;
             // here we wake/keep screen awake and forward optional raw hardware key event without
             // interfering with Power / Side-Function-Key hold state!
@@ -221,9 +233,12 @@ void PowerManager::processPollEvents(const std::vector<struct pollfd> &pfds, siz
                 } else {
                     notifyUserActivity();
                 }
+                const std::string kname = keyNameForCode(code);
                 if (mDomBridge) {
-                    const bool isPrimaryTip = !hal.penTipKeyCodes.empty() && code == hal.penTipKeyCodes.front();
-                    mDomBridge->dispatchHardwareKey(isPrimaryTip ? "PEN_TIP" : "PEN_BTN", down ? 1 : 0);
+                    mDomBridge->dispatchHardwareKey(kname, down ? 1 : 0);
+                }
+                if (mRawKeyCb) {
+                    mRawKeyCb(kname, down, static_cast<uint32_t>(code));
                 }
                 continue;
             }
@@ -232,11 +247,21 @@ void PowerManager::processPollEvents(const std::vector<struct pollfd> &pfds, siz
                 mHeldKeyCode = code;
                 mKeyDownMs = now;
                 mKeyHoldTriggered = false;
+                if (code != hal.powerKeyCode && !mScreenOff) {
+                    const std::string kname = keyNameForCode(code);
+                    if (mRawKeyCb) mRawKeyCb(kname, true, static_cast<uint32_t>(code));
+                    if (!hal.isFuncKey(code) && mDomBridge) {
+                        mDomBridge->dispatchHardwareKey(kname, 1);
+                    }
+                }
             } else {
                 int64_t heldMs = (mHeldKeyCode == code) ? (now - mKeyDownMs) : 0;
                 bool alreadyHandled = mKeyHoldTriggered;
                 mHeldKeyCode = 0;
                 mKeyHoldTriggered = false;
+                if (code != hal.powerKeyCode && !mScreenOff && mRawKeyCb) {
+                    mRawKeyCb(keyNameForCode(code), false, static_cast<uint32_t>(code));
+                }
                 if (alreadyHandled) continue;
 
                 if (code == hal.powerKeyCode) {
@@ -286,9 +311,7 @@ void PowerManager::processPollEvents(const std::vector<struct pollfd> &pfds, siz
                         mFirstFuncClickUpMs = now;
                     }
                 } else {
-                    std::string kname = "KEY_" + std::to_string(code);
-                    if (code == KEY_VOLUMEDOWN) kname = "VOLUMEDOWN";
-                    if (mDomBridge) mDomBridge->dispatchHardwareKey(kname, 0);
+                    if (mDomBridge) mDomBridge->dispatchHardwareKey(keyNameForCode(code), 0);
                 }
             }
         }

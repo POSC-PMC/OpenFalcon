@@ -15,7 +15,7 @@ namespace openfalcon {
 
 class ShmProxyDisplayBackend {
 public:
-    using TouchCallback = std::function<void(TouchPhase phase, float lx, float ly, int64_t eventTimeMs)>;
+    using TouchCallback = std::function<void(TouchPhase phase, float lx, float ly, int64_t eventTimeMs, uint32_t pointerSlot)>;
     using BackCallback = std::function<void()>;
     using RotateCallback = std::function<void(bool rotate180)>;
     using LifecycleShowCallback = std::function<void(bool visible)>;

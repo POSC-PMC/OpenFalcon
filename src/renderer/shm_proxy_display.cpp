@@ -235,7 +235,7 @@ void ShmProxyDisplayBackend::processPollEvents(const std::vector<struct pollfd> 
         switch (static_cast<OfSubMsgType>(msg.type)) {
             case OfSubMsgType::TouchEvent:
                 if (mTouchCb) {
-                    mTouchCb(static_cast<TouchPhase>(msg.param0), msg.x, msg.y, msg.timestampMs);
+                    mTouchCb(static_cast<TouchPhase>(msg.param0), msg.x, msg.y, msg.timestampMs, msg.param1);
                 }
                 break;
             case OfSubMsgType::NavigateBack:

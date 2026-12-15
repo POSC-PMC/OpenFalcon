@@ -407,6 +407,7 @@ set(OF_RUNTIME_SRCS
     src/ime/ime_localsend.cpp
     src/ime/ime_painter.cpp
     src/runtime/audio_player.cpp
+    src/runtime/sfx_mixer.cpp
     src/media/mpv_addon_runner.cpp
     src/runtime/compat_audit.cpp
     src/runtime/guardrail.cpp

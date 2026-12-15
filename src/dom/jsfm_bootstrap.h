@@ -952,10 +952,63 @@ static const char *const kPreVueBootstrapJs = R"JS(
     return id;
   };
   g.clearInterval = g.clearTimeout;
+  var activeCanvases = [];
+  function flushAllCanvases() {
+    for (var i = 0; i < activeCanvases.length; i++) {
+      var c = activeCanvases[i];
+      if (c && typeof c._flush === "function") c._flush();
+    }
+  }
   g.requestAnimationFrame = function(fn) {
-    return g.setTimeout(function() { fn(Date.now()); }, 16);
+    return g.setTimeout(function() {
+      try {
+        fn(Date.now());
+      } finally {
+        flushAllCanvases();
+      }
+    }, 16);
   };
   g.cancelAnimationFrame = g.clearTimeout;
+
+  if (typeof g.Image !== "function") {
+    g.Image = function OfImage() {
+      var self = this;
+      this._src = "";
+      this.width = 0;
+      this.height = 0;
+      this.complete = false;
+      this.onload = null;
+      this.onerror = null;
+      Object.defineProperty(this, "src", {
+        get: function() { return self._src; },
+        set: function(v) {
+          self._src = String(v == null ? "" : v);
+          self.complete = false;
+          self.width = 0;
+          self.height = 0;
+          if (self._src && typeof __of_image_probe === "function") {
+            var info = __of_image_probe(self._src);
+            if (info && info.ok) {
+              self.width = info.width || 0;
+              self.height = info.height || 0;
+              self.complete = true;
+              if (typeof self.onload === "function") {
+                Promise.resolve().then(function() {
+                  if (typeof self.onload === "function") self.onload({ target: self });
+                });
+              }
+              return;
+            }
+          }
+          if (typeof self.onerror === "function") {
+            Promise.resolve().then(function() {
+              if (typeof self.onerror === "function") self.onerror({ target: self });
+            });
+          }
+        }
+      });
+    };
+  }
 
   // Active Vue VM stack so created elements capture component style maps automatically
   g.__of_vm_stack = [];
@@ -1022,6 +1075,10 @@ static const char *const kPreVueBootstrapJs = R"JS(
       cur._listeners = {};
       cur._styleMaps = null;
       cur._styleProxy = null;
+      if (cur._ctx2d) {
+        var cidx = activeCanvases.indexOf(cur._ctx2d);
+        if (cidx >= 0) activeCanvases.splice(cidx, 1);
+      }
       cur._ctx2d = null;
       cur._rawAttrs = null;
     }
@@ -1037,14 +1094,46 @@ static const char *const kPreVueBootstrapJs = R"JS(
       lineWidth: 1,
       font: "18px sans-serif",
       textAlign: "left",
-      globalAlpha: 1
+      globalAlpha: 1,
+      imageSmoothingEnabled: true
     };
-    function sync() {
-      __of_canvas_cmd(el._nid, "state", state.fillStyle, state.strokeStyle,
-                      Number(state.lineWidth) || 1, state.font, state.textAlign, Number(state.globalAlpha) || 1);
+    var queue = [];
+    var flushScheduled = false;
+    var lastStateSig = "";
+    function flush() {
+      flushScheduled = false;
+      if (!queue.length) return;
+      var ops = queue;
+      queue = [];
+      if (typeof __of_canvas_batch === "function") {
+        __of_canvas_batch(el._nid, ops);
+      } else {
+        for (var i = 0; i < ops.length; i++) {
+          __of_canvas_cmd.apply(null, [el._nid].concat(ops[i]));
+        }
+      }
     }
-    return {
+    function scheduleFlush() {
+      if (flushScheduled) return;
+      flushScheduled = true;
+      Promise.resolve().then(flush);
+    }
+    function pushOp(args) {
+      queue.push(args);
+      if (queue.length >= 256) flush();
+      else scheduleFlush();
+    }
+    function sync() {
+      var sig = state.fillStyle + "|" + state.strokeStyle + "|" + (Number(state.lineWidth) || 1) + "|" +
+                state.font + "|" + state.textAlign + "|" + (Number(state.globalAlpha) || 1);
+      if (sig === lastStateSig) return;
+      lastStateSig = sig;
+      pushOp(["state", state.fillStyle, state.strokeStyle,
+              Number(state.lineWidth) || 1, state.font, state.textAlign, Number(state.globalAlpha) || 1]);
+    }
+    var ctx2d = {
       canvas: el,
+      _flush: flush,
       get fillStyle() { return state.fillStyle; },
       set fillStyle(v) { state.fillStyle = String(v); },
       get strokeStyle() { return state.strokeStyle; },
@@ -1057,22 +1146,58 @@ static const char *const kPreVueBootstrapJs = R"JS(
       set textAlign(v) { state.textAlign = String(v); },
       get globalAlpha() { return state.globalAlpha; },
       set globalAlpha(v) { state.globalAlpha = Number(v); },
-      save: function() { __of_canvas_cmd(el._nid, "save"); },
-      restore: function() { __of_canvas_cmd(el._nid, "restore"); },
-      scale: function(x, y) { __of_canvas_cmd(el._nid, "scale", Number(x)||1, Number(y)||1); },
-      translate: function(x, y) { __of_canvas_cmd(el._nid, "translate", Number(x)||0, Number(y)||0); },
-      clearRect: function(x, y, w, h) { __of_canvas_cmd(el._nid, "clearRect", +x||0, +y||0, +w||0, +h||0); },
-      fillRect: function(x, y, w, h) { sync(); __of_canvas_cmd(el._nid, "fillRect", +x||0, +y||0, +w||0, +h||0); },
-      strokeRect: function(x, y, w, h) { sync(); __of_canvas_cmd(el._nid, "strokeRect", +x||0, +y||0, +w||0, +h||0); },
-      beginPath: function() { __of_canvas_cmd(el._nid, "beginPath"); },
-      closePath: function() { __of_canvas_cmd(el._nid, "closePath"); },
-      moveTo: function(x, y) { __of_canvas_cmd(el._nid, "moveTo", +x||0, +y||0); },
-      lineTo: function(x, y) { __of_canvas_cmd(el._nid, "lineTo", +x||0, +y||0); },
-      arc: function(x, y, r, s, e, ccw) { __of_canvas_cmd(el._nid, "arc", +x||0, +y||0, +r||0, +s||0, +e||0, !!ccw); },
-      fill: function() { sync(); __of_canvas_cmd(el._nid, "fill"); },
-      stroke: function() { sync(); __of_canvas_cmd(el._nid, "stroke"); },
-      fillText: function(t, x, y) { sync(); __of_canvas_cmd(el._nid, "fillText", String(t), +x||0, +y||0); },
-      measureText: function(t) { sync(); return { width: Number(__of_canvas_cmd(el._nid, "measureText", String(t || ""))) || 0 }; },
+      get imageSmoothingEnabled() { return state.imageSmoothingEnabled; },
+      set imageSmoothingEnabled(v) {
+        var b = !!v;
+        if (b !== state.imageSmoothingEnabled) {
+          state.imageSmoothingEnabled = b;
+          pushOp(["imageSmoothing", b]);
+        }
+      },
+      save: function() { pushOp(["save"]); },
+      restore: function() { pushOp(["restore"]); lastStateSig = ""; },
+      scale: function(x, y) { pushOp(["scale", Number(x)||1, Number(y)||1]); },
+      translate: function(x, y) { pushOp(["translate", Number(x)||0, Number(y)||0]); },
+      rotate: function(rad) { pushOp(["rotate", Number(rad)||0]); },
+      transform: function(a, b, c, d, e, f) { pushOp(["transform", +a||0, +b||0, +c||0, +d||0, +e||0, +f||0]); },
+      setTransform: function(a, b, c, d, e, f) { pushOp(["setTransform", +a||0, +b||0, +c||0, +d||0, +e||0, +f||0]); },
+      resetTransform: function() { pushOp(["resetTransform"]); },
+      clearRect: function(x, y, w, h) { pushOp(["clearRect", +x||0, +y||0, +w||0, +h||0]); },
+      fillRect: function(x, y, w, h) { sync(); pushOp(["fillRect", +x||0, +y||0, +w||0, +h||0]); },
+      strokeRect: function(x, y, w, h) { sync(); pushOp(["strokeRect", +x||0, +y||0, +w||0, +h||0]); },
+      beginPath: function() { pushOp(["beginPath"]); },
+      closePath: function() { pushOp(["closePath"]); },
+      moveTo: function(x, y) { pushOp(["moveTo", +x||0, +y||0]); },
+      lineTo: function(x, y) { pushOp(["lineTo", +x||0, +y||0]); },
+      arc: function(x, y, r, s, e, ccw) { pushOp(["arc", +x||0, +y||0, +r||0, +s||0, +e||0, !!ccw]); },
+      fill: function() { sync(); pushOp(["fill"]); },
+      stroke: function() { sync(); pushOp(["stroke"]); },
+      fillText: function(t, x, y) { sync(); pushOp(["fillText", String(t), +x||0, +y||0]); },
+      measureText: function(t) {
+        sync();
+        flush();
+        return { width: Number(__of_canvas_cmd(el._nid, "measureText", String(t || ""))) || 0 };
+      },
+      drawImage: function(img) {
+        var srcArg = null;
+        if (typeof img === "string") srcArg = img;
+        else if (img && typeof img === "object") {
+          if (typeof img._nid === "number" && img._nid > 0) srcArg = img._nid;
+          else if (typeof img._src === "string" && img._src) srcArg = img._src;
+          else if (typeof img.src === "string" && img.src) srcArg = img.src;
+          else if (img._attrs && typeof img._attrs.src === "string") srcArg = img._attrs.src;
+        }
+        if (srcArg == null || srcArg === "") return;
+        sync();
+        if (arguments.length >= 9) {
+          pushOp(["drawImage", srcArg, +arguments[1]||0, +arguments[2]||0, +arguments[3]||0, +arguments[4]||0,
+                  +arguments[5]||0, +arguments[6]||0, +arguments[7]||0, +arguments[8]||0]);
+        } else if (arguments.length >= 5) {
+          pushOp(["drawImage", srcArg, +arguments[1]||0, +arguments[2]||0, +arguments[3]||0, +arguments[4]||0]);
+        } else {
+          pushOp(["drawImage", srcArg, +arguments[1]||0, +arguments[2]||0]);
+        }
+      },
       createImageData: function(wOrObj, h) {
         var cw = 1, ch = 1;
         if (wOrObj && typeof wOrObj === "object") {
@@ -1085,6 +1210,7 @@ static const char *const kPreVueBootstrapJs = R"JS(
         return { width: cw, height: ch, data: new Uint8ClampedArray(cw * ch * 4) };
       },
       getImageData: function(sx, sy, sw, sh) {
+        flush();
         var cw = Math.max(1, Math.floor(Number(sw) || 1));
         var ch = Math.max(1, Math.floor(Number(sh) || 1));
         var raw = (typeof __of_canvas_get_image_data === "function")
@@ -1094,6 +1220,7 @@ static const char *const kPreVueBootstrapJs = R"JS(
         return { width: cw, height: ch, data: data };
       },
       putImageData: function(imgData, dx, dy) {
+        flush();
         if (!imgData || !imgData.data || typeof __of_canvas_put_image_data !== "function") return;
         var d = imgData.data;
         var buf = (d.buffer instanceof ArrayBuffer) ? d.buffer : d;
@@ -1101,8 +1228,22 @@ static const char *const kPreVueBootstrapJs = R"JS(
         var iw = Math.max(1, Math.floor(Number(imgData.width) || 1));
         var ih = Math.max(1, Math.floor(Number(imgData.height) || 1));
         __of_canvas_put_image_data(el._nid, buf, off, iw, ih, +dx || 0, +dy || 0);
-      }
+      },
+      putRgbaBuffer: function(dataOrBuf, width, height, dx, dy) {
+        flush();
+        if (!dataOrBuf || typeof __of_canvas_put_image_data !== "function") return;
+        var buf = (dataOrBuf instanceof ArrayBuffer) ? dataOrBuf
+          : ((dataOrBuf.buffer instanceof ArrayBuffer) ? dataOrBuf.buffer : null);
+        if (!buf) return;
+        var off = Number(dataOrBuf.byteOffset) || 0;
+        var iw = Math.max(1, Math.floor(Number(width) || 1));
+        var ih = Math.max(1, Math.floor(Number(height) || 1));
+        __of_canvas_put_image_data(el._nid, buf, off, iw, ih, +dx || 0, +dy || 0);
+      },
+      flush: flush
     };
+    activeCanvases.push(ctx2d);
+    return ctx2d;
   }
   g.createCanvasContext = function(el) {
     return (el && typeof el.getContext === "function") ? el.getContext("2d") : null;
@@ -1696,8 +1837,11 @@ static const char *const kPreVueBootstrapJs = R"JS(
     var target = nodeRegistry[nid];
     if (!target) return;
     var stopped = false;
-    var touchPt = { clientX: x, clientY: y, pageX: x, pageY: y, screenX: x, screenY: y, identifier: 0 };
-    var activeTouches = (type === "touchend" || type === "touchcancel") ? [] : [touchPt];
+    var pid = (extra && typeof extra.pointerId === "number") ? extra.pointerId : 0;
+    var touchPt = { clientX: x, clientY: y, pageX: x, pageY: y, screenX: x, screenY: y, identifier: pid };
+    var activeTouches = (extra && Array.isArray(extra.touches))
+      ? extra.touches
+      : ((type === "touchend" || type === "touchcancel") ? [] : [touchPt]);
     var evt = Object.assign({
       type: type,
       target: target,

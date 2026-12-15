@@ -17,6 +17,7 @@ public:
     using GoHomeCallback = std::function<void()>;
     using VoiceToggleCallback = std::function<void(const std::string &source)>;
     using VoiceActiveQueryCallback = std::function<bool()>;
+    using RawKeyCallback = std::function<void(const std::string &keyName, bool down, uint32_t rawCode)>;
 
     PowerManager(WlCairoWindow *window, DomBridge *domBridge);
     ~PowerManager();
@@ -45,6 +46,7 @@ public:
         mVoiceToggleCb = std::move(toggleCb);
         mVoiceActiveCb = std::move(activeCb);
     }
+    void setRawKeyCallback(RawKeyCallback cb) { mRawKeyCb = std::move(cb); }
     void executePowerAction(PowerAction action);
 
 private:
@@ -57,6 +59,7 @@ private:
     GoHomeCallback mGoHomeCb;
     VoiceToggleCallback mVoiceToggleCb;
     VoiceActiveQueryCallback mVoiceActiveCb;
+    RawKeyCallback mRawKeyCb;
 
     std::vector<int> mEvdevFds;
     int mActiveBrightness = 65;

@@ -556,6 +556,7 @@ bool isOpenFalconExclusiveManifest(const std::string &appId,
     if (outRuntime) *outRuntime = ofm.runtime;
     if (!ofm.present) return false;
     if (ofm.isShellProviderRole() || ofm.runtime == "flutter-v1" ||
+        ofm.runtime == "native-game-v1" ||
         !ofm.requiresCapabilities.empty() || ofm.minApiLevel > 0) {
         return true;
     }

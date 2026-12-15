@@ -72,7 +72,9 @@ public:
     size_t nodeCount() const { return mNodes.size(); }
 
     // Input dispatch from WlCairoWindow (eventTimeMs <= 0 falls back to monotonic clock)
-    void onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeMs = -1);
+    void onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeMs = -1, uint32_t pointerSlot = 0);
+    void setImmersiveMode(bool immersive) { mImmersiveMode = immersive; }
+    bool isImmersiveMode() const { return mImmersiveMode; }
     bool isDraggingHorizontalScroller() const { return mDragging && mScrollNodeId > 0 && mScrollAxisHorizontal; }
     bool isDraggingVerticalScroller() const { return mDragging && mScrollNodeId > 0 && !mScrollAxisHorizontal; }
     bool isDraggingSeekbar() const { return mSeekbarNodeId > 0; }
@@ -146,6 +148,8 @@ public:
         double fontSize = 18.0;
         bool fontBold = false;
         bool fontItalic = false;
+        int textAlign = 0; // 0=left, 1=center, 2=right
+        bool imageSmoothing = true;
         double alpha = 1.0;
         cairo_t *cr = nullptr;
     };
@@ -157,6 +161,7 @@ public:
     bool isPlayingVideo() const;
     bool dispatchVideoMediaControl(MediaControlAction action, int64_t seekMs = 0);
     void emitDomEvent(int nodeId, const char *type, float x, float y, bool bubble, JSValue extraObj = JS_UNDEFINED);
+    void emitTouchSlotEvent(uint32_t slot, int nodeId, const char *type, float x, float y, bool bubble);
 
 private:
     void loadKvStore(JSContext *ctx, const std::string &path);
@@ -209,6 +214,19 @@ private:
     bool mSeekbarDragging = false;
     bool mScrollAxisHorizontal = false;
     bool mTouchCancelledToChild = false;
+    bool mImmersiveMode = false;
+    struct TouchSlotState {
+        bool active = false;
+        int targetNodeId = 0;
+        int clickTargetId = 0;
+        bool hasTouchListener = false;
+        bool clickValid = false;
+        float downX = 0.0f;
+        float downY = 0.0f;
+        float lx = 0.0f;
+        float ly = 0.0f;
+    };
+    TouchSlotState mTouchSlots[kOfMaxTouchSlots]{};
     float mDesignViewportWidth = 800.0f;
     float mDesignViewportHeight = 240.0f;
     bool mScaleByHeight = false;

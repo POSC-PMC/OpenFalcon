@@ -37,6 +37,7 @@ enum class OfSubMsgType : uint32_t {
     ImeCloseRequest = 6,
     ChannelRpcReq   = 7,
     GuardrailEvent  = 8, // param0=action(0=blocked,1=sanitized,2=warned), appId=app, text="category|api|target|reason"
+    SetImmersiveMode = 9, // param0=active(0/1)
 
     // Host -> Child
     TouchEvent      = 100, // param0=TouchPhase, param1=pointerSlot
@@ -55,6 +56,7 @@ enum class OfSubMsgType : uint32_t {
     SetImeCapture   = 113, // param0=active(0/1)
     VoiceControl    = 114, // param0=StockVoiceAction(0=Toggle,1=Start,2=Stop,3=Cancel)
     SetAudioRoute   = 115, // param0=stockType(0=speaker,4=bt), appId=btMac, text=deviceName
+    KeyEvent        = 116, // param0=action(1=down,0=up), param1=linuxKeyCode, appId=keyName
 };
 
 struct alignas(8) OfSubEngineMsg {

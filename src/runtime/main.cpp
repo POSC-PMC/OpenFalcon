@@ -1101,6 +1101,7 @@ enum class SubEngineKind : uint8_t {
     FlutterV1 = 3,
     StockFalcon = 4,
     Compat64Glibc = 5,
+    NativeGameV1 = 6,
 };
 
 struct SubEngineCandidate {
@@ -1201,6 +1202,105 @@ SubEngineCandidate detectSubEngineForApp(const std::string &workspaceDir,
                 cand.ldLinuxPath = ldCand;
             }
         }
+        return cand;
+    }
+
+    const std::string gameDir = workspaceDir + "/of_game";
+    const bool isNativeGame =
+        (ofManifest.runtime == "native-game-v1") ||
+        (::access((gameDir + "/bin").c_str(), F_OK) == 0);
+    if (isNativeGame) {
+        cand.needed = true;
+        cand.kind = SubEngineKind::NativeGameV1;
+        cand.libcKind = "native-game-v1";
+
+        if (sizeof(void *) != 8 ||
+            (openfalcon::runtimeDeviceTier(profile) != "pro" && profile.boardId != "host")) {
+            cand.guardTitle = "当前机型不支持此原生游戏";
+            cand.guardDetail = "「" + appNameForUi + "」需要 64 位高配机型，无法在 " +
+                               profile.shortModel + " 上运行";
+            return cand;
+        }
+
+        std::string gameBin;
+#if defined(__x86_64__)
+        gameBin = gameDir + "/bin/game_x64";
+#elif defined(__aarch64__)
+        gameBin = gameDir + "/bin/game_arm64";
+#elif defined(__arm__)
+        gameBin = findFirstExisting({
+            gameDir + "/bin/game_arm32",
+            gameDir + "/bin/game_arm32_uclibc",
+        });
+#endif
+        if (gameBin.empty() || ::access(gameBin.c_str(), F_OK) != 0) {
+            cand.guardTitle = "缺少当前架构游戏二进制";
+            cand.guardDetail = "「" + appNameForUi + "」未包含适配当前架构的原生游戏执行文件";
+            return cand;
+        }
+        if (::access(gameBin.c_str(), X_OK) != 0) {
+            (void)::chmod(gameBin.c_str(), 0755);
+        }
+        if (::access(gameBin.c_str(), X_OK) != 0) {
+            cand.guardTitle = "游戏二进制不可执行";
+            cand.guardDetail = "无法为「" + appNameForUi + "」授予执行权限";
+            return cand;
+        }
+
+        cand.binPath = gameBin;
+        cand.libDir = gameDir + "/lib";
+
+#if defined(__aarch64__)
+        const HostAbiCaps &caps = getHostAbiCaps();
+        auto exceedsHostAbi = [&](const FailedPluginDiag &dg) -> bool {
+            return (dg.maxGlibcMinor > caps.glibcMinor) ||
+                   (dg.maxGlibcxxPatch > caps.glibcxxPatch) ||
+                   (dg.maxCxxabiMinor > caps.cxxabiMinor);
+        };
+        bool needsCompatLoader = false;
+        int reqGlibc = 0;
+        int reqGlibcxx = 0;
+        FailedPluginDiag binDiag = inspectFailedPluginElf(gameBin, "", "");
+        if (exceedsHostAbi(binDiag)) {
+            needsCompatLoader = true;
+            reqGlibc = binDiag.maxGlibcMinor;
+            reqGlibcxx = binDiag.maxGlibcxxPatch;
+        } else if (DIR *gd = ::opendir(cand.libDir.c_str())) {
+            struct dirent *ge = nullptr;
+            while ((ge = ::readdir(gd)) != nullptr) {
+                std::string fn = ge->d_name;
+                if (fn.size() <= 3 || fn.find(".so") == std::string::npos) continue;
+                std::string full = cand.libDir + "/" + fn;
+                struct stat st{};
+                if (::stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+                FailedPluginDiag ldDiag = inspectFailedPluginElf(full, "", "");
+                if (exceedsHostAbi(ldDiag)) {
+                    needsCompatLoader = true;
+                    reqGlibc = ldDiag.maxGlibcMinor;
+                    reqGlibcxx = ldDiag.maxGlibcxxPatch;
+                    break;
+                }
+            }
+            ::closedir(gd);
+        }
+        if (needsCompatLoader) {
+            std::string bwDir = openfalcon::resolveFlutterV1AddonDir();
+            std::string ldCand = !bwDir.empty() ? (bwDir + "/lib/ld-linux-aarch64.so.1") : std::string();
+            if (!ldCand.empty() && ::access(ldCand.c_str(), F_OK) == 0 && ::access(ldCand.c_str(), X_OK) != 0) {
+                (void)::chmod(ldCand.c_str(), 0755);
+            }
+            if (bwDir.empty() || ldCand.empty() || ::access(ldCand.c_str(), X_OK) != 0) {
+                cand.guardTitle = "缺少高版本运行库扩展";
+                cand.guardDetail = "「" + appNameForUi + "」需要 GLIBC_2." + std::to_string(reqGlibc) +
+                                   " / GLIBCXX_3.4." + std::to_string(reqGlibcxx) +
+                                   "，请在 OpenFalcon Hub 安装 compat-flutter-v1 扩展包";
+                cand.binPath.clear();
+                return cand;
+            }
+            cand.compatBaseDir = bwDir;
+            cand.ldLinuxPath = ldCand;
+        }
+#endif
         return cand;
     }
 
@@ -1484,6 +1584,7 @@ public:
         mAppId = appId;
         mLogicalW = logicalW;
         mLogicalH = logicalH;
+        mImmersiveMode = ofManifest.immersive;
 
         const size_t stride = static_cast<size_t>(logicalW) * 4ULL;
         const size_t frameBytes = stride * static_cast<size_t>(logicalH);
@@ -1491,11 +1592,11 @@ public:
         const size_t vfbSize = frameBytes * 2ULL;
 
         mUiShmFd = static_cast<int>(::syscall(SYS_memfd_create, "of-sub-ui", MFD_CLOEXEC));
-        if (mKind != SubEngineKind::FlutterV1) {
+        if (mKind != SubEngineKind::FlutterV1 && mKind != SubEngineKind::NativeGameV1) {
             mVfbShmFd = static_cast<int>(::syscall(SYS_memfd_create, "of-sub-vfb", MFD_CLOEXEC));
         }
         if (mUiShmFd < 0 ||
-            (mKind != SubEngineKind::FlutterV1 && mVfbShmFd < 0) ||
+            (mKind != SubEngineKind::FlutterV1 && mKind != SubEngineKind::NativeGameV1 && mVfbShmFd < 0) ||
             ::ftruncate(mUiShmFd, static_cast<off_t>(mUiShmSize)) != 0 ||
             (mVfbShmFd >= 0 && ::ftruncate(mVfbShmFd, static_cast<off_t>(vfbSize)) != 0)) {
             shutdown();
@@ -1581,6 +1682,29 @@ public:
                     }
                     enableOfAudioShm = false;
                 }
+            }
+        } else if (mKind == SubEngineKind::NativeGameV1) {
+            mAudioShmFd = static_cast<int>(::syscall(SYS_memfd_create, "of-sub-audio", MFD_CLOEXEC));
+            if (mAudioShmFd >= 0 &&
+                ::ftruncate(mAudioShmFd, static_cast<off_t>(sizeof(openfalcon::OfAudioShmRing))) == 0) {
+                void *amap = ::mmap(nullptr, sizeof(openfalcon::OfAudioShmRing),
+                                    PROT_READ | PROT_WRITE, MAP_SHARED, mAudioShmFd, 0);
+                if (amap != MAP_FAILED) {
+                    std::memset(amap, 0, sizeof(openfalcon::OfAudioShmRing));
+                    auto *ring = static_cast<openfalcon::OfAudioShmRing *>(amap);
+                    ring->magic = openfalcon::kOfAudioShmMagic;
+                    ring->version = openfalcon::kOfAudioShmVersion;
+                    ring->sampleRate = openfalcon::kOfAudioSampleRate;
+                    ring->channels = openfalcon::kOfAudioChannels;
+                    ring->capacityFrames = openfalcon::kOfAudioRingFrames;
+                    ::munmap(amap, sizeof(openfalcon::OfAudioShmRing));
+                } else {
+                    ::close(mAudioShmFd);
+                    mAudioShmFd = -1;
+                }
+            } else if (mAudioShmFd >= 0) {
+                ::close(mAudioShmFd);
+                mAudioShmFd = -1;
             }
         }
 
@@ -1692,6 +1816,49 @@ public:
                 appendColonPathUnique(childSafeLdLibPath, d);
             }
             appendColonPathUnique(childSafeLdLibPath, "/oem/YoudaoDictPen/output/libs");
+        } else if (mKind == SubEngineKind::NativeGameV1) {
+            std::vector<std::string> libDirs;
+            auto pushIfExists = [&](const std::string &d) {
+                if (!d.empty() && ::access(d.c_str(), F_OK) == 0 &&
+                    std::find(libDirs.begin(), libDirs.end(), d) == libDirs.end()) {
+                    libDirs.push_back(d);
+                }
+            };
+            pushIfExists(workspaceDir + "/of_game/lib");
+            if (!cand.compatBaseDir.empty()) {
+                pushIfExists(cand.compatBaseDir + "/lib");
+            }
+            pushIfExists("/usr/lib/aarch64-linux-gnu");
+            pushIfExists("/usr/lib/x86_64-linux-gnu");
+            pushIfExists("/usr/lib");
+            if (::access("/usr/lib/libEGL.so.1", R_OK) != 0) {
+                const char *gpuRuntimeEnv = std::getenv("OPENFALCON_GPU_RUNTIME");
+                const std::string hostBinDir = executableDir();
+                std::vector<std::string> gpuCandidates;
+                if (gpuRuntimeEnv && *gpuRuntimeEnv) gpuCandidates.emplace_back(gpuRuntimeEnv);
+                if (!hostBinDir.empty()) {
+                    gpuCandidates.push_back(hostBinDir + "/../gpu-runtime");
+                    gpuCandidates.push_back(hostBinDir + "/gpu-runtime");
+                }
+                gpuCandidates.emplace_back("/userdisk/openfalcon/gpu-runtime");
+                gpuCandidates.emplace_back("/userdata/openfalcon/gpu-runtime");
+                for (const auto &gpuRoot : gpuCandidates) {
+                    const std::string maliDir = gpuRoot + "/mali/lib";
+                    if (::access(maliDir.c_str(), F_OK) == 0) {
+                        pushIfExists(maliDir);
+                        pushIfExists(gpuRoot + "/lib");
+                        break;
+                    }
+                }
+            }
+            for (const auto &d : extraLibsDirs) {
+                pushIfExists(d);
+                appendColonPathUnique(childSafeLdLibPath, d);
+            }
+            for (size_t i = 0; i < libDirs.size(); ++i) {
+                if (i > 0) ldLibPath.push_back(':');
+                ldLibPath += libDirs[i];
+            }
         } else {
             ldLibPath = cand.libDir + ":" + workspaceDir + "/libs:" +
                         workspaceDir + "/libs/armeabi-v7a:" + workspaceDir + "/libs/arm";
@@ -1780,8 +1947,10 @@ public:
                 ::setenv("OPENFALCON_GUARDRAIL", openfalcon::guardrailModeName(gMode), 1);
             }
 
-            if (mKind == SubEngineKind::FlutterV1) {
-                ::setenv("OPENFALCON_COMPAT_DIR", cand.compatBaseDir.c_str(), 1);
+            if (mKind == SubEngineKind::FlutterV1 || mKind == SubEngineKind::NativeGameV1) {
+                if (!cand.compatBaseDir.empty()) {
+                    ::setenv("OPENFALCON_COMPAT_DIR", cand.compatBaseDir.c_str(), 1);
+                }
                 ::setenv("OPENFALCON_DIR_APP", workspaceDir.c_str(), 1);
                 ::setenv("OPENFALCON_DIR_DATA", dataDir.c_str(), 1);
                 ::setenv("OF_SUBENGINE_DATA_DIR", dataDir.c_str(), 1);
@@ -1792,16 +1961,21 @@ public:
                 ::setenv("OPENFALCON_PLATFORM_ID", profile.platformId.c_str(), 1);
                 ::setenv("OPENFALCON_DEVICE_MODEL", profile.deviceModel.c_str(), 1);
                 ::setenv("OPENFALCON_SHORT_MODEL", profile.shortModel.c_str(), 1);
-                if (!mediaMpvDir.empty()) {
-                    ::setenv("OPENFALCON_ADDON_MPV_DIR", mediaMpvDir.c_str(), 1);
-                }
-                if (!mediaMpvAlsaDir.empty()) {
-                    ::setenv("ALSA_PLUGIN_DIR", mediaMpvAlsaDir.c_str(), 1);
-                }
-                if (enableOfAudioShm && mAudioShmFd >= 0) {
-                    ::setenv("ALSA_CONFIG_PATH", "/tmp/of-flutter-alsa.conf", 1);
-                } else if (::access("/tmp/openfalcon_asound.conf", R_OK) == 0) {
-                    ::setenv("ALSA_CONFIG_PATH", "/tmp/openfalcon_asound.conf", 1);
+                if (mKind == SubEngineKind::NativeGameV1) {
+                    ::setenv("HOME", dataDir.c_str(), 1);
+                    (void)::chdir(workspaceDir.c_str());
+                } else {
+                    if (!mediaMpvDir.empty()) {
+                        ::setenv("OPENFALCON_ADDON_MPV_DIR", mediaMpvDir.c_str(), 1);
+                    }
+                    if (!mediaMpvAlsaDir.empty()) {
+                        ::setenv("ALSA_PLUGIN_DIR", mediaMpvAlsaDir.c_str(), 1);
+                    }
+                    if (enableOfAudioShm && mAudioShmFd >= 0) {
+                        ::setenv("ALSA_CONFIG_PATH", "/tmp/of-flutter-alsa.conf", 1);
+                    } else if (::access("/tmp/openfalcon_asound.conf", R_OK) == 0) {
+                        ::setenv("ALSA_CONFIG_PATH", "/tmp/openfalcon_asound.conf", 1);
+                    }
                 }
             } else {
                 if (mKind == SubEngineKind::Compat64Glibc) {
@@ -1834,7 +2008,7 @@ public:
             argv.push_back(mSockPath.c_str());
             argv.push_back("--app");
             argv.push_back(appId.c_str());
-            if (mKind == SubEngineKind::FlutterV1) {
+            if (mKind == SubEngineKind::FlutterV1 || mKind == SubEngineKind::NativeGameV1) {
                 argv.push_back("--app-dir");
                 argv.push_back(workspaceDir.c_str());
             }
@@ -1869,7 +2043,7 @@ public:
         }
 
         // Wait briefly for the first rendered frame so launch transition renders Frame 0 seamlessly
-        const int waitMs = (mKind == SubEngineKind::FlutterV1) ? 3500 : 1500;
+        const int waitMs = (mKind == SubEngineKind::FlutterV1 || mKind == SubEngineKind::NativeGameV1) ? 3500 : 1500;
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs);
         bool gotFrame = false;
         while (!gotFrame && std::chrono::steady_clock::now() < deadline) {
@@ -2363,9 +2537,11 @@ public:
             mSockPath.clear();
         }
         mHasActiveTextClient = false;
+        mImmersiveMode = false;
     }
 
     SubEngineKind kind() const { return mKind; }
+    bool immersiveMode() const { return mImmersiveMode; }
     bool hasActiveTextClient() const { return mHasActiveTextClient && !mExited; }
     int ipcFd() const { return mIpcFd; }
     pid_t pid() const { return mPid; }
@@ -2396,6 +2572,16 @@ public:
         msg.x = lx;
         msg.y = ly;
         msg.timestampMs = eventTimeMs;
+        return ::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(msg));
+    }
+
+    bool sendKeyEvent(const std::string &keyName, bool down, uint32_t rawCode) {
+        if (mIpcFd < 0 || mExited) return false;
+        openfalcon::OfSubEngineMsg msg{};
+        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::KeyEvent);
+        msg.param0 = down ? 1u : 0u;
+        msg.param1 = rawCode;
+        std::snprintf(msg.appId, sizeof(msg.appId), "%s", keyName.c_str());
         return ::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(msg));
     }
 
@@ -2616,6 +2802,11 @@ public:
                     openfalcon::recordGuardrailEvent(evApp, cat, api, act, target, reason, "stock");
                     break;
                 }
+                case openfalcon::OfSubMsgType::SetImmersiveMode: {
+                    mImmersiveMode = (msg.param0 != 0);
+                    if (mDom) mDom->setImmersiveMode(mImmersiveMode);
+                    break;
+                }
                 default:
                     break;
             }
@@ -2664,6 +2855,7 @@ private:
     bool mHasActiveTextClient = false;
     bool mRequestedNavExit = false;
     bool mFrameAckPending = false;
+    bool mImmersiveMode = false;
     int mLastExitStatus = 0;
     uint32_t mLastFrameSeq = 0;
     std::vector<ImeOpenReq> mPendingImeOpens;
@@ -2822,8 +3014,8 @@ public:
 
         mBackend = openfalcon::createPlatformBackend(mProfile);
 
-        mWindow.setTouchCallback([this](openfalcon::TouchPhase phase, float lx, float ly, int64_t eventTimeMs) {
-            if (phase == openfalcon::TouchPhase::Down) {
+        mWindow.setTouchCallback([this](openfalcon::TouchPhase phase, float lx, float ly, int64_t eventTimeMs, uint32_t pointerSlot) {
+            if (pointerSlot == 0 && phase == openfalcon::TouchPhase::Down) {
                 mAutoIntentChainDepth = 0;
             }
             if (mBackend && mBackend->isScreenOff()) {
@@ -2832,19 +3024,29 @@ public:
                 }
                 return;
             }
-            if (phase == openfalcon::TouchPhase::Down && mPanelSlide.active && mPanelSlide.settling) {
+            if (pointerSlot == 0 && phase == openfalcon::TouchPhase::Down && mPanelSlide.active && mPanelSlide.settling) {
                 commitPanelSlideFinish();
             }
-            openfalcon::vhalNotifyLogicalTouch(static_cast<int>(phase),
-                                             static_cast<int>(std::lround(lx)),
-                                             static_cast<int>(std::lround(ly)),
-                                             mWindow.logicalWidth(),
-                                             mWindow.logicalHeight());
+            if (pointerSlot == 0) {
+                openfalcon::vhalNotifyLogicalTouch(static_cast<int>(phase),
+                                                 static_cast<int>(std::lround(lx)),
+                                                 static_cast<int>(std::lround(ly)),
+                                                 mWindow.logicalWidth(),
+                                                 mWindow.logicalHeight());
+            }
             auto *dom = activeDom();
             const bool stockSidecarActive = (mSession && mSession->isStockSidecarProxy);
-            if (mBackend && mBackend->onTouchIntercept(phase, lx, ly, eventTimeMs,
-                                                       mCurrentAppId, mHomeAppId, dom,
-                                                       /*allowLeftSwipeBack=*/!stockSidecarActive)) {
+            bool immersiveActive = (dom && dom->isImmersiveMode());
+#if !defined(OF_DISPLAY_SHM_PROXY)
+            if (mSession && mSession->subEngine && mSession->subEngine->immersiveMode()) {
+                immersiveActive = true;
+            }
+#endif
+            if (pointerSlot == 0 && mBackend &&
+                mBackend->onTouchIntercept(phase, lx, ly, eventTimeMs,
+                                           mCurrentAppId, mHomeAppId, dom,
+                                           /*allowLeftSwipeBack=*/!stockSidecarActive,
+                                           immersiveActive)) {
 #if !defined(OF_DISPLAY_SHM_PROXY)
                 if (stockSidecarActive && mStockSidecar && mStockSidecarForwardedDown) {
                     mStockSidecar->sendTouch(openfalcon::TouchPhase::Cancel, lx, ly, eventTimeMs);
@@ -2856,6 +3058,7 @@ public:
             }
 #if !defined(OF_DISPLAY_SHM_PROXY)
             if (stockSidecarActive && mStockSidecar) {
+                if (pointerSlot > 0) return;
                 const bool trackingPanel = (mBackend && mBackend->isTrackingPanelGesture());
                 if (phase == openfalcon::TouchPhase::Down) {
                     if (trackingPanel) {
@@ -2908,12 +3111,12 @@ public:
             mStockSidecarTouchHold = false;
             mStockSidecarForwardedDown = false;
             if (mSession && mSession->subEngine) {
-                mSession->subEngine->sendTouch(phase, lx, ly, eventTimeMs);
+                mSession->subEngine->sendTouch(phase, lx, ly, eventTimeMs, pointerSlot);
                 return;
             }
 #endif
             if (dom) {
-                dom->onTouch(phase, lx, ly, eventTimeMs);
+                dom->onTouch(phase, lx, ly, eventTimeMs, pointerSlot);
             }
         });
 
@@ -3098,6 +3301,15 @@ public:
         };
         hostCbs.onPanelPullMove = [this](bool pullingToShow, float ly, int64_t eventTimeMs) {
             handlePanelPullMove(pullingToShow, ly, eventTimeMs);
+        };
+        hostCbs.onRawKey = [this](const std::string &keyName, bool down, uint32_t rawCode) {
+#if !defined(OF_DISPLAY_SHM_PROXY)
+            if (mSession && mSession->subEngine) {
+                mSession->subEngine->sendKeyEvent(keyName, down, rawCode);
+            }
+#else
+            (void)keyName; (void)down; (void)rawCode;
+#endif
         };
         hostCbs.onPanelPullRelease = [this](bool pullingToShow, float ly, float vyPxPerSec,
                                             bool cancelled, int64_t eventTimeMs) {
@@ -4801,9 +5013,11 @@ public:
                 mSession->dataDir = dataDir;
                 mSession->ofManifest = ofManifest;
                 mSession->lastActiveMs = monotonicNowMs();
-                mSession->hasNativeJsapi = (subCand.kind != SubEngineKind::FlutterV1);
+                mSession->hasNativeJsapi = (subCand.kind != SubEngineKind::FlutterV1 &&
+                                            subCand.kind != SubEngineKind::NativeGameV1);
                 mSession->domBridge = std::make_unique<openfalcon::DomBridge>(&mWindow);
                 mSession->domBridge->attachProxyMetadata(appId, workspaceDir, dataDir, true);
+                mSession->domBridge->setImmersiveMode(ofManifest.immersive);
 
                 auto subCtrl = std::make_unique<SubEngineHostController>();
                 std::string startupToast;
@@ -4862,9 +5076,11 @@ public:
                 }
                 mWindow.showToast(subCand.kind == SubEngineKind::FlutterV1
                                       ? "Flutter子引擎启动失败"
-                                      : (subCand.kind == SubEngineKind::Compat64Glibc
-                                             ? "64位兼容子引擎启动失败"
-                                             : "32位子引擎启动失败"),
+                                      : (subCand.kind == SubEngineKind::NativeGameV1
+                                             ? "原生游戏引擎启动失败"
+                                             : (subCand.kind == SubEngineKind::Compat64Glibc
+                                                    ? "64位兼容子引擎启动失败"
+                                                    : "32位子引擎启动失败")),
                                   2400);
                 if (appId != mHomeAppId) {
                     launchApp(popPreviousAppOrHome(), "index", false, false);
@@ -4888,6 +5104,7 @@ public:
             mSession->domBridge->setDesignViewportHeight(
                 ofManifest.designHeight,
                 ofManifest.scaleMode == "fixed-height");
+            mSession->domBridge->setImmersiveMode(ofManifest.immersive);
         }
 
         mRt = JS_NewRuntime();
@@ -5491,10 +5708,13 @@ public:
                             launchApp(nextApp, nextPage, /*forceCloseCurrent=*/closeSub, /*recordBackStack=*/!closeSub);
                         } else if (activeSub->hasExited()) {
                             const bool isFlutter = (activeSub->kind() == SubEngineKind::FlutterV1);
+                            const bool isNativeGame = (activeSub->kind() == SubEngineKind::NativeGameV1);
                             fprintf(stderr, "[OpenFalcon] %s sub-engine for '%s' exited unexpectedly (status=%d)\n",
-                                    isFlutter ? "flutter-v1" : "32-bit",
+                                    isFlutter ? "flutter-v1" : (isNativeGame ? "native-game-v1" : "32-bit"),
                                     mSession->appId.c_str(), activeSub->lastExitStatus());
-                            mWindow.showToast(isFlutter ? "Flutter应用已退出" : "32位应用已退出", 2200);
+                            mWindow.showToast(isFlutter ? "Flutter应用已退出"
+                                                        : (isNativeGame ? "游戏已退出" : "32位应用已退出"),
+                                              2200);
                             launchApp(popPreviousAppOrHome(), "index", /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
                         }
                     }
@@ -6599,9 +6819,11 @@ private:
                 sess->dataDir = openfalcon::resolveAppDataDirectory(appId, pkgDir);
                 sess->ofManifest = ofManifest;
                 sess->lastActiveMs = monotonicNowMs();
-                sess->hasNativeJsapi = (subCand.kind != SubEngineKind::FlutterV1);
+                sess->hasNativeJsapi = (subCand.kind != SubEngineKind::FlutterV1 &&
+                                        subCand.kind != SubEngineKind::NativeGameV1);
                 sess->domBridge = std::make_unique<openfalcon::DomBridge>(&mWindow);
                 sess->domBridge->attachProxyMetadata(appId, pkgDir, sess->dataDir, true);
+                sess->domBridge->setImmersiveMode(ofManifest.immersive);
                 auto subCtrl = std::make_unique<SubEngineHostController>();
                 std::string startupToast;
                 if (subCtrl->start(subCand, appId, pkgDir, sess->dataDir, shadePage, mActiveProfilePath,
@@ -9200,13 +9422,14 @@ private:
             if (act == "down" || act == "move" || act == "up" || act == "cancel") {
                 float x = static_cast<float>(parseNumField("x"));
                 float y = static_cast<float>(parseNumField("y"));
+                uint32_t slot = static_cast<uint32_t>(std::max(0, static_cast<int>(parseNumField("slot"))));
                 openfalcon::TouchPhase ph = openfalcon::TouchPhase::Down;
                 if (act == "move") ph = openfalcon::TouchPhase::Move;
                 else if (act == "up") ph = openfalcon::TouchPhase::Up;
                 else if (act == "cancel") ph = openfalcon::TouchPhase::Cancel;
                 bool ran = runOnMainThreadTimed([&]() {
                     if (mBackend) mBackend->notifyUserActivity();
-                    mWindow.injectLogicalTouch(ph, x, y);
+                    mWindow.injectLogicalTouch(ph, x, y, -1, slot);
                     drainJobs();
                     mWindow.markDirty();
                 });
@@ -9215,10 +9438,11 @@ private:
             if (act == "tap") {
                 float x = static_cast<float>(parseNumField("x"));
                 float y = static_cast<float>(parseNumField("y"));
+                uint32_t slot = static_cast<uint32_t>(std::max(0, static_cast<int>(parseNumField("slot"))));
                 bool ran = runOnMainThreadTimed([&]() {
                     if (mBackend) mBackend->notifyUserActivity();
-                    mWindow.injectLogicalTouch(openfalcon::TouchPhase::Down, x, y);
-                    mWindow.injectLogicalTouch(openfalcon::TouchPhase::Up, x, y);
+                    mWindow.injectLogicalTouch(openfalcon::TouchPhase::Down, x, y, -1, slot);
+                    mWindow.injectLogicalTouch(openfalcon::TouchPhase::Up, x, y, -1, slot);
                     drainJobs();
                     mWindow.markDirty();
                 });

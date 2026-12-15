@@ -853,6 +853,11 @@ AppOpenFalconManifest parseAppOpenFalconManifest(const std::string &workspaceDir
     if (of["minApiLevel"].is_number()) {
         out.minApiLevel = std::max(0, of["minApiLevel"].int_value());
     }
+    if (of["immersive"].is_bool()) {
+        out.immersive = of["immersive"].bool_value();
+    } else if (out.runtime == "native-game-v1") {
+        out.immersive = true;
+    }
     if (of["designWidth"].is_number() && of["designWidth"].number_value() >= 100.0) {
         out.designWidth = static_cast<float>(of["designWidth"].number_value());
     }
@@ -1015,7 +1020,9 @@ bool hasRuntimeCapability(const std::string &cap, bool isGpuAccel, const Runtime
         cap == "http.stream" || cap == "http.download" || cap == "zip.pack" ||
         cap == "crypto.sha256" || cap == "crypto.hmac" || cap == "clipboard" ||
         cap == "wakelock" || cap == "dev.inspector" || cap == "dev.shell" || cap == "broadcast" ||
-        cap == "ime.prompt" || cap == "intent" || cap == "storage.public") {
+        cap == "ime.prompt" || cap == "intent" || cap == "storage.public" ||
+        cap == "canvas.framebuffer" || cap == "input.multitouch" ||
+        cap == "audio.sfx" || cap == "game.immersive") {
         return true;
     }
     if (cap == "hand.left" || cap == "grip.flip180") {
@@ -1038,6 +1045,10 @@ bool hasRuntimeCapability(const std::string &cap, bool isGpuAccel, const Runtime
                (runtimeDeviceTier(prof) == "pro") &&
                isFlutterV1AddonInstalled();
     }
+    if (cap == "runtime.native_game.v1") {
+        return (sizeof(void *) == 8) &&
+               (runtimeDeviceTier(prof) == "pro" || prof.boardId == "host");
+    }
     if (cap == "addon.media.mpv.v1") {
         return (sizeof(void *) == 8) && isMediaMpvV1AddonInstalled();
     }
@@ -1053,7 +1064,8 @@ std::vector<std::string> listRuntimeCapabilities(bool isGpuAccel, const RuntimeP
         "intent", "storage.public",
         "hand.left", "grip.flip180",
         "gpu.gles2", "canvas.glesBatch", "ai.aid", "background.multiTask",
-        "display.32bpp", "runtime.flutter.v1", "addon.media.mpv.v1"
+        "canvas.framebuffer", "input.multitouch", "audio.sfx", "game.immersive",
+        "display.32bpp", "runtime.flutter.v1", "runtime.native_game.v1", "addon.media.mpv.v1"
     };
     std::vector<std::string> out;
     for (const char *c : kKnownCaps) {
@@ -1470,9 +1482,11 @@ bool EdgeGestureRecognizer::onTouch(const RuntimePlatformProfile &profile,
                                     const std::string &homeAppId,
                                     DomBridge *dom,
                                     const PlatformHostCallbacks &hostCbs,
-                                    bool allowLeftSwipeBack) {
+                                    bool allowLeftSwipeBack,
+                                    bool immersiveMode) {
     if ((!profile.quirks.enableStockEdgeGestures && profile.topPanelAppId.empty()) || !window) return false;
     const std::string &panelId = profile.topPanelAppId;
+    const bool effectiveImmersive = immersiveMode || (dom && dom->isImmersiveMode());
 
     if (phase == TouchPhase::Down) {
         mKind = Kind::None;
@@ -1494,10 +1508,18 @@ bool EdgeGestureRecognizer::onTouch(const RuntimePlatformProfile &profile,
         if (onTopPanelOverlay && ly >= vh - 30.0f &&
             lx >= xCornerMargin && lx <= vw - xCornerMargin) {
             mKind = Kind::BottomClosePanel;
-        } else if (!panelId.empty() && currentAppId != panelId && ly <= 26.0f &&
-                   lx >= xCornerMargin && lx <= vw - xCornerMargin) {
-            mKind = Kind::TopOpenPanel;
-        } else if (allowLeftSwipeBack && lx <= 22.0f && currentAppId != homeAppId &&
+        } else if (!panelId.empty() && currentAppId != panelId) {
+            const float topBandH = effectiveImmersive ? 14.0f : 26.0f;
+            const float topMinX = effectiveImmersive ? (vw * 0.38f) : xCornerMargin;
+            const float topMaxX = effectiveImmersive ? (vw * 0.62f) : (vw - xCornerMargin);
+            if (ly <= topBandH && lx >= topMinX && lx <= topMaxX) {
+                mKind = Kind::TopOpenPanel;
+            } else if (!effectiveImmersive && allowLeftSwipeBack && lx <= 22.0f && currentAppId != homeAppId &&
+                       !onTopPanelOverlay &&
+                       (!dom || !dom->canHorizontalScrollRightAt(lx, ly))) {
+                mKind = Kind::LeftSwipeBack;
+            }
+        } else if (!effectiveImmersive && allowLeftSwipeBack && lx <= 22.0f && currentAppId != homeAppId &&
                    !onTopPanelOverlay &&
                    (!dom || !dom->canHorizontalScrollRightAt(lx, ly))) {
             mKind = Kind::LeftSwipeBack;
@@ -1564,7 +1586,8 @@ bool EdgeGestureRecognizer::onTouch(const RuntimePlatformProfile &profile,
             mKind = Kind::None;
             return false;
         }
-        if (dy >= 12.0f && dy > adx * 1.25f && !panelId.empty()) {
+        const float topPullThresh = effectiveImmersive ? 32.0f : 12.0f;
+        if (dy >= topPullThresh && dy > adx * 1.25f && !panelId.empty()) {
             mConsumed = true;
             mLastX = lx;
             mLastY = ly;
