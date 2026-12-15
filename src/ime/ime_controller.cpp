@@ -1230,6 +1230,7 @@ bool ImeController::handleTouch(int phase, float lx, float ly, int64_t nowMs) {
 
     // 1 = Move
     if (phase == 1) {
+        if (!mTouchDown) return true;
         mLastX = lx;
         mLastY = ly;
 
@@ -1301,6 +1302,7 @@ bool ImeController::handleTouch(int phase, float lx, float ly, int64_t nowMs) {
 
     // 2 = Up
     if (phase == 2) {
+        if (!mTouchDown) return true;
         mTouchDown = false;
         mBackspaceRepeatDueMs = -1;
         bool suppressRepeatTap = mBackspaceRepeatFired;

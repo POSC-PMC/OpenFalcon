@@ -228,7 +228,12 @@ typedef struct OfGameContext {
 #endif
 } OfGameContext;
 
-static inline OfGameContext *of_game_global_ctx(void) {
+#ifdef __cplusplus
+inline
+#else
+static inline
+#endif
+OfGameContext *of_game_global_ctx(void) {
     static OfGameContext s_ctx = {
         -1, -1, -1, NULL, 0, NULL, NULL, 0, 0, 0, 0, 0, true, false, false
 #ifdef OF_GAME_ENABLE_EGL
@@ -486,11 +491,12 @@ static inline void of_game_toast(const char *text, uint32_t durationMs) {
     (void)of_game_send_ipc(&msg);
 }
 
-static inline void of_game_request_ime(const char *uuid, const char *initialText, const char *placeholder, int maxLen) {
+static inline void of_game_request_ime_page(const char *uuid, const char *initialText, const char *placeholder, int maxLen, int initialPage) {
     OfGameIpcMsg msg;
     memset(&msg, 0, sizeof(msg));
     msg.type = OF_GAME_IPC_IME_OPEN_REQUEST;
     msg.param0 = (uint32_t)(maxLen > 0 ? maxLen : 128);
+    msg.param1 = (uint32_t)(initialPage >= 0 ? initialPage : 0);
     snprintf(msg.appId, sizeof(msg.appId), "%s", uuid ? uuid : "game_ime");
     char escText[800];
     char escPlaceholder[800];
@@ -498,6 +504,10 @@ static inline void of_game_request_ime(const char *uuid, const char *initialText
     of_game_json_escape(placeholder ? placeholder : "", escPlaceholder, sizeof(escPlaceholder));
     snprintf(msg.text, sizeof(msg.text), "{\"text\":\"%s\",\"placeholder\":\"%s\"}", escText, escPlaceholder);
     (void)of_game_send_ipc(&msg);
+}
+
+static inline void of_game_request_ime(const char *uuid, const char *initialText, const char *placeholder, int maxLen) {
+    of_game_request_ime_page(uuid, initialText, placeholder, maxLen, 0);
 }
 
 static inline void of_game_close_ime(const char *uuid) {
