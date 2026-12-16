@@ -398,6 +398,9 @@ bool g_allowStockHome = false;
 bool g_bootCompleted = false;
 bool g_bootHomeSeen = false;
 std::atomic<bool> g_hostImeCaptureWanted{false};
+std::atomic<uint32_t> g_vdrmLatestFbId{0};
+std::atomic<bool> g_vdrmPendingWhileHidden{false};
+std::atomic<bool> g_choreoBarrierActive{false};
 
 using BindFn = int (*)(int, const struct sockaddr *, socklen_t);
 using ConnectFn = int (*)(int, const struct sockaddr *, socklen_t);
@@ -920,7 +923,51 @@ SidecarCmdVerdict evaluateSidecarCommand(const std::string &rawCmd,
         return SidecarCmdVerdict::Sanitize;
     }
 
+    if ((eff.flags & kGuardProtectDisplayHijack) != 0) {
+        for (const char *drmProc : {"pen-gpu-owner", "browser-supervisor", "pen_browser", "scp-web-host",
+                                    "retro-wrap", "gbaplayer2", "nesplayer", "gbplayer"}) {
+            if (low.find(drmProc) != std::string::npos) {
+                outCategory = "drm_hijack";
+                outReason = "Standalone DRM-master compositor/display binary conflicts with active OpenFalcon display controller";
+                return SidecarCmdVerdict::Block;
+            }
+        }
+    }
+
     if ((eff.flags & kGuardProtectSystemFs) != 0) {
+        std::string lowRedir = low;
+        for (const char *fdDup : {"2>&1", "1>&2", ">&2", ">&1"}) {
+            size_t pos = 0;
+            const size_t n = std::strlen(fdDup);
+            while ((pos = lowRedir.find(fdDup, pos)) != std::string::npos) {
+                lowRedir.replace(pos, n, " ");
+            }
+        }
+        size_t pos = 0;
+        while ((pos = lowRedir.find('>', pos)) != std::string::npos) {
+            size_t start = pos;
+            if (start > 0 && (lowRedir[start - 1] == '1' || lowRedir[start - 1] == '2' || lowRedir[start - 1] == '&')) {
+                if (start == 1 || std::isspace(static_cast<unsigned char>(lowRedir[start - 2])) ||
+                    lowRedir[start - 2] == ';' || lowRedir[start - 2] == '|' ||
+                    lowRedir[start - 2] == '&' || lowRedir[start - 2] == '(') {
+                    --start;
+                }
+            }
+            size_t p = pos + 1;
+            if (p < lowRedir.size() && lowRedir[p] == '>') ++p;
+            while (p < lowRedir.size() && (lowRedir[p] == ' ' || lowRedir[p] == '\t')) ++p;
+            if (lowRedir.compare(p, 9, "/dev/null") == 0) {
+                size_t end = p + 9;
+                if (end == lowRedir.size() || std::isspace(static_cast<unsigned char>(lowRedir[end])) ||
+                    lowRedir[end] == ';' || lowRedir[end] == '|' || lowRedir[end] == '&' ||
+                    lowRedir[end] == ')' || lowRedir[end] == '"' || lowRedir[end] == '\'') {
+                    lowRedir.replace(start, end - start, " ");
+                    pos = start;
+                    continue;
+                }
+            }
+            ++pos;
+        }
         if (low.find("/userdisk/skip_re") != std::string::npos ||
             low.find("/userdisk/.openpenos_root") != std::string::npos ||
             low.find("my_bluealsa") != std::string::npos ||
@@ -928,7 +975,7 @@ SidecarCmdVerdict evaluateSidecarCommand(const std::string &rawCmd,
             ((low.find("cp ") != std::string::npos || low.find("mv ") != std::string::npos ||
               low.find("rm ") != std::string::npos || low.find("chmod ") != std::string::npos ||
               low.find("tee ") != std::string::npos || low.find("ln ") != std::string::npos ||
-              low.find(" >") != std::string::npos || low.find(">/") != std::string::npos) &&
+              lowRedir.find('>') != std::string::npos) &&
              (low.find("/oem/") != std::string::npos || low.find("/etc/") != std::string::npos ||
               low.find("/usr/") != std::string::npos || low.find("/boot/") != std::string::npos ||
               low.find("packages.json") != std::string::npos))) {
@@ -979,8 +1026,60 @@ void sendHostMsg(openfalcon::OfSubMsgType type,
     (void)::send(g_ipcFd, &msg, sizeof(msg), MSG_DONTWAIT | MSG_NOSIGNAL);
 }
 
+void presentVirtualDrmFbToHostShm(uint32_t fbId);
+
+void setSidecarChoreographerPaused(bool pause) {
+    using ChoreoMainFn = void *(*)();
+    using ChoreoBarrierFn = void (*)(void *);
+    using MallocTrimFn = int (*)(size_t);
+    static auto fnMain = reinterpret_cast<ChoreoMainFn>(
+        ::dlsym(RTLD_DEFAULT, "_ZN7greenui13Choreographer12mainInstanceEv"));
+    static auto fnStartBarrier = reinterpret_cast<ChoreoBarrierFn>(
+        ::dlsym(RTLD_DEFAULT, "_ZN7greenui13Choreographer12startBarrierEv"));
+    static auto fnStopBarrier = reinterpret_cast<ChoreoBarrierFn>(
+        ::dlsym(RTLD_DEFAULT, "_ZN7greenui13Choreographer11stopBarrierEv"));
+    static auto fnMallocTrim = reinterpret_cast<MallocTrimFn>(::dlsym(RTLD_DEFAULT, "malloc_trim"));
+
+    if (!fnMain) return;
+    void *inst = fnMain();
+    if (!inst) return;
+
+    if (pause) {
+        const bool booted = __atomic_load_n(&g_bootCompleted, __ATOMIC_ACQUIRE);
+        const bool bootFrameDone = (g_hdr && __atomic_load_n(&g_hdr->bootDone, __ATOMIC_ACQUIRE) != 0);
+        if (!booted || !bootFrameDone) return;
+        if (fnStartBarrier) {
+            fnStartBarrier(inst);
+        }
+        if (!g_choreoBarrierActive.exchange(true, std::memory_order_acq_rel) && fnMallocTrim) {
+            (void)fnMallocTrim(0);
+        }
+    } else {
+        if (fnStopBarrier) {
+            fnStopBarrier(inst);
+        }
+        g_choreoBarrierActive.store(false, std::memory_order_release);
+    }
+}
+
+void onSidecarVisibilityChanged(bool vis) {
+    __atomic_store_n(&g_visible, vis, __ATOMIC_RELEASE);
+    if (vis) {
+        setSidecarChoreographerPaused(false);
+        if (g_vdrmPendingWhileHidden.exchange(false, std::memory_order_acq_rel)) {
+            uint32_t fb = g_vdrmLatestFbId.load(std::memory_order_acquire);
+            if (fb != 0) {
+                presentVirtualDrmFbToHostShm(fb);
+            }
+        }
+    } else {
+        setSidecarChoreographerPaused(true);
+    }
+}
+
 void callStockStartApp(const std::string &appId, const std::string &page) {
     if (appId.empty()) return;
+    setSidecarChoreographerPaused(false);
     static auto fn = reinterpret_cast<StartFalconAppFn>(::dlsym(
         RTLD_DEFAULT,
         "_ZN6falcon14startFalconAppERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES7_RKSt3mapIS5_S5_St4lessIS5_ESaISt4pairIS6_S5_EEE"));
@@ -995,6 +1094,7 @@ void callStockStartApp(const std::string &appId, const std::string &page) {
 
 void callStockCloseApp(const std::string &appId, bool force) {
     if (appId.empty() || appId == g_stockHomeId) return;
+    setSidecarChoreographerPaused(false);
     static auto fn = reinterpret_cast<CloseFalconAppFn>(::dlsym(
         RTLD_DEFAULT,
         "_ZN6falcon14closeFalconAppERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb"));
@@ -1025,7 +1125,7 @@ bool onStockStartAppIntercept(const std::string &appId,
         !__atomic_load_n(&g_allowStockHome, __ATOMIC_ACQUIRE)) {
         std::fprintf(stderr, "[StockSidecar] Intercepted return to stock home '%s'; bouncing to openpen-home\n",
                      appId.c_str());
-        __atomic_store_n(&g_visible, false, __ATOMIC_RELEASE);
+        onSidecarVisibilityChanged(false);
         {
             auto &rs = runtimeState();
             std::lock_guard<std::mutex> lk(rs.mutex);
@@ -1040,7 +1140,7 @@ bool onStockStartAppIntercept(const std::string &appId,
     }
     std::fprintf(stderr, "[StockSidecar] Intercepted OpenFalcon-owned app '%s' (page='%s'); bouncing to Host\n",
                  appId.c_str(), page.c_str());
-    __atomic_store_n(&g_visible, false, __ATOMIC_RELEASE);
+    onSidecarVisibilityChanged(false);
     sendHostMsg(openfalcon::OfSubMsgType::NavRequest, 1u, 0u, appId, page);
     return true;
 }
@@ -1135,6 +1235,17 @@ void surfaceCommit(struct wl_client * /*client*/, struct wl_resource *res) {
     }
 
     if (st->hasNewBuf && st->pendingBuf) {
+        const bool bootDone = (g_hdr && __atomic_load_n(&g_hdr->bootDone, __ATOMIC_ACQUIRE) != 0);
+        const bool visible = __atomic_load_n(&g_visible, __ATOMIC_ACQUIRE);
+        if (!visible && bootDone) {
+            wl_buffer_send_release(st->pendingBuf);
+            st->pendingBuf = nullptr;
+            st->hasNewBuf = false;
+            if (__atomic_load_n(&g_bootCompleted, __ATOMIC_ACQUIRE)) {
+                setSidecarChoreographerPaused(true);
+            }
+            return;
+        }
         struct wl_shm_buffer *shm = wl_shm_buffer_get(st->pendingBuf);
         if (shm && !st->isSubsurface && g_shmMap && g_hdr) {
             wl_shm_buffer_begin_access(shm);
@@ -1200,6 +1311,10 @@ void surfaceCommit(struct wl_client * /*client*/, struct wl_resource *res) {
                 __atomic_store_n(&g_hdr->bootDone, 1u, __ATOMIC_RELEASE);
                 sendHostMsg(openfalcon::OfSubMsgType::FramePresented,
                             seq, static_cast<uint32_t>(nextSlot));
+                if (!__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) &&
+                    __atomic_load_n(&g_bootCompleted, __ATOMIC_ACQUIRE)) {
+                    setSidecarChoreographerPaused(true);
+                }
             }
             wl_shm_buffer_end_access(shm);
         }
@@ -1721,6 +1836,15 @@ void presentVirtualFbToHostShm() {
 
 void presentVirtualDrmFbToHostShm(uint32_t fbId) {
     if (fbId == 0) return;
+    g_vdrmLatestFbId.store(fbId, std::memory_order_release);
+    if (!__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) &&
+        g_hdr && __atomic_load_n(&g_hdr->bootDone, __ATOMIC_ACQUIRE) != 0) {
+        g_vdrmPendingWhileHidden.store(true, std::memory_order_release);
+        if (__atomic_load_n(&g_bootCompleted, __ATOMIC_ACQUIRE)) {
+            setSidecarChoreographerPaused(true);
+        }
+        return;
+    }
     const uint8_t *srcMap = nullptr;
     uint32_t w = 0, h = 0, pitch = 0, fourcc = 0;
     uint64_t mapSize = 0;
@@ -1742,6 +1866,10 @@ void presentVirtualDrmFbToHostShm(uint32_t fbId) {
     if (static_cast<uint64_t>(pitch) * static_cast<uint64_t>(h) > mapSize) return;
     const bool is16 = (fourcc == 0x36314752u); // RG16 / RGB565
     presentRotatedOrLinearBufferToHostShm(srcMap, w, h, pitch, is16);
+    if (!__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&g_bootCompleted, __ATOMIC_ACQUIRE)) {
+        setSidecarChoreographerPaused(true);
+    }
 }
 
 bool isVirtualFbPath(const char *path) {
@@ -2072,6 +2200,7 @@ void emitTouchEventToSidecar(uint32_t phase, float lx, float ly, int64_t tsMs) {
 }
 
 void emitSyntheticBackSwipe() {
+    setSidecarChoreographerPaused(false);
 #if defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND
     if (g_displayMode == SidecarDisplayMode::Wayland) {
         emitSyntheticBackSwipeToWayland();
@@ -2141,7 +2270,7 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
                     !__atomic_load_n(&g_allowStockHome, __ATOMIC_ACQUIRE)) {
                     break;
                 }
-                __atomic_store_n(&g_visible, true, __ATOMIC_RELEASE);
+                onSidecarVisibilityChanged(true);
 
                 std::string cleanPage = targetPage;
                 bool explicitPageNav = false;
@@ -2194,6 +2323,9 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
 
             case openfalcon::OfSubMsgType::SetShellMode:
                 __atomic_store_n(&g_allowStockHome, msg.param0 != 0, __ATOMIC_RELEASE);
+                if (msg.param0 != 0) {
+                    setSidecarChoreographerPaused(false);
+                }
                 break;
 
             case openfalcon::OfSubMsgType::SetImeCapture: {
@@ -2235,7 +2367,7 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
 
             case openfalcon::OfSubMsgType::LifecycleShow: {
                 const bool vis = (msg.param0 != 0);
-                __atomic_store_n(&g_visible, vis, __ATOMIC_RELEASE);
+                onSidecarVisibilityChanged(vis);
                 if (!vis && g_touchActive) {
                     emitTouchEventToSidecar(3, 0.0f, 0.0f, monotonicMs32());
                 }
@@ -3660,6 +3792,9 @@ extern "C" void _ZN7greenui12NativeWindow12bootCompleteEv(void *self) {
                  hasPending ? pendingApp.c_str() : "none");
     if (hasPending) {
         callStockStartApp(pendingApp, pendingPage);
+    } else if (!__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) &&
+               g_hdr && __atomic_load_n(&g_hdr->bootDone, __ATOMIC_ACQUIRE) != 0) {
+        setSidecarChoreographerPaused(true);
     }
 }
 
@@ -3722,7 +3857,7 @@ extern "C" void _ZN6JQuick18notifyAppLifecycleENS_14LifecycleStateERKNSt7__cxx11
             const bool hadBootHome = __atomic_exchange_n(&g_bootHomeSeen, true, __ATOMIC_ACQ_REL);
             if (hadBootHome && __atomic_load_n(&g_visible, __ATOMIC_ACQUIRE)) {
                 if (!__atomic_load_n(&g_allowStockHome, __ATOMIC_ACQUIRE)) {
-                    __atomic_store_n(&g_visible, false, __ATOMIC_RELEASE);
+                    onSidecarVisibilityChanged(false);
                     rs.hostTrackedApp.clear();
                     hideToHostHome = true;
                 } else if (rs.hostTrackedApp != appId) {
@@ -3740,7 +3875,7 @@ extern "C" void _ZN6JQuick18notifyAppLifecycleENS_14LifecycleStateERKNSt7__cxx11
             if (!isBgStockDaemon) {
                 if (!__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) &&
                     __atomic_load_n(&g_bootCompleted, __ATOMIC_ACQUIRE)) {
-                    __atomic_store_n(&g_visible, true, __ATOMIC_RELEASE);
+                    onSidecarVisibilityChanged(true);
                     rs.hostTrackedApp = appId;
                     notifyApp = appId;
                     notifyPage = "__stock_resumed__";

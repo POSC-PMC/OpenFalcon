@@ -17,6 +17,7 @@
 #include <mutex>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace openfalcon {
 
@@ -785,10 +786,45 @@ std::string resolveVirtualUriPath(const std::string &uriOrPath,
     return uriOrPath;
 }
 
+namespace {
+
+struct CachedManifestRecord {
+    off_t size = 0;
+    time_t mtimeSec = 0;
+    long mtimeNsec = 0;
+    std::string appName;
+    AppOpenFalconManifest manifest;
+};
+
+std::mutex g_manifestCacheMutex;
+std::unordered_map<std::string, CachedManifestRecord> g_manifestCache;
+
+} // namespace
+
 AppOpenFalconManifest parseAppOpenFalconManifest(const std::string &workspaceDir, std::string *outAppName) {
     AppOpenFalconManifest out;
     if (workspaceDir.empty()) return out;
     std::string mPath = trimTrailingSlashesLocal(workspaceDir) + "/manifest.json";
+    struct stat st{};
+    if (::stat(mPath.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        std::lock_guard<std::mutex> lk(g_manifestCacheMutex);
+        g_manifestCache.erase(mPath);
+        return out;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_manifestCacheMutex);
+        auto it = g_manifestCache.find(mPath);
+        if (it != g_manifestCache.end() &&
+            it->second.size == st.st_size &&
+            it->second.mtimeSec == st.st_mtim.tv_sec &&
+            it->second.mtimeNsec == st.st_mtim.tv_nsec) {
+            if (outAppName && !it->second.appName.empty()) {
+                *outAppName = it->second.appName;
+            }
+            return it->second.manifest;
+        }
+    }
+
     std::string txt = readWholeFile(mPath);
     if (txt.empty()) return out;
 
@@ -796,16 +832,23 @@ AppOpenFalconManifest parseAppOpenFalconManifest(const std::string &workspaceDir
     JQuick::Json root = JQuick::Json::parse(txt, err, JQuick::COMMENTS);
     if (!err.empty() || !root.is_object()) return out;
 
-    if (outAppName) {
-        if (root["appName"].is_string() && !root["appName"].string_value().empty()) {
-            *outAppName = root["appName"].string_value();
-        } else if (root["name"].is_string() && !root["name"].string_value().empty()) {
-            *outAppName = root["name"].string_value();
-        }
+    std::string parsedName;
+    if (root["appName"].is_string() && !root["appName"].string_value().empty()) {
+        parsedName = root["appName"].string_value();
+    } else if (root["name"].is_string() && !root["name"].string_value().empty()) {
+        parsedName = root["name"].string_value();
+    }
+    if (outAppName && !parsedName.empty()) {
+        *outAppName = parsedName;
     }
 
     const JQuick::Json &of = root["openfalcon"];
-    if (!of.is_object()) return out;
+    if (!of.is_object()) {
+        std::lock_guard<std::mutex> lk(g_manifestCacheMutex);
+        g_manifestCache[mPath] = CachedManifestRecord{
+            st.st_size, st.st_mtim.tv_sec, st.st_mtim.tv_nsec, std::move(parsedName), out};
+        return out;
+    }
     out.present = true;
 
     if (of["runtime"].is_string() && !of["runtime"].string_value().empty()) {
@@ -915,6 +958,11 @@ AppOpenFalconManifest parseAppOpenFalconManifest(const std::string &workspaceDir
                 out.intents.push_back(std::move(flt));
             }
         }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_manifestCacheMutex);
+        g_manifestCache[mPath] = CachedManifestRecord{
+            st.st_size, st.st_mtim.tv_sec, st.st_mtim.tv_nsec, std::move(parsedName), out};
     }
     return out;
 }

@@ -592,6 +592,8 @@ PackageManager::~PackageManager() = default;
 void PackageManager::invalidateCache() {
     std::lock_guard<std::recursive_mutex> lk(mMutex);
     mCacheValid = false;
+    mVisCacheValid = false;
+    mCachedVisApps.clear();
 }
 
 std::string PackageManager::registryFilePath() const {
@@ -608,6 +610,8 @@ std::string PackageManager::registryFilePath() const {
 bool PackageManager::reload(JSContext *parseCtx) {
     std::lock_guard<std::recursive_mutex> lk(mMutex);
     mCacheValid = false;
+    mVisCacheValid = false;
+    mCachedVisApps.clear();
     ensureDirectoriesAndRegistry(parseCtx);
     (void)listInstalledApps(parseCtx, true);
     return true;
@@ -1888,20 +1892,41 @@ bool PackageManager::uninstallApp(JSContext *parseCtx, const std::string &appId,
         }
     }
     mCacheValid = false;
+    mVisCacheValid = false;
+    mCachedVisApps.clear();
     IntentBroker::instance().onAppUninstalled(appId);
     sync();
     return true;
+}
+
+static std::string fileStatFingerprint(const std::string &path) {
+    if (path.empty()) return "empty";
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0) return "missing";
+    char buf[96];
+    snprintf(buf, sizeof(buf), "%lld:%ld:%lld",
+             static_cast<long long>(st.st_mtime),
+             static_cast<long>(st.st_mtim.tv_nsec),
+             static_cast<long long>(st.st_size));
+    return std::string(buf);
 }
 
 std::vector<AppVisibilityInfo> PackageManager::listAppsWithVisibility(JSContext *parseCtx) {
     std::lock_guard<std::recursive_mutex> lk(mMutex);
     auto all = listInstalledApps(parseCtx, true);
     const std::string platId = activeDeviceProfile().platformId;
+    const std::string regPath = registryFilePath();
+    std::string visKey = mCacheFingerprint + "|" + platId + "|" +
+                         fileStatFingerprint(appVisibilityConfigPath()) + "|" +
+                         fileStatFingerprint(regPath);
+    if (mVisCacheValid && mVisCacheKey == visKey) {
+        return mCachedVisApps;
+    }
+
     const auto rules = loadAllStoredVisibilityRules();
 
     std::set<std::string> writableIds;
     std::map<std::string, bool> writableStockAdd;
-    const std::string regPath = registryFilePath();
     {
         std::string regTxt = readFileText(regPath);
         if (!regTxt.empty()) {
@@ -1942,8 +1967,16 @@ std::vector<AppVisibilityInfo> PackageManager::listAppsWithVisibility(JSContext 
             }
         }
 
-        std::string rt;
-        const bool isOfExcl = isOpenFalconExclusiveManifest(a.appid, a.pkgDir, &rt);
+        std::string rt = ofm.runtime;
+        const bool isOfExcl =
+            (a.appid != "8080261207849201") &&
+            (a.pkgDir.empty()
+                 ? (a.appid == "org.openpen.starter")
+                 : (ofm.present
+                        ? (ofm.isShellProviderRole() || ofm.runtime == "flutter-v1" ||
+                           ofm.runtime == "native-game-v1" || !ofm.requiresCapabilities.empty() ||
+                           ofm.minApiLevel > 0 || a.appid == "org.openpen.starter")
+                        : (a.appid == "org.openpen.starter")));
         auto ruleIt = rules.find(a.appid);
         const bool hasRule = (ruleIt != rules.end());
         const bool origStock = (hasRule && ruleIt->second.hasOrigStock)
@@ -1977,6 +2010,9 @@ std::vector<AppVisibilityInfo> PackageManager::listAppsWithVisibility(JSContext 
                                    : (isOfExcl ? false : stockShow));
         out.push_back(std::move(v));
     }
+    mCachedVisApps = out;
+    mVisCacheKey = std::move(visKey);
+    mVisCacheValid = true;
     return out;
 }
 
@@ -2105,6 +2141,8 @@ bool PackageManager::setAppVisibility(JSContext *parseCtx,
     }
 
     mCacheValid = false;
+    mVisCacheValid = false;
+    mCachedVisApps.clear();
     IntentBroker::instance().onAppUninstalled(appId);
     sync();
     return true;

@@ -4994,7 +4994,9 @@ public:
         std::string precomputedGuardTitle;
         std::string precomputedGuardDetail;
 #if !defined(OF_DISPLAY_SHM_PROXY)
-        if (shouldRouteAppToStockSidecar(appId, workspaceDir, ofManifest)) {
+        (void)detectExclusiveDrmConflict(appId, workspaceDir, appNameForUi,
+                                         precomputedGuardTitle, precomputedGuardDetail);
+        if (precomputedGuardTitle.empty() && shouldRouteAppToStockSidecar(appId, workspaceDir, ofManifest)) {
             if (ensureStockSidecarAlive(/*waitFirstFrame=*/true)) {
                 mRt = nullptr;
                 mCtx = nullptr;
@@ -5250,9 +5252,11 @@ public:
         if (mBackend) {
             mBackend->registerSessionJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
         }
-        mSession->hasNativeJsapi = loadAppNativeLibraries(
-            workspaceDir + "/libs", &mSession->loadedPlugins, &mSession->failedPlugins,
-            &mSession->failedPluginDiags);
+        if (precomputedGuardTitle.empty()) {
+            mSession->hasNativeJsapi = loadAppNativeLibraries(
+                workspaceDir + "/libs", &mSession->loadedPlugins, &mSession->failedPlugins,
+                &mSession->failedPluginDiags);
+        }
         falcon::setJSModuleContext("");
         if (mSession->hasNativeJsapi) {
             mLastNativePluginAppId = appId;
@@ -5538,8 +5542,18 @@ public:
             if (mStockSidecarPrewarmPending) {
                 now = monotonicNowMs();
                 if (now >= mStockSidecarPrewarmDueMs) {
-                    mStockSidecarPrewarmPending = false;
-                    (void)ensureStockSidecarAlive(/*waitFirstFrame=*/false);
+                    fgDom = activeDom();
+                    const bool userBusy = mPanelSlide.active ||
+                                          (fgDom && (fgDom->isDraggingHorizontalScroller() ||
+                                                     fgDom->isDraggingVerticalScroller() ||
+                                                     fgDom->isDraggingSeekbar() ||
+                                                     fgDom->hasActiveAnimation()));
+                    if (userBusy) {
+                        mStockSidecarPrewarmDueMs = now + 350;
+                    } else {
+                        mStockSidecarPrewarmPending = false;
+                        (void)ensureStockSidecarAlive(/*waitFirstFrame=*/false);
+                    }
                 }
             }
 #endif
@@ -11866,6 +11880,30 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
         json += "}}";
         (void)mStockSidecar->sendSetGuardrailPolicy(
             static_cast<uint32_t>(pol.globalMode), pol.categoryFlags, json);
+    }
+
+    bool detectExclusiveDrmConflict(const std::string &appId,
+                                    const std::string &workspaceDir,
+                                    const std::string &appNameForUi,
+                                    std::string &outTitle,
+                                    std::string &outDetail) const {
+        if (mIsSubEngine || workspaceDir.empty()) return false;
+#if !defined(OF_DISPLAY_KMS)
+        if (!mProfile.quirks.useStockFalconSidecar) return false;
+#endif
+        if (openfalcon::resolveEffectiveGuardrailMode(appId) != openfalcon::GuardrailMode::Enforce) {
+            return false;
+        }
+        const bool isDrmTakeover =
+            (::access((workspaceDir + "/assets/browser-runtime/browser-supervisor").c_str(), F_OK) == 0) ||
+            (::access((workspaceDir + "/assets/browser-runtime/pen_browser").c_str(), F_OK) == 0) ||
+            (::access((workspaceDir + "/assets/scp-web-host").c_str(), F_OK) == 0) ||
+            (::access((workspaceDir + "/assets/bin/retro-wrap").c_str(), F_OK) == 0) ||
+            (::access((workspaceDir + "/assets/bin/gbaplayer2").c_str(), F_OK) == 0);
+        if (!isDrmTakeover) return false;
+        outTitle = "独占屏幕应用需在原厂系统运行";
+        outDetail = "「" + appNameForUi + "」自带独立 DRM/Weston 显示进程，需要独占 /dev/dri/card0，与 OpenFalcon 合成器冲突。请在 OpenFalcon Hub 切回原厂系统后运行。";
+        return true;
     }
 
     bool shouldRouteAppToStockSidecar(const std::string &appId,

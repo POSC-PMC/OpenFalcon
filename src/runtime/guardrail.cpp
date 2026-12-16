@@ -1899,6 +1899,19 @@ GuardrailVerdict classifyShellCommandForPolicy(const std::string &cmd,
         }
     }
 
+    if ((categoryFlags & kGuardProtectDisplayHijack) != 0) {
+        for (const char *drmProc : {"pen-gpu-owner", "browser-supervisor", "pen_browser", "scp-web-host",
+                                    "retro-wrap", "gbaplayer2", "nesplayer", "gbplayer"}) {
+            if (low.find(drmProc) != std::string::npos) {
+                out.blocked = true;
+                out.category = "drm_hijack";
+                out.target = drmProc;
+                out.reason = "Standalone DRM-master compositor/display binary conflicts with active OpenFalcon display controller";
+                return out;
+            }
+        }
+    }
+
     // 5a. Block-device / kernel module / system remount mutation
     if ((categoryFlags & kGuardProtectCoreDaemons) != 0 &&
         (low.find("of=/dev/mmcblk") != std::string::npos ||

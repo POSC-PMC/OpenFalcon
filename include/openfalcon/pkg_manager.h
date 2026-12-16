@@ -125,6 +125,9 @@ private:
     bool mCacheValid = false;
     std::string mCacheFingerprint;
     std::vector<MiniAppInfo> mCachedAllApps;
+    bool mVisCacheValid = false;
+    std::string mVisCacheKey;
+    std::vector<AppVisibilityInfo> mCachedVisApps;
 };
 
 class ControlSocketServer {

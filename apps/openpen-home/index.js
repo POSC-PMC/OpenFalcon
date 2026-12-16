@@ -107,6 +107,7 @@ export default {
     refreshApps() {
       const visById = {};
       const out = [];
+      const outById = {};
       const seen = {};
       const normalizeIconUri = (rawIcon, installPath) => {
         if (!rawIcon) return "";
@@ -128,12 +129,14 @@ export default {
             if (vr.appid === "openpen-home" || vr.appid === "openfalcon-sysui") continue;
             if (!vr.showOnOpenFalcon) continue;
             seen[vr.appid] = true;
-            out.push({
+            const entry = {
               appid: vr.appid,
               appName: vr.appName || vr.appid,
               version: vr.version || "1.0",
               icon: normalizeIconUri(vr.icon || "", "")
-            });
+            };
+            out.push(entry);
+            outById[vr.appid] = entry;
           }
         }
       } catch (_) {}
@@ -146,7 +149,7 @@ export default {
           if (!item || !item.appid) continue;
           if (item.appid === "openpen-home" || item.appid === "openfalcon-sysui") continue;
           if (seen[item.appid]) {
-            const existing = out.find((x) => x.appid === item.appid);
+            const existing = outById[item.appid];
             if (existing && !existing.icon && item.icon) {
               existing.icon = normalizeIconUri(item.icon, item.installPath || item.path || "");
             }
@@ -156,15 +159,25 @@ export default {
             const vr = visById[item.appid];
             if (vr && !vr.showOnOpenFalcon) continue;
           }
-          out.push({
+          const entry = {
             appid: item.appid,
             appName: item.appName || item.name || item.appid,
             version: item.version || "1.0",
             icon: normalizeIconUri(item.icon || "", item.installPath || item.path || "")
-          });
+          };
+          out.push(entry);
+          outById[item.appid] = entry;
         }
       } catch (_) {}
-      this.apps = out;
+      let sig = "";
+      for (let i = 0; i < out.length; i++) {
+        const x = out[i];
+        sig += x.appid + "\t" + x.appName + "\t" + x.version + "\t" + x.icon + "\n";
+      }
+      if (this._lastAppsSig !== sig || this.apps.length !== out.length) {
+        this._lastAppsSig = sig;
+        this.apps = out;
+      }
     },
     onIconError(appid) {
       if (!appid) return;
