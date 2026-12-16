@@ -40,6 +40,7 @@ struct AppVisibilityInfo {
     std::string runtime;
     bool isOpenFalconExclusive = false;
     bool isSystemPreset = false;
+    bool onlyArm32Hint = false;
     bool canToggleOpenFalcon = true;
     bool canToggleStock = true;
     bool lockedOnStock = false;

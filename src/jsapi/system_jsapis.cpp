@@ -8053,13 +8053,8 @@ JSValue js_openfalcon_listAppsWithVisibility(JSContext *ctx, JSValueConst, int, 
     for (uint32_t i = 0; i < list.size(); ++i) {
         const auto &a = list[i];
         const auto ov = getAppRuntimePolicyOverride(a.appid);
-        const bool onlyArm32Hint =
-            !a.pkgDir.empty() &&
-            ((::access((a.pkgDir + "/libs/armeabi-v7a").c_str(), F_OK) == 0 ||
-              ::access((a.pkgDir + "/libs/armeabi").c_str(), F_OK) == 0) &&
-             ::access((a.pkgDir + "/libs/arm64-v8a").c_str(), F_OK) != 0);
         const auto effEng = resolveEffectiveEngine(
-            a.appid, a.isSystemPreset, a.isOpenFalconExclusive, onlyArm32Hint, sidecarAvail);
+            a.appid, a.isSystemPreset, a.isOpenFalconExclusive, a.onlyArm32Hint, sidecarAvail);
         const auto effGuard = resolveEffectiveGuardrailMode(a.appid);
         JSValue item = JS_NewObject(ctx);
         JS_SetPropertyStr(ctx, item, "appid", JS_NewString(ctx, a.appid.c_str()));

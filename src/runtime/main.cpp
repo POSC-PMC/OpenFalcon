@@ -5885,7 +5885,11 @@ public:
                                      navApp == "8080282263329158" ||
                                      navApp == "8080282888534774" ||
                                      navApp == "8001666679481944");
-                                if (isBgStockDaemon &&
+                                const bool withinBgCloseWindow =
+                                    !(mSession && mSession->isStockSidecarProxy) &&
+                                    mLastBgStockCloseMs > 0 &&
+                                    (monotonicNowMs() - mLastBgStockCloseMs) < 1500;
+                                if ((isBgStockDaemon || withinBgCloseWindow) &&
                                     !(mSession && mSession->isStockSidecarProxy && mCurrentAppId == navApp)) {
                                     if (!(mSession && mSession->isStockSidecarProxy) && mStockSidecar) {
                                         mStockSidecar->sendLifecycleShow(false);
@@ -6356,11 +6360,17 @@ private:
                         if (JsSession *live = findLiveSession(changedAppId)) {
                             if (live->isStockSidecarProxy != wantStock) {
                                 if (live->isStockSidecarProxy && mStockSidecar) {
+                                    if (!(mSession && mSession->isStockSidecarProxy)) {
+                                        mLastBgStockCloseMs = monotonicNowMs();
+                                    }
                                     mStockSidecar->sendCloseStockApp(changedAppId, true);
                                 }
                                 stopAppById(changedAppId);
                             }
                         } else if (!wantStock && mStockSidecar) {
+                            if (!(mSession && mSession->isStockSidecarProxy)) {
+                                mLastBgStockCloseMs = monotonicNowMs();
+                            }
                             mStockSidecar->sendCloseStockApp(changedAppId, true);
                         }
                     }
@@ -9028,6 +9038,9 @@ private:
                 }
             }
             if (!skipRemoteClose && mStockSidecar && !s->appId.empty() && s->appId != mProfile.stockHomeAppId) {
+                if (!(mSession && mSession->isStockSidecarProxy)) {
+                    mLastBgStockCloseMs = monotonicNowMs();
+                }
                 mStockSidecar->sendCloseStockApp(s->appId, true);
             }
         }
@@ -10154,11 +10167,17 @@ private:
                             if (JsSession *live = findLiveSession(changedAppId)) {
                                 if (live->isStockSidecarProxy != wantStock) {
                                     if (live->isStockSidecarProxy && mStockSidecar) {
+                                        if (!(mSession && mSession->isStockSidecarProxy)) {
+                                            mLastBgStockCloseMs = monotonicNowMs();
+                                        }
                                         mStockSidecar->sendCloseStockApp(changedAppId, true);
                                     }
                                     stopAppById(changedAppId);
                                 }
                             } else if (!wantStock && mStockSidecar) {
+                                if (!(mSession && mSession->isStockSidecarProxy)) {
+                                    mLastBgStockCloseMs = monotonicNowMs();
+                                }
                                 mStockSidecar->sendCloseStockApp(changedAppId, true);
                             }
                         }
@@ -11951,6 +11970,7 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     std::unique_ptr<SubEngineHostController> mStockSidecar;
     bool mStockSidecarPrewarmPending = false;
     int64_t mStockSidecarPrewarmDueMs = 0;
+    int64_t mLastBgStockCloseMs = 0;
     bool mStockSidecarTouchHold = false;
     bool mStockSidecarForwardedDown = false;
     float mStockSidecarHoldDownLx = 0.0f;

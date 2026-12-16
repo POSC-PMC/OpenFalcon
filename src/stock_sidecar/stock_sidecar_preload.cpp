@@ -401,6 +401,8 @@ std::atomic<bool> g_hostImeCaptureWanted{false};
 std::atomic<uint32_t> g_vdrmLatestFbId{0};
 std::atomic<bool> g_vdrmPendingWhileHidden{false};
 std::atomic<bool> g_choreoBarrierActive{false};
+std::atomic<int> g_inFlightCloseCount{0};
+std::atomic<int64_t> g_suppressCloseResumeUntilMs{0};
 
 using BindFn = int (*)(int, const struct sockaddr *, socklen_t);
 using ConnectFn = int (*)(int, const struct sockaddr *, socklen_t);
@@ -2357,7 +2359,11 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
 
             case openfalcon::OfSubMsgType::CloseStockApp: {
                 std::string targetApp(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
+                g_inFlightCloseCount.fetch_add(1, std::memory_order_acq_rel);
+                g_suppressCloseResumeUntilMs.store(monotonicMs64() + 1500, std::memory_order_release);
                 callStockCloseApp(targetApp, msg.param0 != 0);
+                g_suppressCloseResumeUntilMs.store(monotonicMs64() + 1500, std::memory_order_release);
+                g_inFlightCloseCount.fetch_sub(1, std::memory_order_acq_rel);
                 break;
             }
 
@@ -3873,12 +3879,17 @@ extern "C" void _ZN6JQuick18notifyAppLifecycleENS_14LifecycleStateERKNSt7__cxx11
                  appId == "8080282888534774" || // stock power overlay
                  appId == "8001666679481944");  // stock guide overlay
             if (!isBgStockDaemon) {
+                const bool closeInducedResume =
+                    (g_inFlightCloseCount.load(std::memory_order_acquire) > 0) ||
+                    (monotonicMs64() < g_suppressCloseResumeUntilMs.load(std::memory_order_acquire));
                 if (!__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) &&
                     __atomic_load_n(&g_bootCompleted, __ATOMIC_ACQUIRE)) {
-                    onSidecarVisibilityChanged(true);
-                    rs.hostTrackedApp = appId;
-                    notifyApp = appId;
-                    notifyPage = "__stock_resumed__";
+                    if (!closeInducedResume) {
+                        onSidecarVisibilityChanged(true);
+                        rs.hostTrackedApp = appId;
+                        notifyApp = appId;
+                        notifyPage = "__stock_resumed__";
+                    }
                 } else if (__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) && appId != rs.hostTrackedApp) {
                     rs.hostTrackedApp = appId;
                     notifyApp = appId;
@@ -4459,4 +4470,18 @@ extern "C" int drmModeDirtyFB(int fd, uint32_t bufferId, void *clips, uint32_t n
     if (orig) return orig(fd, bufferId, clips, num_clips);
     errno = ENOSYS;
     return -1;
+}
+
+// Suppress stock HAL keep-awake synthetic taps inside hosted StockSidecar so they cannot
+// write raw (1024, 1024) evdev packets into the shared touchscreen device.
+extern "C" int yd_hal_tap(uint64_t packedXY, unsigned int action) {
+    if (isSidecarOwner()) {
+        (void)packedXY;
+        (void)action;
+        return 0;
+    }
+    using Fn = int (*)(uint64_t, unsigned int);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "yd_hal_tap"));
+    if (orig) return orig(packedXY, action);
+    return 0;
 }

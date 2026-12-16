@@ -166,6 +166,7 @@ export default {
     },
     switchTo(item) {
       if (!item || !item.appid) return;
+      if (this._lastCloseMs && (Date.now() - this._lastCloseMs) < 280) return;
       pm.startApp(item.appid, "index");
     },
     toggleAudio(e) {
@@ -175,6 +176,7 @@ export default {
     },
     closeOne(item) {
       if (!item || !item.appid) return;
+      this._lastCloseMs = Date.now();
       try {
         if (pm.stopApp) pm.stopApp(item.appid);
         $falcon.toast("已关闭 " + (item.appName || item.appid));
@@ -184,6 +186,7 @@ export default {
     closeAll() {
       const snap = this.items.slice();
       if (!snap.length) return;
+      this._lastCloseMs = Date.now();
       for (let i = 0; i < snap.length; i++) {
         try {
           if (pm.stopApp) pm.stopApp(snap[i].appid);

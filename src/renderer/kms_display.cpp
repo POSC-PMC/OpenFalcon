@@ -451,6 +451,13 @@ bool KmsDisplayBackend::initTouch(const RuntimePlatformProfile &profile) {
     }
 
     mTouchDevPath = dev;
+    auto isInitSynthetic = [&](int rawVal, int maxV, int span) -> bool {
+        if (!profile.quirks.filterSyntheticKeepAwakeTap) return false;
+        int limit = (maxV > 0) ? maxV : span;
+        return limit > 0 && limit < 1000 && rawVal >= 1000;
+    };
+    const int xInitSpan = (mTpDirection == 90 || mTpDirection == 270) ? mLogicalH : mLogicalW;
+    const int yInitSpan = (mTpDirection == 90 || mTpDirection == 270) ? mLogicalW : mLogicalH;
     struct input_absinfo absX{}, absY{};
     if (ioctl(mTouchFd, EVIOCGABS(ABS_MT_POSITION_X), &absX) == 0 &&
         ioctl(mTouchFd, EVIOCGABS(ABS_MT_POSITION_Y), &absY) == 0 &&
@@ -460,6 +467,8 @@ bool KmsDisplayBackend::initTouch(const RuntimePlatformProfile &profile) {
         mEvdevMaxX = absX.maximum;
         mEvdevMinY = absY.minimum;
         mEvdevMaxY = absY.maximum;
+        mEvdevSlots[0].rawXIsSynthetic = isInitSynthetic(absX.value, mEvdevMaxX, xInitSpan);
+        mEvdevSlots[0].rawYIsSynthetic = isInitSynthetic(absY.value, mEvdevMaxY, yInitSpan);
     } else if (ioctl(mTouchFd, EVIOCGABS(ABS_X), &absX) == 0 &&
                ioctl(mTouchFd, EVIOCGABS(ABS_Y), &absY) == 0 &&
                absX.maximum > absX.minimum && absY.maximum > absY.minimum) {
@@ -468,6 +477,8 @@ bool KmsDisplayBackend::initTouch(const RuntimePlatformProfile &profile) {
         mEvdevMaxX = absX.maximum;
         mEvdevMinY = absY.minimum;
         mEvdevMaxY = absY.maximum;
+        mEvdevSlots[0].rawXIsSynthetic = isInitSynthetic(absX.value, mEvdevMaxX, xInitSpan);
+        mEvdevSlots[0].rawYIsSynthetic = isInitSynthetic(absY.value, mEvdevMaxY, yInitSpan);
     }
     fprintf(stderr, "[OpenFalcon/KMS] Touch via raw evdev: %s (fd=%d, mt=%d, range=[%d..%d]x[%d..%d])\n",
             dev.c_str(), mTouchFd, mEvdevMtActive ? 1 : 0, mEvdevMinX, mEvdevMaxX, mEvdevMinY, mEvdevMaxY);
@@ -1123,6 +1134,7 @@ void KmsDisplayBackend::drainEvdevEvents() {
 
     bool syncPendingDown[5]{};
     bool syncPendingUp[5]{};
+    bool frameHasSyntheticCoord[5]{};
     bool havePendingMove[5]{};
     int pendingMoveX[5]{};
     int pendingMoveY[5]{};
@@ -1147,16 +1159,22 @@ void KmsDisplayBackend::drainEvdevEvents() {
                     auto &st = mEvdevSlots[s];
                     if (e.code == ABS_MT_POSITION_X || (s == 0 && e.code == ABS_X)) {
                         if (isSyntheticTapCoord(e.value, mEvdevMaxX, xTargetSpan)) {
+                            frameHasSyntheticCoord[s] = true;
                             st.syntheticFrame = true;
+                            st.rawXIsSynthetic = true;
                         } else {
+                            st.rawXIsSynthetic = false;
                             st.lastRawX = scaleAxis(e.value, mEvdevMinX, mEvdevMaxX, xTargetSpan, mTpXOffset);
                             st.hasCoords = true;
                             if (s == 0) mLastRawX = st.lastRawX;
                         }
                     } else if (e.code == ABS_MT_POSITION_Y || (s == 0 && e.code == ABS_Y)) {
                         if (isSyntheticTapCoord(e.value, mEvdevMaxY, yTargetSpan)) {
+                            frameHasSyntheticCoord[s] = true;
                             st.syntheticFrame = true;
+                            st.rawYIsSynthetic = true;
                         } else {
+                            st.rawYIsSynthetic = false;
                             st.lastRawY = scaleAxis(e.value, mEvdevMinY, mEvdevMaxY, yTargetSpan, mTpYOffset);
                             st.hasCoords = true;
                             if (s == 0) mLastRawY = st.lastRawY;
@@ -1179,7 +1197,11 @@ void KmsDisplayBackend::drainEvdevEvents() {
                 int64_t evMs = kmsMonotonicMs();
                 for (int s = 0; s < 5; ++s) {
                     auto &st = mEvdevSlots[s];
-                    if (st.syntheticFrame) {
+                    if (!frameHasSyntheticCoord[s] && st.hasCoords && !st.rawXIsSynthetic && !st.rawYIsSynthetic) {
+                        st.syntheticFrame = false;
+                    }
+                    const bool isSynthSlot = st.syntheticFrame || st.rawXIsSynthetic || st.rawYIsSynthetic;
+                    if (isSynthSlot) {
                         if (s == 0) {
                             ++mSyntheticDropCount;
                             TouchDiagSample dropSample;
@@ -1192,11 +1214,18 @@ void KmsDisplayBackend::drainEvdevEvents() {
                             mTouchRingHead = (mTouchRingHead + 1) % kTouchRingCap;
                             if (mTouchRingCount < kTouchRingCap) ++mTouchRingCount;
                         }
+                        if (st.down) {
+                            st.down = false;
+                            havePendingMove[s] = false;
+                            emitMappedTouch(syncPendingUp[s] ? TouchPhase::Up : TouchPhase::Cancel,
+                                            st.lastRawX, st.lastRawY, evMs, static_cast<uint32_t>(s));
+                        }
                         if (syncPendingUp[s] && !st.down) {
                             st.syntheticFrame = false;
                         } else if (!syncPendingDown[s]) {
                             st.syntheticFrame = false;
                         }
+                        frameHasSyntheticCoord[s] = false;
                         st.hasCoords = false;
                         syncPendingDown[s] = false;
                         syncPendingUp[s] = false;
@@ -1221,6 +1250,7 @@ void KmsDisplayBackend::drainEvdevEvents() {
                         pendingMoveY[s] = st.lastRawY;
                         pendingMoveMs[s] = evMs;
                     }
+                    frameHasSyntheticCoord[s] = false;
                     st.hasCoords = false;
                     syncPendingDown[s] = false;
                     syncPendingUp[s] = false;

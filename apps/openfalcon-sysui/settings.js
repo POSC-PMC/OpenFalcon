@@ -118,6 +118,9 @@ export default {
         recentEvents: []
       },
       showAllGuardApps: false,
+      desktopPage: 0,
+      guardPage: 0,
+      pageSize: 12,
       pollTimer: 0
     };
   },
@@ -128,6 +131,8 @@ export default {
     this.applyTabQuery(query);
   },
   mounted() {
+    this._visAppsDirty = true;
+    this._guardDirty = true;
     this.reload();
     this.pollTimer = setInterval(() => this.reloadSnapshotOnly(), 2500);
   },
@@ -146,6 +151,8 @@ export default {
       }
     },
     onShow() {
+      this._visAppsDirty = true;
+      this._guardDirty = true;
       this.reload();
       if (!this.pollTimer) {
         this.pollTimer = setInterval(() => this.reloadSnapshotOnly(), 2500);
@@ -157,24 +164,40 @@ export default {
         this.pollTimer = 0;
       }
     },
+    ensureAppsLoaded(force) {
+      if (!force && !this._visAppsDirty && this.visApps.length > 0) return;
+      try {
+        const list = ofMod.listAppsWithVisibility ? ofMod.listAppsWithVisibility() : [];
+        this.visApps = Array.isArray(list) ? list : [];
+        this._visAppsDirty = false;
+      } catch (_) {
+        this.visApps = [];
+      }
+    },
+    ensureGuardLoaded(force) {
+      if (!force && !this._guardDirty) return;
+      try {
+        if (ofMod.getGuardrailPolicy) {
+          const gp = ofMod.getGuardrailPolicy();
+          if (gp) {
+            this.guardPolicy = gp;
+            this._guardDirty = false;
+          }
+        }
+      } catch (_) {}
+    },
     reload() {
       this.reloadSnapshotOnly();
       try {
         const sc = ofMod.getShellConfig ? ofMod.getShellConfig() : null;
         if (sc) this.shellConfig = sc;
       } catch (_) {}
-      try {
-        const list = ofMod.listAppsWithVisibility ? ofMod.listAppsWithVisibility() : [];
-        this.visApps = Array.isArray(list) ? list : [];
-      } catch (_) {
-        this.visApps = [];
+      if (this.activeTab === "desktop" || this.activeTab === "guard") {
+        this.ensureAppsLoaded(true);
       }
-      try {
-        if (ofMod.getGuardrailPolicy) {
-          const gp = ofMod.getGuardrailPolicy();
-          if (gp) this.guardPolicy = gp;
-        }
-      } catch (_) {}
+      if (this.activeTab === "guard") {
+        this.ensureGuardLoaded(true);
+      }
     },
     reloadSnapshotOnly() {
       try {
@@ -184,13 +207,23 @@ export default {
       if (this.activeTab === "guard" && ofMod.getGuardrailPolicy) {
         try {
           const gp = ofMod.getGuardrailPolicy();
-          if (gp) this.guardPolicy = gp;
+          if (gp) {
+            this.guardPolicy = gp;
+            this._guardDirty = false;
+          }
         } catch (_) {}
       }
     },
     selectTab(k) {
       this.activeTab = k;
-      if (k === "desktop" || k === "guard") this.reload();
+      if (k === "desktop") {
+        this.desktopPage = 0;
+        this.ensureAppsLoaded(false);
+      } else if (k === "guard") {
+        this.guardPage = 0;
+        this.ensureAppsLoaded(false);
+        this.ensureGuardLoaded(false);
+      }
     },
     goBack() {
       $falcon.finish();
@@ -261,8 +294,14 @@ export default {
       let idx = order.indexOf(cur);
       let next = order[(idx + 1) % order.length];
       if (!availStock && next === "stock") next = "auto";
-      ofMod.setAppRuntimePolicy(app.appid, { engine: next });
-      this.reload();
+      const res = ofMod.setAppRuntimePolicy(app.appid, { engine: next });
+      if (res && typeof res === "object") {
+        app.enginePolicy = res.engine || next;
+        if (res.effectiveEngine) app.effectiveEngine = res.effectiveEngine;
+      } else {
+        app.enginePolicy = next;
+      }
+      this._visAppsDirty = true;
     },
     cycleAppGuardrail(app) {
       if (!app || !ofMod.setAppRuntimePolicy) return;
@@ -270,8 +309,14 @@ export default {
       const cur = app.guardrailPolicy || "inherit";
       let idx = order.indexOf(cur);
       const next = order[(idx + 1) % order.length];
-      ofMod.setAppRuntimePolicy(app.appid, { guardrail: next });
-      this.reload();
+      const res = ofMod.setAppRuntimePolicy(app.appid, { guardrail: next });
+      if (res && typeof res === "object") {
+        app.guardrailPolicy = res.guardrail || next;
+        if (res.effectiveGuardrail) app.effectiveGuardrail = res.effectiveGuardrail;
+      } else {
+        app.guardrailPolicy = next;
+      }
+      this._visAppsDirty = true;
     },
     toggleSpeakerOverride() {
       const next = !(this.snap.audioRoute && this.snap.audioRoute.manualSpeakerOverride);
@@ -334,11 +379,17 @@ export default {
           $falcon.toast("该系统应用暂不支持从原厂隐藏");
           return;
         }
-        ofMod.setAppVisibility(app.appid, { showOnStock: !app.showOnStock });
+        const nextStock = !app.showOnStock;
+        if (ofMod.setAppVisibility(app.appid, { showOnStock: nextStock })) {
+          app.showOnStock = nextStock;
+        }
       } else {
-        ofMod.setAppVisibility(app.appid, { showOnOpenFalcon: !app.showOnOpenFalcon });
+        const nextOf = !app.showOnOpenFalcon;
+        if (ofMod.setAppVisibility(app.appid, { showOnOpenFalcon: nextOf })) {
+          app.showOnOpenFalcon = nextOf;
+        }
       }
-      this.reload();
+      this._visAppsDirty = true;
     }
   },
   style: {
@@ -720,8 +771,36 @@ export default {
           )
         ])
       );
-      for (let i = 0; i < this.visApps.length; i++) {
-        const a = this.visApps[i];
+      const dTotal = this.visApps.length;
+      const dSize = this.pageSize || 12;
+      const dPages = Math.max(1, Math.ceil(dTotal / dSize));
+      const dPage = Math.max(0, Math.min(this.desktopPage || 0, dPages - 1));
+      const dSlice = this.visApps.slice(dPage * dSize, (dPage + 1) * dSize);
+      contentCards.push(
+        h("div", { key: "vis_pager", staticClass: ["card"], style: m.cardStyle }, [
+          h("div", { staticClass: ["rowBetween"] }, [
+            h("div", { staticClass: ["colText"], style: m.colTextStyle }, [
+              h("text", { staticClass: ["title"], style: m.titleStyle }, [
+                "应用桌面显隐 (" + dTotal + " 款 · 第 " + (dPage + 1) + "/" + dPages + " 页)"
+              ])
+            ]),
+            h("div", { staticClass: ["btnRow"], style: m.btnRowStyle }, [
+              h("div", {
+                staticClass: [dPage > 0 ? "chipActive" : "chip"],
+                style: m.chipStyle,
+                on: { click: () => { if (dPage > 0) this.desktopPage = dPage - 1; } }
+              }, [h("text", { staticClass: [dPage > 0 ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, ["上一页"])]),
+              h("div", {
+                staticClass: [dPage + 1 < dPages ? "chipActive" : "chip"],
+                style: m.chipStyle,
+                on: { click: () => { if (dPage + 1 < dPages) this.desktopPage = dPage + 1; } }
+              }, [h("text", { staticClass: [dPage + 1 < dPages ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, ["下一页"])])
+            ])
+          ])
+        ])
+      );
+      for (let i = 0; i < dSlice.length; i++) {
+        const a = dSlice[i];
         contentCards.push(
           h("div", { key: "vis_" + a.appid, staticClass: ["card"], style: m.cardStyle }, [
             h("div", { staticClass: ["rowBetween"] }, [
@@ -871,24 +950,43 @@ export default {
         ])
       );
       const editableApps = this.visApps.filter((a) => !a.isOpenFalconExclusive && (this.showAllGuardApps || !a.isSystemPreset));
+      const gTotal = editableApps.length;
+      const gSize = this.pageSize || 12;
+      const gPages = Math.max(1, Math.ceil(gTotal / gSize));
+      const gPage = Math.max(0, Math.min(this.guardPage || 0, gPages - 1));
+      const gSlice = editableApps.slice(gPage * gSize, (gPage + 1) * gSize);
       contentCards.push(
         h("div", { key: "guard_apps_hdr", staticClass: ["card"], style: m.cardStyle }, [
           h("div", { staticClass: ["rowBetween"] }, [
             h("div", { staticClass: ["colText"], style: m.colTextStyle }, [
-              h("text", { staticClass: ["title"], style: m.titleStyle }, ["单应用运行环境与护栏 (" + editableApps.length + ")"])
+              h("text", { staticClass: ["title"], style: m.titleStyle }, [
+                "单应用运行环境与护栏 (" + gTotal + " · 第 " + (gPage + 1) + "/" + gPages + " 页)"
+              ])
             ]),
-            h("div", {
-              staticClass: [this.showAllGuardApps ? "chipActive" : "chip"],
-              style: m.chipStyle,
-              on: { click: () => { this.showAllGuardApps = !this.showAllGuardApps; } }
-            }, [h("text", { staticClass: [this.showAllGuardApps ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, [
-              this.showAllGuardApps ? "含系统应用" : "显示全部应用"
-            ])])
+            h("div", { staticClass: ["btnRow"], style: m.btnRowStyle }, [
+              h("div", {
+                staticClass: [gPage > 0 ? "chipActive" : "chip"],
+                style: m.chipStyle,
+                on: { click: () => { if (gPage > 0) this.guardPage = gPage - 1; } }
+              }, [h("text", { staticClass: [gPage > 0 ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, ["上一页"])]),
+              h("div", {
+                staticClass: [gPage + 1 < gPages ? "chipActive" : "chip"],
+                style: m.chipStyle,
+                on: { click: () => { if (gPage + 1 < gPages) this.guardPage = gPage + 1; } }
+              }, [h("text", { staticClass: [gPage + 1 < gPages ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, ["下一页"])]),
+              h("div", {
+                staticClass: [this.showAllGuardApps ? "chipActive" : "chip"],
+                style: m.chipStyle,
+                on: { click: () => { this.showAllGuardApps = !this.showAllGuardApps; this.guardPage = 0; } }
+              }, [h("text", { staticClass: [this.showAllGuardApps ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, [
+                this.showAllGuardApps ? "含系统应用" : "显示全部应用"
+              ])])
+            ])
           ])
         ])
       );
-      for (let i = 0; i < editableApps.length; i++) {
-        const a = editableApps[i];
+      for (let i = 0; i < gSlice.length; i++) {
+        const a = gSlice[i];
         const engTxt = a.enginePolicy === "openfalcon"
           ? "引擎:OF原生"
           : (a.enginePolicy === "stock"

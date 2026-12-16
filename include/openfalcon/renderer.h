@@ -405,6 +405,8 @@ private:
         bool down = false;
         bool hasCoords = false;
         bool syntheticFrame = false;
+        bool rawXIsSynthetic = false;
+        bool rawYIsSynthetic = false;
         bool hasExplicitMt = false;
         int lastRawX = 0;
         int lastRawY = 0;

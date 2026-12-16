@@ -237,15 +237,18 @@ public:
         if (mHistoryCount == 0) return;
 
         float curDist = std::hypot(hx - mDownX, hy - mDownY);
-        if (curDist <= 7.5f || curDist > 34.0f) {
+        if (curDist <= 7.5f || curDist > 26.0f) {
             return;
         }
 
-        // Inspect trajectory prior to the final 28ms lift-off peel window
+        // Inspect trajectory prior to the final 28ms lift-off peel window.
+        // Note: sample i == 0 is onDown() itself (dFromDown == 0 trivially), so i == 0 alone
+        // must not qualify a 30-50ms quick flick (where Move breaks >9px within ~12-25ms) as a stationary hold.
         const int64_t peelWindowMs = 28;
-        bool hadPreLiftAnchor = false;
+        bool hadPostDownPreLiftAnchor = false;
         bool preLiftAllStationary = true;
         int tailSpikePackets = 0;
+        int64_t firstSpikeTimeMs = ioUpTimeMs;
         float anchorX = mDownX;
         float anchorY = mDownY;
 
@@ -255,11 +258,16 @@ public:
             const Sample &s = mHistory[(oldestIdx + i) % kMaxHistory];
             int64_t timeBeforeUp = ioUpTimeMs - s.tMs;
             float dFromDown = std::hypot(s.filtX - mDownX, s.filtY - mDownY);
+            if (dFromDown > 9.0f && s.tMs < firstSpikeTimeMs) {
+                firstSpikeTimeMs = s.tMs;
+            }
             if (timeBeforeUp > peelWindowMs) {
-                hadPreLiftAnchor = true;
                 if (dFromDown > 9.0f) {
                     preLiftAllStationary = false;
                     break;
+                }
+                if (i > 0) {
+                    hadPostDownPreLiftAnchor = true;
                 }
                 anchorX = s.filtX;
                 anchorY = s.filtY;
@@ -271,8 +279,12 @@ public:
         }
 
         if (!preLiftAllStationary) return;
-        if ((hadPreLiftAnchor && tailSpikePackets <= 2) ||
-            (!hadPreLiftAnchor && (ioUpTimeMs - mDownTimeMs) <= 85 && mMovePackets <= 1 && curDist <= 22.0f)) {
+        const int64_t stationaryDwellMs = firstSpikeTimeMs - mDownTimeMs;
+        const bool confirmedStationaryHold =
+            (hadPostDownPreLiftAnchor && stationaryDwellMs >= 45 && tailSpikePackets <= 2) ||
+            (!hadPostDownPreLiftAnchor && stationaryDwellMs >= 55 && tailSpikePackets <= 2 && curDist <= 16.0f) ||
+            (mMovePackets == 0 && (ioUpTimeMs - mDownTimeMs) <= 45 && curDist <= 14.0f);
+        if (confirmedStationaryHold) {
             outWasPeelJump = true;
             outX = anchorX;
             outY = anchorY;

@@ -1893,6 +1893,12 @@ void WlCairoWindow::initWaylandEvdevFallback() {
     const int xInitSpan = (mWlTpDirection == 90 || mWlTpDirection == 270) ? mBufH : mBufW;
     const int yInitSpan = (mWlTpDirection == 90 || mWlTpDirection == 270) ? mBufW : mBufH;
 
+    auto isInitSynthetic = [&](int rawVal, int maxV, int span) -> bool {
+        if (!mWlFilterSyntheticTap) return false;
+        int limit = (maxV > 0) ? maxV : span;
+        return limit > 0 && limit < 1000 && rawVal >= 1000;
+    };
+
     struct input_absinfo absSlot{};
     if (ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &absSlot) == 0 && absSlot.value >= 0) {
         mWlEvdevSlot = absSlot.value;
@@ -1906,8 +1912,16 @@ void WlCairoWindow::initWaylandEvdevFallback() {
         mWlEvdevMaxX = absX.maximum;
         mWlEvdevMinY = absY.minimum;
         mWlEvdevMaxY = absY.maximum;
-        mWlLastRawX = scaleInitAxis(absX.value, mWlEvdevMinX, mWlEvdevMaxX, xInitSpan, mWlTpXOffset);
-        mWlLastRawY = scaleInitAxis(absY.value, mWlEvdevMinY, mWlEvdevMaxY, yInitSpan, mWlTpYOffset);
+        mWlEvdevSlots[0].rawXIsSynthetic = isInitSynthetic(absX.value, mWlEvdevMaxX, xInitSpan);
+        mWlEvdevSlots[0].rawYIsSynthetic = isInitSynthetic(absY.value, mWlEvdevMaxY, yInitSpan);
+        if (!mWlEvdevSlots[0].rawXIsSynthetic) {
+            mWlLastRawX = scaleInitAxis(absX.value, mWlEvdevMinX, mWlEvdevMaxX, xInitSpan, mWlTpXOffset);
+            mWlEvdevSlots[0].lastRawX = mWlLastRawX;
+        }
+        if (!mWlEvdevSlots[0].rawYIsSynthetic) {
+            mWlLastRawY = scaleInitAxis(absY.value, mWlEvdevMinY, mWlEvdevMaxY, yInitSpan, mWlTpYOffset);
+            mWlEvdevSlots[0].lastRawY = mWlLastRawY;
+        }
     } else if (ioctl(fd, EVIOCGABS(ABS_X), &absX) == 0 &&
                ioctl(fd, EVIOCGABS(ABS_Y), &absY) == 0 &&
                absX.maximum > absX.minimum && absY.maximum > absY.minimum) {
@@ -1915,8 +1929,16 @@ void WlCairoWindow::initWaylandEvdevFallback() {
         mWlEvdevMaxX = absX.maximum;
         mWlEvdevMinY = absY.minimum;
         mWlEvdevMaxY = absY.maximum;
-        mWlLastRawX = scaleInitAxis(absX.value, mWlEvdevMinX, mWlEvdevMaxX, xInitSpan, mWlTpXOffset);
-        mWlLastRawY = scaleInitAxis(absY.value, mWlEvdevMinY, mWlEvdevMaxY, yInitSpan, mWlTpYOffset);
+        mWlEvdevSlots[0].rawXIsSynthetic = isInitSynthetic(absX.value, mWlEvdevMaxX, xInitSpan);
+        mWlEvdevSlots[0].rawYIsSynthetic = isInitSynthetic(absY.value, mWlEvdevMaxY, yInitSpan);
+        if (!mWlEvdevSlots[0].rawXIsSynthetic) {
+            mWlLastRawX = scaleInitAxis(absX.value, mWlEvdevMinX, mWlEvdevMaxX, xInitSpan, mWlTpXOffset);
+            mWlEvdevSlots[0].lastRawX = mWlLastRawX;
+        }
+        if (!mWlEvdevSlots[0].rawYIsSynthetic) {
+            mWlLastRawY = scaleInitAxis(absY.value, mWlEvdevMinY, mWlEvdevMaxY, yInitSpan, mWlTpYOffset);
+            mWlEvdevSlots[0].lastRawY = mWlLastRawY;
+        }
     }
     fprintf(stderr, "[OpenFalcon/Wayland] Direct evdev touch enabled: %s (fd=%d, tpDir=%d, range=[%d..%d]x[%d..%d])\n",
             dev.c_str(), mWlEvdevFd, mWlTpDirection, mWlEvdevMinX, mWlEvdevMaxX, mWlEvdevMinY, mWlEvdevMaxY);
@@ -2014,7 +2036,9 @@ void WlCairoWindow::drainWaylandEvdevEvents() {
                         if (isSyntheticTapCoord(e.value, mWlEvdevMaxX, xTargetSpan)) {
                             frameHasSyntheticCoord[s] = true;
                             st.syntheticFrame = true;
+                            st.rawXIsSynthetic = true;
                         } else {
+                            st.rawXIsSynthetic = false;
                             st.lastRawX = scaleAxis(e.value, mWlEvdevMinX, mWlEvdevMaxX, xTargetSpan, mWlTpXOffset);
                             st.hasCoords = true;
                             if (s == 0) mWlLastRawX = st.lastRawX;
@@ -2023,7 +2047,9 @@ void WlCairoWindow::drainWaylandEvdevEvents() {
                         if (isSyntheticTapCoord(e.value, mWlEvdevMaxY, yTargetSpan)) {
                             frameHasSyntheticCoord[s] = true;
                             st.syntheticFrame = true;
+                            st.rawYIsSynthetic = true;
                         } else {
+                            st.rawYIsSynthetic = false;
                             st.lastRawY = scaleAxis(e.value, mWlEvdevMinY, mWlEvdevMaxY, yTargetSpan, mWlTpYOffset);
                             st.hasCoords = true;
                             if (s == 0) mWlLastRawY = st.lastRawY;
@@ -2049,14 +2075,18 @@ void WlCairoWindow::drainWaylandEvdevEvents() {
                 int64_t evMs = monotonicMs();
                 for (uint32_t s = 0; s < kOfMaxTouchSlots; ++s) {
                     auto &st = mWlEvdevSlots[s];
-                    if (!frameHasSyntheticCoord[s] && st.hasCoords) {
+                    if (!frameHasSyntheticCoord[s] && st.hasCoords && !st.rawXIsSynthetic && !st.rawYIsSynthetic) {
                         st.syntheticFrame = false;
                     }
-                    if (st.syntheticFrame) {
-                        if (syncPendingUp[s] && st.down) {
+                    // Linux evdev deduplicates unchanged ABS_MT_POSITION_{X,Y} across consecutive yd_hal_tap()
+                    // calls; keep per-axis raw{X,Y}IsSynthetic sticky until in-bounds coords arrive.
+                    const bool isSynthSlot = st.syntheticFrame || st.rawXIsSynthetic || st.rawYIsSynthetic;
+                    if (isSynthSlot) {
+                        if (st.down) {
                             st.down = false;
                             havePendingMove[s] = false;
-                            emitMappedWaylandEvdevTouch(TouchPhase::Up, st.lastRawX, st.lastRawY, evMs, s);
+                            emitMappedWaylandEvdevTouch(syncPendingUp[s] ? TouchPhase::Up : TouchPhase::Cancel,
+                                                        st.lastRawX, st.lastRawY, evMs, s);
                         }
                         if (syncPendingUp[s] && !st.down) st.syntheticFrame = false;
                         else if (!syncPendingDown[s]) st.syntheticFrame = false;

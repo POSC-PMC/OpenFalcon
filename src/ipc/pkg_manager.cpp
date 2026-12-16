@@ -1996,6 +1996,11 @@ std::vector<AppVisibilityInfo> PackageManager::listAppsWithVisibility(JSContext 
         v.runtime = rt;
         v.isOpenFalconExclusive = isOfExcl;
         v.isSystemPreset = (a.isSystemPreset || a.isSystem);
+        v.onlyArm32Hint =
+            !a.pkgDir.empty() &&
+            ((::access((a.pkgDir + "/libs/armeabi-v7a").c_str(), F_OK) == 0 ||
+              ::access((a.pkgDir + "/libs/armeabi").c_str(), F_OK) == 0) &&
+             ::access((a.pkgDir + "/libs/arm64-v8a").c_str(), F_OK) != 0);
         v.origStockAddDesktop = origStock;
         v.lockedOnStock = (a.appid == "8080261207849201");
         v.canToggleOpenFalcon = true;
