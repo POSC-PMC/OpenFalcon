@@ -22,6 +22,40 @@ namespace openfalcon {
 
 namespace {
 
+void setSelfOomScoreAdjMpv(int score) {
+    if (score < -1000) score = -1000;
+    if (score > 1000) score = 1000;
+    char buf[16];
+    char tmp[12];
+    int pos = 0;
+    unsigned int val = 0;
+    if (score < 0) {
+        buf[pos++] = '-';
+        val = static_cast<unsigned int>(-score);
+    } else {
+        val = static_cast<unsigned int>(score);
+    }
+    int tlen = 0;
+    if (val == 0) {
+        tmp[tlen++] = '0';
+    } else {
+        while (val > 0 && tlen < static_cast<int>(sizeof(tmp))) {
+            tmp[tlen++] = static_cast<char>('0' + (val % 10));
+            val /= 10;
+        }
+    }
+    while (tlen > 0 && pos + 1 < static_cast<int>(sizeof(buf))) {
+        buf[pos++] = tmp[--tlen];
+    }
+    buf[pos++] = '\n';
+    int fd = ::open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t unused = ::write(fd, buf, static_cast<size_t>(pos));
+        (void)unused;
+        ::close(fd);
+    }
+}
+
 std::string resolveWorkerBinary() {
     std::vector<std::string> cands;
     if (const char *envBin = std::getenv("OPENFALCON_MPV_WORKER")) {
@@ -251,6 +285,7 @@ bool MpvWorkerSession::start(const std::string &appId, int videoW, int videoH) {
 
     if (pid == 0) {
         (void)::setpgid(0, 0);
+        setSelfOomScoreAdjMpv(350);
         ::close(sv[0]);
         ::fcntl(sv[1], F_SETFD, 0);
         if (mAudioShmFd >= 0) ::fcntl(mAudioShmFd, F_SETFD, 0);

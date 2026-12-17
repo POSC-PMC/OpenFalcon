@@ -845,7 +845,8 @@ void loadHostExportsFromDir(const std::string &dir, HostExportSets &out) {
 
 const std::unordered_set<std::string> &implementedCModules() {
     static const std::unordered_set<std::string> kSet = {
-        "openfalcon", "@openfalcon/runtime", "pm", "$am", "am", "ams", "fs",
+        "openfalcon", "@openfalcon/runtime", "pm", "$am", "am", "ams", "fs", "node:fs",
+        "path", "node:path",
         "storage", "system_kv", "kv", "crypto", "zip", "sqlite3", "http", "$http",
         "fetch", "updater", "$service_proxy", "$service", "service", "im",
         "events", "util", "global", "Global", "systemInfo", "SystemInfo",

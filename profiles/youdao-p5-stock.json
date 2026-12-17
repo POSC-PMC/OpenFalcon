@@ -73,5 +73,12 @@
     "filterSyntheticKeepAwakeTap": true,
     "enableStockEdgeGestures": true,
     "useStockFalconSidecar": true
+  },
+  "memory": {
+    "jsHeapLimitMB": 48,
+    "maxIdleBackgroundApps": 2,
+    "imageCacheMaxMB": 8,
+    "maxImageDecodeWidth": 1280,
+    "maxImageDecodeHeight": 720
   }
 }

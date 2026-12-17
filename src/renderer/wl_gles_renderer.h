@@ -183,6 +183,7 @@ private:
     const CanvasTexEntry *resolveCanvasTex(DomNode *node);
     void pruneImageCacheIfNeeded();
     void pruneTextCacheIfNeeded();
+    const TextTexEntry *storeTextTexEntry(uint64_t key, uint32_t tex, int w, int h);
     void prefetchSubtreeImages(DomNode *node, float baseX, float baseY, int stripOffsetY,
                                const ImageResolver &imgResolver);
 
@@ -237,7 +238,9 @@ private:
     std::string mSummary = "Cairo-SHM";
 
     std::unordered_map<std::string, GlTexEntry> mImageTexCache;
+    size_t mImageTexBytes = 0;
     std::unordered_map<uint64_t, TextTexEntry> mTextTexCache;
+    size_t mTextTexBytes = 0;
     std::unordered_map<int, CanvasTexEntry> mCanvasTexCache;
 
     uint32_t mModalOverlayTex = 0;

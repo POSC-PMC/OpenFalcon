@@ -3,6 +3,7 @@
 
 #include "wl_gles_renderer.h"
 #include "openfalcon/font_manager.h"
+#include "openfalcon/platform_config.h"
 #include "openfalcon/richtext.h"
 
 #include <wayland-client.h>
@@ -30,6 +31,10 @@ int64_t monotonicUs() {
     struct timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<int64_t>(ts.tv_sec) * 1000000LL + ts.tv_nsec / 1000LL;
+}
+
+size_t calcGlTexBytes(int w, int h) {
+    return (w > 0 && h > 0) ? static_cast<size_t>(w) * static_cast<size_t>(h) * 4ULL : 0ULL;
 }
 
 size_t nextUtf8Step(const std::string &s, size_t pos) {
@@ -386,7 +391,9 @@ void Gles2Renderer::clearCaches() {
     }
     if (!mEglDisplay || !mEglContext) {
         mImageTexCache.clear();
+        mImageTexBytes = 0;
         mTextTexCache.clear();
+        mTextTexBytes = 0;
         mCanvasTexCache.clear();
         mRotSubtreeTex = 0;
         return;
@@ -403,6 +410,7 @@ void Gles2Renderer::clearCaches() {
         }
     }
     mImageTexCache.clear();
+    mImageTexBytes = 0;
 
     for (auto &kv : mTextTexCache) {
         if (kv.second.tex) {
@@ -411,6 +419,7 @@ void Gles2Renderer::clearCaches() {
         }
     }
     mTextTexCache.clear();
+    mTextTexBytes = 0;
 
     for (auto &kv : mCanvasTexCache) {
         if (kv.second.tex) {
@@ -523,7 +532,9 @@ uint32_t Gles2Renderer::uploadCairoSurface(cairo_surface_t *surf, uint32_t exist
 }
 
 void Gles2Renderer::pruneImageCacheIfNeeded() {
-    if (mImageTexCache.size() < 256) return;
+    const size_t maxImgTexBytes =
+        std::max<size_t>(8ULL * 1024ULL * 1024ULL, activeMemoryProfile().imageCacheMaxBytes * 2ULL);
+    if (mImageTexCache.size() < 256 && mImageTexBytes <= maxImgTexBytes) return;
     flushBatch();
     mBoundTex = mWhiteTex;
     glBindTexture(GL_TEXTURE_2D, mWhiteTex);
@@ -531,6 +542,8 @@ void Gles2Renderer::pruneImageCacheIfNeeded() {
     // First pass: evict textures not bound in recent frames
     for (auto it = mImageTexCache.begin(); it != mImageTexCache.end(); ) {
         if (mFrameSeq > it->second.lastFrame + 8) {
+            size_t b = calcGlTexBytes(it->second.w, it->second.h);
+            mImageTexBytes = (mImageTexBytes >= b) ? (mImageTexBytes - b) : 0;
             GLuint t = it->second.tex;
             if (t) glDeleteTextures(1, &t);
             it = mImageTexCache.erase(it);
@@ -538,19 +551,24 @@ void Gles2Renderer::pruneImageCacheIfNeeded() {
             ++it;
         }
     }
-    if (mImageTexCache.size() < 240) return;
+    const size_t targetImgTexBytes = (maxImgTexBytes * 3ULL) / 4ULL;
+    if (mImageTexCache.size() < 240 && mImageTexBytes <= targetImgTexBytes) return;
 
-    // Fallback LRU trim: evict oldest 48 entries instead of clearing the entire cache
+    // Fallback LRU trim: evict oldest entries until both count and byte budgets are satisfied
     std::vector<std::pair<uint64_t, std::string>> byAge;
     byAge.reserve(mImageTexCache.size());
     for (const auto &kv : mImageTexCache) {
         byAge.emplace_back(kv.second.lastFrame, kv.first);
     }
     std::sort(byAge.begin(), byAge.end());
-    size_t toDrop = std::min<size_t>(48, byAge.size());
-    for (size_t i = 0; i < toDrop; ++i) {
-        auto it = mImageTexCache.find(byAge[i].second);
+    for (const auto &entry : byAge) {
+        if (mImageTexCache.size() < 240 && mImageTexBytes <= targetImgTexBytes) {
+            break;
+        }
+        auto it = mImageTexCache.find(entry.second);
         if (it != mImageTexCache.end()) {
+            size_t b = calcGlTexBytes(it->second.w, it->second.h);
+            mImageTexBytes = (mImageTexBytes >= b) ? (mImageTexBytes - b) : 0;
             GLuint t = it->second.tex;
             if (t) glDeleteTextures(1, &t);
             mImageTexCache.erase(it);
@@ -572,6 +590,7 @@ void Gles2Renderer::invalidateImageCache() {
         if (kv.second.tex) glDeleteTextures(1, &kv.second.tex);
     }
     mImageTexCache.clear();
+    mImageTexBytes = 0;
 }
 
 const Gles2Renderer::GlTexEntry *Gles2Renderer::resolveImageTex(
@@ -632,20 +651,28 @@ const Gles2Renderer::GlTexEntry *Gles2Renderer::resolveImageTex(
     if (!tex) return nullptr;
 
     if (it != mImageTexCache.end()) {
+        size_t oldBytes = calcGlTexBytes(it->second.w, it->second.h);
+        mImageTexBytes = (mImageTexBytes >= oldBytes) ? (mImageTexBytes - oldBytes) : 0;
         it->second = GlTexEntry{tex, w, h, mFrameSeq, srcHash};
+        mImageTexBytes += calcGlTexBytes(w, h);
         return &it->second;
     }
     auto res = mImageTexCache.emplace(std::move(cacheKey), GlTexEntry{tex, w, h, mFrameSeq, srcHash});
+    mImageTexBytes += calcGlTexBytes(w, h);
     return &res.first->second;
 }
 
 void Gles2Renderer::pruneTextCacheIfNeeded() {
-    if (mTextTexCache.size() < 512) return;
+    constexpr size_t kMaxTextTexBytes = 12ULL * 1024ULL * 1024ULL;
+    constexpr size_t kTargetTextTexBytes = (kMaxTextTexBytes * 3ULL) / 4ULL;
+    if (mTextTexCache.size() < 512 && mTextTexBytes <= kMaxTextTexBytes) return;
     flushBatch();
     mBoundTex = mWhiteTex;
     glBindTexture(GL_TEXTURE_2D, mWhiteTex);
     for (auto it = mTextTexCache.begin(); it != mTextTexCache.end(); ) {
         if (mFrameSeq > it->second.lastFrame + 6) {
+            size_t b = calcGlTexBytes(it->second.w, it->second.h);
+            mTextTexBytes = (mTextTexBytes >= b) ? (mTextTexBytes - b) : 0;
             GLuint t = it->second.tex;
             if (t) glDeleteTextures(1, &t);
             it = mTextTexCache.erase(it);
@@ -653,23 +680,43 @@ void Gles2Renderer::pruneTextCacheIfNeeded() {
             ++it;
         }
     }
-    if (mTextTexCache.size() >= 576) {
+    if (mTextTexCache.size() >= 448 || mTextTexBytes > kTargetTextTexBytes) {
         std::vector<std::pair<uint64_t, uint64_t>> byAge;
         byAge.reserve(mTextTexCache.size());
         for (const auto &kv : mTextTexCache) {
             byAge.emplace_back(kv.second.lastFrame, kv.first);
         }
         std::sort(byAge.begin(), byAge.end());
-        size_t toDrop = std::min<size_t>(128, byAge.size());
-        for (size_t i = 0; i < toDrop; ++i) {
-            auto it = mTextTexCache.find(byAge[i].second);
+        for (const auto &entry : byAge) {
+            if (mTextTexCache.size() < 448 && mTextTexBytes <= kTargetTextTexBytes) {
+                break;
+            }
+            auto it = mTextTexCache.find(entry.second);
             if (it != mTextTexCache.end()) {
+                size_t b = calcGlTexBytes(it->second.w, it->second.h);
+                mTextTexBytes = (mTextTexBytes >= b) ? (mTextTexBytes - b) : 0;
                 GLuint t = it->second.tex;
                 if (t) glDeleteTextures(1, &t);
                 mTextTexCache.erase(it);
             }
         }
     }
+}
+
+const Gles2Renderer::TextTexEntry *Gles2Renderer::storeTextTexEntry(
+    uint64_t key, uint32_t tex, int w, int h) {
+    auto [it, inserted] = mTextTexCache.emplace(key, TextTexEntry{tex, w, h, mFrameSeq});
+    if (!inserted) {
+        size_t oldBytes = calcGlTexBytes(it->second.w, it->second.h);
+        mTextTexBytes = (mTextTexBytes >= oldBytes) ? (mTextTexBytes - oldBytes) : 0;
+        if (it->second.tex && it->second.tex != tex) {
+            GLuint oldTex = it->second.tex;
+            glDeleteTextures(1, &oldTex);
+        }
+        it->second = TextTexEntry{tex, w, h, mFrameSeq};
+    }
+    mTextTexBytes += calcGlTexBytes(w, h);
+    return &it->second;
 }
 
 const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveTextTex(
@@ -836,8 +883,7 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveTextTex(
     cairo_surface_destroy(surf);
     if (!tex) return nullptr;
 
-    auto res = mTextTexCache.emplace(h.h, TextTexEntry{tex, outW, outH, mFrameSeq});
-    return &res.first->second;
+    return storeTextTexEntry(h.h, tex, outW, outH);
 }
 
 const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveRichTextTex(
@@ -929,8 +975,7 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveRichTextTex(
     cairo_surface_destroy(surf);
     if (!tex) return nullptr;
 
-    auto res = mTextTexCache.emplace(key, TextTexEntry{tex, outW, outH, mFrameSeq});
-    return &res.first->second;
+    return storeTextTexEntry(key, tex, outW, outH);
 }
 
 const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveGradientTex(
@@ -1010,8 +1055,7 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveGradientTex(
     cairo_surface_destroy(surf);
     if (!tex) return nullptr;
 
-    auto res = mTextTexCache.emplace(kh.h, TextTexEntry{tex, outW, outH, mFrameSeq});
-    return &res.first->second;
+    return storeTextTexEntry(kh.h, tex, outW, outH);
 }
 
 const Gles2Renderer::CanvasTexEntry *Gles2Renderer::resolveCanvasTex(DomNode *node) {
