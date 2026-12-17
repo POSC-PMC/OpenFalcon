@@ -25,6 +25,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <unordered_set>
 #include <signal.h>
 #include <sstream>
 #include <sys/stat.h>
@@ -1962,8 +1963,80 @@ GuardrailVerdict classifyShellCommandForPolicy(const std::string &cmd,
     return out;
 }
 
-bool isProtectedSystemMutationPath(const std::string &rawPath, std::string *reasonOut) {
+namespace {
+std::mutex &protectedPkgMutex() {
+    static std::mutex m;
+    return m;
+}
+std::vector<std::string> &protectedPkgIdsStorage() {
+    static std::vector<std::string> v = {
+        "8080261207849201",
+        "8080222437664451",
+        "8080222501178405",
+        "8080282888534774",
+        "8001666679481944",
+        "8080272540443923",
+    };
+    return v;
+}
+} // namespace
+
+void setGuardrailProtectedPackageIds(const std::vector<std::string> &ids) {
+    std::lock_guard<std::mutex> lk(protectedPkgMutex());
+    auto &dst = protectedPkgIdsStorage();
+    dst.clear();
+    std::unordered_set<std::string> seen;
+    auto pushUnique = [&](const std::string &s) {
+        if (!s.empty() && seen.insert(s).second) dst.push_back(s);
+    };
+    pushUnique("8080261207849201");
+    pushUnique("8080222437664451");
+    pushUnique("8080222501178405");
+    pushUnique("8080282888534774");
+    pushUnique("8001666679481944");
+    pushUnique("8080272540443923");
+    for (const auto &id : ids) pushUnique(id);
+}
+
+bool isProtectedMiniAppPackagePath(const std::string &rawPath, std::string *reasonOut) {
     if (rawPath.empty()) return false;
+    std::string p = rawPath;
+    while (p.size() > 1 && p.back() == '/') p.pop_back();
+    const char *const kRoots[] = {
+        "/userdisk/miniapp/data/mini_app/pkg/",
+        "/userdisk/secondary/miniapp/data/mini_app/pkg/",
+        "/userdata/miniapp/data/mini_app/pkg/",
+    };
+    for (const char *root : kRoots) {
+        const size_t rlen = strlen(root);
+        if (p.compare(0, rlen, root) != 0) continue;
+        std::string rest = p.substr(rlen);
+        if (rest == "packages.json" || rest == "packages.json.tmp" || rest == "packages.json.bak") {
+            if (reasonOut) *reasonOut = "protected stock package registry: " + rawPath;
+            return true;
+        }
+        size_t sl = rest.find('/');
+        std::string appId = (sl == std::string::npos) ? rest : rest.substr(0, sl);
+        std::string sub = (sl == std::string::npos) ? std::string() : rest.substr(sl + 1);
+        // Preserve mutable app data (<pkgRoot>/<id>/data/...).
+        if (sub == "data" || sub.compare(0, 5, "data/") == 0) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(protectedPkgMutex());
+        for (const auto &pid : protectedPkgIdsStorage()) {
+            if (appId == pid) {
+                if (reasonOut) *reasonOut = "protected system MiniApp package dir: " + rawPath;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool isProtectedSystemMutationPath(const std::string &rawPath, std::string *reasonOut) {
+    if (isProtectedMiniAppPackagePath(rawPath, reasonOut)) {
+        return true;
+    }
     std::string canon = resolveRealOrNearestParent(rawPath);
     if (canon.empty() || canon[0] != '/') {
         canon = canonicalizeLexicalPath(rawPath);

@@ -3499,7 +3499,7 @@ JSValue serializeStockPkgToJs(JSContext *ctx, const JQuick::PackageInfo &p) {
     if (!p.category.empty()) {
         JS_SetPropertyStr(ctx, item, "category", JS_NewString(ctx, p.category.c_str()));
     }
-    JS_SetPropertyStr(ctx, item, "invisible", JS_NewBool(ctx, (p.flag & 0x1000) != 0));
+    JS_SetPropertyStr(ctx, item, "invisible", JS_NewBool(ctx, (p.flag & 0x3000) != 0));
     JS_SetPropertyStr(ctx, item, "version", JS_NewString(ctx, p.version.c_str()));
     JS_SetPropertyStr(ctx, item, "icon", JS_NewString(ctx, p.icon.c_str()));
     JS_SetPropertyStr(ctx, item, "installPath", JS_NewString(ctx, p.installPath.c_str()));
@@ -3507,6 +3507,11 @@ JSValue serializeStockPkgToJs(JSContext *ctx, const JQuick::PackageInfo &p) {
     JS_SetPropertyStr(ctx, item, "dataDir", JS_NewString(ctx, p.dataDir.c_str()));
     JS_SetPropertyStr(ctx, item, "flag", JS_NewInt32(ctx, p.flag));
     bool canUninstall = p.props.is_object() && p.props["supportUnInstall"].bool_value();
+    if ((p.flag & 0x1) != 0 ||
+        openfalcon::isCoreNonOverwritableSystemApp(p.appid, p.category, p.flag) ||
+        openfalcon::isSystemShellOrOverlayAppId(p.appid)) {
+        canUninstall = false;
+    }
     JS_SetPropertyStr(ctx, item, "supportUninstall", JS_NewBool(ctx, canUninstall));
     return item;
 }
@@ -3606,6 +3611,10 @@ JSValue js_pm_uninstall(JSContext *ctx, JSValueConst, int argc, JSValueConst *ar
     std::string err;
     bool ok = false;
     if (id) {
+        if (!g_pkg->canUninstallApp(ctx, id, &err, nullptr)) {
+            JS_FreeCString(ctx, id);
+            return JS_FALSE;
+        }
         if (g_hooks.stopAudioForApp) g_hooks.stopAudioForApp(id);
         if (g_hooks.stopApp) g_hooks.stopApp(id);
         ok = g_pkg->uninstallApp(ctx, id, err);

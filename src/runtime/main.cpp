@@ -3860,6 +3860,9 @@ public:
         if (parser.ctx) {
             mPkgMgr.reload(parser.ctx);
             refreshAppLookupCaches(parser.ctx);
+            const auto protectedSet = mPkgMgr.collectProtectedPackageIds(parser.ctx);
+            std::vector<std::string> protectedList(protectedSet.begin(), protectedSet.end());
+            openfalcon::setGuardrailProtectedPackageIds(protectedList);
         } else {
             mPkgMgr.invalidateCache();
         }
@@ -8362,15 +8365,28 @@ private:
             std::string target = jsonExtractFieldStr(rpc.argsJson, "appId");
             if (target.empty()) target = jsonExtractFieldStr(rpc.argsJson, "appid");
             bool ok = false;
+            std::string err;
+            int stockCode = 0;
             if (!target.empty()) {
-                if (mBackend) mBackend->stopAudioForApp(target);
-                stopAppById(target);
                 TempJsParser parser;
-                std::string err;
-                ok = mPkgMgr.uninstallApp(parser.ctx, target, err);
-                if (ok) postMainCallback([this]() { syncPackagesAndNotifyHome(); });
+                if (!mPkgMgr.canUninstallApp(parser.ctx, target, &err, &stockCode)) {
+                    ok = false;
+                } else {
+                    if (mBackend) mBackend->stopAudioForApp(target);
+                    stopAppById(target);
+                    ok = mPkgMgr.uninstallApp(parser.ctx, target, err, &stockCode);
+                    if (ok) postMainCallback([this]() { syncPackagesAndNotifyHome(); });
+                }
             }
-            sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            std::string resp = std::string("{\"ok\":") + (ok ? "true" : "false");
+            if (!err.empty()) {
+                resp += ",\"message\":\"" + jsonEscapeStr(err) + "\"";
+            }
+            if (stockCode != 0) {
+                resp += ",\"code\":" + std::to_string(stockCode);
+            }
+            resp += "}";
+            sub->sendChannelRpcResp(rpc.reqId, true, resp);
             return;
         }
         if (m == "device.setBrightnessPercent") {
@@ -9870,15 +9886,23 @@ private:
         if (uri == "/uninstall") {
             std::string appId = parseField("appID", "appid");
             std::string err;
+            int stockCode = 0;
             if (appId.empty()) {
                 return "{\"ret\":-1,\"code\":-1,\"success\":false,\"message\":\"missing appID\"}";
+            }
+            if (!mPkgMgr.canUninstallApp(parser.ctx, appId, &err, &stockCode)) {
+                const int errCode = (stockCode != 0) ? stockCode : -1;
+                return "{\"ret\":-1,\"code\":" + std::to_string(errCode) +
+                       ",\"success\":false,\"message\":\"" + jsonEscapeStr(err) + "\"}";
             }
             (void)runOnMainThreadTimed([&]() {
                 if (mBackend) mBackend->stopAudioForApp(appId);
                 stopAppById(appId);
             });
-            if (!mPkgMgr.uninstallApp(parser.ctx, appId, err)) {
-                return "{\"ret\":-1,\"code\":-1,\"success\":false,\"message\":\"" + jsonEscapeStr(err) + "\"}";
+            if (!mPkgMgr.uninstallApp(parser.ctx, appId, err, &stockCode)) {
+                const int errCode = (stockCode != 0) ? stockCode : -1;
+                return "{\"ret\":-1,\"code\":" + std::to_string(errCode) +
+                       ",\"success\":false,\"message\":\"" + jsonEscapeStr(err) + "\"}";
             }
             (void)runOnMainThreadTimed([&]() {
                 syncPackagesAndNotifyHome();
@@ -12124,13 +12148,20 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
         if (parser.ctx) {
             allApps = mPkgMgr.listInstalledApps(parser.ctx, true);
         }
+        std::vector<std::string> protectedList;
+        std::set<std::string> protectedSet;
+        if (parser.ctx) {
+            protectedSet = mPkgMgr.collectProtectedPackageIds(parser.ctx);
+            protectedList.assign(protectedSet.begin(), protectedSet.end());
+            openfalcon::setGuardrailProtectedPackageIds(protectedList);
+        }
         std::string json = "{\"presets\":[";
         bool firstP = true;
-        for (const auto &a : allApps) {
-            if (!(a.isSystemPreset || a.isSystem) || a.appid.empty()) continue;
-            if (!firstP) json += ",";
+        for (const auto &pid : protectedSet) {
+            std::string entry = (firstP ? std::string("") : std::string(",")) + "\"" + jsonEscapeStr(pid) + "\"";
+            if (json.size() + entry.size() > 1400) break;
+            json += entry;
             firstP = false;
-            json += "\"" + jsonEscapeStr(a.appid) + "\"";
         }
         json += "],\"ofApps\":[";
         bool firstOf = true;

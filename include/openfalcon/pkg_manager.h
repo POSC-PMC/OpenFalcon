@@ -7,6 +7,7 @@
 #include <atomic>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -25,6 +26,7 @@ struct MiniAppInfo {
     std::vector<std::string> bootupAliases;
     std::vector<AppIntentFilter> intents;
     int32_t flag = 0;
+    bool stockShowOnDesktop = true;
     bool showOnDesktop = true;
     bool isSystem = false;
     bool isSystemPreset = false;
@@ -64,13 +66,20 @@ struct ShellProviderInfo {
 };
 
 std::string appVisibilityConfigPath();
+bool isSystemShellOrOverlayAppId(const std::string &appId);
+bool isSystemNonDesktopCategory(const std::string &category);
+bool isStockSystemCategory(const std::string &category);
+bool isCoreNonOverwritableSystemApp(const std::string &appId,
+                                    const std::string &category,
+                                    uint32_t flag);
 bool isOpenFalconExclusiveManifest(const std::string &appId,
                                    const std::string &pkgDir,
                                    std::string *outRuntime = nullptr);
 bool evaluateEffectiveDesktopVisibility(const std::string &appId,
                                         bool stockAddDesktop,
                                         const std::string &pkgDir,
-                                        const std::string &shellMode = "");
+                                        const std::string &shellMode = "",
+                                        const std::string &category = "");
 
 class PackageManager {
 public:
@@ -97,9 +106,17 @@ public:
     bool hideOpenFalconExclusiveOnStock(JSContext *parseCtx);
     bool findApp(JSContext *parseCtx, const std::string &appId, MiniAppInfo &outInfo);
     std::string resolveAppIdAlias(JSContext *parseCtx, const std::string &idOrAlias);
+    std::set<std::string> collectProtectedPackageIds(JSContext *parseCtx);
+    bool canUninstallApp(JSContext *parseCtx,
+                         const std::string &appId,
+                         std::string *outReason = nullptr,
+                         int *outStockCode = nullptr);
 
     bool installAmr(JSContext *parseCtx, const std::string &amrPath, std::string &outAppId, std::string &outErr);
-    bool uninstallApp(JSContext *parseCtx, const std::string &appId, std::string &outErr);
+    bool uninstallApp(JSContext *parseCtx,
+                      const std::string &appId,
+                      std::string &outErr,
+                      int *outStockCode = nullptr);
 
     struct ZipEntrySummary {
         std::string name;

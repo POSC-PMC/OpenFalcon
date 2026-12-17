@@ -678,4 +678,18 @@ if(NOT CMAKE_CROSSCOMPILING)
         src/runtime/touch_filter_test.cpp
     )
     target_link_libraries(touch_filter_test PRIVATE m)
+
+    # 9. Package manager security, Stock A/B override & X3S visibility unit test
+    add_executable(pkg_security_test
+        src/ipc/pkg_security_test.cpp
+        src/ipc/pkg_manager.cpp
+        src/abi/jquick_pkg_bridge.cpp
+        src/abi/jquick_json.cpp
+        src/platform/device_profile.cpp
+        src/runtime/intent_broker.cpp
+        src/runtime/guardrail.cpp
+    )
+    target_compile_options(pkg_security_test PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(pkg_security_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
+    target_link_libraries(pkg_security_test PRIVATE JQuickBase quickjs z dl pthread m)
 endif()

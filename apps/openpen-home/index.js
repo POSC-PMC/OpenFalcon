@@ -104,6 +104,27 @@ export default {
         this.runningCount = 0;
       }
     },
+    isSystemFallbackHiddenApp(item) {
+      if (!item) return true;
+      const appid = String(item.appid || item.id || "");
+      if (!appid || appid === "openpen-home" || appid === "openfalcon-sysui") return true;
+      if (appid === "8080222437664451" || appid === "8080222501178405" ||
+          appid === "8080282888534774" || appid === "8001666679481944" ||
+          appid === "8080272540443923") {
+        return true;
+      }
+      const cat = String(item.category || "");
+      if (cat === "HOME" || cat === "TOP_PANEL" || cat === "GUIDE" ||
+          cat === "Youdao_IM" || cat === "INPUT_METHOD" || cat === "IM_PANEL_DICT") {
+        return true;
+      }
+      const flag = Number(item.flag || 0);
+      if ((flag & 0x3000) !== 0) return true;
+      if (item.invisible === true || item.showOnDesktop === false) return true;
+      if (item.props && (item.props.addDesktop === false || item.props.Invisible === true)) return true;
+      return false;
+    },
+
     refreshApps() {
       const visById = {};
       const out = [];
@@ -121,7 +142,8 @@ export default {
       };
       try {
         const visList = ofMod.listAppsWithVisibility ? ofMod.listAppsWithVisibility() : [];
-        if (Array.isArray(visList) && visList.length > 0) {
+        const hasVisCatalog = Array.isArray(visList);
+        if (hasVisCatalog && visList.length > 0) {
           for (let i = 0; i < visList.length; i++) {
             const vr = visList[i];
             if (!vr || !vr.appid) continue;
@@ -155,9 +177,11 @@ export default {
             }
             continue;
           }
-          if (Object.keys(visById).length > 0) {
+          if (hasVisCatalog) {
             const vr = visById[item.appid];
-            if (vr && !vr.showOnOpenFalcon) continue;
+            if (!vr || !vr.showOnOpenFalcon) continue;
+          } else {
+            if (this.isSystemFallbackHiddenApp(item)) continue;
           }
           const entry = {
             appid: item.appid,

@@ -798,6 +798,35 @@ bool checkSidecarProtectedPath(const std::string &canon,
         outReason = "Protected runtime/package control file '" + canon + "'";
         return true;
     }
+    static constexpr const char *kPkgRoots[] = {
+        "/userdisk/miniapp/data/mini_app/pkg/",
+        "/userdisk/secondary/miniapp/data/mini_app/pkg/",
+        "/userdata/miniapp/data/mini_app/pkg/",
+    };
+    for (const char *root : kPkgRoots) {
+        if (canon.compare(0, strlen(root), root) != 0) continue;
+        std::string rest = canon.substr(strlen(root));
+        size_t sl = rest.find('/');
+        std::string appId = (sl == std::string::npos) ? rest : rest.substr(0, sl);
+        std::string sub = (sl == std::string::npos) ? std::string() : rest.substr(sl + 1);
+        if (sub == "data" || sub.compare(0, 5, "data/") == 0) {
+            break;
+        }
+        bool isProtected =
+            (appId == "8080261207849201" ||
+             appId == "8080222437664451" || appId == "8080222501178405" ||
+             appId == "8080282888534774" || appId == "8001666679481944" ||
+             appId == "8080272540443923");
+        if (!isProtected && !appId.empty()) {
+            auto &gs = guardState();
+            std::lock_guard<std::mutex> lk(gs.mutex);
+            isProtected = (gs.presetApps.count(appId) > 0);
+        }
+        if (isProtected) {
+            outReason = "Protected system MiniApp package dir '" + canon + "'";
+            return true;
+        }
+    }
     return false;
 }
 

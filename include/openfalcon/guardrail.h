@@ -163,6 +163,8 @@ GuardrailVerdict classifyShellCommandForPolicy(const std::string &cmd,
                                                uint32_t categoryFlags,
                                                const std::string &appId = "");
 bool isProtectedSystemMutationPath(const std::string &rawPath, std::string *reasonOut = nullptr);
+void setGuardrailProtectedPackageIds(const std::vector<std::string> &ids);
+bool isProtectedMiniAppPackagePath(const std::string &rawPath, std::string *reasonOut = nullptr);
 
 // Checks whether a filesystem mutation (write/mkdir/rm/unlink/rename) is confined outside protected system/runtime paths.
 bool checkFsMutationAllowed(const std::string &appId,

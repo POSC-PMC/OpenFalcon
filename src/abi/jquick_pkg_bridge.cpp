@@ -58,18 +58,28 @@ std::string jsonEsc(const std::string &s) {
 }
 
 bool isShownOnPlatform(const PackageInfo &pkg, const std::string &platformId) {
-    if ((pkg.flag & 0x1000) != 0) return false;
+    if ((pkg.flag & 0x3000) != 0) return false;
+    if (openfalcon::isSystemShellOrOverlayAppId(pkg.appid) ||
+        openfalcon::isSystemNonDesktopCategory(pkg.category)) {
+        return false;
+    }
     bool stockShow = true;
     if (pkg.props.is_object()) {
+        const Json &inv = pkg.props["Invisible"];
+        if ((inv.is_bool() && inv.bool_value()) ||
+            (inv.is_string() && inv.string_value() == "true") ||
+            (inv.is_number() && inv.int_value() != 0)) {
+            stockShow = false;
+        }
         const Json &ad = pkg.props["addDesktop"];
-        if (ad.is_bool()) stockShow = ad.bool_value();
+        if (ad.is_bool()) stockShow = stockShow && ad.bool_value();
         else if (ad.is_string() && ad.string_value() == "false") stockShow = false;
         else if (ad.is_object() && !platformId.empty()) {
             const Json &pv = ad[platformId];
             if (pv.is_bool() && !pv.bool_value()) stockShow = false;
         }
     }
-    return openfalcon::evaluateEffectiveDesktopVisibility(pkg.appid, stockShow, pkg.installPath);
+    return openfalcon::evaluateEffectiveDesktopVisibility(pkg.appid, stockShow, pkg.installPath, "", pkg.category);
 }
 
 std::vector<std::string> resolveRegistryFiles() {
@@ -483,9 +493,53 @@ private:
                 info.installPath = cleanInstallDir + "/";
                 info.version = regVer.empty() ? "1.0.0" : regVer;
                 info.dataDir = openfalcon::resolveAppDataDirectory(id, cleanInstallDir);
-                info.flag = item["flag"].is_number()
-                                ? item["flag"].int_value()
-                                : (prevIt != mPackages.end() ? prevIt->second.flag : 0);
+                int flagVal = item["flag"].is_number()
+                                  ? item["flag"].int_value()
+                                  : (prevIt != mPackages.end() ? prevIt->second.flag : 0);
+                if ((flagVal & 0x1000) != 0) {
+                    mPackages.erase(id);
+                    continue;
+                }
+                if (prevIt != mPackages.end()) {
+                    if ((prevIt->second.flag & 0x3) != 0 && (flagVal & 0x3) == 0) {
+                        flagVal |= (prevIt->second.flag & 0x3);
+                    }
+                    if ((prevIt->second.flag & 0x2000) != 0) {
+                        flagVal |= 0x2000;
+                    }
+                }
+                if ((item["Invisible"].is_bool() && item["Invisible"].bool_value()) ||
+                    (item["invisible"].is_bool() && item["invisible"].bool_value())) {
+                    flagVal |= 0x2000;
+                }
+                if ((item["AddDesktop"].is_bool() && !item["AddDesktop"].bool_value()) ||
+                    (item["addDesktop"].is_bool() && !item["addDesktop"].bool_value())) {
+                    if (!info.props.is_object()) {
+                        info.props = Json::object{{"addDesktop", false}};
+                    } else if (info.props["addDesktop"].is_null()) {
+                        Json::object obj = info.props.object_items();
+                        obj["addDesktop"] = false;
+                        info.props = Json(std::move(obj));
+                    }
+                }
+                if ((flagVal & 0x3) == 0 &&
+                    (openfalcon::isSystemShellOrOverlayAppId(id) ||
+                     openfalcon::isStockSystemCategory(info.category))) {
+                    flagVal |= 0x3;
+                }
+                if (info.props.is_object()) {
+                    const Json &inv = info.props["Invisible"];
+                    if ((inv.is_bool() && inv.bool_value()) ||
+                        (inv.is_string() && inv.string_value() == "true") ||
+                        (inv.is_number() && inv.int_value() != 0)) {
+                        flagVal |= 0x2000;
+                    }
+                    const Json &su = info.props["supportUnInstall"];
+                    if (su.is_bool() && !su.bool_value() && (flagVal & 0x3) == 0) {
+                        flagVal |= 0x1;
+                    }
+                }
+                info.flag = flagVal;
                 mPackages[id] = std::move(info);
             }
         }
