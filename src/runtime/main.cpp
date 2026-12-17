@@ -24,6 +24,7 @@
 #endif
 #include "openfalcon/subengine_ipc.h"
 #include "openfalcon/system_jsapis.h"
+#include "openfalcon/touch_filter.h"
 #include "openfalcon/vhal.h"
 
 #include <algorithm>
@@ -80,6 +81,74 @@ inline void trimProcessHeap() {
 #if defined(__GLIBC__) && !defined(__UCLIBC__)
     malloc_trim(0);
 #endif
+}
+
+void setSelfOomScoreAdj(int score) {
+    if (score < -1000) score = -1000;
+    if (score > 1000) score = 1000;
+    char buf[16];
+    char tmp[12];
+    int pos = 0;
+    unsigned int val = 0;
+    if (score < 0) {
+        buf[pos++] = '-';
+        val = static_cast<unsigned int>(-score);
+    } else {
+        val = static_cast<unsigned int>(score);
+    }
+    int tlen = 0;
+    if (val == 0) {
+        tmp[tlen++] = '0';
+    } else {
+        while (val > 0 && tlen < static_cast<int>(sizeof(tmp))) {
+            tmp[tlen++] = static_cast<char>('0' + (val % 10));
+            val /= 10;
+        }
+    }
+    while (tlen > 0 && pos + 1 < static_cast<int>(sizeof(buf))) {
+        buf[pos++] = tmp[--tlen];
+    }
+    buf[pos++] = '\n';
+    int fd = ::open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t unused = ::write(fd, buf, static_cast<size_t>(pos));
+        (void)unused;
+        ::close(fd);
+    }
+}
+
+void scrubStartupInheritedFds(bool hasLdPreload) {
+    if (hasLdPreload) return;
+    auto parseKeepFd = [](const char *envName) -> int {
+        const char *v = std::getenv(envName);
+        if (!v || !v[0]) return -1;
+        char *end = nullptr;
+        long val = std::strtol(v, &end, 10);
+        if (end == v || *end != '\0' || val < 0 || val > 1048576) return -1;
+        return static_cast<int>(val);
+    };
+    const int keepShm = parseKeepFd("OPENFALCON_SHM_FD");
+    const int keepVfb = parseKeepFd("OPENFALCON_VFB_FD");
+    const int keepAud = parseKeepFd("OPENFALCON_AUDIO_SHM_FD");
+    const int keepIpc = parseKeepFd("OPENFALCON_IPC_FD");
+
+    if (DIR *fdDir = ::opendir("/proc/self/fd")) {
+        int dfd = dirfd(fdDir);
+        std::vector<int> toClose;
+        struct dirent *ent = nullptr;
+        while ((ent = ::readdir(fdDir)) != nullptr) {
+            if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+            int fd = std::atoi(ent->d_name);
+            if (fd >= 3 && fd != dfd && fd != keepShm && fd != keepVfb &&
+                fd != keepAud && fd != keepIpc) {
+                toClose.push_back(fd);
+            }
+        }
+        ::closedir(fdDir);
+        for (int fd : toClose) {
+            ::close(fd);
+        }
+    }
 }
 
 void terminateOrphanAppProcesses(const std::string &workspaceDir) {
@@ -1093,6 +1162,18 @@ bool forwardHttpUnixCommand(const std::string &sockPath,
     return !outBody.empty();
 }
 
+long readMemAvailableKB() {
+    std::ifstream ifs("/proc/meminfo");
+    if (!ifs.is_open()) return -1;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (line.rfind("MemAvailable:", 0) == 0) {
+            return std::atol(line.c_str() + 13);
+        }
+    }
+    return -1;
+}
+
 #if !defined(OF_DISPLAY_SHM_PROXY)
 enum class SubEngineKind : uint8_t {
     None = 0,
@@ -1115,18 +1196,6 @@ struct SubEngineCandidate {
     std::string guardTitle;
     std::string guardDetail;
 };
-
-long readMemAvailableKB() {
-    std::ifstream ifs("/proc/meminfo");
-    if (!ifs.is_open()) return -1;
-    std::string line;
-    while (std::getline(ifs, line)) {
-        if (line.rfind("MemAvailable:", 0) == 0) {
-            return std::atol(line.c_str() + 13);
-        }
-    }
-    return -1;
-}
 
 std::string readSmallTextFile(const std::string &path) {
     std::ifstream ifs(path, std::ios::binary);
@@ -1901,6 +1970,7 @@ public:
 
         if (pid == 0) {
             ::setpgid(0, 0);
+            setSelfOomScoreAdj((mKind == SubEngineKind::FlutterV1 || mKind == SubEngineKind::NativeGameV1) ? 600 : 400);
             ::close(sv[0]);
             ::fcntl(mUiShmFd, F_SETFD, 0);
             if (mVfbShmFd >= 0) ::fcntl(mVfbShmFd, F_SETFD, 0);
@@ -2287,6 +2357,7 @@ public:
         }
         if (pid == 0) {
             ::setpgid(0, 0);
+            setSelfOomScoreAdj(300);
             ::close(sv[0]);
             ::fcntl(mUiShmFd, F_SETFD, 0);
             if (mAudioShmFd >= 0) ::fcntl(mAudioShmFd, F_SETFD, 0);
@@ -2558,10 +2629,12 @@ public:
         }
         mHasActiveTextClient = false;
         mImmersiveMode = false;
+        mRequestedTouchProfile = 0;
     }
 
     SubEngineKind kind() const { return mKind; }
     bool immersiveMode() const { return mImmersiveMode; }
+    uint32_t requestedTouchProfile() const { return mRequestedTouchProfile; }
     bool hasActiveTextClient() const { return mHasActiveTextClient && !mExited; }
     int ipcFd() const { return mIpcFd; }
     pid_t pid() const { return mPid; }
@@ -2827,6 +2900,10 @@ public:
                     if (mDom) mDom->setImmersiveMode(mImmersiveMode);
                     break;
                 }
+                case openfalcon::OfSubMsgType::SetTouchProfile: {
+                    mRequestedTouchProfile = msg.param0;
+                    break;
+                }
                 default:
                     break;
             }
@@ -2912,6 +2989,7 @@ private:
     bool mRequestedNavExit = false;
     bool mFrameAckPending = false;
     bool mImmersiveMode = false;
+    uint32_t mRequestedTouchProfile = 0;
     int mLastExitStatus = 0;
     uint32_t mLastFrameSeq = 0;
     std::vector<ImeOpenReq> mPendingImeOpens;
@@ -2971,6 +3049,8 @@ public:
                                                                 : mProfile.defaultHomeAppId;
         }
         mPkgMgr.setReadOnlyStockMode(mIsSubEngine ? true : mProfile.quirks.readOnlyStockFs);
+        mTouchModePref = openfalcon::parseTouchModePref(openfalcon::loadTouchModePref(mProfile).c_str(),
+                                                        openfalcon::TouchModePref::Auto);
 
         std::string resolvedSockPath = sockPath;
         if (!mIsSubEngine && !mProfile.storage.tempDir.empty() && mProfile.storage.tempDir != "/tmp") {
@@ -3075,6 +3155,7 @@ public:
                 mAutoIntentChainDepth = 0;
             }
             if (mBackend && mBackend->isScreenOff()) {
+                cancelActiveSubEngineTouches(eventTimeMs);
                 if (mPanelSlide.active) {
                     cancelPanelSlide();
                 }
@@ -3103,6 +3184,7 @@ public:
                                            mCurrentAppId, mHomeAppId, dom,
                                            /*allowLeftSwipeBack=*/!stockSidecarActive,
                                            immersiveActive)) {
+                cancelActiveSubEngineTouches(eventTimeMs);
 #if !defined(OF_DISPLAY_SHM_PROXY)
                 if (stockSidecarActive && mStockSidecar && mStockSidecarForwardedDown) {
                     mStockSidecar->sendTouch(openfalcon::TouchPhase::Cancel, lx, ly, eventTimeMs);
@@ -3167,11 +3249,19 @@ public:
             mStockSidecarTouchHold = false;
             mStockSidecarForwardedDown = false;
             if (mSession && mSession->subEngine) {
-                mSession->subEngine->sendTouch(phase, lx, ly, eventTimeMs, pointerSlot);
+                mSubTouchPipe.setViewport(mWindow.logicalWidth(), mWindow.logicalHeight());
+                mSubTouchPipe.setProfile(resolveEffectiveTouchProfile());
+                mSubTouchPipe.process(phase, lx, ly, eventTimeMs, pointerSlot,
+                    [this](openfalcon::TouchPhase ph, float fx, float fy, int64_t ts, uint32_t slot) {
+                        if (mSession && mSession->subEngine) {
+                            mSession->subEngine->sendTouch(ph, fx, fy, ts, slot);
+                        }
+                    });
                 return;
             }
 #endif
             if (dom) {
+                dom->setTouchModePref(mTouchModePref);
                 dom->onTouch(phase, lx, ly, eventTimeMs, pointerSlot);
             }
         });
@@ -3447,6 +3537,9 @@ public:
 #if !defined(OF_DISPLAY_SHM_PROXY)
                         if (mStockSidecar && homeTarget != mProfile.stockHomeAppId) {
                             mStockSidecar->sendLifecycleShow(false);
+                            if (mStockSidecarHiddenSinceMs == 0) {
+                                mStockSidecarHiddenSinceMs = monotonicNowMs();
+                            }
                         }
 #endif
                         launchApp(homeTarget, "index", /*forceCloseCurrent=*/false, /*recordBackStack=*/false);
@@ -3579,7 +3672,11 @@ public:
                                                  const std::string &devName) {
 #if !defined(OF_DISPLAY_SHM_PROXY)
                 if (mProfile.quirks.useStockFalconSidecar) {
-                    if (mStockSidecar || ensureStockSidecarAlive(/*waitFirstFrame=*/false)) {
+                    mCachedStockAudioRoute.valid = true;
+                    mCachedStockAudioRoute.stockType = stockType;
+                    mCachedStockAudioRoute.btMac = btMac;
+                    mCachedStockAudioRoute.devName = devName;
+                    if (mStockSidecar && mStockSidecar->checkAlive()) {
                         mStockSidecar->sendSetAudioRoute(static_cast<uint32_t>(stockType), btMac, devName);
                     }
                     return;
@@ -3599,26 +3696,6 @@ public:
             mixer.setActivityCallback([this](const std::string &appId, bool outputting) {
                 openfalcon::MediaSessionManager::instance().reportImplicitActivity(appId, outputting, false);
                 postMainCallback([this]() { mWindow.markDirty(); });
-            });
-            hal.setStockRouteSyncCallback([this](int stockType,
-                                                 const std::string &btMac,
-                                                 const std::string &devName) {
-#if !defined(OF_DISPLAY_SHM_PROXY)
-                if (mProfile.quirks.useStockFalconSidecar) {
-                    if (mStockSidecar || ensureStockSidecarAlive(/*waitFirstFrame=*/false)) {
-                        mStockSidecar->sendSetAudioRoute(static_cast<uint32_t>(stockType), btMac, devName);
-                    }
-                    return;
-                }
-#endif
-#if defined(OF_PLATFORM_YOUDAO_STOCK)
-                (void)openfalcon::StockOcrVoiceBridge::instance().selectStockAudioOutput(
-                    stockType, btMac, devName);
-#else
-                (void)stockType;
-                (void)btMac;
-                (void)devName;
-#endif
             });
             auto &media = openfalcon::MediaSessionManager::instance();
             media.setMetadataResolver([this](const std::string &appId, std::string &outName, std::string &outIcon) {
@@ -3659,26 +3736,6 @@ public:
             });
             nc.setChangeCallback([this]() {
                 postMainCallback([this]() { mWindow.markDirty(); });
-            });
-            hal.setStockRouteSyncCallback([this](int stockType,
-                                                 const std::string &btMac,
-                                                 const std::string &devName) {
-#if !defined(OF_DISPLAY_SHM_PROXY)
-                if (mProfile.quirks.useStockFalconSidecar) {
-                    if (mStockSidecar || ensureStockSidecarAlive(/*waitFirstFrame=*/false)) {
-                        mStockSidecar->sendSetAudioRoute(static_cast<uint32_t>(stockType), btMac, devName);
-                    }
-                    return;
-                }
-#endif
-#if defined(OF_PLATFORM_YOUDAO_STOCK)
-                (void)openfalcon::StockOcrVoiceBridge::instance().selectStockAudioOutput(
-                    stockType, btMac, devName);
-#else
-                (void)stockType;
-                (void)btMac;
-                (void)devName;
-#endif
             });
             mWindow.setHeadsUpActionCallback([this](const std::string &actionUrl) {
                 if (actionUrl.empty()) return;
@@ -3743,8 +3800,11 @@ public:
         }
         if (!mIsSubEngine && mProfile.quirks.useStockFalconSidecar) {
 #if !defined(OF_DISPLAY_SHM_PROXY)
-            mStockSidecarPrewarmPending = true;
-            mStockSidecarPrewarmDueMs = monotonicNowMs() + 300;
+            const bool stockShell = (openfalcon::loadShellModePref(mProfile) == "stock");
+            if (stockShell && !(mSession && mSession->isStockSidecarProxy)) {
+                mStockSidecarPrewarmPending = true;
+                mStockSidecarPrewarmDueMs = monotonicNowMs() + 300;
+            }
 #endif
             if (!mProfile.topPanelAppId.empty() && mProfile.topPanelAppId != mCurrentAppId &&
                 mProfile.memory.maxIdleBackgroundApps > 0) {
@@ -4270,6 +4330,14 @@ public:
         mAppBackStack.clear();
         syncPackagesAndNotifyHome();
 #if !defined(OF_DISPLAY_SHM_PROXY)
+        if (norm != "stock") {
+            mStockSidecarPrewarmPending = false;
+            if (mStockSidecar && mStockSidecarHiddenSinceMs == 0) {
+                mStockSidecarHiddenSinceMs = monotonicNowMs();
+            }
+        } else {
+            mStockSidecarHiddenSinceMs = 0;
+        }
         if (mStockSidecar) {
             mStockSidecar->sendSetShellMode(norm == "stock");
         }
@@ -4316,8 +4384,14 @@ public:
         }
         syncPackagesAndNotifyHome();
 #if !defined(OF_DISPLAY_SHM_PROXY)
-        if (activateNow && mStockSidecar) {
-            mStockSidecar->sendSetShellMode(false);
+        if (activateNow) {
+            mStockSidecarPrewarmPending = false;
+            if (mStockSidecar) {
+                mStockSidecar->sendSetShellMode(false);
+                if (mStockSidecarHiddenSinceMs == 0) {
+                    mStockSidecarHiddenSinceMs = monotonicNowMs();
+                }
+            }
         }
 #endif
         if (activateNow) {
@@ -4377,6 +4451,10 @@ public:
     std::string currentHomeAppId() const {
         std::lock_guard<std::mutex> lk(mControlMutex);
         return mHomeAppId;
+    }
+
+    bool isStockShellModeActive() const {
+        return !mProfile.stockHomeAppId.empty() && currentHomeAppId() == mProfile.stockHomeAppId;
     }
 
     std::string resolveAppAlias(const std::string &idOrAlias) {
@@ -4605,6 +4683,7 @@ public:
         }
         if (appId != mCurrentAppId && !mCurrentAppId.empty()) {
             const std::string leavingApp = mCurrentAppId;
+            cancelActiveSubEngineTouches(launchT0Ms);
             if (mWindow.isIntentChooserActive()) {
                 mWindow.closeIntentChooser(/*invokeCancel=*/true);
             }
@@ -4640,6 +4719,7 @@ public:
         if (mSession && mSession->isStockSidecarProxy && appId == mCurrentAppId) {
             if (mStockSidecar) {
                 mStockSidecar->sendLifecycleShow(true);
+                mStockSidecarHiddenSinceMs = 0;
                 if (entryPage != "__stock_resumed__" && !entryPage.empty()) {
                     mStockSidecar->sendLaunchStockApp(
                         appId, entryPage, (!mProfile.stockHomeAppId.empty() && appId == mProfile.stockHomeAppId),
@@ -4730,6 +4810,7 @@ public:
                 mSession->lastActiveMs = monotonicNowMs();
 #if !defined(OF_DISPLAY_SHM_PROXY)
                 if (mSession->isStockSidecarProxy) {
+                    const bool sidecarColdSpawned = !(mStockSidecar && mStockSidecar->checkAlive());
                     if (!ensureStockSidecarAlive(/*waitFirstFrame=*/true)) {
                         destroySession(std::move(mSession));
                         mRt = nullptr;
@@ -4765,9 +4846,12 @@ public:
                     mSession->domBridge->setForeground(true);
                     syncStockSidecarCanvas();
                     mStockSidecar->sendLifecycleShow(true);
-                    if (entryPage != "__stock_resumed__") {
+                    mStockSidecarHiddenSinceMs = 0;
+                    if (sidecarColdSpawned || entryPage != "__stock_resumed__") {
+                        const std::string targetPage =
+                            (entryPage == "__stock_resumed__" || entryPage.empty()) ? std::string("index") : entryPage;
                         mStockSidecar->sendLaunchStockApp(
-                            mCurrentAppId, entryPage,
+                            mCurrentAppId, targetPage,
                             (!mProfile.stockHomeAppId.empty() && mCurrentAppId == mProfile.stockHomeAppId),
                             buildStockAppPolicyBits(mCurrentAppId));
                     }
@@ -4776,6 +4860,11 @@ public:
                     return true;
                 }
                 if (mSession->subEngine) {
+                    if (mSession->subEngine->kind() == SubEngineKind::FlutterV1 ||
+                        mSession->subEngine->kind() == SubEngineKind::NativeGameV1) {
+                        (void)hibernateStockSidecar("heavy-subengine-resume", /*forceForHeavySubEngine=*/true);
+                        mWindow.trimImageCache();
+                    }
                     mRt = nullptr;
                     mCtx = nullptr;
                     mCurrentAppId = mSession->appId;
@@ -5008,6 +5097,7 @@ public:
                 mSession->lastActiveMs = monotonicNowMs();
                 mSession->isStockSidecarProxy = true;
                 mSession->domBridge = std::make_unique<openfalcon::DomBridge>(&mWindow);
+                mSession->domBridge->setTouchModePref(mTouchModePref);
                 mSession->domBridge->attachProxyMetadata(appId, workspaceDir, dataDir, true);
                 mSession->stockCanvasNodeId = mSession->domBridge->createNode("canvas");
                 if (openfalcon::DomNode *root = mSession->domBridge->getNode(mSession->stockCanvasNodeId)) {
@@ -5043,6 +5133,7 @@ public:
                 if (mBackend) mBackend->onActiveDomChanged(mSession->domBridge.get());
                 updateKeepScreenOnState();
                 mStockSidecar->sendLifecycleShow(true);
+                mStockSidecarHiddenSinceMs = 0;
                 if (entryPage != "__stock_resumed__") {
                     mStockSidecar->sendLaunchStockApp(
                         appId, entryPage,
@@ -5104,6 +5195,10 @@ public:
                 if (subCand.kind == SubEngineKind::FlutterV1 ||
                     subCand.kind == SubEngineKind::NativeGameV1) {
                     evictIdleUnpinnedHeavySubEngines();
+                    (void)hibernateStockSidecar("heavy-subengine-launch", /*forceForHeavySubEngine=*/true);
+                    mWindow.trimImageCache();
+                    runGcAcrossAllSessions();
+                    trimProcessHeap();
                 }
                 mRt = nullptr;
                 mCtx = nullptr;
@@ -5116,6 +5211,7 @@ public:
                 mSession->hasNativeJsapi = (subCand.kind != SubEngineKind::FlutterV1 &&
                                             subCand.kind != SubEngineKind::NativeGameV1);
                 mSession->domBridge = std::make_unique<openfalcon::DomBridge>(&mWindow);
+                mSession->domBridge->setTouchModePref(mTouchModePref);
                 mSession->domBridge->attachProxyMetadata(appId, workspaceDir, dataDir, true);
                 mSession->domBridge->setImmersiveMode(ofManifest.immersive);
 
@@ -5197,6 +5293,7 @@ public:
         mSession->ofManifest = ofManifest;
         mSession->lastActiveMs = monotonicNowMs();
         mSession->domBridge = std::make_unique<openfalcon::DomBridge>(&mWindow);
+        mSession->domBridge->setTouchModePref(mTouchModePref);
         if (ofManifest.designWidth > 0.0f) {
             mSession->domBridge->setDesignViewportWidth(ofManifest.designWidth);
         }
@@ -5552,7 +5649,11 @@ public:
                         mStockSidecarPrewarmDueMs = now + 350;
                     } else {
                         mStockSidecarPrewarmPending = false;
-                        (void)ensureStockSidecarAlive(/*waitFirstFrame=*/false);
+                        if (ensureStockSidecarAlive(/*waitFirstFrame=*/false) &&
+                            mStockSidecar && !(mSession && mSession->isStockSidecarProxy) &&
+                            mStockSidecarHiddenSinceMs == 0) {
+                            mStockSidecarHiddenSinceMs = now;
+                        }
                     }
                 }
             }
@@ -5621,12 +5722,33 @@ public:
             if (!mIsSubEngine) {
                 mergeTimeout(openfalcon::DeviceHalHub::instance().checkTimers(now));
             }
+            mergeTimeout(mWindow.checkTouchTimers(now));
+#if !defined(OF_DISPLAY_SHM_PROXY)
+            mSubTouchPipe.flushDue(now, [this](openfalcon::TouchPhase ph, float fx, float fy, int64_t ts, uint32_t slot) {
+                if (mSession && mSession->subEngine) {
+                    mSession->subEngine->sendTouch(ph, fx, fy, ts, slot);
+                }
+            });
+            mergeTimeout(mSubTouchPipe.nextDeadlineMs(now));
+#endif
             if (mTopPanelPrewarmPending) {
                 mergeTimeout(std::max<int64_t>(0, mTopPanelPrewarmDueMs - now));
             }
 #if !defined(OF_DISPLAY_SHM_PROXY)
             if (mStockSidecarPrewarmPending) {
                 mergeTimeout(std::max<int64_t>(0, mStockSidecarPrewarmDueMs - now));
+            }
+            if (mStockSidecar && !(mSession && mSession->isStockSidecarProxy) &&
+                !isStockShellModeActive()) {
+                if (mStockSidecarHiddenSinceMs == 0) {
+                    mStockSidecarHiddenSinceMs = now;
+                }
+                const int64_t elapsed = now - mStockSidecarHiddenSinceMs;
+                if (elapsed >= 45000) {
+                    (void)hibernateStockSidecar("openfalcon-shell-idle");
+                } else {
+                    mergeTimeout(45000 - elapsed);
+                }
             }
 #endif
             if (mDeferredLaunchCleanupPending) {
@@ -5722,6 +5844,14 @@ public:
                     }
                 }
                 int64_t idleNow = monotonicNowMs();
+                (void)mWindow.checkTouchTimers(idleNow);
+#if !defined(OF_DISPLAY_SHM_PROXY)
+                mSubTouchPipe.flushDue(idleNow, [this](openfalcon::TouchPhase ph, float fx, float fy, int64_t ts, uint32_t slot) {
+                    if (mSession && mSession->subEngine) {
+                        mSession->subEngine->sendTouch(ph, fx, fy, ts, slot);
+                    }
+                });
+#endif
                 fgDom = activeDom();
                 const bool idleBusy = fgDom && (fgDom->isDraggingHorizontalScroller() ||
                                                 fgDom->isDraggingVerticalScroller() ||
@@ -5729,6 +5859,21 @@ public:
                                                 fgDom->hasActiveAnimation());
                 if (!idleBusy && !mWindow.isDirty() && (idleNow - mLastIdleMemTrimMs) >= 15000) {
                     mLastIdleMemTrimMs = idleNow;
+#if !defined(OF_DISPLAY_SHM_PROXY)
+                    if (mStockSidecar && !(mSession && mSession->isStockSidecarProxy)) {
+                        if (!isStockShellModeActive()) {
+                            if (mStockSidecarHiddenSinceMs == 0) {
+                                mStockSidecarHiddenSinceMs = idleNow;
+                            } else if ((idleNow - mStockSidecarHiddenSinceMs) >= 45000) {
+                                (void)hibernateStockSidecar("openfalcon-shell-idle");
+                            }
+                        }
+                        const long availKb = readMemAvailableKB();
+                        if (mStockSidecar && availKb >= 0 && availKb < 200 * 1024) {
+                            (void)hibernateStockSidecar("idle-low-memory");
+                        }
+                    }
+#endif
                     bool reapedSvc = pruneIdleHeadlessServiceSessions(idleNow);
                     if (mRt) {
                         JSMemoryUsage imu{};
@@ -5785,6 +5930,7 @@ public:
                     auto imeOpens = activeSub->takePendingImeOpens();
                     for (const auto &ireq : imeOpens) {
                         if (!mSession || mSession->subEngine.get() != activeSub) break;
+                        cancelActiveSubEngineTouches(monotonicNowMs());
                         mWindow.openIme(
                             ireq.uuid, ireq.text, ireq.placeholder, ireq.maxLen,
                             [this, activeSub](const std::string &id, const std::string &finalText, bool confirmed) {
@@ -5893,10 +6039,16 @@ public:
                                     !(mSession && mSession->isStockSidecarProxy && mCurrentAppId == navApp)) {
                                     if (!(mSession && mSession->isStockSidecarProxy) && mStockSidecar) {
                                         mStockSidecar->sendLifecycleShow(false);
+                                        if (mStockSidecarHiddenSinceMs == 0) {
+                                            mStockSidecarHiddenSinceMs = monotonicNowMs();
+                                        }
                                     }
                                 } else if (!navApp.empty() && shouldCaptureImeOcr()) {
                                     if (mStockSidecar) {
                                         mStockSidecar->sendLifecycleShow(false);
+                                        if (mStockSidecarHiddenSinceMs == 0) {
+                                            mStockSidecarHiddenSinceMs = monotonicNowMs();
+                                        }
                                         mStockSidecar->sendSetImeCapture(true);
                                     }
                                 } else if (!navApp.empty() &&
@@ -5914,6 +6066,9 @@ public:
                                         if (mStockSidecar) {
                                             mStockSidecar->sendCloseStockApp(navApp, true);
                                             mStockSidecar->sendLifecycleShow(false);
+                                            if (mStockSidecarHiddenSinceMs == 0) {
+                                                mStockSidecarHiddenSinceMs = monotonicNowMs();
+                                            }
                                         }
                                         launchApp(navApp, "index",
                                                   /*forceCloseCurrent=*/false,
@@ -5943,6 +6098,8 @@ public:
                     } else if (mStockSidecar->hasExited()) {
                         fprintf(stderr, "[OpenFalcon] StockFalcon sidecar exited unexpectedly (status=%d)\n",
                                 mStockSidecar->lastExitStatus());
+                        mStockSidecarHiddenSinceMs = 0;
+                        detachAllStockSidecarSurfaces(/*markNonHomeDestroyed=*/true);
                         mStockSidecar->shutdown();
                         mStockSidecar.reset();
                         if (mSession && mSession->isStockSidecarProxy) {
@@ -5950,7 +6107,12 @@ public:
                             launchApp(popPreviousAppOrHome(), "index",
                                       /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
                         }
-                        if (!mIsSubEngine && mProfile.quirks.useStockFalconSidecar) {
+                        const bool heavyFg =
+                            mSession && mSession->subEngine &&
+                            (mSession->subEngine->kind() == SubEngineKind::FlutterV1 ||
+                             mSession->subEngine->kind() == SubEngineKind::NativeGameV1);
+                        if (!mIsSubEngine && mProfile.quirks.useStockFalconSidecar &&
+                            isStockShellModeActive() && !heavyFg) {
                             mStockSidecarPrewarmPending = true;
                             mStockSidecarPrewarmDueMs = monotonicNowMs() + 1500;
                         }
@@ -6245,6 +6407,16 @@ private:
         hooks.setShellMode = [this](const std::string &mode) {
             postMainCallback([this, mode]() { setShellModeOnMain(mode); });
             return true;
+        };
+        hooks.getTouchMode = [this]() {
+            return std::string(openfalcon::touchModePrefToString(mTouchModePref));
+        };
+        hooks.setTouchMode = [this](const std::string &mode) {
+            postMainCallback([this, mode]() { setTouchModeOnMain(mode); });
+            return true;
+        };
+        hooks.getEffectiveTouchProfile = [this]() {
+            return std::string(openfalcon::touchProfileKindToString(resolveEffectiveTouchProfile()));
         };
         hooks.getShellConfig = [this]() {
             return buildShellConfigSnapshot();
@@ -6812,6 +6984,7 @@ private:
         sess->lastActiveMs = monotonicNowMs();
         sess->hasActiveServices = true;
         sess->domBridge = std::make_unique<openfalcon::DomBridge>(&mWindow);
+        sess->domBridge->setTouchModePref(mTouchModePref);
         sess->domBridge->setHasActiveServices(true);
 
         sess->rt = JS_NewRuntime();
@@ -6944,6 +7117,7 @@ private:
                 sess->hasNativeJsapi = (subCand.kind != SubEngineKind::FlutterV1 &&
                                         subCand.kind != SubEngineKind::NativeGameV1);
                 sess->domBridge = std::make_unique<openfalcon::DomBridge>(&mWindow);
+                sess->domBridge->setTouchModePref(mTouchModePref);
                 sess->domBridge->attachProxyMetadata(appId, pkgDir, sess->dataDir, true);
                 sess->domBridge->setImmersiveMode(ofManifest.immersive);
                 auto subCtrl = std::make_unique<SubEngineHostController>();
@@ -6980,6 +7154,7 @@ private:
         sess->ofManifest = ofManifest;
         sess->lastActiveMs = monotonicNowMs();
         sess->domBridge = std::make_unique<openfalcon::DomBridge>(&mWindow);
+        sess->domBridge->setTouchModePref(mTouchModePref);
         if (ofManifest.designWidth > 0.0f) {
             sess->domBridge->setDesignViewportWidth(ofManifest.designWidth);
         }
@@ -8811,7 +8986,12 @@ private:
             if (mWindow.isImeActive()) mWindow.closeIme("", false);
             if (mBackend) mBackend->onSessionClosing(mSession->domBridge.get(), mSession->appId);
             if (mSession->domBridge) mSession->domBridge->setForeground(false);
-            if (mStockSidecar) mStockSidecar->sendLifecycleShow(false);
+            if (mStockSidecar) {
+                mStockSidecar->sendLifecycleShow(false);
+                if (mStockSidecarHiddenSinceMs == 0) {
+                    mStockSidecarHiddenSinceMs = monotonicNowMs();
+                }
+            }
             {
                 std::lock_guard<std::mutex> lk(mControlMutex);
                 mActiveSubEnginePid = 0;
@@ -8944,6 +9124,9 @@ private:
         if ((memAvailKb >= 0 && memAvailKb < 220 * 1024) || mProfile.memory.maxIdleBackgroundApps <= 1) {
             evictIdleUnpinnedHeavySubEngines();
         }
+        if (memAvailKb >= 0 && memAvailKb < 200 * 1024) {
+            (void)hibernateStockSidecar("low-memory");
+        }
 #endif
         const size_t kMaxIdleMiniApps = mProfile.memory.maxIdleBackgroundApps;
         for (;;) {
@@ -8990,6 +9173,46 @@ private:
             eraseFromBackStack(evicted->appId);
             fprintf(stderr, "[OpenFalcon] Evicting idle background session '%s'\n", evicted->appId.c_str());
             destroySession(std::move(evicted));
+        }
+
+        for (;;) {
+            const long nowAvailKb = readMemAvailableKB();
+            const bool lowMem = (nowAvailKb > 0 && nowAvailKb < 180 * 1024);
+            const bool tooManyBg = (mBackgroundSessions.size() > kMaxIdleMiniApps + 3);
+            if (!lowMem && !tooManyBg) break;
+
+            size_t victimIdx = mBackgroundSessions.size();
+            for (size_t i = 0; i < mBackgroundSessions.size(); ++i) {
+                const auto &s = mBackgroundSessions[i];
+                if (!s) continue;
+                if (isProtectedResidentApp(s->appId)) continue;
+                if (!mHomeAppId.empty() && s->appId == mHomeAppId) continue;
+                if (isAppPlayingAudio(s->appId)) continue;
+                if (!mAppBackStack.empty() && s->appId == mAppBackStack.back()) continue;
+                const bool hasMountedUi = s->domBridge && (s->domBridge->activeRoot() != nullptr);
+                if (s->hasActiveServices && !hasMountedUi) continue;
+                victimIdx = i;
+                break;
+            }
+            if (victimIdx >= mBackgroundSessions.size()) break;
+
+            if (mBackgroundSessions[victimIdx]->hasActiveServices) {
+                JsSession *svcSess = mBackgroundSessions[victimIdx].get();
+                fprintf(stderr,
+                        "[OpenFalcon] Low-memory unmounting deep back-stack UI of service session '%s' (MemAvailable=%ld KB)\n",
+                        svcSess->appId.c_str(), nowAvailKb);
+                closeUiPagesKeepServices(svcSess);
+                if (isLiveSession(svcSess) && svcSess->domBridge && svcSess->domBridge->activeRoot() != nullptr) {
+                    svcSess->domBridge->setActiveRoot(0);
+                }
+                continue;
+            }
+            auto victim = std::move(mBackgroundSessions[victimIdx]);
+            mBackgroundSessions.erase(mBackgroundSessions.begin() + static_cast<std::ptrdiff_t>(victimIdx));
+            fprintf(stderr,
+                    "[OpenFalcon] Evicting deep back-stack session '%s' (MemAvailable=%ld KB, preserving back-stack)\n",
+                    victim->appId.c_str(), nowAvailKb);
+            destroySession(std::move(victim));
         }
     }
 
@@ -9916,6 +10139,24 @@ private:
                          mWindow.screenRotationDeg(),
                          prof.supportsLeftHandMode ? "true" : "false",
                          openfalcon::ocrStitchDirectionToString(grip));
+                resp = buf;
+            });
+            if (!ran) return buildBusyMainThreadJson(uri);
+            return resp;
+        }
+
+        if (uri == "/touchMode" || uri == "/touch-mode") {
+            std::string requested = parseField("mode", "touchMode");
+            std::string resp;
+            bool ran = runOnMainThreadTimed([&]() {
+                if (!requested.empty()) {
+                    setTouchModeOnMain(requested);
+                }
+                char buf[256];
+                snprintf(buf, sizeof(buf),
+                         "{\"ret\":0,\"code\":0,\"success\":true,\"touchMode\":\"%s\",\"effectiveTouchProfile\":\"%s\"}",
+                         openfalcon::touchModePrefToString(mTouchModePref),
+                         openfalcon::touchProfileKindToString(resolveEffectiveTouchProfile()));
                 resp = buf;
             });
             if (!ran) return buildBusyMainThreadJson(uri);
@@ -11749,7 +11990,17 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
 #if !defined(OF_DISPLAY_SHM_PROXY)
         if (mProfile.quirks.useStockFalconSidecar) {
             if (want) {
-                (void)ensureStockSidecarAlive(/*waitFirstFrame=*/false);
+                const bool sidecarAlive = (mStockSidecar && mStockSidecar->checkAlive());
+                const bool heavyFg =
+                    mSession && mSession->subEngine &&
+                    (mSession->subEngine->kind() == SubEngineKind::FlutterV1 ||
+                     mSession->subEngine->kind() == SubEngineKind::NativeGameV1);
+                const long memAvailKb = readMemAvailableKB();
+                const bool deferSidecarForHeavyLowMem =
+                    !sidecarAlive && heavyFg && (memAvailKb >= 0 && memAvailKb < 340 * 1024);
+                if (!deferSidecarForHeavyLowMem) {
+                    (void)ensureStockSidecarAlive(/*waitFirstFrame=*/false);
+                }
             }
             if (mStockSidecar) {
                 mStockSidecar->sendSetImeCapture(want);
@@ -11831,7 +12082,18 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
             return false;
         }
         mStockSidecar = std::move(ctrl);
+        if (!(mSession && mSession->isStockSidecarProxy)) {
+            mStockSidecarHiddenSinceMs = monotonicNowMs();
+        } else {
+            mStockSidecarHiddenSinceMs = 0;
+        }
         syncGuardrailPolicyToSidecar();
+        if (mCachedStockAudioRoute.valid) {
+            mStockSidecar->sendSetAudioRoute(
+                static_cast<uint32_t>(mCachedStockAudioRoute.stockType),
+                mCachedStockAudioRoute.btMac,
+                mCachedStockAudioRoute.devName);
+        }
         if (shouldCaptureImeOcr()) {
             mStockSidecar->sendSetImeCapture(true);
         }
@@ -11967,10 +12229,67 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
         if (old) cairo_surface_destroy(old);
     }
 
+    void detachAllStockSidecarSurfaces(bool markNonHomeDestroyed) {
+        auto detachSessionSurf = [&](JsSession *s) {
+            if (!s || !s->isStockSidecarProxy) return;
+            if (s->domBridge && s->stockCanvasNodeId > 0) {
+                if (openfalcon::DomNode *node = s->domBridge->getNode(s->stockCanvasNodeId)) {
+                    if (node->canvasSurface) {
+                        cairo_surface_destroy(node->canvasSurface);
+                        node->canvasSurface = nullptr;
+                        ++node->canvasGen;
+                    }
+                }
+            }
+            if (markNonHomeDestroyed && !s->appId.empty() && s->appId != mProfile.stockHomeAppId) {
+                s->stockSidecarDestroyed = true;
+            }
+        };
+        detachSessionSurf(mSession.get());
+        for (size_t i = 0; i < mBackgroundSessions.size();) {
+            JsSession *bg = mBackgroundSessions[i].get();
+            detachSessionSurf(bg);
+            if (markNonHomeDestroyed && bg && bg->isStockSidecarProxy &&
+                !bg->appId.empty() && bg->appId != mProfile.stockHomeAppId) {
+                auto deadBg = std::move(mBackgroundSessions[i]);
+                mBackgroundSessions.erase(mBackgroundSessions.begin() + static_cast<std::ptrdiff_t>(i));
+                destroySession(std::move(deadBg), /*skipRemoteClose=*/true);
+                continue;
+            }
+            ++i;
+        }
+    }
+
+    bool hibernateStockSidecar(const char *reason, bool forceForHeavySubEngine = false) {
+        if (!mStockSidecar) return false;
+        if (mSession && mSession->isStockSidecarProxy) return false;
+        if (isAppPlayingAudio("stock-falcon")) return false;
+        if (mWindow.isImeActive() && mWindow.isImeVoiceRecording()) return false;
+        if (!forceForHeavySubEngine && shouldCaptureImeOcr()) return false;
+
+        mStockSidecarPrewarmPending = false;
+        mStockSidecarHiddenSinceMs = 0;
+        detachAllStockSidecarSurfaces(/*markNonHomeDestroyed=*/true);
+        mStockSidecar->shutdown();
+        mStockSidecar.reset();
+        fprintf(stderr, "[OpenFalcon] Hibernated StockFalcon sidecar (reason=%s, MemAvailable=%ld KB)\n",
+                reason ? reason : "auto", readMemAvailableKB());
+        return true;
+    }
+
+    struct CachedStockAudioRoute {
+        bool valid = false;
+        int stockType = 0;
+        std::string btMac;
+        std::string devName;
+    };
+
     std::unique_ptr<SubEngineHostController> mStockSidecar;
     bool mStockSidecarPrewarmPending = false;
     int64_t mStockSidecarPrewarmDueMs = 0;
+    int64_t mStockSidecarHiddenSinceMs = 0;
     int64_t mLastBgStockCloseMs = 0;
+    CachedStockAudioRoute mCachedStockAudioRoute;
     bool mStockSidecarTouchHold = false;
     bool mStockSidecarForwardedDown = false;
     float mStockSidecarHoldDownLx = 0.0f;
@@ -12152,6 +12471,72 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
         return out;
     }
     bool mIsSubEngine = false;
+    openfalcon::TouchModePref mTouchModePref = openfalcon::TouchModePref::Auto;
+    openfalcon::MultiSlotTouchPipeline mSubTouchPipe;
+
+    openfalcon::TouchProfileKind resolveEffectiveTouchProfile() const {
+        if (mPanelSlide.active || mWindow.isImeActive() ||
+            (!mProfile.topPanelAppId.empty() && mCurrentAppId == mProfile.topPanelAppId)) {
+            return openfalcon::TouchProfileKind::Standard;
+        }
+        if (mTouchModePref == openfalcon::TouchModePref::Standard) {
+            return openfalcon::TouchProfileKind::Standard;
+        }
+#if !defined(OF_DISPLAY_SHM_PROXY)
+        if (mSession && mSession->subEngine) {
+            const uint32_t req = mSession->subEngine->requestedTouchProfile();
+            if (req == 1u) return openfalcon::TouchProfileKind::Standard;
+            if (req == 2u) return openfalcon::TouchProfileKind::GameUi;
+            if (req == 3u) return openfalcon::TouchProfileKind::GamePlay;
+            if (mSession->subEngine->kind() == SubEngineKind::NativeGameV1) {
+                return (mTouchModePref == openfalcon::TouchModePref::Game &&
+                        mSession->subEngine->immersiveMode())
+                           ? openfalcon::TouchProfileKind::GamePlay
+                           : openfalcon::TouchProfileKind::GameUi;
+            }
+            if (mSession->subEngine->kind() == SubEngineKind::FlutterV1) {
+                return (mTouchModePref == openfalcon::TouchModePref::Game)
+                           ? openfalcon::TouchProfileKind::GameUi
+                           : openfalcon::TouchProfileKind::Standard;
+            }
+        }
+#endif
+        if (openfalcon::DomBridge *d = activeDom()) {
+            if (mTouchModePref == openfalcon::TouchModePref::Game || d->isImmersiveMode()) {
+                return openfalcon::TouchProfileKind::GameUi;
+            }
+        }
+        return openfalcon::TouchProfileKind::Standard;
+    }
+
+    void cancelActiveSubEngineTouches(int64_t nowMs) {
+#if !defined(OF_DISPLAY_SHM_PROXY)
+        mSubTouchPipe.cancelAll(nowMs, [this](openfalcon::TouchPhase ph, float x, float y, int64_t ts, uint32_t slot) {
+            if (mSession && mSession->subEngine) {
+                mSession->subEngine->sendTouch(ph, x, y, ts, slot);
+            }
+        });
+#else
+        (void)nowMs;
+#endif
+    }
+
+    void setTouchModeOnMain(const std::string &mode) {
+        mTouchModePref = openfalcon::parseTouchModePref(mode.c_str(), openfalcon::TouchModePref::Auto);
+        const std::string canon = openfalcon::touchModePrefToString(mTouchModePref);
+        (void)openfalcon::saveTouchModePref(canon, mProfile);
+        if (mSession && mSession->domBridge) {
+            mSession->domBridge->setTouchModePref(mTouchModePref);
+        }
+        for (const auto &bg : mBackgroundSessions) {
+            if (bg && bg->domBridge) {
+                bg->domBridge->setTouchModePref(mTouchModePref);
+            }
+        }
+        mSubTouchPipe.setProfile(resolveEffectiveTouchProfile());
+        mWindow.markDirty();
+    }
+
     std::string mActiveProfilePath;
     pid_t mActiveSubEnginePid = 0;
     std::string mActiveSubEngineSockPath;
@@ -12224,6 +12609,27 @@ extern "C" __attribute__((visibility("default"))) int falcon_entry(int argc, cha
         appendColonEnvUnique("LD_LIBRARY_PATH", "/oem/YoudaoDictPen/output/libs");
     }
 #endif
+    bool earlySubEngine = false;
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] && std::strcmp(argv[i], "--subengine") == 0) {
+            earlySubEngine = true;
+            break;
+        }
+    }
+    const char *ldPreloadEnv = std::getenv("LD_PRELOAD");
+    scrubStartupInheritedFds(ldPreloadEnv && ldPreloadEnv[0]);
+    if (!earlySubEngine) {
+        setSelfOomScoreAdj(-300);
+        static std::once_flag sAtForkFlag;
+        std::call_once(sAtForkFlag, []() {
+            (void)::pthread_atfork(nullptr, nullptr, +[]() {
+                setSelfOomScoreAdj(0);
+            });
+        });
+    } else {
+        setSelfOomScoreAdj(400);
+    }
+
     g_quitWakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     struct sigaction sa{};
     sa.sa_handler = onSignal;

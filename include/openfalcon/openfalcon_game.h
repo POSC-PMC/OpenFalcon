@@ -48,6 +48,7 @@ enum {
     OF_GAME_IPC_IME_OPEN_REQUEST  = 5u,
     OF_GAME_IPC_IME_CLOSE_REQUEST = 6u,
     OF_GAME_IPC_SET_IMMERSIVE     = 9u,
+    OF_GAME_IPC_SET_TOUCH_PROFILE = 10u,
 
     OF_GAME_IPC_TOUCH_EVENT       = 100u,
     OF_GAME_IPC_NAVIGATE_BACK     = 101u,
@@ -65,6 +66,13 @@ typedef enum OfGameTouchPhase {
     OF_GAME_TOUCH_UP     = 2,
     OF_GAME_TOUCH_CANCEL = 3
 } OfGameTouchPhase;
+
+typedef enum OfGameTouchProfile {
+    OF_GAME_TOUCH_PROFILE_AUTO     = 0,
+    OF_GAME_TOUCH_PROFILE_STANDARD = 1,
+    OF_GAME_TOUCH_PROFILE_UI       = 2,
+    OF_GAME_TOUCH_PROFILE_GAMEPLAY = 3
+} OfGameTouchProfile;
 
 typedef enum OfGameEventType {
     OF_GAME_EVENT_NONE           = 0,
@@ -170,6 +178,7 @@ typedef struct OfGameContext {
     bool visible;
     bool rotate180;
     bool shutdownRequested;
+    uint32_t touchProfile;
 
 #ifdef OF_GAME_ENABLE_EGL
     void *eglHandle;
@@ -349,6 +358,7 @@ static inline bool of_game_init(void) {
     ctx->rotate180 = (__atomic_load_n(&ctx->hdr->rotate180, __ATOMIC_ACQUIRE) != 0);
     ctx->visible = true;
     ctx->shutdownRequested = false;
+    ctx->touchProfile = OF_GAME_TOUCH_PROFILE_AUTO;
 
     if (ctx->audioFd >= 0) {
         struct stat ast;
@@ -572,6 +582,18 @@ static inline void of_game_request_exit(void) {
     msg.type = OF_GAME_IPC_NAV_REQUEST;
     msg.param0 = 1u; /* forceClose */
     (void)of_game_send_ipc(&msg);
+}
+
+static inline bool of_game_set_touch_profile(OfGameTouchProfile profile) {
+    OfGameContext *ctx = of_game_global_ctx();
+    uint32_t p = (uint32_t)profile;
+    if (ctx->touchProfile == p && ctx->ipcFd < 0) return false;
+    ctx->touchProfile = p;
+    OfGameIpcMsg msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.type = OF_GAME_IPC_SET_TOUCH_PROFILE;
+    msg.param0 = p;
+    return of_game_send_ipc(&msg);
 }
 
 static inline size_t of_game_audio_available_frames(void) {

@@ -39,6 +39,7 @@ public:
 
     void appendPollFds(std::vector<struct pollfd> &pfds) const;
     void processPollEvents(const std::vector<struct pollfd> &pfds, size_t startIdx);
+    int64_t checkTouchTimers(int64_t nowMs);
 
     std::string rendererName() const;
     int64_t lastFrameUs() const { return mLastFrameUs; }
@@ -156,6 +157,7 @@ private:
         bool rawYIsSynthetic = false;
         int lastRawX = 0;
         int lastRawY = 0;
+        int64_t synthHoldUntilMs = 0;
     };
     EvdevSlotState mEvdevSlots[5]{};
     int mEvdevMinX = 0;

@@ -60,6 +60,9 @@ struct SystemSessionHooks {
     std::function<void(const std::string &serviceKey, bool connected)> notifyServiceLinkState;
     std::function<std::string()> getShellMode;
     std::function<bool(const std::string &mode)> setShellMode;
+    std::function<std::string()> getTouchMode;
+    std::function<bool(const std::string &mode)> setTouchMode;
+    std::function<std::string()> getEffectiveTouchProfile;
     std::function<ShellConfigSnapshot()> getShellConfig;
     std::function<bool(const std::string &appId, bool activateNow)> selectHomeApp;
     std::function<bool(const std::string &appId)> selectSysUiApp;

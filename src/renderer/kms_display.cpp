@@ -1215,10 +1215,9 @@ void KmsDisplayBackend::drainEvdevEvents() {
                             if (mTouchRingCount < kTouchRingCap) ++mTouchRingCount;
                         }
                         if (st.down) {
-                            st.down = false;
+                            // Keep active real finger alive across stock keep-awake synthetic taps
+                            st.synthHoldUntilMs = evMs + 180;
                             havePendingMove[s] = false;
-                            emitMappedTouch(syncPendingUp[s] ? TouchPhase::Up : TouchPhase::Cancel,
-                                            st.lastRawX, st.lastRawY, evMs, static_cast<uint32_t>(s));
                         }
                         if (syncPendingUp[s] && !st.down) {
                             st.syntheticFrame = false;
@@ -1231,8 +1230,21 @@ void KmsDisplayBackend::drainEvdevEvents() {
                         syncPendingUp[s] = false;
                         continue;
                     }
+                    if (st.down && st.synthHoldUntilMs > 0) {
+                        st.synthHoldUntilMs = 0;
+                        if (syncPendingDown[s]) {
+                            syncPendingDown[s] = false;
+                            if (st.hasCoords && !syncPendingUp[s]) {
+                                havePendingMove[s] = true;
+                                pendingMoveX[s] = st.lastRawX;
+                                pendingMoveY[s] = st.lastRawY;
+                                pendingMoveMs[s] = evMs;
+                            }
+                        }
+                    }
                     if (syncPendingDown[s] && !st.down) {
                         st.down = true;
+                        st.synthHoldUntilMs = 0;
                         syncPendingDown[s] = false;
                         havePendingMove[s] = false;
                         emitMappedTouch(TouchPhase::Down, st.lastRawX, st.lastRawY, evMs, static_cast<uint32_t>(s));
@@ -1242,6 +1254,7 @@ void KmsDisplayBackend::drainEvdevEvents() {
                             havePendingMove[s] = false;
                         }
                         st.down = false;
+                        st.synthHoldUntilMs = 0;
                         syncPendingUp[s] = false;
                         emitMappedTouch(TouchPhase::Up, st.lastRawX, st.lastRawY, evMs, static_cast<uint32_t>(s));
                     } else if (st.down && st.hasCoords) {
@@ -1299,6 +1312,31 @@ void KmsDisplayBackend::processPollEvents(const std::vector<struct pollfd> &pfds
             else drainEvdevEvents();
         }
     }
+}
+
+int64_t KmsDisplayBackend::checkTouchTimers(int64_t nowMs) {
+    int64_t best = -1;
+    for (int s = 0; s < 5; ++s) {
+        auto &st = mEvdevSlots[s];
+        if (st.down && st.synthHoldUntilMs > 0) {
+            if (nowMs >= st.synthHoldUntilMs) {
+                st.down = false;
+                st.synthHoldUntilMs = 0;
+                st.hasCoords = false;
+                st.syntheticFrame = false;
+                emitMappedTouch(TouchPhase::Up, st.lastRawX, st.lastRawY, nowMs, static_cast<uint32_t>(s));
+            } else {
+                int64_t rem = st.synthHoldUntilMs - nowMs;
+                if (best < 0 || rem < best) best = rem;
+            }
+        }
+    }
+    bool anyDown = false;
+    for (int s = 0; s < 5; ++s) {
+        if (mEvdevSlots[s].down) { anyDown = true; break; }
+    }
+    mTouchDown = anyDown;
+    return best;
 }
 
 std::string KmsDisplayBackend::rendererName() const {

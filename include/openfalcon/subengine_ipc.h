@@ -38,6 +38,7 @@ enum class OfSubMsgType : uint32_t {
     ChannelRpcReq   = 7,
     GuardrailEvent  = 8, // param0=action(0=blocked,1=sanitized,2=warned), appId=app, text="category|api|target|reason"
     SetImmersiveMode = 9, // param0=active(0/1)
+    SetTouchProfile = 10, // param0=0(Auto),1(Standard),2(GameUi),3(GamePlay)
 
     // Host -> Child
     TouchEvent      = 100, // param0=TouchPhase, param1=pointerSlot

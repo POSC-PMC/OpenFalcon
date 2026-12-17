@@ -672,4 +672,10 @@ if(NOT CMAKE_CROSSCOMPILING)
         src/renderer/font_manager.cpp
     )
     target_link_libraries(ime_engine_test PRIVATE googlepinyin_core cairo freetype fontconfig m pthread)
+
+    # 8. Multi-slot dynamic touch conditioning unit test
+    add_executable(touch_filter_test
+        src/runtime/touch_filter_test.cpp
+    )
+    target_link_libraries(touch_filter_test PRIVATE m)
 endif()

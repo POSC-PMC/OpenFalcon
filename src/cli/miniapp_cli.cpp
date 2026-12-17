@@ -87,6 +87,7 @@ void printUsage() {
         "  touch <down|move|up|cancel> <x> <y> [slot] Inject raw multi-touch slot event\n"
         "  swipe <x1> <y1> <x2> <y2> Inject logical viewport swipe\n"
         "  grip [left|right]         Query or set pen grip hand (180-deg screen + OCR stitch)\n"
+        "  touch-mode [auto|standard|game] Query or switch dynamic touch algorithm profile\n"
         "  memoryUsage               Query QuickJS and process memory statistics\n"
         "  trimImageCache            Trim decoded image cache and run GC\n"
         "  dumpDom                   Dump active Flexbox DOM layout tree as JSON\n"
@@ -372,6 +373,12 @@ int main(int argc, char **argv) {
         if (!filter.empty()) body += ",\"filter\":\"" + jsonEsc(filter) + "\"";
         if (recursive) body += ",\"recursive\":true";
         body += "}";
+    } else if (cmd == "touch-mode" || cmd == "touchMode") {
+        uri = "/touchMode";
+        std::string mode = pickArg(2);
+        if (!mode.empty()) {
+            body = "{\"mode\":\"" + jsonEsc(mode) + "\"}";
+        }
     } else if (cmd == "guardrail") {
         uri = "/guardrail";
         std::string sub = (argStart + 1 < argc && argv[argStart + 1][0] != '-') ? argv[argStart + 1] : "status";

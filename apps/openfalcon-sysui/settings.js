@@ -93,7 +93,9 @@ export default {
         guardrailInterceptCount: 0,
         guardrailWarnCount: 0,
         shellMode: "openfalcon",
-        stockShellAvailable: true
+        stockShellAvailable: true,
+        touchMode: "auto",
+        effectiveTouchProfile: "standard"
       },
       shellConfig: {
         shellMode: "openfalcon",
@@ -246,6 +248,16 @@ export default {
       $falcon.toast(
         (hand === "right" ? "已切至右手握持" : "已切至左手握持") +
         (rot === 180 ? " (翻转 180°)" : "")
+      );
+    },
+    setTouchMode(mode) {
+      if (!ofMod.setTouchMode) return;
+      ofMod.setTouchMode(mode);
+      this.reloadSnapshotOnly();
+      $falcon.toast(
+        mode === "standard"
+          ? "已设为日常防误触模式"
+          : (mode === "game" ? "已设为全局高灵敏触控" : "已设为自动触控 (游戏灵敏 / 日常防误触)")
       );
     },
     setGlobalGuardMode(mode) {
@@ -633,6 +645,34 @@ export default {
                 style: m.chipStyle,
                 on: { click: () => this.toggleSpeakerOverride() }
               }, [h("text", { staticClass: [route.manualSpeakerOverride ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, [route.manualSpeakerOverride ? "扬声器中" : "切回BT"])]) : null
+            ])
+          ])
+        ]),
+        h("div", { key: "touch_mode", staticClass: ["card"], style: m.cardStyle }, [
+          h("div", { staticClass: ["rowBetween"] }, [
+            h("div", { staticClass: ["colText"], style: m.colTextStyle }, [
+              h("text", { staticClass: ["title"], style: m.titleStyle }, ["触控算法与游戏防断触"]),
+              h("text", { staticClass: ["sub"], style: m.subStyle }, [
+                "当前生效: " + (
+                  s.effectiveTouchProfile === "game_play"
+                    ? "游戏局内高灵敏"
+                    : (s.effectiveTouchProfile === "game_ui" ? "游戏界面防脱手" : "日常稳重防误触")
+                )
+              ])
+            ]),
+            h("div", { staticClass: ["btnRow"], style: m.btnRowStyle }, [
+              ...[
+                { id: "auto", label: "自动(推荐)" },
+                { id: "standard", label: "日常防误触" },
+                { id: "game", label: "游戏高灵敏" }
+              ].map((opt) => {
+                const active = (s.touchMode || "auto") === opt.id;
+                return h("div", {
+                  staticClass: [active ? "chipActive" : "chip"],
+                  style: m.chipStyle,
+                  on: { click: () => this.setTouchMode(opt.id) }
+                }, [h("text", { staticClass: [active ? "chipTxtDark" : "chipTxt"], style: m.chipTxtStyle }, [opt.label])]);
+              })
             ])
           ])
         ])

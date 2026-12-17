@@ -1005,9 +1005,11 @@ struct TouchTracker {
         uint32_t baseWlTime = 0;
         int64_t baseMonoMs = 0;
         int64_t lastEventMs = 0;
+        int64_t synthHoldUntilMs = 0;
         bool hasTimeAnchor = false;
         bool downPending = false;
         bool motionPending = false;
+        bool holdingSynthUp = false;
 
         int64_t anchorDownTime(uint32_t wlTime) {
             baseWlTime = wlTime;
@@ -1032,9 +1034,11 @@ struct TouchTracker {
         void reset() {
             active = false;
             id = -1;
+            synthHoldUntilMs = 0;
             hasTimeAnchor = false;
             downPending = false;
             motionPending = false;
+            holdingSynthUp = false;
         }
     };
 
@@ -1042,7 +1046,18 @@ struct TouchTracker {
 
     int findSlotById(int32_t id) const {
         for (uint32_t i = 0; i < kOfMaxTouchSlots; ++i) {
-            if (slots[i].active && slots[i].id == id) return static_cast<int>(i);
+            if (slots[i].active && !slots[i].holdingSynthUp && slots[i].id == id) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    int findHeldSynthSlotNear(double sx, double sy, int64_t nowMs) const {
+        for (uint32_t i = 0; i < kOfMaxTouchSlots; ++i) {
+            const auto &s = slots[i];
+            if (s.active && s.holdingSynthUp && nowMs <= s.synthHoldUntilMs &&
+                std::hypot(sx - s.lastX, sy - s.lastY) <= 32.0) {
+                return static_cast<int>(i);
+            }
         }
         return -1;
     }
@@ -1082,6 +1097,19 @@ void touchDown(void *data, struct wl_touch *, uint32_t, uint32_t time, struct wl
     double sx = wl_fixed_to_double(x);
     double sy = wl_fixed_to_double(y);
     if (isSyntheticKeepAwakePoint(win, sx, sy)) return;
+    int64_t nowMs = std::max<int64_t>(1, monotonicMs());
+    int heldSlot = g_touch.findHeldSynthSlotNear(sx, sy, nowMs);
+    if (heldSlot >= 0) {
+        auto &s = g_touch.slots[heldSlot];
+        s.id = id;
+        s.holdingSynthUp = false;
+        s.synthHoldUntilMs = 0;
+        s.lastX = sx;
+        s.lastY = sy;
+        s.mapWlTime(time);
+        s.motionPending = true;
+        return;
+    }
     int slotIdx = g_touch.allocSlotForId(id);
     if (slotIdx < 0) return;
     auto &s = g_touch.slots[slotIdx];
@@ -1096,6 +1124,15 @@ void touchUp(void *data, struct wl_touch *, uint32_t, uint32_t time, int32_t id)
     int slotIdx = g_touch.findSlotById(id);
     if (slotIdx < 0) return;
     auto &s = g_touch.slots[slotIdx];
+    int64_t nowMs = std::max<int64_t>(1, monotonicMs());
+    if (!s.downPending && s.synthHoldUntilMs > 0 && nowMs <= s.synthHoldUntilMs) {
+        s.mapWlTime(time);
+        s.holdingSynthUp = true;
+        s.id = -1;
+        s.motionPending = false;
+        s.synthHoldUntilMs = nowMs + 55;
+        return;
+    }
     bool needDown = s.downPending;
     double lx = s.lastX;
     double ly = s.lastY;
@@ -1115,8 +1152,12 @@ void touchMotion(void *data, struct wl_touch *, uint32_t time, int32_t id, wl_fi
     if (slotIdx < 0) return;
     double sx = wl_fixed_to_double(x);
     double sy = wl_fixed_to_double(y);
-    if (isSyntheticKeepAwakePoint(win, sx, sy)) return;
+    if (isSyntheticKeepAwakePoint(win, sx, sy)) {
+        g_touch.slots[slotIdx].synthHoldUntilMs = std::max<int64_t>(1, monotonicMs()) + 140;
+        return;
+    }
     auto &s = g_touch.slots[slotIdx];
+    s.synthHoldUntilMs = 0;
     s.lastX = sx;
     s.lastY = sy;
     s.mapWlTime(time);
@@ -2083,10 +2124,9 @@ void WlCairoWindow::drainWaylandEvdevEvents() {
                     const bool isSynthSlot = st.syntheticFrame || st.rawXIsSynthetic || st.rawYIsSynthetic;
                     if (isSynthSlot) {
                         if (st.down) {
-                            st.down = false;
+                            // Keep active real finger alive across stock keep-awake synthetic taps
+                            st.synthHoldUntilMs = evMs + 180;
                             havePendingMove[s] = false;
-                            emitMappedWaylandEvdevTouch(syncPendingUp[s] ? TouchPhase::Up : TouchPhase::Cancel,
-                                                        st.lastRawX, st.lastRawY, evMs, s);
                         }
                         if (syncPendingUp[s] && !st.down) st.syntheticFrame = false;
                         else if (!syncPendingDown[s]) st.syntheticFrame = false;
@@ -2097,13 +2137,28 @@ void WlCairoWindow::drainWaylandEvdevEvents() {
                         syncPendingUp[s] = false;
                         continue;
                     }
+                    if (st.down && st.synthHoldUntilMs > 0) {
+                        st.synthHoldUntilMs = 0;
+                        if (syncPendingDown[s]) {
+                            syncPendingDown[s] = false;
+                            explicitBtnTouchDown[s] = false;
+                            if (st.hasCoords && !syncPendingUp[s]) {
+                                havePendingMove[s] = true;
+                                pendingMoveX[s] = st.lastRawX;
+                                pendingMoveY[s] = st.lastRawY;
+                                pendingMoveMs[s] = evMs;
+                            }
+                        }
+                    }
                     if (syncPendingDown[s] && st.down && (explicitBtnTouchDown[s] || !syncPendingUp[s])) {
                         st.down = false;
+                        st.synthHoldUntilMs = 0;
                         havePendingMove[s] = false;
                         emitMappedWaylandEvdevTouch(TouchPhase::Cancel, st.lastRawX, st.lastRawY, evMs, s);
                     }
                     if (syncPendingDown[s] && !st.down) {
                         st.down = true;
+                        st.synthHoldUntilMs = 0;
                         syncPendingDown[s] = false;
                         havePendingMove[s] = false;
                         emitMappedWaylandEvdevTouch(TouchPhase::Down, st.lastRawX, st.lastRawY, evMs, s);
@@ -2114,6 +2169,7 @@ void WlCairoWindow::drainWaylandEvdevEvents() {
                             havePendingMove[s] = false;
                         }
                         st.down = false;
+                        st.synthHoldUntilMs = 0;
                         syncPendingUp[s] = false;
                         emitMappedWaylandEvdevTouch(TouchPhase::Up, st.lastRawX, st.lastRawY, evMs, s);
                     } else if (!syncPendingDown[s] && !syncPendingUp[s] && st.down && st.hasCoords) {
@@ -2457,6 +2513,59 @@ void WlCairoWindow::processPollEvents(const std::vector<struct pollfd> &pfds, si
 #endif
 }
 
+int64_t WlCairoWindow::checkTouchTimers(int64_t nowMs) {
+    int64_t best = -1;
+    auto mergeWait = [&](int64_t dueMs) {
+        if (dueMs <= 0) return;
+        int64_t rem = (dueMs > nowMs) ? (dueMs - nowMs) : 0;
+        if (best < 0 || rem < best) best = rem;
+    };
+#if defined(OF_DISPLAY_KMS)
+    if (mKms) {
+        int64_t kmsWait = mKms->checkTouchTimers(nowMs);
+        if (kmsWait >= 0 && (best < 0 || kmsWait < best)) best = kmsWait;
+    }
+#elif defined(OF_DISPLAY_WAYLAND)
+    for (uint32_t s = 0; s < kOfMaxTouchSlots; ++s) {
+        auto &st = mWlEvdevSlots[s];
+        if (st.down && st.synthHoldUntilMs > 0) {
+            if (nowMs >= st.synthHoldUntilMs) {
+                st.down = false;
+                st.synthHoldUntilMs = 0;
+                st.hasCoords = false;
+                st.syntheticFrame = false;
+                emitMappedWaylandEvdevTouch(TouchPhase::Up, st.lastRawX, st.lastRawY, nowMs, s);
+            } else {
+                mergeWait(st.synthHoldUntilMs);
+            }
+        }
+    }
+    bool anyWlDown = false;
+    for (uint32_t s = 0; s < kOfMaxTouchSlots; ++s) {
+        if (mWlEvdevSlots[s].down) { anyWlDown = true; break; }
+    }
+    mWlTouchDown = anyWlDown;
+
+    for (uint32_t i = 0; i < kOfMaxTouchSlots; ++i) {
+        auto &slot = g_touch.slots[i];
+        if (slot.active && slot.holdingSynthUp) {
+            if (nowMs >= slot.synthHoldUntilMs) {
+                double lx = slot.lastX;
+                double ly = slot.lastY;
+                slot.reset();
+                onSurfaceInput(TouchPhase::Up, lx, ly, nowMs, i);
+            } else {
+                mergeWait(slot.synthHoldUntilMs);
+            }
+        }
+    }
+#else
+    (void)nowMs;
+    (void)mergeWait;
+#endif
+    return best;
+}
+
 void WlCairoWindow::setScreenPower(bool on) {
 #if defined(OF_DISPLAY_KMS)
     if (mKms) mKms->setScreenPower(on);
@@ -2466,6 +2575,7 @@ void WlCairoWindow::setScreenPower(bool on) {
         for (uint32_t s = 0; s < kOfMaxTouchSlots; ++s) {
             if (mWlEvdevSlots[s].down) {
                 mWlEvdevSlots[s].down = false;
+                mWlEvdevSlots[s].synthHoldUntilMs = 0;
                 mWlEvdevSlots[s].hasCoords = false;
                 mWlEvdevSlots[s].syntheticFrame = false;
                 emitMappedWaylandEvdevTouch(TouchPhase::Cancel, mWlEvdevSlots[s].lastRawX, mWlEvdevSlots[s].lastRawY, monotonicMs(), s);

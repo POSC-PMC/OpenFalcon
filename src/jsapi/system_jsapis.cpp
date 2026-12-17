@@ -11,6 +11,7 @@
 #include "openfalcon/media_session.h"
 #include "openfalcon/notification_center.h"
 #include "openfalcon/platform_config.h"
+#include "openfalcon/posix_path_utils.h"
 #include "openfalcon/sfx_mixer.h"
 #include "openfalcon/vhal.h"
 #if defined(OF_WITH_BUILTIN_HW_JSAPIS)
@@ -3901,17 +3902,34 @@ static JSValue buildStatObject(JSContext *ctx, const std::string &path, bool *ou
         *outOk = false;
         return JS_UNDEFINED;
     }
+    struct stat lst{};
+    const bool isLink = (::lstat(path.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode));
     *outOk = true;
     JSValue obj = JS_NewObject(ctx);
-    double mtimeMs = static_cast<double>(st.st_mtime) * 1000.0;
-    double ctimeMs = static_cast<double>(st.st_ctime) * 1000.0;
-    JS_SetPropertyStr(ctx, obj, "size", JS_NewInt64(ctx, static_cast<int64_t>(st.st_size)));
+    const double atimeMs = static_cast<double>(st.st_atim.tv_sec) * 1000.0 +
+                           static_cast<double>(st.st_atim.tv_nsec) / 1000000.0;
+    const double mtimeMs = static_cast<double>(st.st_mtim.tv_sec) * 1000.0 +
+                           static_cast<double>(st.st_mtim.tv_nsec) / 1000000.0;
+    const double ctimeMs = static_cast<double>(st.st_ctim.tv_sec) * 1000.0 +
+                           static_cast<double>(st.st_ctim.tv_nsec) / 1000000.0;
+    JS_SetPropertyStr(ctx, obj, "dev", JS_NewFloat64(ctx, static_cast<double>(st.st_dev)));
+    JS_SetPropertyStr(ctx, obj, "ino", JS_NewFloat64(ctx, static_cast<double>(st.st_ino)));
     JS_SetPropertyStr(ctx, obj, "mode", JS_NewInt32(ctx, static_cast<int32_t>(st.st_mode)));
+    JS_SetPropertyStr(ctx, obj, "nlink", JS_NewFloat64(ctx, static_cast<double>(st.st_nlink)));
+    JS_SetPropertyStr(ctx, obj, "uid", JS_NewInt64(ctx, static_cast<int64_t>(st.st_uid)));
+    JS_SetPropertyStr(ctx, obj, "gid", JS_NewInt64(ctx, static_cast<int64_t>(st.st_gid)));
+    JS_SetPropertyStr(ctx, obj, "rdev", JS_NewFloat64(ctx, static_cast<double>(st.st_rdev)));
+    JS_SetPropertyStr(ctx, obj, "size", JS_NewInt64(ctx, static_cast<int64_t>(st.st_size)));
+    JS_SetPropertyStr(ctx, obj, "blocks", JS_NewInt64(ctx, static_cast<int64_t>(st.st_blocks)));
+    JS_SetPropertyStr(ctx, obj, "blksize", JS_NewInt64(ctx, static_cast<int64_t>(st.st_blksize)));
     JS_SetPropertyStr(ctx, obj, "mtime", JS_NewInt64(ctx, static_cast<int64_t>(st.st_mtime)));
+    JS_SetPropertyStr(ctx, obj, "atimeMs", JS_NewFloat64(ctx, atimeMs));
     JS_SetPropertyStr(ctx, obj, "mtimeMs", JS_NewFloat64(ctx, mtimeMs));
     JS_SetPropertyStr(ctx, obj, "ctimeMs", JS_NewFloat64(ctx, ctimeMs));
+    JS_SetPropertyStr(ctx, obj, "birthtimeMs", JS_NewFloat64(ctx, ctimeMs));
     JS_SetPropertyStr(ctx, obj, "isFile", JS_NewBool(ctx, S_ISREG(st.st_mode)));
     JS_SetPropertyStr(ctx, obj, "isDirectory", JS_NewBool(ctx, S_ISDIR(st.st_mode)));
+    JS_SetPropertyStr(ctx, obj, "isSymbolicLink", JS_NewBool(ctx, isLink));
     return obj;
 }
 
@@ -3942,20 +3960,86 @@ static bool isUserStorageRootDir(const std::string &resolvedPath) {
     return clean == userRoot;
 }
 
-JSValue js_fs_readdirSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+static bool isWithFileTypesOpt(JSContext *ctx, int argc, JSValueConst *argv) {
+    if (argc < 2 || !JS_IsObject(argv[1])) return false;
+    JSValue v = JS_GetPropertyStr(ctx, argv[1], "withFileTypes");
+    bool res = (JS_ToBool(ctx, v) > 0);
+    JS_FreeValue(ctx, v);
+    return res;
+}
+
+static int resolveDirentType(const std::string &dirPath, const struct dirent *ent) {
+    if (!ent) return DT_UNKNOWN;
+    if (ent->d_type != DT_UNKNOWN) return ent->d_type;
+    struct stat lst{};
+    if (::lstat((dirPath + "/" + ent->d_name).c_str(), &lst) != 0) return DT_UNKNOWN;
+    switch (lst.st_mode & S_IFMT) {
+    case S_IFREG: return DT_REG;
+    case S_IFDIR: return DT_DIR;
+    case S_IFLNK: return DT_LNK;
+    case S_IFBLK: return DT_BLK;
+    case S_IFCHR: return DT_CHR;
+    case S_IFIFO: return DT_FIFO;
+    case S_IFSOCK: return DT_SOCK;
+    default: return DT_UNKNOWN;
+    }
+}
+
+static JSValue js_fs_dirent_isType(JSContext *ctx, JSValueConst thisVal, int, JSValueConst *, int magic) {
+    JSValue dtVal = JS_GetPropertyStr(ctx, thisVal, "__of_dtype");
+    int32_t dt = DT_UNKNOWN;
+    JS_ToInt32(ctx, &dt, dtVal);
+    JS_FreeValue(ctx, dtVal);
+    return JS_NewBool(ctx, dt == magic);
+}
+
+static JSValue makeDirentObject(JSContext *ctx, const char *name, int dtype) {
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "name", JS_NewString(ctx, name ? name : ""));
+    JS_DefinePropertyValueStr(ctx, obj, "__of_dtype", JS_NewInt32(ctx, dtype), 0);
+    static const struct {
+        const char *name;
+        int dt;
+    } kDirentMethods[] = {
+        {"isBlockDevice", DT_BLK},
+        {"isCharacterDevice", DT_CHR},
+        {"isDirectory", DT_DIR},
+        {"isFIFO", DT_FIFO},
+        {"isFile", DT_REG},
+        {"isSocket", DT_SOCK},
+        {"isSymbolicLink", DT_LNK},
+    };
+    for (const auto &m : kDirentMethods) {
+        JS_SetPropertyStr(ctx, obj, m.name,
+                          JS_NewCFunctionMagic(ctx, js_fs_dirent_isType, m.name, 0,
+                                               JS_CFUNC_generic_magic, m.dt));
+    }
+    return obj;
+}
+
+static JSValue collectReaddirArray(JSContext *ctx, const std::string &dirPath, DIR *d, bool withFileTypes) {
+    const bool filterStorageRoot = isUserStorageRootDir(dirPath);
     JSValue arr = JS_NewArray(ctx);
-    if (argc < 1) return arr;
-    std::string p = resolveFsPath(ctx, extractFsPathArg(ctx, argv[0]), false);
-    const bool filterStorageRoot = isUserStorageRootDir(p);
-    DIR *d = p.empty() ? nullptr : ::opendir(p.c_str());
-    if (!d) return arr;
     uint32_t idx = 0;
     struct dirent *ent = nullptr;
     while ((ent = ::readdir(d)) != nullptr) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
         if (filterStorageRoot && isBlockedUserStorageTopEntry(ent->d_name)) continue;
-        JS_SetPropertyUint32(ctx, arr, idx++, JS_NewString(ctx, ent->d_name));
+        JSValue item = withFileTypes
+            ? makeDirentObject(ctx, ent->d_name, resolveDirentType(dirPath, ent))
+            : JS_NewString(ctx, ent->d_name);
+        JS_SetPropertyUint32(ctx, arr, idx++, item);
     }
+    return arr;
+}
+
+JSValue js_fs_readdirSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_NewArray(ctx);
+    std::string p = resolveFsPath(ctx, extractFsPathArg(ctx, argv[0]), false);
+    const bool withFileTypes = isWithFileTypesOpt(ctx, argc, argv);
+    DIR *d = p.empty() ? nullptr : ::opendir(p.c_str());
+    if (!d) return JS_NewArray(ctx);
+    JSValue arr = collectReaddirArray(ctx, p, d, withFileTypes);
     ::closedir(d);
     return arr;
 }
@@ -3964,17 +4048,10 @@ JSValue js_fs_readdir(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv
     if (argc < 1) return makeRejectedPromise(ctx, "readdir: missing path");
     std::string raw = extractFsPathArg(ctx, argv[0]);
     std::string p = resolveFsPath(ctx, raw, false);
-    const bool filterStorageRoot = isUserStorageRootDir(p);
+    const bool withFileTypes = isWithFileTypesOpt(ctx, argc, argv);
     DIR *d = p.empty() ? nullptr : ::opendir(p.c_str());
     if (!d) return makeRejectedPromise(ctx, "ENOENT: cannot open directory: " + raw);
-    JSValue arr = JS_NewArray(ctx);
-    uint32_t idx = 0;
-    struct dirent *ent = nullptr;
-    while ((ent = ::readdir(d)) != nullptr) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        if (filterStorageRoot && isBlockedUserStorageTopEntry(ent->d_name)) continue;
-        JS_SetPropertyUint32(ctx, arr, idx++, JS_NewString(ctx, ent->d_name));
-    }
+    JSValue arr = collectReaddirArray(ctx, p, d, withFileTypes);
     ::closedir(d);
     return makeResolvedPromise(ctx, arr);
 }
@@ -4026,7 +4103,8 @@ JSValue js_fs_readFile(JSContext *ctx, JSValueConst, int argc, JSValueConst *arg
     return makeResolvedPromise(ctx, out);
 }
 
-static bool writeFileImpl(JSContext *ctx, int argc, JSValueConst *argv, std::string &errOut) {
+static bool writeFileImpl(JSContext *ctx, int argc, JSValueConst *argv, std::string &errOut,
+                          bool forceAppend = false) {
     if (argc < 2) { errOut = "writeFile: missing arguments"; return false; }
     std::string raw = extractFsPathArg(ctx, argv[0]);
     std::string p = resolveFsPath(ctx, raw, true);
@@ -4034,8 +4112,8 @@ static bool writeFileImpl(JSContext *ctx, int argc, JSValueConst *argv, std::str
         errOut = "EACCES: invalid write path: " + raw;
         return false;
     }
-    bool append = false;
-    if (argc >= 3) {
+    bool append = forceAppend;
+    if (!append && argc >= 3) {
         if (JS_IsString(argv[2])) {
             const char *m = JS_ToCString(ctx, argv[2]);
             if (m) { append = (strcmp(m, "a") == 0 || strcmp(m, "a+") == 0 || strcmp(m, "append") == 0); JS_FreeCString(ctx, m); }
@@ -4069,12 +4147,23 @@ static bool writeFileImpl(JSContext *ctx, int argc, JSValueConst *argv, std::str
 
 JSValue js_fs_writeFileSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     std::string err;
-    return JS_NewBool(ctx, writeFileImpl(ctx, argc, argv, err));
+    return JS_NewBool(ctx, writeFileImpl(ctx, argc, argv, err, false));
 }
 
 JSValue js_fs_writeFile(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     std::string err;
-    if (!writeFileImpl(ctx, argc, argv, err)) return makeRejectedPromise(ctx, err);
+    if (!writeFileImpl(ctx, argc, argv, err, false)) return makeRejectedPromise(ctx, err);
+    return makeResolvedPromise(ctx, JS_TRUE);
+}
+
+JSValue js_fs_appendFileSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string err;
+    return JS_NewBool(ctx, writeFileImpl(ctx, argc, argv, err, true));
+}
+
+JSValue js_fs_appendFile(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string err;
+    if (!writeFileImpl(ctx, argc, argv, err, true)) return makeRejectedPromise(ctx, err);
     return makeResolvedPromise(ctx, JS_TRUE);
 }
 
@@ -4146,9 +4235,24 @@ JSValue js_fs_rename(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv)
 static bool copyFileImpl(JSContext *ctx, int argc, JSValueConst *argv, std::string &errOut) {
     if (argc < 2) { errOut = "copyFile: missing arguments"; return false; }
     std::string srcP = resolveFsPath(ctx, extractFsPathArg(ctx, argv[0]), false);
-    std::string dstP = resolveFsPath(ctx, extractFsPathArg(ctx, argv[1]), true);
+    std::string dstRaw = extractFsPathArg(ctx, argv[1]);
+    std::string dstP = resolveFsPath(ctx, dstRaw, true);
     if (srcP.empty() || dstP.empty() || !ensureParentDirPosix(dstP)) {
         errOut = "EACCES: invalid copyFile path";
+        return false;
+    }
+    bool allowOverwrite = true;
+    if (argc >= 3 && !JS_IsUndefined(argv[2])) {
+        if (JS_IsBool(argv[2])) {
+            allowOverwrite = (JS_ToBool(ctx, argv[2]) > 0);
+        } else if (JS_IsNumber(argv[2])) {
+            int32_t flags = 0;
+            JS_ToInt32(ctx, &flags, argv[2]);
+            if ((flags & 1) != 0) allowOverwrite = false; // Node COPYFILE_EXCL
+        }
+    }
+    if (!allowOverwrite && ::access(dstP.c_str(), F_OK) == 0) {
+        errOut = "EEXIST: destination file already exists: " + dstRaw;
         return false;
     }
     std::ifstream ifs(srcP, std::ios::binary);
@@ -4268,23 +4372,179 @@ JSValue js_fs_writeRangeSync(JSContext *ctx, JSValueConst, int argc, JSValueCons
     return JS_NewInt64(ctx, written);
 }
 
-JSValue js_fs_statvfs(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    std::string raw = (argc >= 1) ? extractFsPathArg(ctx, argv[0]) : "data://";
-    if (raw.empty()) raw = "data://";
-    std::string p = resolveFsPath(ctx, raw, false);
-    if (p.empty()) p = "/userdisk";
+static JSValue buildStatfsObject(JSContext *ctx, const std::string &rawPath,
+                                 bool allowFallback, std::string &errOut) {
+    const bool hasExplicit = !rawPath.empty();
+    std::string p = resolveFsPath(ctx, hasExplicit ? rawPath : "data://", false);
+    if (p.empty() && allowFallback) p = "/userdisk";
     struct statvfs vfs{};
-    if (::statvfs(p.c_str(), &vfs) != 0) {
-        if (::statvfs("/userdisk", &vfs) != 0 && ::statvfs("/", &vfs) != 0) {
-            return JS_NULL;
+    if (p.empty() || ::statvfs(p.c_str(), &vfs) != 0) {
+        if (!allowFallback ||
+            (::statvfs("/userdisk", &vfs) != 0 && ::statvfs("/", &vfs) != 0)) {
+            errOut = std::string("can not statvfs ") + (p.empty() ? rawPath : p) +
+                     ", error: " + std::strerror(errno);
+            return JS_UNDEFINED;
         }
     }
     const double fr = static_cast<double>(vfs.f_frsize ? vfs.f_frsize : vfs.f_bsize);
+    const double totalBytes = static_cast<double>(vfs.f_blocks) * fr;
+    const double freeBytes = static_cast<double>(vfs.f_bfree) * fr;
+    const double availBytes = static_cast<double>(vfs.f_bavail) * fr;
     JSValue obj = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, obj, "totalBytes", JS_NewFloat64(ctx, static_cast<double>(vfs.f_blocks) * fr));
-    JS_SetPropertyStr(ctx, obj, "freeBytes", JS_NewFloat64(ctx, static_cast<double>(vfs.f_bfree) * fr));
-    JS_SetPropertyStr(ctx, obj, "availableBytes", JS_NewFloat64(ctx, static_cast<double>(vfs.f_bavail) * fr));
+    JS_SetPropertyStr(ctx, obj, "total", JS_NewFloat64(ctx, totalBytes));
+    JS_SetPropertyStr(ctx, obj, "free", JS_NewFloat64(ctx, freeBytes));
+    JS_SetPropertyStr(ctx, obj, "avail", JS_NewFloat64(ctx, availBytes));
+    JS_SetPropertyStr(ctx, obj, "bsize", JS_NewFloat64(ctx, fr));
+    JS_SetPropertyStr(ctx, obj, "blocks", JS_NewFloat64(ctx, static_cast<double>(vfs.f_blocks)));
+    JS_SetPropertyStr(ctx, obj, "bfree", JS_NewFloat64(ctx, static_cast<double>(vfs.f_bfree)));
+    JS_SetPropertyStr(ctx, obj, "bavail", JS_NewFloat64(ctx, static_cast<double>(vfs.f_bavail)));
+    JS_SetPropertyStr(ctx, obj, "totalBytes", JS_NewFloat64(ctx, totalBytes));
+    JS_SetPropertyStr(ctx, obj, "freeBytes", JS_NewFloat64(ctx, freeBytes));
+    JS_SetPropertyStr(ctx, obj, "availableBytes", JS_NewFloat64(ctx, availBytes));
     return obj;
+}
+
+JSValue js_fs_statvfs(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string raw = (argc >= 1) ? extractFsPathArg(ctx, argv[0]) : "";
+    std::string err;
+    JSValue obj = buildStatfsObject(ctx, raw, true, err);
+    return JS_IsUndefined(obj) ? JS_NULL : obj;
+}
+
+JSValue js_fs_statfsSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string raw = (argc >= 1) ? extractFsPathArg(ctx, argv[0]) : "";
+    std::string err;
+    JSValue obj = buildStatfsObject(ctx, raw, raw.empty(), err);
+    return JS_IsUndefined(obj) ? JS_NULL : obj;
+}
+
+JSValue js_fs_statfs(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string raw = (argc >= 1) ? extractFsPathArg(ctx, argv[0]) : "";
+    std::string err;
+    JSValue obj = buildStatfsObject(ctx, raw, raw.empty(), err);
+    if (JS_IsUndefined(obj)) return makeRejectedPromise(ctx, err);
+    return makeResolvedPromise(ctx, obj);
+}
+
+// ======================= "path" module =======================
+static std::vector<std::string> extractPathArgs(JSContext *ctx, int argc, JSValueConst *argv) {
+    std::vector<std::string> parts;
+    parts.reserve(static_cast<size_t>(std::max(0, argc)));
+    for (int i = 0; i < argc; ++i) {
+        if (JS_IsUndefined(argv[i]) || JS_IsNull(argv[i])) continue;
+        const char *s = JS_ToCString(ctx, argv[i]);
+        if (s) {
+            parts.emplace_back(s);
+            JS_FreeCString(ctx, s);
+        }
+    }
+    return parts;
+}
+
+JSValue js_path_join(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string out = pathutil::joinPosixPaths(extractPathArgs(ctx, argc, argv));
+    return JS_NewStringLen(ctx, out.data(), out.size());
+}
+
+JSValue js_path_dirname(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_NewString(ctx, ".");
+    const char *s = JS_ToCString(ctx, argv[0]);
+    std::string out = pathutil::dirnamePosixPath(s ? s : "");
+    if (s) JS_FreeCString(ctx, s);
+    return JS_NewStringLen(ctx, out.data(), out.size());
+}
+
+JSValue js_path_basename(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_NewString(ctx, "");
+    const char *s = JS_ToCString(ctx, argv[0]);
+    std::string raw(s ? s : "");
+    if (s) JS_FreeCString(ctx, s);
+    std::string ext;
+    if (argc >= 2 && JS_IsString(argv[1])) {
+        const char *es = JS_ToCString(ctx, argv[1]);
+        if (es) { ext = es; JS_FreeCString(ctx, es); }
+    }
+    std::string out = pathutil::basenamePosixPath(raw, ext);
+    return JS_NewStringLen(ctx, out.data(), out.size());
+}
+
+JSValue js_path_extname(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_NewString(ctx, "");
+    const char *s = JS_ToCString(ctx, argv[0]);
+    std::string out = pathutil::extnamePosixPath(s ? s : "");
+    if (s) JS_FreeCString(ctx, s);
+    return JS_NewStringLen(ctx, out.data(), out.size());
+}
+
+JSValue js_path_normalize(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_NewString(ctx, ".");
+    const char *s = JS_ToCString(ctx, argv[0]);
+    std::string out = pathutil::normalizePosixPath(s ? s : "");
+    if (s) JS_FreeCString(ctx, s);
+    return JS_NewStringLen(ctx, out.data(), out.size());
+}
+
+JSValue js_path_resolve(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string base = resolveFsPath(ctx, "", false);
+    std::string out = pathutil::resolvePosixPaths(extractPathArgs(ctx, argc, argv), base);
+    return JS_NewStringLen(ctx, out.data(), out.size());
+}
+
+JSValue js_path_isAbsolute(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_FALSE;
+    const char *s = JS_ToCString(ctx, argv[0]);
+    bool abs = pathutil::isAbsolutePosixPath(s ? s : "");
+    if (s) JS_FreeCString(ctx, s);
+    return JS_NewBool(ctx, abs);
+}
+
+JSValue js_path_parse(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string raw;
+    if (argc >= 1) {
+        const char *s = JS_ToCString(ctx, argv[0]);
+        if (s) { raw = s; JS_FreeCString(ctx, s); }
+    }
+    std::string root = pathutil::isAbsolutePosixPath(raw) ? "/" : "";
+    std::string dir = raw.empty() ? "" : pathutil::dirnamePosixPath(raw);
+    if (dir == "." && raw.find('/') == std::string::npos && raw.find('\\') == std::string::npos) {
+        dir.clear();
+    }
+    std::string base = pathutil::basenamePosixPath(raw);
+    if (base.empty() && root == "/") base.clear();
+    std::string ext = pathutil::extnamePosixPath(raw);
+    std::string name = (!ext.empty() && base.size() >= ext.size())
+        ? base.substr(0, base.size() - ext.size())
+        : base;
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "root", JS_NewStringLen(ctx, root.data(), root.size()));
+    JS_SetPropertyStr(ctx, obj, "dir", JS_NewStringLen(ctx, dir.data(), dir.size()));
+    JS_SetPropertyStr(ctx, obj, "base", JS_NewStringLen(ctx, base.data(), base.size()));
+    JS_SetPropertyStr(ctx, obj, "ext", JS_NewStringLen(ctx, ext.data(), ext.size()));
+    JS_SetPropertyStr(ctx, obj, "name", JS_NewStringLen(ctx, name.data(), name.size()));
+    return obj;
+}
+
+JSValue js_path_format(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1 || !JS_IsObject(argv[0])) return JS_NewString(ctx, "");
+    std::string dir = extractOptStrProp(ctx, argv[0], "dir", "");
+    std::string root = extractOptStrProp(ctx, argv[0], "root", "");
+    std::string base = extractOptStrProp(ctx, argv[0], "base", "");
+    if (base.empty()) {
+        std::string name = extractOptStrProp(ctx, argv[0], "name", "");
+        std::string ext = extractOptStrProp(ctx, argv[0], "ext", "");
+        if (!ext.empty() && ext[0] != '.') ext.insert(ext.begin(), '.');
+        base = name + ext;
+    }
+    std::string prefix = !dir.empty() ? dir : root;
+    std::string out;
+    if (prefix.empty()) {
+        out = base;
+    } else if (prefix.back() == '/' || prefix.back() == '\\') {
+        out = prefix + base;
+    } else {
+        out = prefix + "/" + base;
+    }
+    return JS_NewStringLen(ctx, out.data(), out.size());
 }
 
 // ======================= "storage" module =======================
@@ -6011,6 +6271,20 @@ int genericCModuleInit(JSContext *c, JSModuleDef *m) {
         JS_SetModuleExport(c, m, "OPEN_READONLY", JS_NewInt32(c, 1));
         JS_SetModuleExport(c, m, "OPEN_READWRITE", JS_NewInt32(c, 2));
         JS_SetModuleExport(c, m, "OPEN_CREATE", JS_NewInt32(c, 4));
+    } else if (modNameStr == "path" || modNameStr == "node:path") {
+        JS_SetPropertyStr(c, defObj, "sep", JS_NewString(c, "/"));
+        JS_SetPropertyStr(c, defObj, "delimiter", JS_NewString(c, ":"));
+        JS_SetModuleExport(c, m, "sep", JS_NewString(c, "/"));
+        JS_SetModuleExport(c, m, "delimiter", JS_NewString(c, ":"));
+        JSValue posixObj = JS_NewObject(c);
+        for (size_t i = 0; i < spec.count; ++i) {
+            JSValue prop = JS_GetPropertyStr(c, defObj, spec.list[i].name);
+            JS_SetPropertyStr(c, posixObj, spec.list[i].name, prop);
+        }
+        JS_SetPropertyStr(c, posixObj, "sep", JS_NewString(c, "/"));
+        JS_SetPropertyStr(c, posixObj, "delimiter", JS_NewString(c, ":"));
+        JS_SetPropertyStr(c, defObj, "posix", JS_DupValue(c, posixObj));
+        JS_SetModuleExport(c, m, "posix", posixObj);
     }
 
     attachCompatAuditProto(c, defObj, ("cmod:" + modNameStr).c_str());
@@ -6049,6 +6323,10 @@ int genericCModuleInit(JSContext *c, JSModuleDef *m) {
                 JS_SetPropertyStr(c, ctor, "ST_HAS_NEW_VERSION", JS_NewInt32(c, 2));
                 JS_SetPropertyStr(c, ctor, "DL_SUCCESS", JS_NewInt32(c, 0));
                 JS_SetPropertyStr(c, ctor, "INS_SUCCESS", JS_NewInt32(c, 0));
+            } else if (modNameStr == "path" || modNameStr == "node:path") {
+                JS_SetPropertyStr(c, ctor, "sep", JS_GetPropertyStr(c, defObj, "sep"));
+                JS_SetPropertyStr(c, ctor, "delimiter", JS_GetPropertyStr(c, defObj, "delimiter"));
+                JS_SetPropertyStr(c, ctor, "posix", JS_GetPropertyStr(c, defObj, "posix"));
             }
             JS_SetPropertyStr(c, defObj, spec.alias, JS_DupValue(c, ctor));
             JS_SetPropertyStr(c, ctor, spec.alias, JS_DupValue(c, ctor));
@@ -6087,6 +6365,10 @@ JSModuleDef *buildSimpleCModule(JSContext *ctx, const char *modName,
         JS_AddModuleExport(ctx, m, "OPEN_READONLY");
         JS_AddModuleExport(ctx, m, "OPEN_READWRITE");
         JS_AddModuleExport(ctx, m, "OPEN_CREATE");
+    } else if (strcmp(modName, "path") == 0 || strcmp(modName, "node:path") == 0) {
+        JS_AddModuleExport(ctx, m, "sep");
+        JS_AddModuleExport(ctx, m, "delimiter");
+        JS_AddModuleExport(ctx, m, "posix");
     }
     if (extraAlias) JS_AddModuleExport(ctx, m, extraAlias);
     if (extraAlias2) JS_AddModuleExport(ctx, m, extraAlias2);
@@ -6279,12 +6561,14 @@ JSModuleDef *loadFsModule(JSContext *ctx, const char *name) {
         {"existsSync", js_fs_existsSync, 1},
         {"stat", js_fs_stat, 1},
         {"statSync", js_fs_statSync, 1},
-        {"readdir", js_fs_readdir, 1},
-        {"readdirSync", js_fs_readdirSync, 1},
+        {"readdir", js_fs_readdir, 2},
+        {"readdirSync", js_fs_readdirSync, 2},
         {"readFile", js_fs_readFile, 2},
         {"readFileSync", js_fs_readFileSync, 2},
         {"writeFile", js_fs_writeFile, 3},
         {"writeFileSync", js_fs_writeFileSync, 3},
+        {"appendFile", js_fs_appendFile, 3},
+        {"appendFileSync", js_fs_appendFileSync, 3},
         {"mkdir", js_fs_mkdir, 2},
         {"mkdirSync", js_fs_mkdirSync, 2},
         {"rm", js_fs_rm, 2},
@@ -6292,16 +6576,34 @@ JSModuleDef *loadFsModule(JSContext *ctx, const char *name) {
         {"unlink", js_fs_unlink, 1},
         {"unlinkSync", js_fs_unlinkSync, 1},
         {"rmdir", js_fs_rmdir, 2},
+        {"rmdirSync", js_fs_rmSync, 2},
         {"rename", js_fs_rename, 2},
         {"renameSync", js_fs_renameSync, 2},
-        {"copyFile", js_fs_copyFile, 2},
-        {"copyFileSync", js_fs_copyFileSync, 2},
+        {"copyFile", js_fs_copyFile, 3},
+        {"copyFileSync", js_fs_copyFileSync, 3},
         {"readRange", js_fs_readRange, 3},
         {"readRangeSync", js_fs_readRangeSync, 3},
         {"writeRangeSync", js_fs_writeRangeSync, 3},
         {"statvfs", js_fs_statvfs, 1},
+        {"statfs", js_fs_statfs, 1},
+        {"statfsSync", js_fs_statfsSync, 1},
     };
     return buildSimpleCModule(ctx, name, kEntries, "FS");
+}
+
+JSModuleDef *loadPathModule(JSContext *ctx, const char *name) {
+    static const ExportEntry kEntries[] = {
+        {"join", js_path_join, 2},
+        {"dirname", js_path_dirname, 1},
+        {"basename", js_path_basename, 2},
+        {"extname", js_path_extname, 1},
+        {"normalize", js_path_normalize, 1},
+        {"resolve", js_path_resolve, 2},
+        {"isAbsolute", js_path_isAbsolute, 1},
+        {"parse", js_path_parse, 1},
+        {"format", js_path_format, 1},
+    };
+    return buildSimpleCModule(ctx, name, kEntries, "Path");
 }
 
 JSModuleDef *loadStorageModule(JSContext *ctx, const char *name) {
@@ -7409,6 +7711,10 @@ JSValue js_openfalcon_getRuntimeInfo(JSContext *ctx, JSValueConst, int argc, JSV
                       JS_NewFloat64(ctx, static_cast<double>(prof.memory.jsHeapLimitBytes)));
     JS_SetPropertyStr(ctx, obj, "imageCacheMaxBytes",
                       JS_NewFloat64(ctx, static_cast<double>(prof.memory.imageCacheMaxBytes)));
+    JS_SetPropertyStr(ctx, obj, "touchMode",
+                      JS_NewString(ctx, (g_hooks.getTouchMode ? g_hooks.getTouchMode() : loadTouchModePref(prof)).c_str()));
+    JS_SetPropertyStr(ctx, obj, "effectiveTouchProfile",
+                      JS_NewString(ctx, (g_hooks.getEffectiveTouchProfile ? g_hooks.getEffectiveTouchProfile() : std::string("standard")).c_str()));
     invokeSuccessIfPresent(ctx, argc, argv, obj);
     return obj;
 }
@@ -7557,6 +7863,10 @@ JSValue js_openfalcon_getSystemSnapshot(JSContext *ctx, JSValueConst, int argc, 
     JS_SetPropertyStr(ctx, obj, "shellMode", JS_NewString(ctx, mode.c_str()));
     JS_SetPropertyStr(ctx, obj, "stockShellAvailable", JS_NewBool(ctx, !prof.stockHomeAppId.empty()));
     JS_SetPropertyStr(ctx, obj, "stockSidecarAvailable", JS_NewBool(ctx, sidecarAvail));
+    JS_SetPropertyStr(ctx, obj, "touchMode",
+                      JS_NewString(ctx, (g_hooks.getTouchMode ? g_hooks.getTouchMode() : loadTouchModePref(prof)).c_str()));
+    JS_SetPropertyStr(ctx, obj, "effectiveTouchProfile",
+                      JS_NewString(ctx, (g_hooks.getEffectiveTouchProfile ? g_hooks.getEffectiveTouchProfile() : std::string("standard")).c_str()));
     JS_SetPropertyStr(ctx, obj, "guardrailMode", JS_NewString(ctx, guardrailModeName(gPol.globalMode)));
     JS_SetPropertyStr(ctx, obj, "guardrailInterceptCount",
                       JS_NewInt64(ctx, static_cast<int64_t>(gStats.blockedCount + gStats.sanitizedCount)));
@@ -7606,6 +7916,30 @@ JSValue js_openfalcon_setGripHand(JSContext *ctx, JSValueConst, int argc, JSValu
         }
     }
     return JS_NewString(ctx, gripHandToString(DeviceHalHub::instance().getGripHand()));
+}
+
+JSValue js_openfalcon_getTouchMode(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    const std::string mode = g_hooks.getTouchMode ? g_hooks.getTouchMode() : loadTouchModePref(activeDeviceProfile());
+    return JS_NewString(ctx, mode.c_str());
+}
+
+JSValue js_openfalcon_setTouchMode(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string mode = g_hooks.getTouchMode ? g_hooks.getTouchMode() : loadTouchModePref(activeDeviceProfile());
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        const char *cs = JS_ToCString(ctx, argv[0]);
+        if (cs) {
+            const TouchModePref parsed = parseTouchModePref(cs, TouchModePref::Auto);
+            mode = touchModePrefToString(parsed);
+            JS_FreeCString(ctx, cs);
+            if (g_hooks.setTouchMode) {
+                (void)g_hooks.setTouchMode(mode);
+            } else {
+                saveTouchModePref(mode, activeDeviceProfile());
+            }
+        }
+    }
+    const std::string cur = g_hooks.getTouchMode ? g_hooks.getTouchMode() : loadTouchModePref(activeDeviceProfile());
+    return JS_NewString(ctx, cur.c_str());
 }
 
 JSValue js_openfalcon_setWifiEnabled(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
@@ -9780,6 +10114,8 @@ JSModuleDef *loadOpenFalconModule(JSContext *ctx, const char *name) {
         {"setVolume", js_openfalcon_setVolume, 1},
         {"setBrightness", js_openfalcon_setBrightness, 1},
         {"setGripHand", js_openfalcon_setGripHand, 1},
+        {"getTouchMode", js_openfalcon_getTouchMode, 0},
+        {"setTouchMode", js_openfalcon_setTouchMode, 1},
         {"setWifiEnabled", js_openfalcon_setWifiEnabled, 1},
         {"setBluetoothEnabled", js_openfalcon_setBluetoothEnabled, 1},
         {"setManualSpeakerOverride", js_openfalcon_setManualSpeakerOverride, 1},
@@ -9880,6 +10216,9 @@ void registerCoreSystemJsapis(WlCairoWindow *window,
     registerCModuleLoader("am", loadAmModule);
     registerCModuleLoader("ams", loadAmModule);
     registerCModuleLoader("fs", loadFsModule);
+    registerCModuleLoader("node:fs", loadFsModule);
+    registerCModuleLoader("path", loadPathModule);
+    registerCModuleLoader("node:path", loadPathModule);
     registerCModuleLoader("storage", loadStorageModule);
     registerCModuleLoader("system_kv", loadStorageModule);
     registerCModuleLoader("kv", loadStorageModule);
@@ -9941,7 +10280,7 @@ void registerAllSystemJsapis(WlCairoWindow *window,
 bool isBuiltinSystemCModuleLoader(JQuickCModuleLoaderFn fn) {
     if (!fn) return false;
     if (fn == loadOpenFalconModule || fn == loadPmModule || fn == loadAmModule ||
-        fn == loadFsModule || fn == loadStorageModule || fn == loadCryptoModule ||
+        fn == loadFsModule || fn == loadPathModule || fn == loadStorageModule || fn == loadCryptoModule ||
         fn == loadZipModule || fn == loadSqlite3Module || fn == loadHttpModule ||
         fn == loadUpdaterModule || fn == loadServiceProxyModule || fn == loadServiceModule ||
         fn == loadImModule || fn == loadStubModule) {

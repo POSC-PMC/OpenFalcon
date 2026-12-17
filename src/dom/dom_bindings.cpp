@@ -4185,6 +4185,9 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeM
     const float baseSlopY = std::clamp(vh * 0.048f, 12.0f, 13.5f);
     const float fastSlopX = 9.5f;
     const float fastSlopY = 7.5f;
+    const bool fastCanvas = (mTouchModePref == TouchModePref::Game) ||
+                            (mTouchModePref == TouchModePref::Auto && mImmersiveMode);
+    mTouchCond.setResponsiveCanvasMode(fastCanvas);
     int64_t nowMs = (eventTimeMs > 0) ? eventTimeMs : bridgeMonotonicMs();
 
     auto resetGestureState = [&]() {

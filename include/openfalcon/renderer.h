@@ -61,12 +61,15 @@ class KmsDisplayBackend;
 class ShmProxyDisplayBackend;
 #endif
 
+#ifndef OPENFALCON_TOUCH_PHASE_DEFINED
+#define OPENFALCON_TOUCH_PHASE_DEFINED
 enum class TouchPhase : uint8_t {
     Down = 0,
     Move = 1,
     Up = 2,
     Cancel = 3
 };
+#endif
 
 constexpr uint32_t kOfMaxTouchSlots = 5;
 
@@ -113,6 +116,7 @@ public:
     void onSurfaceFrameDone();
     void appendPollFds(std::vector<struct pollfd> &pfds) const;
     void processPollEvents(const std::vector<struct pollfd> &pfds, size_t startIdx);
+    int64_t checkTouchTimers(int64_t nowMs);
     void setScreenPower(bool on);
 
     void setAppWorkspace(const std::string &workspaceDir,
@@ -410,6 +414,7 @@ private:
         bool hasExplicitMt = false;
         int lastRawX = 0;
         int lastRawY = 0;
+        int64_t synthHoldUntilMs = 0;
     };
     WlEvdevSlotState mWlEvdevSlots[kOfMaxTouchSlots]{};
     bool mWlTouchDown = false;

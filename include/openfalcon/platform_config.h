@@ -225,6 +225,7 @@ struct ShellPreferences {
     std::string shellMode = "openfalcon";         // "openfalcon" | "stock"
     std::string selectedHomeAppId = "openpen-home";
     std::string selectedSysUiAppId = "openfalcon-sysui";
+    std::string touchMode = "auto";               // "auto" | "standard" | "game"
 };
 
 const RuntimePlatformProfile &activeDeviceProfile();
@@ -271,5 +272,7 @@ void applyShellPrefsToProfile(RuntimePlatformProfile &prof, const ShellPreferenc
 std::string loadShellModePref(const RuntimePlatformProfile &prof = activeDeviceProfile());
 bool saveShellModePref(const std::string &mode, const RuntimePlatformProfile &prof = activeDeviceProfile());
 void applyShellModeToProfile(RuntimePlatformProfile &prof, const std::string &mode);
+std::string loadTouchModePref(const RuntimePlatformProfile &prof = activeDeviceProfile());
+bool saveTouchModePref(const std::string &mode, const RuntimePlatformProfile &prof = activeDeviceProfile());
 
 } // namespace openfalcon

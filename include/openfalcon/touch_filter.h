@@ -11,8 +11,61 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace openfalcon {
+
+#ifndef OPENFALCON_TOUCH_PHASE_DEFINED
+#define OPENFALCON_TOUCH_PHASE_DEFINED
+enum class TouchPhase : uint8_t {
+    Down = 0,
+    Move = 1,
+    Up = 2,
+    Cancel = 3
+};
+#endif
+
+enum class TouchProfileKind : uint8_t {
+    Standard = 0,
+    GameUi = 1,
+    GamePlay = 2
+};
+
+enum class TouchModePref : uint8_t {
+    Auto = 0,
+    Standard = 1,
+    Game = 2
+};
+
+inline const char *touchProfileKindToString(TouchProfileKind kind) {
+    switch (kind) {
+        case TouchProfileKind::GameUi: return "game_ui";
+        case TouchProfileKind::GamePlay: return "game_play";
+        default: return "standard";
+    }
+}
+
+inline const char *touchModePrefToString(TouchModePref pref) {
+    switch (pref) {
+        case TouchModePref::Standard: return "standard";
+        case TouchModePref::Game: return "game";
+        default: return "auto";
+    }
+}
+
+inline TouchModePref parseTouchModePref(const char *s, TouchModePref fallback = TouchModePref::Auto) {
+    if (!s || !s[0]) return fallback;
+    if (std::strcmp(s, "standard") == 0 || std::strcmp(s, "std") == 0 || std::strcmp(s, "normal") == 0) {
+        return TouchModePref::Standard;
+    }
+    if (std::strcmp(s, "game") == 0 || std::strcmp(s, "sensitive") == 0 || std::strcmp(s, "fast") == 0) {
+        return TouchModePref::Game;
+    }
+    if (std::strcmp(s, "auto") == 0) {
+        return TouchModePref::Auto;
+    }
+    return fallback;
+}
 
 class Hysteresis2D {
 public:
@@ -127,6 +180,11 @@ public:
     OneEuroFilter2D(double minCutoff = 1.6, double beta = 0.14, double dCutoff = 4.0)
         : mFilterX(minCutoff, beta, dCutoff), mFilterY(minCutoff, beta, dCutoff) {}
 
+    void configure(double minCutoff, double beta, double dCutoff = 4.0) {
+        mFilterX.configure(minCutoff, beta, dCutoff);
+        mFilterY.configure(minCutoff, beta, dCutoff);
+    }
+
     void reset() {
         mFilterX.reset();
         mFilterY.reset();
@@ -157,9 +215,18 @@ public:
         int64_t tMs = 0;
     };
 
+    void setResponsiveCanvasMode(bool enabled) {
+        if (mResponsiveCanvas == enabled) return;
+        mResponsiveCanvas = enabled;
+        mHysteresis.setMargins(enabled ? 0.8f : 2.0f, enabled ? 0.8f : 2.0f);
+        mOneEuro.configure(enabled ? 3.2 : 1.6, enabled ? 0.35 : 0.14, 4.0);
+    }
+
     void onDown(float rawX, float rawY, int64_t tMs) {
-        mHysteresis.setMargins(2.0f, 2.0f);
+        const float hyst = mResponsiveCanvas ? 0.8f : 2.0f;
+        mHysteresis.setMargins(hyst, hyst);
         mHysteresis.reset(rawX, rawY);
+        mOneEuro.configure(mResponsiveCanvas ? 3.2 : 1.6, mResponsiveCanvas ? 0.35 : 0.14, 4.0);
         mOneEuro.reset(rawX, rawY, tMs);
 
         mDownX = mLastHystX = rawX;
@@ -467,6 +534,7 @@ private:
     int mDirSignX = 0;
     int mDirSignY = 0;
     int mMovePackets = 0;
+    bool mResponsiveCanvas = false;
 };
 
 // AOSP ImpulseVelocityTrackerStrategy (ported from Android frameworks/native/libs/input/VelocityTracker.cpp)
@@ -728,6 +796,663 @@ private:
     float mCurrVelocity = 0.0f;
     int64_t mStartTimeMs = 0;
     int64_t mDurationMs = 0;
+};
+
+// Multi-slot game/UI touch conditioning pipeline supporting hot-swappable profiles
+// (Standard, GameUi, GamePlay) without interrupting active touches.
+class MultiSlotTouchPipeline {
+public:
+    static constexpr uint32_t kMaxSlots = 5;
+
+    MultiSlotTouchPipeline() {
+        for (uint32_t i = 0; i < kMaxSlots; ++i) {
+            mHwToLogical[i] = -1;
+        }
+    }
+
+    void setViewport(int logicalW, int logicalH) {
+        if (logicalW > 0) mViewportW = static_cast<float>(logicalW);
+        if (logicalH > 0) mViewportH = static_cast<float>(logicalH);
+    }
+
+    TouchProfileKind profile() const { return mProfile; }
+
+    void setProfile(TouchProfileKind kind) {
+        if (mProfile == kind) return;
+        mProfile = kind;
+        const ProfileParams p = paramsFor(kind);
+        for (uint32_t i = 0; i < kMaxSlots; ++i) {
+            Slot &s = mSlots[i];
+            if (!s.emittedDown && !s.palmProbation) continue;
+            float hyY = s.horizLocked ? 7.5f : p.hystPx;
+            s.hyst.setMargins(p.hystPx, hyY);
+            s.oneEuro.configure(p.minCutoff, p.beta, p.dCutoff);
+        }
+    }
+
+    int64_t nextDeadlineMs(int64_t nowMs) const {
+        int64_t best = -1;
+        for (uint32_t i = 0; i < kMaxSlots; ++i) {
+            const Slot &s = mSlots[i];
+            if (!s.pendingRelease) continue;
+            int64_t rem = (s.releaseDueMs > nowMs) ? (s.releaseDueMs - nowMs) : 0;
+            if (best < 0 || rem < best) best = rem;
+        }
+        return best;
+    }
+
+    template <typename EmitFn>
+    void flushDue(int64_t nowMs, EmitFn &&emit) {
+        for (uint32_t i = 0; i < kMaxSlots; ++i) {
+            Slot &s = mSlots[i];
+            if (s.pendingRelease && nowMs >= s.releaseDueMs) {
+                float ux = s.pendingUpX;
+                float uy = s.pendingUpY;
+                int64_t ums = s.pendingUpMs;
+                s.reset();
+                emit(TouchPhase::Up, ux, uy, ums, i);
+            }
+        }
+    }
+
+    template <typename EmitFn>
+    void cancelAll(int64_t nowMs, EmitFn &&emit) {
+        for (uint32_t i = 0; i < kMaxSlots; ++i) {
+            mHwToLogical[i] = -1;
+        }
+        for (uint32_t i = 0; i < kMaxSlots; ++i) {
+            Slot &s = mSlots[i];
+            bool wasDown = s.emittedDown;
+            float ox = s.outX;
+            float oy = s.outY;
+            s.reset();
+            if (wasDown) {
+                emit(TouchPhase::Cancel, ox, oy, nowMs, i);
+            }
+        }
+    }
+
+    template <typename EmitFn>
+    void process(TouchPhase phase, float rawX, float rawY, int64_t eventTimeMs, uint32_t hwSlot, EmitFn &&emit) {
+        if (hwSlot >= kMaxSlots) return;
+        int64_t tMs = (eventTimeMs > 0) ? eventTimeMs : (mLastGlobalTimeMs + 1);
+        if (tMs < mLastGlobalTimeMs) tMs = mLastGlobalTimeMs;
+        mLastGlobalTimeMs = tMs;
+
+        if (phase == TouchPhase::Down) {
+            handleDown(rawX, rawY, tMs, hwSlot, emit);
+            return;
+        }
+
+        int ls = mHwToLogical[hwSlot];
+        if (ls < 0 || ls >= static_cast<int>(kMaxSlots)) return;
+        uint32_t uls = static_cast<uint32_t>(ls);
+
+        if (phase == TouchPhase::Move) {
+            handleMove(uls, rawX, rawY, tMs, emit);
+        } else if (phase == TouchPhase::Up) {
+            mHwToLogical[hwSlot] = -1;
+            handleUp(uls, rawX, rawY, tMs, emit);
+        } else if (phase == TouchPhase::Cancel) {
+            mHwToLogical[hwSlot] = -1;
+            handleCancel(uls, tMs, emit);
+        }
+    }
+
+private:
+    static constexpr size_t kMaxHistory = 16;
+
+    struct ProfileParams {
+        float tapHoldRadius;
+        float hystPx;
+        double minCutoff;
+        double beta;
+        double dCutoff;
+        int64_t peelMinDwellMs;
+        int64_t peelWindowMs;
+        int64_t dropoutBridgeMs;
+        bool orthoSliderDamp;
+        float palmEdgeTopBottom;
+        float palmEdgeSide;
+    };
+
+    static ProfileParams paramsFor(TouchProfileKind kind) {
+        switch (kind) {
+            case TouchProfileKind::GameUi:
+                return ProfileParams{5.5f, 1.0f, 2.4, 0.25, 4.0, 14, 26, 24, true, 10.0f, 12.0f};
+            case TouchProfileKind::GamePlay:
+                return ProfileParams{1.5f, 0.5f, 3.8, 0.45, 4.0, 14, 24, 24, false, 4.0f, 0.0f};
+            default:
+                return ProfileParams{7.5f, 2.0f, 1.6, 0.14, 4.0, 40, 28, 0, false, 10.0f, 12.0f};
+        }
+    }
+
+    struct Sample {
+        float rawX = 0.0f;
+        float rawY = 0.0f;
+        float filtX = 0.0f;
+        float filtY = 0.0f;
+        int64_t tMs = 0;
+    };
+
+    struct Slot {
+        bool physDown = false;
+        bool emittedDown = false;
+        bool palmProbation = false;
+        bool brokeTapHold = false;
+        bool pendingRelease = false;
+        bool horizLocked = false;
+        bool horizUnlocked = false;
+
+        float downRawX = 0.0f;
+        float downRawY = 0.0f;
+        float lastRawX = 0.0f;
+        float lastRawY = 0.0f;
+        float outX = 0.0f;
+        float outY = 0.0f;
+        float maxDispFromDown = 0.0f;
+        float horizLockY = 0.0f;
+        float pendingUpX = 0.0f;
+        float pendingUpY = 0.0f;
+
+        int64_t downTimeMs = 0;
+        int64_t lastRawTimeMs = 0;
+        int64_t pendingUpMs = 0;
+        int64_t releaseDueMs = 0;
+        int rawMoveCount = 0;
+        int spikeFrames = 0;
+
+        Hysteresis2D hyst{2.0f, 2.0f};
+        OneEuroFilter2D oneEuro{1.6, 0.14, 4.0};
+        Sample history[kMaxHistory]{};
+        size_t histHead = 0;
+        size_t histCount = 0;
+
+        void reset() {
+            physDown = false;
+            emittedDown = false;
+            palmProbation = false;
+            brokeTapHold = false;
+            pendingRelease = false;
+            horizLocked = false;
+            horizUnlocked = false;
+            downRawX = downRawY = 0.0f;
+            lastRawX = lastRawY = 0.0f;
+            outX = outY = 0.0f;
+            maxDispFromDown = 0.0f;
+            horizLockY = 0.0f;
+            pendingUpX = pendingUpY = 0.0f;
+            downTimeMs = lastRawTimeMs = pendingUpMs = releaseDueMs = 0;
+            rawMoveCount = 0;
+            spikeFrames = 0;
+            histHead = 0;
+            histCount = 0;
+            oneEuro.reset();
+        }
+
+        void pushSample(float rx, float ry, float fx, float fy, int64_t tMs) {
+            history[histHead] = Sample{rx, ry, fx, fy, tMs};
+            histHead = (histHead + 1) % kMaxHistory;
+            if (histCount < kMaxHistory) ++histCount;
+        }
+    };
+
+    bool isLogicalBoundByOtherHw(uint32_t ls, uint32_t selfHw) const {
+        for (uint32_t h = 0; h < kMaxSlots; ++h) {
+            if (h != selfHw && mHwToLogical[h] == static_cast<int>(ls)) return true;
+        }
+        return false;
+    }
+
+    int countActivePhysical() const {
+        int c = 0;
+        for (uint32_t i = 0; i < kMaxSlots; ++i) {
+            if (mSlots[i].physDown) ++c;
+        }
+        return c;
+    }
+
+    void initSlotActive(Slot &s, float rawX, float rawY, int64_t tMs, const ProfileParams &p) {
+        s.physDown = true;
+        s.emittedDown = true;
+        s.palmProbation = false;
+        s.brokeTapHold = false;
+        s.pendingRelease = false;
+        s.horizLocked = false;
+        s.horizUnlocked = false;
+        s.downRawX = s.lastRawX = s.outX = rawX;
+        s.downRawY = s.lastRawY = s.outY = rawY;
+        s.maxDispFromDown = 0.0f;
+        s.downTimeMs = s.lastRawTimeMs = tMs;
+        s.rawMoveCount = 0;
+        s.spikeFrames = 0;
+        s.histHead = 0;
+        s.histCount = 0;
+        s.hyst.setMargins(p.hystPx, p.hystPx);
+        s.hyst.reset(rawX, rawY);
+        s.oneEuro.configure(p.minCutoff, p.beta, p.dCutoff);
+        s.oneEuro.reset(rawX, rawY, tMs);
+        s.pushSample(rawX, rawY, rawX, rawY, tMs);
+    }
+
+    template <typename EmitFn>
+    void handleDown(float rawX, float rawY, int64_t tMs, uint32_t hwSlot, EmitFn &&emit) {
+        const ProfileParams p = paramsFor(mProfile);
+        mLastTransitionMs = tMs;
+
+        // Clean up any stale binding on this hardware slot
+        if (mHwToLogical[hwSlot] >= 0) {
+            uint32_t prevLs = static_cast<uint32_t>(mHwToLogical[hwSlot]);
+            mHwToLogical[hwSlot] = -1;
+            Slot &prev = mSlots[prevLs];
+            bool wasDown = prev.emittedDown;
+            float ox = prev.outX, oy = prev.outY;
+            prev.reset();
+            if (wasDown) emit(TouchPhase::Cancel, ox, oy, tMs, prevLs);
+        }
+
+        // 1. Check Dropout-Bridge stitching against any slot in pendingRelease
+        if (p.dropoutBridgeMs > 0) {
+            int bestBridge = -1;
+            float bestDist = 22.0f + 0.01f;
+            for (uint32_t i = 0; i < kMaxSlots; ++i) {
+                Slot &cand = mSlots[i];
+                if (!cand.pendingRelease || tMs > cand.releaseDueMs) continue;
+                if (i != hwSlot && (cand.physDown || isLogicalBoundByOtherHw(i, hwSlot))) continue;
+                float d = std::hypot(rawX - cand.pendingUpX, rawY - cand.pendingUpY);
+                if (d <= 22.0f && d < bestDist) {
+                    bestDist = d;
+                    bestBridge = static_cast<int>(i);
+                }
+            }
+            if (bestBridge >= 0) {
+                uint32_t uls = static_cast<uint32_t>(bestBridge);
+                Slot &s = mSlots[uls];
+                s.pendingRelease = false;
+                s.physDown = true;
+                mHwToLogical[hwSlot] = bestBridge;
+                handleMove(uls, rawX, rawY, tMs, emit);
+                return;
+            }
+        }
+
+        // Flush any non-stitched pendingRelease on hwSlot before reusing
+        if (mSlots[hwSlot].pendingRelease) {
+            Slot &s = mSlots[hwSlot];
+            float ux = s.pendingUpX, uy = s.pendingUpY;
+            int64_t ums = s.pendingUpMs;
+            s.reset();
+            emit(TouchPhase::Up, ux, uy, ums, hwSlot);
+        }
+
+        // Allocate logical slot (prefer hwSlot if idle)
+        int chosen = -1;
+        if (!mSlots[hwSlot].emittedDown && !mSlots[hwSlot].palmProbation &&
+            !mSlots[hwSlot].pendingRelease && !isLogicalBoundByOtherHw(hwSlot, hwSlot)) {
+            chosen = static_cast<int>(hwSlot);
+        } else {
+            for (uint32_t i = 0; i < kMaxSlots; ++i) {
+                if (!mSlots[i].emittedDown && !mSlots[i].palmProbation &&
+                    !mSlots[i].pendingRelease && !isLogicalBoundByOtherHw(i, hwSlot)) {
+                    chosen = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+        if (chosen < 0) return;
+
+        uint32_t uls = static_cast<uint32_t>(chosen);
+        mHwToLogical[hwSlot] = chosen;
+        Slot &s = mSlots[uls];
+
+        // 2. Narrow-bezel palm/grip probation for secondary touches (slot > 0) while primary is active
+        if (uls > 0 && mSlots[0].emittedDown) {
+            const bool inTopBottomEdge = (rawY <= p.palmEdgeTopBottom) || (rawY >= mViewportH - p.palmEdgeTopBottom);
+            const bool inSideEdge = (p.palmEdgeSide > 0.0f) &&
+                                    ((rawX <= p.palmEdgeSide) || (rawX >= mViewportW - p.palmEdgeSide));
+            if (inTopBottomEdge || inSideEdge) {
+                s.reset();
+                s.physDown = true;
+                s.palmProbation = true;
+                s.downRawX = s.lastRawX = s.outX = rawX;
+                s.downRawY = s.lastRawY = s.outY = rawY;
+                s.downTimeMs = s.lastRawTimeMs = tMs;
+                return;
+            }
+        }
+
+        initSlotActive(s, rawX, rawY, tMs, p);
+        emit(TouchPhase::Down, rawX, rawY, tMs, uls);
+    }
+
+    template <typename EmitFn>
+    void handleMove(uint32_t ls, float rawX, float rawY, int64_t tMs, EmitFn &&emit) {
+        Slot &s = mSlots[ls];
+        if (!s.physDown) return;
+        const ProfileParams p = paramsFor(mProfile);
+
+        if (s.palmProbation) {
+            float d = std::hypot(rawX - s.downRawX, rawY - s.downRawY);
+            bool promote = !mSlots[0].emittedDown;
+            if (!promote) {
+                if (mProfile == TouchProfileKind::GamePlay) {
+                    promote = (d > 5.0f);
+                } else {
+                    const bool outTopBottom = (rawY > p.palmEdgeTopBottom + 6.0f) &&
+                                              (rawY < mViewportH - p.palmEdgeTopBottom - 6.0f);
+                    promote = (outTopBottom && d > 14.0f);
+                }
+            }
+            if (!promote) {
+                s.lastRawX = rawX;
+                s.lastRawY = rawY;
+                s.lastRawTimeMs = tMs;
+                return;
+            }
+            initSlotActive(s, rawX, rawY, tMs, p);
+            emit(TouchPhase::Down, rawX, rawY, tMs, ls);
+            return;
+        }
+
+        if (!s.emittedDown) return;
+        if (tMs <= s.lastRawTimeMs) {
+            tMs = s.lastRawTimeMs + 1;
+        }
+        const int64_t dt = tMs - s.lastRawTimeMs;
+        ++s.rawMoveCount;
+
+        // 3. First-frame stale-axis hardware glitch re-anchor
+        if (s.rawMoveCount == 1 && (tMs - s.downTimeMs) <= 14 &&
+            std::hypot(rawX - s.downRawX, rawY - s.downRawY) > 85.0f) {
+            float oldX = s.outX, oldY = s.outY;
+            emit(TouchPhase::Cancel, oldX, oldY, tMs, ls);
+            initSlotActive(s, rawX, rawY, tMs, p);
+            emit(TouchPhase::Down, rawX, rawY, tMs, ls);
+            return;
+        }
+
+        // 4. 2-finger cross-talk / slot-swap single-frame spike gate
+        if (s.rawMoveCount > 1 &&
+            (countActivePhysical() >= 2 || (tMs - mLastTransitionMs) <= 24) &&
+            dt <= 22 &&
+            std::hypot(rawX - s.lastRawX, rawY - s.lastRawY) > 120.0f) {
+            if (s.spikeFrames == 0) {
+                s.spikeFrames = 1;
+                return;
+            }
+        }
+        s.spikeFrames = 0;
+        s.lastRawX = rawX;
+        s.lastRawY = rawY;
+        s.lastRawTimeMs = tMs;
+
+        const float dxDown = rawX - s.downRawX;
+        const float dyDown = rawY - s.downRawY;
+        const float distFromDown = std::hypot(dxDown, dyDown);
+        if (distFromDown > s.maxDispFromDown) s.maxDispFromDown = distFromDown;
+
+        // 5. Tap-hold deadzone: freeze emitted point at Down anchor until finger clearly moves
+        if (!s.brokeTapHold) {
+            if (distFromDown <= p.tapHoldRadius) {
+                s.pushSample(rawX, rawY, s.outX, s.outY, tMs);
+                return;
+            }
+            s.brokeTapHold = true;
+            float invD = (distFromDown > 1e-4f) ? (1.0f / distFromDown) : 0.0f;
+            float lead = std::max(0.0f, distFromDown - p.tapHoldRadius * 0.7f);
+            float seedX = s.downRawX + dxDown * invD * lead;
+            float seedY = s.downRawY + dyDown * invD * lead;
+            s.hyst.setMargins(p.hystPx, p.hystPx);
+            s.hyst.reset(seedX, seedY);
+            s.oneEuro.configure(p.minCutoff, p.beta, p.dCutoff);
+            s.oneEuro.reset(seedX, seedY, tMs);
+            s.outX = seedX;
+            s.outY = seedY;
+            s.pushSample(rawX, rawY, seedX, seedY, tMs);
+            emit(TouchPhase::Move, seedX, seedY, tMs, ls);
+            return;
+        }
+
+        // 6. Horizontal slider orthogonal Y-damping in GameUi
+        if (p.orthoSliderDamp && !s.horizUnlocked) {
+            float adx = std::fabs(dxDown);
+            float ady = std::fabs(dyDown);
+            if (!s.horizLocked) {
+                if (adx >= 12.0f && adx > ady * 2.4f) {
+                    s.horizLocked = true;
+                    s.horizLockY = s.outY;
+                    s.hyst.setMargins(p.hystPx, 7.5f);
+                }
+            } else if (std::fabs(rawY - s.horizLockY) > 16.0f) {
+                s.horizLocked = false;
+                s.horizUnlocked = true;
+                s.hyst.setMargins(p.hystPx, p.hystPx);
+            }
+        }
+
+        float hx = rawX, hy = rawY;
+        s.hyst.filter(rawX, rawY, hx, hy);
+        float fx = hx, fy = hy;
+        s.oneEuro.filter(hx, hy, tMs, fx, fy);
+        s.pushSample(rawX, rawY, fx, fy, tMs);
+
+        if (std::hypot(fx - s.outX, fy - s.outY) >= 0.25f) {
+            s.outX = fx;
+            s.outY = fy;
+            emit(TouchPhase::Move, fx, fy, tMs, ls);
+        }
+    }
+
+    static bool isPeelJump(const Slot &s, float rawUpX, float rawUpY, int64_t upMs,
+                           const ProfileParams &p, float &outAnchorX, float &outAnchorY) {
+        float curDist = std::hypot(rawUpX - s.downRawX, rawUpY - s.downRawY);
+        if (curDist <= 3.0f || curDist > 28.0f) return false;
+        if (s.histCount == 0) return false;
+
+        bool hadPostDownAnchor = false;
+        bool preLiftStationary = true;
+        int tailSpikes = 0;
+        int64_t firstSpikeMs = upMs;
+        float anchorX = s.downRawX;
+        float anchorY = s.downRawY;
+
+        size_t oldestIdx = (s.histHead + kMaxHistory - s.histCount) % kMaxHistory;
+        for (size_t i = 0; i < s.histCount; ++i) {
+            const Sample &samp = s.history[(oldestIdx + i) % kMaxHistory];
+            int64_t beforeUp = upMs - samp.tMs;
+            float d = std::hypot(samp.rawX - s.downRawX, samp.rawY - s.downRawY);
+            if (d > 7.5f && samp.tMs < firstSpikeMs) {
+                firstSpikeMs = samp.tMs;
+            }
+            if (beforeUp > p.peelWindowMs) {
+                if (d > 7.5f) {
+                    preLiftStationary = false;
+                    break;
+                }
+                if (i > 0) hadPostDownAnchor = true;
+                anchorX = samp.filtX;
+                anchorY = samp.filtY;
+            } else if (d > 7.5f) {
+                ++tailSpikes;
+            }
+        }
+        if (!preLiftStationary) return false;
+        const int64_t dwellMs = firstSpikeMs - s.downTimeMs;
+        if ((hadPostDownAnchor && dwellMs >= p.peelMinDwellMs && tailSpikes <= 2) ||
+            (!hadPostDownAnchor && dwellMs >= p.peelMinDwellMs && tailSpikes <= 2 && curDist <= 16.0f) ||
+            (s.rawMoveCount == 0 && (upMs - s.downTimeMs) <= 45 && curDist <= 14.0f)) {
+            outAnchorX = anchorX;
+            outAnchorY = anchorY;
+            return true;
+        }
+        return false;
+    }
+
+    static void stabilizeGameUiDragUp(Slot &s, float rawUpX, float rawUpY, int64_t upMs,
+                                      float &outX, float &outY) {
+        float hx = rawUpX, hy = rawUpY;
+        s.hyst.filter(rawUpX, rawUpY, hx, hy);
+        outX = s.outX;
+        outY = s.outY;
+        if (s.histCount == 0) {
+            outX = hx;
+            outY = hy;
+            return;
+        }
+
+        const int64_t kPeelMs = 26;
+        bool hasAnchor = false, hasPrev = false;
+        Sample sAnchor{}, sPrev{};
+        size_t oldestIdx = (s.histHead + kMaxHistory - s.histCount) % kMaxHistory;
+        for (size_t i = 0; i < s.histCount; ++i) {
+            const Sample &samp = s.history[(oldestIdx + i) % kMaxHistory];
+            if ((upMs - samp.tMs) >= kPeelMs) {
+                hasAnchor = true;
+                sAnchor = samp;
+            }
+        }
+        if (hasAnchor) {
+            for (size_t i = 0; i < s.histCount; ++i) {
+                const Sample &samp = s.history[(oldestIdx + i) % kMaxHistory];
+                if ((sAnchor.tMs - samp.tMs) >= 20) {
+                    hasPrev = true;
+                    sPrev = samp;
+                }
+            }
+        }
+        if (!hasAnchor || !hasPrev || (upMs - sAnchor.tMs) > 140) {
+            return;
+        }
+
+        float dtSec = std::max(0.008f, static_cast<float>(sAnchor.tMs - sPrev.tMs) * 0.001f);
+        float preDx = sAnchor.filtX - sPrev.filtX;
+        float preDy = sAnchor.filtY - sPrev.filtY;
+        float preVx = preDx / dtSec;
+        float preVy = preDy / dtSec;
+        float tailX = std::fabs(hx - sAnchor.rawX);
+        float tailY = std::fabs(hy - sAnchor.rawY);
+
+        // Hold-then-lift peel guard
+        if (std::fabs(preVx) <= 75.0f && std::fabs(preVy) <= 75.0f &&
+            std::fabs(preDx) <= 3.5f && std::fabs(preDy) <= 3.5f) {
+            if ((tailX >= 3.5f && tailX <= 45.0f) || (tailY >= 3.5f && tailY <= 45.0f)) {
+                outX = sAnchor.filtX;
+                outY = sAnchor.filtY;
+            }
+            return;
+        }
+
+        // Active horizontal drag thumb-roll peak preservation
+        if (std::fabs(preDx) >= 3.0f && std::fabs(preDx) >= std::fabs(preDy)) {
+            int dir = (preDx > 0.0f) ? 1 : -1;
+            float peakRawX = sAnchor.rawX;
+            float peakFiltX = sAnchor.filtX;
+            float peakFiltY = sAnchor.filtY;
+            for (size_t i = 0; i < s.histCount; ++i) {
+                const Sample &samp = s.history[(oldestIdx + i) % kMaxHistory];
+                if (samp.tMs >= sAnchor.tMs && (samp.rawX - peakRawX) * dir > 0.0f) {
+                    peakRawX = samp.rawX;
+                    peakFiltX = samp.filtX;
+                    peakFiltY = samp.filtY;
+                }
+            }
+            float rev = (hx - peakRawX) * dir;
+            if (rev <= -2.5f && std::fabs(rev) <= 45.0f) {
+                outX = peakFiltX;
+                outY = s.horizLocked ? s.outY : peakFiltY;
+            } else if ((hx - peakRawX) * dir > 0.0f) {
+                outX = hx;
+                outY = s.horizLocked ? s.outY : hy;
+            } else {
+                outX = (dir > 0) ? std::max(peakFiltX, s.outX) : std::min(peakFiltX, s.outX);
+                outY = s.horizLocked ? s.outY : peakFiltY;
+            }
+        }
+    }
+
+    template <typename EmitFn>
+    void handleUp(uint32_t ls, float rawX, float rawY, int64_t tMs, EmitFn &&emit) {
+        Slot &s = mSlots[ls];
+        mLastTransitionMs = tMs;
+        if (s.palmProbation) {
+            s.reset();
+            return;
+        }
+        if (!s.emittedDown) {
+            s.reset();
+            return;
+        }
+        if (tMs < s.lastRawTimeMs) tMs = s.lastRawTimeMs;
+        const ProfileParams p = paramsFor(mProfile);
+
+        float upX = s.outX;
+        float upY = s.outY;
+        float anchorX = s.downRawX, anchorY = s.downRawY;
+        if (!s.brokeTapHold) {
+            upX = s.downRawX;
+            upY = s.downRawY;
+            if (std::hypot(rawX - s.downRawX, rawY - s.downRawY) > 28.0f) {
+                upX = rawX;
+                upY = rawY;
+            }
+        } else if (isPeelJump(s, rawX, rawY, tMs, p, anchorX, anchorY)) {
+            upX = anchorX;
+            upY = anchorY;
+        } else if (mProfile == TouchProfileKind::GameUi) {
+            stabilizeGameUiDragUp(s, rawX, rawY, tMs, upX, upY);
+        } else {
+            float hx = rawX, hy = rawY;
+            s.hyst.filter(rawX, rawY, hx, hy);
+            if (std::hypot(hx - s.outX, hy - s.outY) <= 18.0f) {
+                upX = hx;
+                upY = hy;
+            }
+        }
+
+        const bool eligibleForBridge =
+            (p.dropoutBridgeMs > 0) &&
+            ((s.brokeTapHold && s.maxDispFromDown > 8.0f) || ((tMs - s.downTimeMs) >= 110));
+        s.physDown = false;
+
+        if (!eligibleForBridge) {
+            s.reset();
+            emit(TouchPhase::Up, upX, upY, tMs, ls);
+            return;
+        }
+
+        if (std::hypot(upX - s.outX, upY - s.outY) >= 0.5f) {
+            s.outX = upX;
+            s.outY = upY;
+            emit(TouchPhase::Move, upX, upY, tMs, ls);
+        }
+        s.pendingRelease = true;
+        s.pendingUpX = upX;
+        s.pendingUpY = upY;
+        s.pendingUpMs = tMs;
+        s.releaseDueMs = tMs + p.dropoutBridgeMs;
+    }
+
+    template <typename EmitFn>
+    void handleCancel(uint32_t ls, int64_t tMs, EmitFn &&emit) {
+        Slot &s = mSlots[ls];
+        mLastTransitionMs = tMs;
+        if (s.palmProbation || !s.emittedDown) {
+            s.reset();
+            return;
+        }
+        float ox = s.outX;
+        float oy = s.outY;
+        s.reset();
+        emit(TouchPhase::Cancel, ox, oy, tMs, ls);
+    }
+
+    TouchProfileKind mProfile = TouchProfileKind::Standard;
+    float mViewportW = 960.0f;
+    float mViewportH = 266.0f;
+    int64_t mLastGlobalTimeMs = 0;
+    int64_t mLastTransitionMs = 0;
+    int mHwToLogical[kMaxSlots]{};
+    Slot mSlots[kMaxSlots]{};
 };
 
 } // namespace openfalcon

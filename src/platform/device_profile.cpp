@@ -1474,6 +1474,10 @@ ShellPreferences loadShellPrefs(const RuntimePlatformProfile &prof) {
         if (j["selectedSysUiAppId"].is_string() && !j["selectedSysUiAppId"].string_value().empty()) {
             prefs.selectedSysUiAppId = j["selectedSysUiAppId"].string_value();
         }
+        if (j["touchMode"].is_string()) {
+            const std::string tm = j["touchMode"].string_value();
+            prefs.touchMode = (tm == "standard" || tm == "game") ? tm : "auto";
+        }
     }
     return prefs;
 }
@@ -1501,6 +1505,7 @@ bool saveShellPrefs(const ShellPreferences &prefs, const RuntimePlatformProfile 
     norm.shellMode = (prefs.shellMode == "stock") ? "stock" : "openfalcon";
     norm.selectedHomeAppId = prefs.selectedHomeAppId.empty() ? std::string("openpen-home") : prefs.selectedHomeAppId;
     norm.selectedSysUiAppId = prefs.selectedSysUiAppId.empty() ? std::string("openfalcon-sysui") : prefs.selectedSysUiAppId;
+    norm.touchMode = (prefs.touchMode == "standard" || prefs.touchMode == "game") ? prefs.touchMode : std::string("auto");
 
     const std::string path = shellPrefsPath(prof);
     size_t sl = path.rfind('/');
@@ -1514,7 +1519,8 @@ bool saveShellPrefs(const ShellPreferences &prefs, const RuntimePlatformProfile 
         "{\n"
         "  \"shellMode\": \"" + jsonEscapeShellField(norm.shellMode) + "\",\n"
         "  \"selectedHomeAppId\": \"" + jsonEscapeShellField(norm.selectedHomeAppId) + "\",\n"
-        "  \"selectedSysUiAppId\": \"" + jsonEscapeShellField(norm.selectedSysUiAppId) + "\"\n"
+        "  \"selectedSysUiAppId\": \"" + jsonEscapeShellField(norm.selectedSysUiAppId) + "\",\n"
+        "  \"touchMode\": \"" + jsonEscapeShellField(norm.touchMode) + "\"\n"
         "}\n";
     size_t wr = std::fwrite(payload.data(), 1, payload.size(), fp);
     std::fflush(fp);
@@ -1577,6 +1583,16 @@ void applyShellModeToProfile(RuntimePlatformProfile &prof, const std::string &mo
     applyShellPrefsToProfile(prof, prefs);
 }
 
+std::string loadTouchModePref(const RuntimePlatformProfile &prof) {
+    return loadShellPrefs(prof).touchMode;
+}
+
+bool saveTouchModePref(const std::string &mode, const RuntimePlatformProfile &prof) {
+    ShellPreferences prefs = loadShellPrefs(prof);
+    prefs.touchMode = (mode == "standard" || mode == "game") ? mode : "auto";
+    return saveShellPrefs(prefs, prof);
+}
+
 bool EdgeGestureRecognizer::onTouch(const RuntimePlatformProfile &profile,
                                     WlCairoWindow *window,
                                     TouchPhase phase,
@@ -1614,7 +1630,7 @@ bool EdgeGestureRecognizer::onTouch(const RuntimePlatformProfile &profile,
             lx >= xCornerMargin && lx <= vw - xCornerMargin) {
             mKind = Kind::BottomClosePanel;
         } else if (!panelId.empty() && currentAppId != panelId) {
-            const float topBandH = effectiveImmersive ? 14.0f : 26.0f;
+            const float topBandH = effectiveImmersive ? 9.0f : 26.0f;
             const float topMinX = effectiveImmersive ? (vw * 0.38f) : xCornerMargin;
             const float topMaxX = effectiveImmersive ? (vw * 0.62f) : (vw - xCornerMargin);
             if (ly <= topBandH && lx >= topMinX && lx <= topMaxX) {
@@ -1691,8 +1707,9 @@ bool EdgeGestureRecognizer::onTouch(const RuntimePlatformProfile &profile,
             mKind = Kind::None;
             return false;
         }
-        const float topPullThresh = effectiveImmersive ? 32.0f : 12.0f;
-        if (dy >= topPullThresh && dy > adx * 1.25f && !panelId.empty()) {
+        const float topPullThresh = effectiveImmersive ? 36.0f : 12.0f;
+        const float topSlopeRatio = effectiveImmersive ? 1.6f : 1.25f;
+        if (dy >= topPullThresh && dy > adx * topSlopeRatio && !panelId.empty()) {
             mConsumed = true;
             mLastX = lx;
             mLastY = ly;

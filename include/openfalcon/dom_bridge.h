@@ -75,6 +75,8 @@ public:
     void onTouch(TouchPhase phase, float lx, float ly, int64_t eventTimeMs = -1, uint32_t pointerSlot = 0);
     void setImmersiveMode(bool immersive) { mImmersiveMode = immersive; }
     bool isImmersiveMode() const { return mImmersiveMode; }
+    void setTouchModePref(TouchModePref pref) { mTouchModePref = pref; }
+    TouchModePref touchModePref() const { return mTouchModePref; }
     bool isDraggingHorizontalScroller() const { return mDragging && mScrollNodeId > 0 && mScrollAxisHorizontal; }
     bool isDraggingVerticalScroller() const { return mDragging && mScrollNodeId > 0 && !mScrollAxisHorizontal; }
     bool isDraggingSeekbar() const { return mSeekbarNodeId > 0; }
@@ -215,6 +217,7 @@ private:
     bool mScrollAxisHorizontal = false;
     bool mTouchCancelledToChild = false;
     bool mImmersiveMode = false;
+    TouchModePref mTouchModePref = TouchModePref::Auto;
     struct TouchSlotState {
         bool active = false;
         int targetNodeId = 0;
