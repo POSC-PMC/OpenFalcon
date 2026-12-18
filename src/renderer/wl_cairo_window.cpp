@@ -1636,19 +1636,16 @@ bool WlCairoWindow::bootstrapSelfManagedWeston(int bufW, int bufH) {
         return false;
     }
 
-    // 1. Ensure Mali Bifrost kernel driver & /dev/mali0 are active
-    if (access("/dev/mali0", R_OK | W_OK) != 0) {
-        struct utsname uts{};
-        std::string krel = (uname(&uts) == 0 && uts.release[0]) ? std::string(uts.release) : std::string("5.10.160");
-        std::string modDir = gpuRoot + "/modules/" + krel;
-        struct stat mst{};
-        if (stat(modDir.c_str(), &mst) != 0 || !S_ISDIR(mst.st_mode)) {
-            modDir = gpuRoot + "/modules/5.10.160";
-        }
+    // 1. Ensure Mali Bifrost kernel driver (/dev/mali0) & system DMA heap (/dev/dma_heap/system) are active
+    struct utsname uts{};
+    std::string krel = (uname(&uts) == 0 && uts.release[0]) ? std::string(uts.release) : std::string("5.10.160");
+    std::string modDir = gpuRoot + "/modules/" + krel;
+    struct stat mst{};
+    if (stat(modDir.c_str(), &mst) != 0 || !S_ISDIR(mst.st_mode)) {
+        modDir = gpuRoot + "/modules/5.10.160";
+    }
 
-        if (access("/dev/dma_heap/system", F_OK) != 0 && access("/sys/module/pen_system_heap", F_OK) != 0) {
-            (void)loadKernelModuleFile(modDir + "/pen_system_heap.ko", "", "pen_system_heap");
-        }
+    if (access("/dev/mali0", R_OK | W_OK) != 0) {
         if (access("/sys/module/pen_gpu_power", F_OK) != 0) {
             if (!loadKernelModuleFile(modDir + "/pen_gpu_power.ko", "", "pen_gpu_power")) {
                 return false;
@@ -1683,6 +1680,23 @@ bool WlCairoWindow::bootstrapSelfManagedWeston(int bufW, int bufH) {
         if (access("/dev/mali0", R_OK | W_OK) != 0) {
             fprintf(stderr, "[OpenFalcon/GPU] Timed out waiting for /dev/mali0\n");
             return false;
+        }
+    }
+
+    const bool useFirmwareMali =
+        ::access("/usr/lib/libmali.so.1", R_OK) == 0 &&
+        ::access("/sys/module/pen_gpu_platform", F_OK) != 0;
+
+    if (!useFirmwareMali && access("/dev/dma_heap/system", R_OK | W_OK) != 0) {
+        if (access("/sys/module/pen_system_heap", F_OK) != 0) {
+            (void)loadKernelModuleFile(modDir + "/pen_system_heap.ko", "", "pen_system_heap");
+        }
+        for (int i = 0; i < 25; ++i) {
+            if (access("/dev/dma_heap/system", R_OK | W_OK) == 0) break;
+            usleep(10000);
+        }
+        if (access("/dev/dma_heap/system", R_OK | W_OK) != 0) {
+            fprintf(stderr, "[OpenFalcon/GPU] Warning: /dev/dma_heap/system unavailable after pen_system_heap load\n");
         }
     }
 
@@ -1758,9 +1772,6 @@ bool WlCairoWindow::bootstrapSelfManagedWeston(int bufW, int bufH) {
             if (logFd > STDERR_FILENO) close(logFd);
         }
 
-        const bool useFirmwareMali =
-            ::access("/usr/lib/libmali.so.1", R_OK) == 0 &&
-            ::access("/sys/module/pen_gpu_platform", F_OK) != 0;
         std::string ldPreload = gpuRoot + "/mali/lib/libpen-mali-gbm-compat.so:";
         std::string ldLibPath;
         if (useFirmwareMali) {
