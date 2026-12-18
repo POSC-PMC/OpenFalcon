@@ -454,7 +454,7 @@ bool KmsDisplayBackend::initTouch(const RuntimePlatformProfile &profile) {
     auto isInitSynthetic = [&](int rawVal, int maxV, int span) -> bool {
         if (!profile.quirks.filterSyntheticKeepAwakeTap) return false;
         int limit = (maxV > 0) ? maxV : span;
-        return limit > 0 && limit < 1000 && rawVal >= 1000;
+        return limit > 0 && (rawVal > limit + 16 || (limit < 1000 && rawVal >= 1000));
     };
     const int xInitSpan = (mTpDirection == 90 || mTpDirection == 270) ? mLogicalH : mLogicalW;
     const int yInitSpan = (mTpDirection == 90 || mTpDirection == 270) ? mLogicalW : mLogicalH;
@@ -508,6 +508,11 @@ bool KmsDisplayBackend::init(const RuntimePlatformProfile &profile, int logicalW
 
     mLogicalW = std::max(1, logicalW);
     mLogicalH = std::max(1, logicalH);
+    mContentW = (profile.screenWidth > 0) ? std::min(mLogicalW, profile.screenWidth) : mLogicalW;
+    mContentH = (profile.screenHeight > 0) ? std::min(mLogicalH, profile.screenHeight) : mLogicalH;
+    mStripOffsetY = (profile.stripMode && profile.yOffset > 0 && mLogicalH >= mContentH + profile.yOffset)
+                        ? profile.yOffset
+                        : 0;
     mPanelRotation = ((profile.display.panelRotation % 360) + 360) % 360;
     mDrmBpp = (profile.display.drmBpp == 16) ? 16 : 32;
     mTpDirection = ((profile.display.tpDirection % 360) + 360) % 360;
@@ -984,25 +989,27 @@ void KmsDisplayBackend::renderAndPresent(const std::function<void(cairo_t *cr)> 
 void KmsDisplayBackend::emitMappedTouch(TouchPhase phase, int rawX, int rawY, int64_t eventTimeMs, uint32_t pointerSlot) {
     int x = rawX - mTpXOffset;
     int y = rawY - mTpYOffset;
+    const int contentW = (mContentW > 0) ? mContentW : mLogicalW;
+    const int contentH = (mContentH > 0) ? mContentH : mLogicalH;
     double sx = 0.0;
     double sy = 0.0;
 
     switch (mTpDirection) {
         case 90:
             sx = static_cast<double>(y);
-            sy = static_cast<double>(mLogicalH - 1 - x);
+            sy = static_cast<double>(mStripOffsetY + (contentH - 1 - x));
             break;
         case 180:
-            sx = static_cast<double>(mLogicalW - 1 - x);
-            sy = static_cast<double>(mLogicalH - 1 - y);
+            sx = static_cast<double>(contentW - 1 - x);
+            sy = static_cast<double>(mStripOffsetY + (contentH - 1 - y));
             break;
         case 270:
             sx = static_cast<double>(mLogicalW - 1 - y);
-            sy = static_cast<double>(x);
+            sy = static_cast<double>(mStripOffsetY + x);
             break;
         default: // 0
             sx = static_cast<double>(x);
-            sy = static_cast<double>(y);
+            sy = static_cast<double>(mStripOffsetY + y);
             break;
     }
 
@@ -1129,7 +1136,7 @@ void KmsDisplayBackend::drainEvdevEvents() {
     auto isSyntheticTapCoord = [&](int rawVal, int maxV, int span) -> bool {
         if (!mFilterSyntheticTap) return false;
         int limit = (maxV > 0) ? maxV : span;
-        return limit > 0 && limit < 1000 && rawVal >= 1000;
+        return limit > 0 && (rawVal > limit + 16 || (limit < 1000 && rawVal >= 1000));
     };
 
     bool syncPendingDown[5]{};

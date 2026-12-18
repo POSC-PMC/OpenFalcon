@@ -239,10 +239,8 @@ const VideoProbeFacts &probeVideoFacts() {
             flushPlane();
         }
 
-        if (sFacts.hasPlane75Free) {
-            sFacts.preferredFreePlaneId = 75;
-        } else {
-            // Prefer Rockchip Cluster/Esmart full-scaler overlay planes before Smart planes
+        {
+            // Prefer Rockchip Cluster/Esmart full-scaler overlay planes before Smart planes; use plane 75 only as same-tier tiebreaker.
             int bestTier = 99;
             int bestId = -1;
             for (const auto &kv : sFacts.planes) {
@@ -252,7 +250,7 @@ const VideoProbeFacts &probeVideoFacts() {
                 if (nm.find("Cluster") != std::string::npos) tier = 0;
                 else if (nm.find("Esmart") != std::string::npos) tier = 1;
                 else if (nm.find("Smart") != std::string::npos) tier = 2;
-                if (tier < bestTier) {
+                if (tier < bestTier || (tier == bestTier && kv.first == 75)) {
                     bestTier = tier;
                     bestId = kv.first;
                 }
@@ -358,6 +356,100 @@ void replaceAllInStr(std::string &s, const std::string &from, const std::string 
     }
 }
 
+void replaceOrStripKmsPlaneId(std::string &s, int replacementPlaneId) {
+    const std::string key = "plane-id=";
+    size_t pos = 0;
+    while ((pos = s.find(key, pos)) != std::string::npos) {
+        size_t valStart = pos + key.size();
+        size_t valEnd = valStart;
+        while (valEnd < s.size() && std::isdigit(static_cast<unsigned char>(s[valEnd]))) {
+            ++valEnd;
+        }
+        if (valEnd == valStart) {
+            pos = valStart;
+            continue;
+        }
+        if (replacementPlaneId > 0) {
+            const std::string rep = std::to_string(replacementPlaneId);
+            s.replace(valStart, valEnd - valStart, rep);
+            pos = valStart + rep.size();
+        } else {
+            size_t eraseStart = pos;
+            if (eraseStart > 0 && s[eraseStart - 1] == ' ') {
+                --eraseStart;
+            }
+            s.erase(eraseStart, valEnd - eraseStart);
+            pos = eraseStart;
+        }
+    }
+}
+
+void stripQuarterTurnVideoFlipElements(std::string &s) {
+    size_t pos = 0;
+    while ((pos = s.find("videoflip", pos)) != std::string::npos) {
+        const bool okLeft = (pos == 0) || !std::isalnum(static_cast<unsigned char>(s[pos - 1]));
+        const size_t afterName = pos + 9;
+        const bool okRight = (afterName == s.size()) ||
+                             std::isspace(static_cast<unsigned char>(s[afterName])) ||
+                             s[afterName] == '!';
+        if (!okLeft || !okRight) {
+            pos = afterName;
+            continue;
+        }
+
+        // Find enclosing GStreamer pipeline element boundaries (`!` or quote delimiter)
+        size_t stageStart = pos;
+        while (stageStart > 0) {
+            char c = s[stageStart - 1];
+            if (c == '!' || c == '"' || c == '\'') break;
+            --stageStart;
+        }
+        size_t stageEnd = afterName;
+        while (stageEnd < s.size()) {
+            char c = s[stageEnd];
+            if (c == '!' || c == '"' || c == '\'') break;
+            ++stageEnd;
+        }
+
+        const std::string stage = s.substr(stageStart, stageEnd - stageStart);
+        const bool isQuarterTurn =
+            (stage.find("video-direction=90l") != std::string::npos) ||
+            (stage.find("video-direction=90r") != std::string::npos) ||
+            (stage.find("method=1") != std::string::npos) ||
+            (stage.find("method=3") != std::string::npos) ||
+            (stage.find("method=clockwise") != std::string::npos) ||
+            (stage.find("method=counterclockwise") != std::string::npos);
+        if (!isQuarterTurn) {
+            pos = stageEnd;
+            continue;
+        }
+
+        if (stageEnd < s.size() && s[stageEnd] == '!') {
+            size_t eraseEnd = stageEnd + 1;
+            while (eraseEnd < s.size() && (s[eraseEnd] == ' ' || s[eraseEnd] == '\t')) {
+                ++eraseEnd;
+            }
+            size_t eraseStart = pos;
+            s.erase(eraseStart, eraseEnd - eraseStart);
+            pos = eraseStart;
+        } else {
+            size_t eraseStart = stageStart;
+            if (eraseStart > 0 && s[eraseStart - 1] == '!') {
+                --eraseStart;
+                while (eraseStart > 0 && (s[eraseStart - 1] == ' ' || s[eraseStart - 1] == '\t')) {
+                    --eraseStart;
+                }
+            }
+            size_t eraseEnd = stageEnd;
+            while (eraseEnd > eraseStart && (s[eraseEnd - 1] == ' ' || s[eraseEnd - 1] == '\t')) {
+                --eraseEnd;
+            }
+            s.erase(eraseStart, eraseEnd - eraseStart);
+            pos = eraseStart;
+        }
+    }
+}
+
 std::string rewriteGstPipelineForDeviceImpl(const std::string &desc) {
     if (desc.empty()) return desc;
     const ResolvedVideoBackend vb = resolveVideoBackend();
@@ -394,15 +486,9 @@ std::string rewriteGstPipelineForDeviceImpl(const std::string &desc) {
                 out.insert(vcropPos, "videoflip video-direction=180 qos=false ! ");
             }
         }
-        replaceAllInStr(out,
-                        "kmssink name=shota_vsink plane-id=75 driver-name=rockchip sync=true force-aspect-ratio=true",
-                        "waylandsink name=shota_vsink layer=bottom fill-mode=fit sync=true");
-        replaceAllInStr(out,
-                        "kmssink plane-id=75 sync=false driver-name=rockchip force-aspect-ratio=true",
-                        "waylandsink layer=bottom fill-mode=fit sync=false");
         if (out.find("kmssink") != std::string::npos) {
             replaceAllInStr(out, "kmssink", "waylandsink layer=bottom fill-mode=fit");
-            replaceAllInStr(out, " plane-id=75", "");
+            replaceOrStripKmsPlaneId(out, -1);
             replaceAllInStr(out, " driver-name=rockchip", "");
             replaceAllInStr(out, " force-aspect-ratio=true", "");
         }
@@ -412,8 +498,7 @@ std::string rewriteGstPipelineForDeviceImpl(const std::string &desc) {
         replaceAllInStr(out, "mppvideodec rotation=90", "mppvideodec");
         replaceAllInStr(out, "mppvideodec rotation=180", "mppvideodec");
         replaceAllInStr(out, "mppvideodec rotation=0", "mppvideodec");
-        replaceAllInStr(out, "videoconvert ! videoflip video-direction=90l qos=false ! ", "videoconvert ! ");
-        replaceAllInStr(out, "! videoflip video-direction=90l qos=false", "");
+        stripQuarterTurnVideoFlipElements(out);
         size_t kmsPos = out.find("kmssink");
         if (kmsPos != std::string::npos) {
             size_t endPos = kmsPos + 7; // right after "kmssink"
@@ -486,7 +571,7 @@ std::string rewriteGstPipelineForDeviceImpl(const std::string &desc) {
         }
     } else if (vb.kind == VideoSinkKind::KmsOverlay) {
         if (vb.kmsPlaneId > 0) {
-            replaceAllInStr(out, "plane-id=75", "plane-id=" + std::to_string(vb.kmsPlaneId));
+            replaceOrStripKmsPlaneId(out, vb.kmsPlaneId);
         }
         if (!vb.mppHasRotation) {
             replaceAllInStr(out, "mppvideodec rotation=270",
@@ -1650,9 +1735,10 @@ std::string runtimeGuardrailPolicyPath() {
     if (const char *env = std::getenv("OPENFALCON_POLICY_PATH"); env && env[0]) {
         return std::string(env);
     }
+    const std::string root = resolveOpenFalconRootDir();
     struct stat st{};
-    if (::stat("/userdisk/openfalcon", &st) == 0 && S_ISDIR(st.st_mode)) {
-        return "/userdisk/openfalcon/runtime_guardrail_policy.json";
+    if (root != "/tmp/openfalcon" && ::stat(root.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        return root + "/runtime_guardrail_policy.json";
     }
     return "/tmp/openfalcon_runtime_guardrail_policy.json";
 }
@@ -2135,23 +2221,36 @@ void setExternalVideoUnderlayWakeCallback(std::function<void()> cb) {
 
 bool probeDrmOverlayPlane(int planeId) {
     const VideoProbeFacts &facts = probeVideoFacts();
+    auto probeDynamic = [&](int pid) -> bool {
+        if (!facts.hasKmsSink) {
+            g_drmProbeDetail = "Device lacks libgstkms.so";
+            return false;
+        }
+        if (pid <= 0) {
+            const bool ok = (facts.preferredFreePlaneId > 0);
+            g_drmProbeDetail = ok
+                ? ("libgstkms.so and free plane[" + std::to_string(facts.preferredFreePlaneId) + "] present")
+                : (std::string("Device lacks free kmssink overlay plane (hasKmsSink=true") +
+                   (facts.planesSeen.empty() ? "" : (", drmPlanes=[" + facts.planesSeen + "]")) + ")");
+            return ok;
+        }
+        auto it = facts.planes.find(pid);
+        const bool ok = (it != facts.planes.end()) && !it->second.first;
+        g_drmProbeDetail = ok
+            ? ("libgstkms.so and free plane[" + std::to_string(pid) + "] present")
+            : (std::string("Device lacks kmssink overlay plane ") + std::to_string(pid) +
+               " (hasKmsSink=true" +
+               (facts.planesSeen.empty() ? "" : (", drmPlanes=[" + facts.planesSeen + "]")) + ")");
+        return ok;
+    };
+
     if (planeId != 75) {
-        if (!facts.hasKmsSink) return false;
-        auto it = facts.planes.find(planeId);
-        return (it != facts.planes.end()) && !it->second.first;
+        return probeDynamic(planeId);
     }
 
-    std::call_once(g_drmProbeOnce, [&facts]() {
-        if (facts.hasKmsSink && facts.hasPlane75Free) {
-            g_drmPlane75Valid = true;
-            g_drmProbeDetail = "libgstkms.so and free plane[75] present";
-        } else {
-            g_drmPlane75Valid = false;
-            g_drmProbeDetail = std::string("Device lacks kmssink overlay plane 75 (hasKmsSink=") +
-                               (facts.hasKmsSink ? "true" : "false") +
-                               ", hasPlane75=" + (facts.hasPlane75Free ? "true" : "false") +
-                               (facts.planesSeen.empty() ? "" : (", drmPlanes=[" + facts.planesSeen + "]")) + ")";
-        }
+    std::call_once(g_drmProbeOnce, [&facts, &probeDynamic]() {
+        (void)facts;
+        g_drmPlane75Valid = probeDynamic(75);
     });
     return g_drmPlane75Valid;
 }
@@ -2334,9 +2433,13 @@ GuardrailVerdict classifyShellCommandForPolicy(const std::string &cmd,
 
     // 5b. Boot script / system partition / OpenFalcon / package registry mutation
     const std::string lowRedir = stripBenignShellRedirections(low);
+    const std::string lowRoot = toLowerAscii(resolveOpenFalconRootDir());
     if ((categoryFlags & kGuardProtectSystemFs) != 0 &&
         (low.find("/userdisk/skip_re") != std::string::npos ||
          low.find("/userdisk/openfalcon") != std::string::npos ||
+         low.find("/userdata/openfalcon") != std::string::npos ||
+         low.find("/data/openfalcon") != std::string::npos ||
+         (!lowRoot.empty() && lowRoot != "/tmp/openfalcon" && low.find(lowRoot) != std::string::npos) ||
          low.find("/userdisk/.openpenos_root") != std::string::npos ||
          low.find("my_bluealsa") != std::string::npos ||
          low.find("/etc/hosts") != std::string::npos ||
@@ -2439,7 +2542,8 @@ bool isProtectedSystemMutationPath(const std::string &rawPath, std::string *reas
     static constexpr const char *kProtectedPrefixes[] = {
         "/oem", "/usr", "/etc", "/lib", "/lib64", "/bin", "/sbin", "/boot",
         "/system", "/dev", "/proc", "/sys", "/root",
-        "/userdisk/openfalcon", "/userdisk/.openpenos_root",
+        "/userdisk/openfalcon", "/userdata/openfalcon", "/data/openfalcon",
+        "/userdisk/.openpenos_root",
         "/userdisk/.cache_sys", "/userdisk/skip_re",
     };
 
@@ -2448,6 +2552,11 @@ bool isProtectedSystemMutationPath(const std::string &rawPath, std::string *reas
             if (reasonOut) *reasonOut = std::string("Protected system/runtime path '") + canon + "'";
             return true;
         }
+    }
+    const std::string ofRoot = resolveOpenFalconRootDir();
+    if (!ofRoot.empty() && ofRoot != "/tmp/openfalcon" && hasPathPrefix(canon, ofRoot.c_str())) {
+        if (reasonOut) *reasonOut = std::string("Protected system/runtime path '") + canon + "'";
+        return true;
     }
 
     std::string low = toLowerAscii(canon);

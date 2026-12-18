@@ -201,6 +201,7 @@ char g_stockDbgSockPath[108] = "/tmp/of-stock-miniapp-dbg.socket";
 char g_stockWlSockName[64] = "";
 char g_stockHomeId[64] = "8080222437664451";
 char g_stockPanelId[64] = "8080222501178405";
+char g_ofRootDir[128] = "";
 
 int g_shmFd = -1;
 int g_ipcFd = -1;
@@ -850,7 +851,11 @@ bool checkSidecarProtectedPath(const std::string &canon,
                                const EffectiveSidecarPolicy &eff,
                                std::string &outReason) {
     if (canon.empty()) return false;
-    if (sidecarHasPathPrefix(canon, "/userdisk/openfalcon")) {
+    if (sidecarHasPathPrefix(canon, "/userdisk/openfalcon") ||
+        sidecarHasPathPrefix(canon, "/userdata/openfalcon") ||
+        sidecarHasPathPrefix(canon, "/data/openfalcon") ||
+        (g_ofRootDir[0] && std::strcmp(g_ofRootDir, "/tmp/openfalcon") != 0 &&
+         sidecarHasPathPrefix(canon, g_ofRootDir))) {
         outReason = "Protected OpenFalcon runtime path '" + canon + "'";
         return true;
     }
@@ -951,7 +956,11 @@ SidecarCmdVerdict evaluateSidecarCommand(const std::string &rawCmd,
 
     const std::string low = sidecarToLower(combined);
 
-    if (low.find("/userdisk/openfalcon") != std::string::npos) {
+    const std::string lowRoot = g_ofRootDir[0] ? sidecarToLower(g_ofRootDir) : std::string();
+    if (low.find("/userdisk/openfalcon") != std::string::npos ||
+        low.find("/userdata/openfalcon") != std::string::npos ||
+        low.find("/data/openfalcon") != std::string::npos ||
+        (!lowRoot.empty() && lowRoot != "/tmp/openfalcon" && low.find(lowRoot) != std::string::npos)) {
         outCategory = "boot_or_sys_mutation";
         outReason = "Mutating OpenFalcon directory from sidecar is forbidden";
         return SidecarCmdVerdict::Block;
@@ -2062,37 +2071,45 @@ void presentRotatedOrLinearBufferToHostShm(const uint8_t *srcBase,
         return 0xFF000000u | (r << 16) | (g << 8) | b;
     };
 
+    const bool swapped = (rot == 90 || rot == 270);
+    const int spanAlongW = static_cast<int>(swapped ? physH : physW);
+    const int spanAlongH = static_cast<int>(swapped ? physW : physH);
+    const int offX = (g_xOffset > 0 && spanAlongW >= lw + g_xOffset) ? g_xOffset : 0;
+    const int offY = (g_yOffset > 0 && spanAlongH >= lh + g_yOffset) ? g_yOffset : 0;
+
     if (is16bppRgb565) {
         const uint16_t *src16 = reinterpret_cast<const uint16_t *>(srcBase);
         const int srcStride16 = static_cast<int>(lineLen / 2);
-        if (rot == 270 && static_cast<int>(physW) >= lh && static_cast<int>(physH) >= lw) {
+        if (rot == 270 && static_cast<int>(physW) >= offY + lh && static_cast<int>(physH) >= offX + lw) {
             for (int ly = 0; ly < lh; ++ly) {
                 uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(lw);
                 for (int lx = 0; lx < lw; ++lx) {
-                    drow[lx] = rgb565ToXrgb8888(src16[static_cast<size_t>(lw - 1 - lx) * static_cast<size_t>(srcStride16) + ly]);
+                    drow[lx] = rgb565ToXrgb8888(src16[static_cast<size_t>(offX + lw - 1 - lx) * static_cast<size_t>(srcStride16) + (offY + ly)]);
                 }
             }
-        } else if (rot == 90 && static_cast<int>(physW) >= lh && static_cast<int>(physH) >= lw) {
+        } else if (rot == 90 && static_cast<int>(physW) >= offY + lh && static_cast<int>(physH) >= offX + lw) {
             for (int ly = 0; ly < lh; ++ly) {
                 uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(lw);
                 for (int lx = 0; lx < lw; ++lx) {
-                    drow[lx] = rgb565ToXrgb8888(src16[static_cast<size_t>(lx) * static_cast<size_t>(srcStride16) + (lh - 1 - ly)]);
+                    drow[lx] = rgb565ToXrgb8888(src16[static_cast<size_t>(offX + lx) * static_cast<size_t>(srcStride16) + (offY + lh - 1 - ly)]);
                 }
             }
-        } else if (rot == 180 && static_cast<int>(physW) >= lw && static_cast<int>(physH) >= lh) {
+        } else if (rot == 180 && static_cast<int>(physW) >= offX + lw && static_cast<int>(physH) >= offY + lh) {
             for (int ly = 0; ly < lh; ++ly) {
                 uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(lw);
-                const uint16_t *srow = src16 + static_cast<size_t>(lh - 1 - ly) * static_cast<size_t>(srcStride16);
+                const uint16_t *srow = src16 + static_cast<size_t>(offY + lh - 1 - ly) * static_cast<size_t>(srcStride16);
                 for (int lx = 0; lx < lw; ++lx) {
-                    drow[lx] = rgb565ToXrgb8888(srow[lw - 1 - lx]);
+                    drow[lx] = rgb565ToXrgb8888(srow[offX + lw - 1 - lx]);
                 }
             }
         } else {
-            const int copyW = std::min<int>(lw, static_cast<int>(physW));
-            const int copyH = std::min<int>(lh, static_cast<int>(physH));
+            const int availW = std::max(0, static_cast<int>(physW) - offX);
+            const int availH = std::max(0, static_cast<int>(physH) - offY);
+            const int copyW = std::min<int>(lw, availW);
+            const int copyH = std::min<int>(lh, availH);
             for (int ly = 0; ly < copyH; ++ly) {
                 uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(lw);
-                const uint16_t *srow = src16 + static_cast<size_t>(ly) * static_cast<size_t>(srcStride16);
+                const uint16_t *srow = src16 + static_cast<size_t>(offY + ly) * static_cast<size_t>(srcStride16) + offX;
                 for (int lx = 0; lx < copyW; ++lx) {
                     drow[lx] = rgb565ToXrgb8888(srow[lx]);
                 }
@@ -2110,34 +2127,36 @@ void presentRotatedOrLinearBufferToHostShm(const uint8_t *srcBase,
     } else {
         const uint32_t *src32 = reinterpret_cast<const uint32_t *>(srcBase);
         const int vfbStride32 = static_cast<int>(lineLen / 4);
-        if (rot == 270 && static_cast<int>(physW) >= lh && static_cast<int>(physH) >= lw) {
+        if (rot == 270 && static_cast<int>(physW) >= offY + lh && static_cast<int>(physH) >= offX + lw) {
             for (int ly = 0; ly < lh; ++ly) {
                 uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(lw);
                 for (int lx = 0; lx < lw; ++lx) {
-                    drow[lx] = src32[static_cast<size_t>(lw - 1 - lx) * static_cast<size_t>(vfbStride32) + ly] | 0xFF000000u;
+                    drow[lx] = src32[static_cast<size_t>(offX + lw - 1 - lx) * static_cast<size_t>(vfbStride32) + (offY + ly)] | 0xFF000000u;
                 }
             }
-        } else if (rot == 90 && static_cast<int>(physW) >= lh && static_cast<int>(physH) >= lw) {
+        } else if (rot == 90 && static_cast<int>(physW) >= offY + lh && static_cast<int>(physH) >= offX + lw) {
             for (int ly = 0; ly < lh; ++ly) {
                 uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(lw);
                 for (int lx = 0; lx < lw; ++lx) {
-                    drow[lx] = src32[static_cast<size_t>(lx) * static_cast<size_t>(vfbStride32) + (lh - 1 - ly)] | 0xFF000000u;
+                    drow[lx] = src32[static_cast<size_t>(offX + lx) * static_cast<size_t>(vfbStride32) + (offY + lh - 1 - ly)] | 0xFF000000u;
                 }
             }
-        } else if (rot == 180 && static_cast<int>(physW) >= lw && static_cast<int>(physH) >= lh) {
+        } else if (rot == 180 && static_cast<int>(physW) >= offX + lw && static_cast<int>(physH) >= offY + lh) {
             for (int ly = 0; ly < lh; ++ly) {
                 uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(lw);
-                const uint32_t *srow = src32 + static_cast<size_t>(lh - 1 - ly) * static_cast<size_t>(vfbStride32);
+                const uint32_t *srow = src32 + static_cast<size_t>(offY + lh - 1 - ly) * static_cast<size_t>(vfbStride32);
                 for (int lx = 0; lx < lw; ++lx) {
-                    drow[lx] = srow[lw - 1 - lx] | 0xFF000000u;
+                    drow[lx] = srow[offX + lw - 1 - lx] | 0xFF000000u;
                 }
             }
         } else {
-            const int copyW = std::min<int>(lw, static_cast<int>(physW));
-            const int copyH = std::min<int>(lh, static_cast<int>(physH));
+            const int availW = std::max(0, static_cast<int>(physW) - offX);
+            const int availH = std::max(0, static_cast<int>(physH) - offY);
+            const int copyW = std::min<int>(lw, availW);
+            const int copyH = std::min<int>(lh, availH);
             for (int ly = 0; ly < copyH; ++ly) {
                 uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(lw);
-                const uint32_t *srow = src32 + static_cast<size_t>(ly) * static_cast<size_t>(vfbStride32);
+                const uint32_t *srow = src32 + static_cast<size_t>(offY + ly) * static_cast<size_t>(vfbStride32) + offX;
                 for (int lx = 0; lx < copyW; ++lx) {
                     drow[lx] = srow[lx] | 0xFF000000u;
                 }
@@ -2400,6 +2419,8 @@ bool isTouchscreenPath(const char *path) {
     return std::strstr(path, "i2c-event") != nullptr ||
            std::strstr(path, "touch") != nullptr ||
            std::strstr(path, "sitronix") != nullptr ||
+           std::strstr(path, "hyn_ts") != nullptr ||
+           std::strstr(path, "axs_ts") != nullptr ||
            std::strstr(path, "ts_spi") != nullptr;
 }
 
@@ -2926,6 +2947,13 @@ __attribute__((constructor)) void initStockSidecar() {
     if (const char *panelEnv = std::getenv("OPENFALCON_STOCK_PANEL_ID"); panelEnv && panelEnv[0]) {
         std::snprintf(g_stockPanelId, sizeof(g_stockPanelId), "%s", panelEnv);
     }
+    if (const char *rootEnv = std::getenv("OPENFALCON_ROOT"); rootEnv && rootEnv[0]) {
+        std::snprintf(g_ofRootDir, sizeof(g_ofRootDir), "%s", rootEnv);
+        size_t len = std::strlen(g_ofRootDir);
+        while (len > 1 && g_ofRootDir[len - 1] == '/') {
+            g_ofRootDir[--len] = '\0';
+        }
+    }
 
     g_shmFd = parseEnvInt("OPENFALCON_SHM_FD", -1);
     g_ipcFd = parseEnvInt("OPENFALCON_IPC_FD", -1);
@@ -3025,8 +3053,6 @@ __attribute__((constructor)) void initStockSidecar() {
     g_tpYOffset = parseEnvInt("OPENFALCON_STOCK_TP_YOFFSET", 0);
     if (const char *tdEnv = std::getenv("OPENFALCON_STOCK_TOUCH_DEV"); tdEnv && tdEnv[0]) {
         std::snprintf(g_touchDevPath, sizeof(g_touchDevPath), "%s", tdEnv);
-    } else if (g_displayMode == SidecarDisplayMode::DrmEvdev) {
-        std::snprintf(g_touchDevPath, sizeof(g_touchDevPath), "%s", "/dev/input/by-path/sitronix_ts_spi");
     }
     if (const char *ddEnv = std::getenv("OPENFALCON_STOCK_DRM_DEV"); ddEnv && ddEnv[0]) {
         std::snprintf(g_drmDevPath, sizeof(g_drmDevPath), "%s", ddEnv);
@@ -3047,10 +3073,12 @@ __attribute__((constructor)) void initStockSidecar() {
     if (g_displayMode == SidecarDisplayMode::DrmEvdev) {
         const uint32_t lw = (g_hdr->width > 0) ? g_hdr->width : 936u;
         const uint32_t lh = (g_hdr->height > 0) ? g_hdr->height : 280u;
+        const uint32_t surfW = (g_surfaceW > static_cast<int>(lw)) ? static_cast<uint32_t>(g_surfaceW) : lw;
+        const uint32_t surfH = (g_surfaceH > static_cast<int>(lh)) ? static_cast<uint32_t>(g_surfaceH) : lh;
         const int rot = ((g_fbRotation % 360) + 360) % 360;
         const bool swapped = (rot == 90 || rot == 270);
-        g_vdrmPhysW = swapped ? lh : lw;
-        g_vdrmPhysH = swapped ? lw : lh;
+        g_vdrmPhysW = swapped ? surfH : surfW;
+        g_vdrmPhysH = swapped ? surfW : surfH;
         g_vdrmMemfd = static_cast<int>(::syscall(SYS_memfd_create, "of-sidecar-vdrm0", MFD_CLOEXEC));
         if (g_vdrmMemfd < 0) {
             std::fprintf(stderr, "[StockSidecar] Failed to allocate virtual drm memfd (%s)\n", std::strerror(errno));
@@ -3075,9 +3103,11 @@ __attribute__((constructor)) void initStockSidecar() {
         if (!probedFb) {
             const uint32_t lw = (g_hdr->width > 0) ? g_hdr->width : 800u;
             const uint32_t lh = (g_hdr->height > 0) ? g_hdr->height : 254u;
+            const uint32_t surfW = (g_surfaceW > static_cast<int>(lw)) ? static_cast<uint32_t>(g_surfaceW) : lw;
+            const uint32_t surfH = (g_surfaceH > static_cast<int>(lh)) ? static_cast<uint32_t>(g_surfaceH) : lh;
             const bool swapped = (g_fbRotation == 90 || g_fbRotation == 270);
-            const uint32_t physW = swapped ? lh : lw;
-            const uint32_t physH = swapped ? lw : lh;
+            const uint32_t physW = swapped ? surfH : surfW;
+            const uint32_t physH = swapped ? surfW : surfH;
             std::snprintf(g_vfbFix.id, sizeof(g_vfbFix.id), "of-sidecar-vfb");
             g_vfbFix.type = FB_TYPE_PACKED_PIXELS;
             g_vfbFix.visual = FB_VISUAL_TRUECOLOR;
@@ -5789,6 +5819,113 @@ extern "C" void _ZN7greenui12NativeWindow12bootCompleteEv(void *self) {
     }
 }
 
+static bool isSidecarBgOrOverlayCategory(const std::string &cat) {
+    return cat == "GUIDE" ||
+           cat == "IM_PANEL_DICT" ||
+           cat == "IM_PANEL" ||
+           cat == "Youdao_IM" ||
+           cat == "INPUT_METHOD" ||
+           cat == "PARENTCONTROL" ||
+           cat == "USER_CENTER" ||
+           cat == "RECORD_SERVICES" ||
+           cat == "HOME_MODE";
+}
+
+static bool extractJsonStringFieldAfter(const std::string &txt, size_t start, size_t limit,
+                                        const char *key, std::string &out) {
+    const std::string pat = std::string("\"") + key + "\"";
+    size_t kpos = txt.find(pat, start);
+    if (kpos == std::string::npos || kpos >= limit) return false;
+    size_t p = txt.find(':', kpos + pat.size());
+    if (p == std::string::npos || p >= limit) return false;
+    ++p;
+    while (p < limit && (txt[p] == ' ' || txt[p] == '\t' || txt[p] == '\n' || txt[p] == '\r')) ++p;
+    if (p >= limit || txt[p] != '"') return false;
+    ++p;
+    std::string val;
+    while (p < limit && txt[p] != '"') {
+        if (txt[p] == '\\' && p + 1 < limit) {
+            ++p;
+        }
+        val.push_back(txt[p++]);
+    }
+    out = std::move(val);
+    return !out.empty();
+}
+
+static void collectSidecarBgIdsFromRegistry(const char *path, std::unordered_set<std::string> &out) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) return;
+    std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (txt.empty()) return;
+
+    size_t i = 0;
+    bool inStr = false;
+    while (i < txt.size()) {
+        char c = txt[i];
+        if (c == '"' && (i == 0 || txt[i - 1] != '\\')) {
+            inStr = !inStr;
+            ++i;
+            continue;
+        }
+        if (inStr) {
+            ++i;
+            continue;
+        }
+        if (c == '{') {
+            size_t objStart = i;
+            int depth = 1;
+            size_t j = i + 1;
+            bool innerStr = false;
+            while (j < txt.size() && depth > 0) {
+                char jc = txt[j];
+                if (jc == '"' && txt[j - 1] != '\\') {
+                    innerStr = !innerStr;
+                } else if (!innerStr) {
+                    if (jc == '{') ++depth;
+                    else if (jc == '}') --depth;
+                }
+                ++j;
+            }
+            if (depth == 0) {
+                std::string appId, cat;
+                if (!extractJsonStringFieldAfter(txt, objStart, j, "id", appId)) {
+                    (void)extractJsonStringFieldAfter(txt, objStart, j, "appid", appId);
+                }
+                if (!appId.empty()) {
+                    if (!extractJsonStringFieldAfter(txt, objStart, j, "Category", cat)) {
+                        (void)extractJsonStringFieldAfter(txt, objStart, j, "category", cat);
+                    }
+                    const bool hasInvisible = (txt.find("\"Invisible\":true", objStart) < j) ||
+                                              (txt.find("\"Invisible\": true", objStart) < j);
+                    if (isSidecarBgOrOverlayCategory(cat) || hasInvisible) {
+                        out.insert(appId);
+                    }
+                }
+            }
+        }
+        ++i;
+    }
+}
+
+static bool isSidecarBgOrOverlayStockApp(const std::string &appId) {
+    if (appId.empty()) return false;
+    if (appId == "8001671616562847" || // PARENTCONTROL usage timer daemon
+        appId == "8080282263329158" || // userCenter background daemon
+        appId == "8080282888534774" || // stock power overlay
+        appId == "8001666679481944" || // stock guide / IME overlay
+        appId == "8080272540443923") { // legacy X3S IME
+        return true;
+    }
+    static std::once_flag sOnce;
+    static std::unordered_set<std::string> *sBgIds = new std::unordered_set<std::string>();
+    std::call_once(sOnce, []() {
+        collectSidecarBgIdsFromRegistry("/etc/miniapp/resources/local_packages.json", *sBgIds);
+        collectSidecarBgIdsFromRegistry("/oem/secondary/etc/miniapp/resources/local_packages.json", *sBgIds);
+    });
+    return sBgIds->count(appId) > 0;
+}
+
 extern "C" void _ZN6JQuick18notifyAppLifecycleENS_14LifecycleStateERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE(
     int state,
     const std::string &appId) {
@@ -5858,11 +5995,7 @@ extern "C" void _ZN6JQuick18notifyAppLifecycleENS_14LifecycleStateERKNSt7__cxx11
                 }
             }
         } else if (appId != g_stockPanelId && !isOpenFalconOwnedApp(appId)) {
-            const bool isBgStockDaemon =
-                (appId == "8001671616562847" || // PARENTCONTROL usage timer daemon
-                 appId == "8080282263329158" || // userCenter background daemon
-                 appId == "8080282888534774" || // stock power overlay
-                 appId == "8001666679481944");  // stock guide overlay
+            const bool isBgStockDaemon = isSidecarBgOrOverlayStockApp(appId);
             if (!isBgStockDaemon) {
                 const bool closeInducedResume =
                     (g_inFlightCloseCount.load(std::memory_order_acquire) > 0) ||

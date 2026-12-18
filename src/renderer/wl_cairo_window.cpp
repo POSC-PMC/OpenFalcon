@@ -1593,6 +1593,44 @@ std::string canonicalizeGpuRoot(const std::string &cand) {
     return trimTrailingSlashes(cand);
 }
 
+std::string discoverFirstBacklightBrightnessPath() {
+    if (::access("/sys/class/backlight/backlight/brightness", F_OK) == 0) {
+        return "/sys/class/backlight/backlight/brightness";
+    }
+    if (DIR *d = ::opendir("/sys/class/backlight")) {
+        struct dirent *ent = nullptr;
+        while ((ent = ::readdir(d)) != nullptr) {
+            if (ent->d_name[0] == '.') continue;
+            std::string cand = std::string("/sys/class/backlight/") + ent->d_name + "/brightness";
+            if (::access(cand.c_str(), F_OK) == 0) {
+                ::closedir(d);
+                return cand;
+            }
+        }
+        ::closedir(d);
+    }
+    return "/sys/class/backlight/backlight/brightness";
+}
+
+std::string detectConnectedDrmOutputName(const std::string &drmCard) {
+    const std::string prefix = (drmCard.empty() ? std::string("card0") : drmCard) + "-";
+    if (DIR *d = ::opendir("/sys/class/drm")) {
+        struct dirent *ent = nullptr;
+        while ((ent = ::readdir(d)) != nullptr) {
+            if (ent->d_name[0] == '.') continue;
+            std::string nm(ent->d_name);
+            if (nm.rfind(prefix, 0) != 0) continue;
+            std::string st = readSmallSysfsText((std::string("/sys/class/drm/") + nm + "/status").c_str());
+            if (st.rfind("connected", 0) == 0) {
+                ::closedir(d);
+                return nm.substr(prefix.size());
+            }
+        }
+        ::closedir(d);
+    }
+    return "DSI-1";
+}
+
 std::string resolveSelfWestonGpuRoot() {
     if (const char *envRoot = getenv("OPENFALCON_GPU_RUNTIME"); envRoot && envRoot[0]) {
         return trimTrailingSlashes(std::string(envRoot));
@@ -1611,12 +1649,17 @@ std::string resolveSelfWestonGpuRoot() {
             }
         }
     }
-    for (const char *fallback : {"/userdisk/openfalcon/gpu-runtime", "/userdata/openfalcon/gpu-runtime"}) {
-        if (access((std::string(fallback) + "/bin/weston").c_str(), F_OK) == 0) {
+    const std::string rootGpu = openfalcon::resolveOpenFalconRootDir() + "/gpu-runtime";
+    for (const std::string &fallback : {
+             rootGpu,
+             std::string("/userdisk/openfalcon/gpu-runtime"),
+             std::string("/userdata/openfalcon/gpu-runtime"),
+         }) {
+        if (access((fallback + "/bin/weston").c_str(), F_OK) == 0) {
             return canonicalizeGpuRoot(fallback);
         }
     }
-    return "/userdisk/openfalcon/gpu-runtime";
+    return rootGpu;
 }
 
 } // namespace
@@ -1636,16 +1679,22 @@ bool WlCairoWindow::bootstrapSelfManagedWeston(int bufW, int bufH) {
         return false;
     }
 
+    const auto &prof = activeDeviceProfile();
+
     // 1. Ensure Mali Bifrost kernel driver (/dev/mali0) & system DMA heap (/dev/dma_heap/system) are active
     struct utsname uts{};
     std::string krel = (uname(&uts) == 0 && uts.release[0]) ? std::string(uts.release) : std::string("5.10.160");
     std::string modDir = gpuRoot + "/modules/" + krel;
     struct stat mst{};
-    if (stat(modDir.c_str(), &mst) != 0 || !S_ISDIR(mst.st_mode)) {
+    if ((stat(modDir.c_str(), &mst) != 0 || !S_ISDIR(mst.st_mode)) &&
+        krel.rfind("5.10.160", 0) == 0) {
         modDir = gpuRoot + "/modules/5.10.160";
     }
 
-    if (access("/dev/mali0", R_OK | W_OK) != 0) {
+    const bool hasFwMali = (::access("/usr/lib/libmali.so.1", R_OK) == 0);
+    const bool isY021FwGpu = (prof.platformId == "y02_1_platform" && hasFwMali);
+
+    if (!isY021FwGpu && access("/dev/mali0", R_OK | W_OK) != 0) {
         if (access("/sys/module/pen_gpu_power", F_OK) != 0) {
             if (!loadKernelModuleFile(modDir + "/pen_gpu_power.ko", "", "pen_gpu_power")) {
                 return false;
@@ -1684,8 +1733,8 @@ bool WlCairoWindow::bootstrapSelfManagedWeston(int bufW, int bufH) {
     }
 
     const bool useFirmwareMali =
-        ::access("/usr/lib/libmali.so.1", R_OK) == 0 &&
-        ::access("/sys/module/pen_gpu_platform", F_OK) != 0;
+        isY021FwGpu ||
+        (hasFwMali && ::access("/sys/module/pen_gpu_platform", F_OK) != 0);
 
     if (!useFirmwareMali && access("/dev/dma_heap/system", R_OK | W_OK) != 0) {
         if (access("/sys/module/pen_system_heap", F_OK) != 0) {
@@ -1702,14 +1751,16 @@ bool WlCairoWindow::bootstrapSelfManagedWeston(int bufW, int bufH) {
 
     // 2. Wake stock panel backlight if off so initial DRM/KMS mode probe succeeds cleanly
     if (access("/usr/bin/hal-screen", X_OK) == 0) {
-        std::string bl = readSmallSysfsText("/sys/class/backlight/backlight/brightness");
+        const std::string blPath =
+            !prof.hal.backlightPath.empty() ? prof.hal.backlightPath : discoverFirstBacklightBrightnessPath();
+        std::string bl = readSmallSysfsText(blPath.c_str());
         if (bl == "0") {
             (void)system("/usr/bin/hal-screen on >/dev/null 2>&1");
             usleep(60000);
         }
     }
 
-    // 3. Reap any stale self-managed weston still holding /dev/dri/card0
+    // 3. Reap any stale self-managed weston still holding DRM card
     const std::string sockName = "wayland-of-0";
     killStaleSelfWestonProcesses(westonBin, "--socket=" + sockName);
 
@@ -1720,7 +1771,6 @@ bool WlCairoWindow::bootstrapSelfManagedWeston(int bufW, int bufH) {
     unlink(sockPath.c_str());
     unlink((sockPath + ".lock").c_str());
 
-    const auto &prof = activeDeviceProfile();
     int rot = ((prof.display.panelRotation % 360) + 360) % 360;
     std::string transform = "normal";
     // KmsDisplayBackend's 270 deg CW (dx=sy, dy=W-1-sx) corresponds to Weston's WL_OUTPUT_TRANSFORM_90.
@@ -1731,6 +1781,13 @@ bool WlCairoWindow::bootstrapSelfManagedWeston(int bufW, int bufH) {
         if (envTr[0]) transform = envTr;
     }
 
+    std::string drmCard = "card0";
+    if (!prof.display.drmDevice.empty()) {
+        size_t sl = prof.display.drmDevice.rfind('/');
+        drmCard = (sl != std::string::npos) ? prof.display.drmDevice.substr(sl + 1) : prof.display.drmDevice;
+    }
+    const std::string outName = detectConnectedDrmOutputName(drmCard);
+
     const std::string cfgPath = runtimeDir + "/weston.ini";
     if (FILE *fp = fopen(cfgPath.c_str(), "wb")) {
         fprintf(fp,
@@ -1738,18 +1795,15 @@ bool WlCairoWindow::bootstrapSelfManagedWeston(int bufW, int bufH) {
                 "idle-time=0\n"
                 "require-input=false\n\n"
                 "[output]\n"
-                "name=DSI-1\n"
+                "name=%s\n"
                 "mode=current\n"
                 "transform=%s\n",
+                outName.c_str(),
                 transform.c_str());
         fclose(fp);
     }
 
-    std::string drmCard = "card0";
-    if (!prof.display.drmDevice.empty()) {
-        size_t sl = prof.display.drmDevice.rfind('/');
-        drmCard = (sl != std::string::npos) ? prof.display.drmDevice.substr(sl + 1) : prof.display.drmDevice;
-    }
+    const std::string westonLogPath = openfalcon::resolveOpenFalconRootDir() + "/logs/weston.log";
 
     const pid_t parentPid = getpid();
     const pid_t pid = fork();
@@ -1762,7 +1816,7 @@ bool WlCairoWindow::bootstrapSelfManagedWeston(int bufW, int bufH) {
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         if (getppid() != parentPid) _exit(1);
 
-        int logFd = open("/userdisk/openfalcon/logs/weston.log", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        int logFd = open(westonLogPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (logFd < 0) {
             logFd = open((runtimeDir + "/weston.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         }
@@ -1950,7 +2004,7 @@ void WlCairoWindow::initWaylandEvdevFallback() {
     auto isInitSynthetic = [&](int rawVal, int maxV, int span) -> bool {
         if (!mWlFilterSyntheticTap) return false;
         int limit = (maxV > 0) ? maxV : span;
-        return limit > 0 && limit < 1000 && rawVal >= 1000;
+        return limit > 0 && (rawVal > limit + 16 || (limit < 1000 && rawVal >= 1000));
     };
 
     struct input_absinfo absSlot{};
@@ -2001,24 +2055,27 @@ void WlCairoWindow::initWaylandEvdevFallback() {
 void WlCairoWindow::emitMappedWaylandEvdevTouch(TouchPhase phase, int rawX, int rawY, int64_t eventTimeMs, uint32_t pointerSlot) {
     int x = rawX - mWlTpXOffset;
     int y = rawY - mWlTpYOffset;
+    const int stripOffY = mStripMode ? mOffsetY : 0;
+    const int contentW = (mLogicalW > 0) ? mLogicalW : mBufW;
+    const int contentH = (mLogicalH > 0) ? mLogicalH : mBufH;
     double sx = 0.0;
     double sy = 0.0;
     switch (mWlTpDirection) {
         case 90:
             sx = static_cast<double>(y);
-            sy = static_cast<double>(mBufH - 1 - x);
+            sy = static_cast<double>(stripOffY + (contentH - 1 - x));
             break;
         case 180:
-            sx = static_cast<double>(mBufW - 1 - x);
-            sy = static_cast<double>(mBufH - 1 - y);
+            sx = static_cast<double>(contentW - 1 - x);
+            sy = static_cast<double>(stripOffY + (contentH - 1 - y));
             break;
         case 270:
             sx = static_cast<double>(mBufW - 1 - y);
-            sy = static_cast<double>(x);
+            sy = static_cast<double>(stripOffY + x);
             break;
         default:
             sx = static_cast<double>(x);
-            sy = static_cast<double>(y);
+            sy = static_cast<double>(stripOffY + y);
             break;
     }
     sx = std::clamp(sx, 0.0, static_cast<double>(std::max(1, mBufW) - 1));
@@ -2046,7 +2103,7 @@ void WlCairoWindow::drainWaylandEvdevEvents() {
     auto isSyntheticTapCoord = [&](int rawVal, int maxV, int span) -> bool {
         if (!mWlFilterSyntheticTap) return false;
         int limit = (maxV > 0) ? maxV : span;
-        return limit > 0 && limit < 1000 && rawVal >= 1000;
+        return limit > 0 && (rawVal > limit + 16 || (limit < 1000 && rawVal >= 1000));
     };
 
     bool syncPendingDown[kOfMaxTouchSlots]{};
@@ -2372,6 +2429,7 @@ void WlCairoWindow::disconnectWaylandClientOnly() {
         mFrameCallback = nullptr;
     }
     mFrameCallbackPending = false;
+    mFrameCallbackArmedMs = 0;
     if (mGlRenderer) {
         mGlRenderer->shutdown();
         mGlRenderer.reset();
@@ -2518,6 +2576,7 @@ void WlCairoWindow::onSurfaceFrameDone() {
     }
 #endif
     mFrameCallbackPending = false;
+    mFrameCallbackArmedMs = 0;
 }
 
 bool WlCairoWindow::canPresentFrame(int64_t nowMs) const {
@@ -2786,19 +2845,22 @@ int64_t WlCairoWindow::checkTimers(int64_t nowMs) {
             deadCompositor = true;
         }
         bool stalledFrame = false;
-        if (!deadCompositor && canRecover && mFrameCallbackPending && mLastPresentMs > 0) {
-            const int64_t pendingMs = nowMs - mLastPresentMs;
-            if (pendingMs >= 900) {
-                const auto &prof = activeDeviceProfile();
-                const std::string blTxt = prof.hal.backlightPath.empty()
-                                              ? std::string()
-                                              : readSmallSysfsText(prof.hal.backlightPath.c_str());
-                const int blVal = !blTxt.empty() ? std::atoi(blTxt.c_str()) : 1;
-                if (blVal > 0) {
-                    stalledFrame = true;
+        if (!deadCompositor && canRecover && mFrameCallbackPending) {
+            const int64_t armedSince = (mFrameCallbackArmedMs > 0) ? mFrameCallbackArmedMs : mLastPresentMs;
+            if (armedSince > 0) {
+                const int64_t pendingMs = nowMs - armedSince;
+                if (pendingMs >= 900) {
+                    const auto &prof = activeDeviceProfile();
+                    const std::string blTxt = prof.hal.backlightPath.empty()
+                                                  ? std::string()
+                                                  : readSmallSysfsText(prof.hal.backlightPath.c_str());
+                    const int blVal = !blTxt.empty() ? std::atoi(blTxt.c_str()) : 1;
+                    if (blVal > 0) {
+                        stalledFrame = true;
+                    }
+                } else {
+                    mergeWait(900 - pendingMs);
                 }
-            } else {
-                mergeWait(900 - pendingMs);
             }
         }
         if (canRecover && (deadCompositor || stalledFrame)) {
@@ -5348,14 +5410,16 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
     syncOpaqueRegionForHoles();
 
     auto attachFrameCallback = [&]() {
+        const int64_t presentNow = monotonicMs();
         if (!mFrameCallback && mSurface) {
             mFrameCallback = wl_surface_frame(mSurface);
             if (mFrameCallback) {
                 wl_callback_add_listener(mFrameCallback, &kFrameListener, this);
                 mFrameCallbackPending = true;
+                mFrameCallbackArmedMs = presentNow;
             }
         }
-        mLastPresentMs = monotonicMs();
+        mLastPresentMs = presentNow;
     };
 
     if (mGlRenderer && mGlRenderer->isReady()) {

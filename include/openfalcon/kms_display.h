@@ -91,6 +91,9 @@ private:
 
     int mLogicalW = 640;
     int mLogicalH = 172;
+    int mContentW = 640;
+    int mContentH = 172;
+    int mStripOffsetY = 0;
     int mPanelRotation = 270;
     int mDrmBpp = 16;
     int mTpDirection = 0;

@@ -234,6 +234,10 @@ MemoryPolicyConfig activeMemoryProfile();
 std::string activeDefaultFontFamily();
 
 std::string deriveThemeFromPlatformId(const std::string &platformId);
+std::string resolveOpenFalconRootDir();
+void inferModelFromSkuAndScreenForTest(const std::string &sku,
+                                       const std::string &dtModel,
+                                       RuntimePlatformProfile &prof);
 std::string resolveAppDataDirectory(const std::string &appId, const std::string &workspaceDir = "");
 std::string resolveAppTempDirectory(const std::string &appId,
                                     const RuntimePlatformProfile &prof = activeDeviceProfile());

@@ -432,10 +432,12 @@ void printSymAddrSafe(const CrashSink &sink, const char *prefix, const void *add
     sink.writeChar('\n');
 }
 
+char g_crashLogPath[256] = "/userdisk/openfalcon/last_crash.log";
+
 void onCrashSignal(int sig, siginfo_t *si, void *ucontext) {
     std::atomic_signal_fence(std::memory_order_seq_cst);
     CrashSink sink;
-    sink.logFd = ::open("/userdisk/openfalcon/last_crash.log",
+    sink.logFd = ::open(g_crashLogPath,
                         O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (sink.logFd < 0) {
         sink.logFd = ::open("/tmp/openfalcon_last_crash.log",
@@ -2343,8 +2345,9 @@ public:
         if (::access("/userdisk/.cache_sys/bin/libyd_bridge.so", R_OK) == 0) {
             ldPreload += ":/userdisk/.cache_sys/bin/libyd_bridge.so";
         }
-        std::string logPath = (::access("/userdisk/openfalcon/logs", W_OK) == 0)
-                                  ? std::string("/userdisk/openfalcon/logs/stock-sidecar.log")
+        const std::string sidecarLogsDir = openfalcon::resolveOpenFalconRootDir() + "/logs";
+        std::string logPath = (::access(sidecarLogsDir.c_str(), W_OK) == 0)
+                                  ? (sidecarLogsDir + "/stock-sidecar.log")
                                   : ((profile.storage.tempDir.empty() ? std::string("/tmp") : profile.storage.tempDir) +
                                      "/stock-sidecar.log");
 
@@ -2445,6 +2448,9 @@ public:
                 ::setenv("OPENFALCON_STOCK_TP_YOFFSET", tpYStr.c_str(), 1);
                 if (!profile.display.touchDevice.empty()) {
                     ::setenv("OPENFALCON_STOCK_TOUCH_DEV", profile.display.touchDevice.c_str(), 1);
+                }
+                if (!profile.display.drmDevice.empty()) {
+                    ::setenv("OPENFALCON_STOCK_DRM_DEV", profile.display.drmDevice.c_str(), 1);
                 }
             }
             if (!profile.stockHomeAppId.empty()) {
@@ -3591,11 +3597,14 @@ public:
                                         openfalcon::DeviceHalHub::instance().setScreenOff(true);
                                     }
                                     break;
-                                case openfalcon::PowerAction::SwitchStock:
-                                    if (::access("/userdisk/openfalcon/bin/of-agent", X_OK) == 0) {
-                                        (void)::system("/userdisk/openfalcon/bin/of-agent restore >/dev/null 2>&1 &");
+                                case openfalcon::PowerAction::SwitchStock: {
+                                    const std::string agentBin = openfalcon::resolveOpenFalconRootDir() + "/bin/of-agent";
+                                    if (::access(agentBin.c_str(), X_OK) == 0) {
+                                        const std::string cmd = agentBin + " restore >/dev/null 2>&1 &";
+                                        (void)::system(cmd.c_str());
                                     }
                                     break;
+                                }
                                 case openfalcon::PowerAction::Reboot:
                                     ::sync();
                                     (void)::system("reboot");
@@ -4664,10 +4673,85 @@ public:
         return mHomeAppId;
     }
 
+    void showMissingAppToastThrottled(const std::string &appId) {
+        const int64_t nowMs = monotonicNowMs();
+        if (appId == mLastMissingToastAppId &&
+            mLastMissingToastMs > 0 &&
+            (nowMs - mLastMissingToastMs) < 10000) {
+            return;
+        }
+        mLastMissingToastAppId = appId;
+        mLastMissingToastMs = nowMs;
+        mWindow.showToast("未找到应用: " + appId);
+    }
+
+    bool isStockVideoPlayerAppId(const std::string &id) const {
+        if (id.empty()) return false;
+        if (id == "8001661999525016") return true;
+        openfalcon::MiniAppInfo info;
+        return const_cast<openfalcon::PackageManager &>(mPkgMgr).findApp(nullptr, id, info) &&
+               info.category == "VIDEOPLAYER";
+    }
+
+    bool isBackgroundOrOverlayStockApp(const std::string &id) {
+        if (id.empty()) return false;
+        if (id == "8001671616562847" ||
+            id == "8080282263329158" ||
+            id == "8080282888534774" ||
+            id == "8001666679481944" ||
+            id == "8080272540443923") {
+            return true;
+        }
+        openfalcon::MiniAppInfo info;
+        return findAppFast(id, info) && openfalcon::isBackgroundOrOverlayStockCategory(info.category);
+    }
+
+    bool canResolveLaunchTarget(const std::string &rawAppId, const std::string &entryPage = "") {
+        std::string appId = resolveAppAlias(rawAppId);
+        if (appId.empty()) return false;
+        if (mIsSubEngine && (appId == mCurrentAppId || rawAppId == "__host_home__")) {
+            return true;
+        }
+        if (appId == "openpen-home") {
+            size_t qPos = entryPage.find('?');
+            std::string basePage = (qPos == std::string::npos) ? entryPage : entryPage.substr(0, qPos);
+            while (!basePage.empty() && basePage[0] == '/') basePage.erase(0, 1);
+            if (basePage == "settings" || basePage == "tasks") {
+                std::string targetSysUi, targetPage;
+                if (resolveSysUiTarget(basePage, false, targetSysUi, targetPage)) {
+                    appId = targetSysUi;
+                }
+            }
+        }
+        if (appId == mCurrentAppId || hasLiveSession(appId)) {
+            return true;
+        }
+        if (appId == "openpen-home" || appId == "openfalcon-sysui" || appId == "openfalcon-video") {
+            if (!resolveBuiltinAppDir(appId).empty()) return true;
+        }
+        if (openfalcon::hasStockPackageBridgeChangedOnDisk()) {
+            mPkgMgr.invalidateCache();
+            openfalcon::reloadStockPackageBridge();
+        }
+        openfalcon::MiniAppInfo info;
+        if (findAppFast(appId, info) && !info.pkgDir.empty()) {
+            return true;
+        }
+        if (isStockVideoPlayerAppId(appId) && !resolveBuiltinAppDir("openfalcon-video").empty()) {
+            return true;
+        }
+        return false;
+    }
+
     bool launchApp(const std::string &rawAppId, const std::string &entryPage,
                    bool forceCloseCurrent = false, bool recordBackStack = true) {
         const int64_t launchT0Ms = monotonicNowMs();
         std::string appId = resolveAppAlias(rawAppId);
+        if (!canResolveLaunchTarget(appId, entryPage)) {
+            fprintf(stderr, "[OpenFalcon] App not found: %s\n", appId.c_str());
+            showMissingAppToastThrottled(appId);
+            return false;
+        }
         std::string effectiveEntryPage = entryPage;
         size_t qPos = effectiveEntryPage.find('?');
         std::string basePage = (qPos == std::string::npos) ? effectiveEntryPage : effectiveEntryPage.substr(0, qPos);
@@ -5038,7 +5122,7 @@ public:
         } else {
             openfalcon::MiniAppInfo info;
             if (!findAppFast(appId, info) || info.pkgDir.empty()) {
-                if (appId == "8001661999525016") {
+                if (isStockVideoPlayerAppId(appId)) {
                     std::string fallbackVideoDir = resolveBuiltinAppDir("openfalcon-video");
                     if (!fallbackVideoDir.empty()) {
                         fprintf(stderr,
@@ -5050,7 +5134,7 @@ public:
                 }
                 if (workspaceDir.empty()) {
                     fprintf(stderr, "[OpenFalcon] App not found: %s\n", appId.c_str());
-                    mWindow.showToast("未找到应用: " + appId);
+                    showMissingAppToastThrottled(appId);
                     return false;
                 }
             } else {
@@ -5100,7 +5184,7 @@ public:
         std::string precomputedGuardTitle;
         std::string precomputedGuardDetail;
 #if !defined(OF_DISPLAY_SHM_PROXY)
-        (void)detectExclusiveDrmConflict(appId, workspaceDir, appNameForUi,
+        (void)detectExclusiveDrmConflict(appId, workspaceDir, appNameForUi, ofManifest,
                                          precomputedGuardTitle, precomputedGuardDetail);
         if (precomputedGuardTitle.empty() && shouldRouteAppToStockSidecar(appId, workspaceDir, ofManifest)) {
             if (ensureStockSidecarAlive(/*waitFirstFrame=*/true)) {
@@ -6043,11 +6127,7 @@ public:
                                 mBackend->setScreenOff(false);
                             }
                             if (navPage == "__stock_resumed__") {
-                                const bool isBgStockDaemon =
-                                    (navApp == "8001671616562847" ||
-                                     navApp == "8080282263329158" ||
-                                     navApp == "8080282888534774" ||
-                                     navApp == "8001666679481944");
+                                const bool isBgStockDaemon = isBackgroundOrOverlayStockApp(navApp);
                                 const bool withinBgCloseWindow =
                                     !(mSession && mSession->isStockSidecarProxy) &&
                                     mLastBgStockCloseMs > 0 &&
@@ -9018,7 +9098,12 @@ private:
                 }
                 return;
             }
-            if (wakeScreen && mBackend) {
+            if (!canResolveLaunchTarget(pendingApp, pendingPage)) {
+                fprintf(stderr, "[OpenFalcon] Pending launch target not found: %s\n", pendingApp.c_str());
+                showMissingAppToastThrottled(resolveAppAlias(pendingApp));
+                return;
+            }
+            if (wakeScreen && mBackend && mBackend->isScreenOff()) {
                 mBackend->setScreenOff(false);
             }
             launchApp(pendingApp, pendingPage, forceClose, recordBackStack);
@@ -9140,9 +9225,11 @@ private:
 
     bool isVideoProxyOwnerPinned(const std::string &id) const {
         if (id.empty() || mLastNativePluginAppId.empty() || id != mLastNativePluginAppId) return false;
-        if (mCurrentAppId == "8001661999525016" || mCurrentAppId == "openfalcon-video") return true;
-        return std::find(mAppBackStack.begin(), mAppBackStack.end(), "8001661999525016") != mAppBackStack.end() ||
-               std::find(mAppBackStack.begin(), mAppBackStack.end(), "openfalcon-video") != mAppBackStack.end();
+        if (mCurrentAppId == "openfalcon-video" || isStockVideoPlayerAppId(mCurrentAppId)) return true;
+        for (const auto &b : mAppBackStack) {
+            if (b == "openfalcon-video" || isStockVideoPlayerAppId(b)) return true;
+        }
+        return false;
     }
 
     bool isSessionPinnedFromEviction(const std::string &id) const {
@@ -9962,10 +10049,22 @@ private:
             if (appId.empty()) {
                 return "{\"ret\":-1,\"code\":-1,\"message\":\"missing appID\"}";
             }
+            const std::string resolvedPage = page.empty() ? std::string("index") : page;
+            if (!mIsSubEngine) {
+                bool exists = true;
+                const bool checked = runOnMainThreadTimed([&]() {
+                    exists = canResolveLaunchTarget(appId, resolvedPage);
+                });
+                if (checked && !exists) {
+                    fprintf(stderr, "[OpenFalcon/IPC] Rejecting /start for missing app '%s'\n", appId.c_str());
+                    return "{\"ret\":-1,\"code\":404,\"success\":false,\"message\":\"app not found: " +
+                           jsonEscapeStr(appId) + "\"}";
+                }
+            }
             {
                 std::lock_guard<std::mutex> lk(mControlMutex);
                 mPendingLaunchApp = appId;
-                mPendingLaunchPage = page.empty() ? "index" : page;
+                mPendingLaunchPage = resolvedPage;
                 mWakeScreenOnLaunch = true;
                 mPendingForceCloseCurrent = false;
             }
@@ -10672,7 +10771,9 @@ private:
 #endif
                 std::string lastCrashPath;
                 struct stat cst{};
-                if (stat("/userdisk/openfalcon/last_crash.log", &cst) == 0 && cst.st_size > 0) {
+                if (stat(g_crashLogPath, &cst) == 0 && cst.st_size > 0) {
+                    lastCrashPath = g_crashLogPath;
+                } else if (stat("/userdisk/openfalcon/last_crash.log", &cst) == 0 && cst.st_size > 0) {
                     lastCrashPath = "/userdisk/openfalcon/last_crash.log";
                 } else if (stat("/tmp/openfalcon_last_crash.log", &cst) == 0 && cst.st_size > 0) {
                     lastCrashPath = "/tmp/openfalcon_last_crash.log";
@@ -12240,6 +12341,7 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     bool detectExclusiveDrmConflict(const std::string &appId,
                                     const std::string &workspaceDir,
                                     const std::string &appNameForUi,
+                                    const openfalcon::AppOpenFalconManifest &ofManifest,
                                     std::string &outTitle,
                                     std::string &outDetail) const {
         if (mIsSubEngine || workspaceDir.empty()) return false;
@@ -12249,15 +12351,87 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
         if (openfalcon::resolveEffectiveGuardrailMode(appId) != openfalcon::GuardrailMode::Enforce) {
             return false;
         }
-        const bool isDrmTakeover =
-            (::access((workspaceDir + "/assets/browser-runtime/browser-supervisor").c_str(), F_OK) == 0) ||
-            (::access((workspaceDir + "/assets/browser-runtime/pen_browser").c_str(), F_OK) == 0) ||
-            (::access((workspaceDir + "/assets/scp-web-host").c_str(), F_OK) == 0) ||
-            (::access((workspaceDir + "/assets/bin/retro-wrap").c_str(), F_OK) == 0) ||
-            (::access((workspaceDir + "/assets/bin/gbaplayer2").c_str(), F_OK) == 0);
+        bool isDrmTakeover = ofManifest.hasPermission("drm.exclusive");
+        if (!isDrmTakeover) {
+            for (const auto &cap : ofManifest.requiresCapabilities) {
+                if (cap == "drm.exclusive" || cap == "display.exclusive") {
+                    isDrmTakeover = true;
+                    break;
+                }
+            }
+        }
+        if (!isDrmTakeover) {
+            isDrmTakeover =
+                (::access((workspaceDir + "/assets/browser-runtime/browser-supervisor").c_str(), F_OK) == 0) ||
+                (::access((workspaceDir + "/assets/browser-runtime/pen_browser").c_str(), F_OK) == 0) ||
+                (::access((workspaceDir + "/assets/scp-web-host").c_str(), F_OK) == 0) ||
+                (::access((workspaceDir + "/assets/bin/retro-wrap").c_str(), F_OK) == 0) ||
+                (::access((workspaceDir + "/assets/bin/gbaplayer2").c_str(), F_OK) == 0);
+        }
+        if (!isDrmTakeover) {
+            static std::mutex sDrmScanMu;
+            static std::unordered_map<std::string, bool> sDrmScanCache;
+            {
+                std::lock_guard<std::mutex> lk(sDrmScanMu);
+                auto it = sDrmScanCache.find(workspaceDir);
+                if (it != sDrmScanCache.end()) {
+                    isDrmTakeover = it->second;
+                    goto drm_scan_done;
+                }
+            }
+            {
+                auto elfContainsDrmTakeover = [](const std::string &path) -> bool {
+                    struct stat st{};
+                    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+                        st.st_size < 64 || st.st_size > 32 * 1024 * 1024 ||
+                        ::access(path.c_str(), X_OK) != 0) {
+                        return false;
+                    }
+                    std::ifstream ifs(path, std::ios::binary);
+                    if (!ifs.is_open()) return false;
+                    char hdr[4] = {};
+                    ifs.read(hdr, 4);
+                    if (ifs.gcount() != 4 || hdr[0] != 0x7F || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F') {
+                        return false;
+                    }
+                    ifs.seekg(0, std::ios::beg);
+                    std::string buf((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                    return buf.find("drmModeSetCrtc") != std::string::npos ||
+                           buf.find("drmModeAtomicCommit") != std::string::npos ||
+                           buf.find("libweston-") != std::string::npos;
+                };
+                const std::string assetsDir = workspaceDir + "/assets";
+                if (DIR *d0 = ::opendir(assetsDir.c_str())) {
+                    struct dirent *e0 = nullptr;
+                    while (!isDrmTakeover && (e0 = ::readdir(d0)) != nullptr) {
+                        if (e0->d_name[0] == '.') continue;
+                        std::string p0 = assetsDir + "/" + e0->d_name;
+                        struct stat s0{};
+                        if (::stat(p0.c_str(), &s0) != 0) continue;
+                        if (S_ISREG(s0.st_mode)) {
+                            if (elfContainsDrmTakeover(p0)) isDrmTakeover = true;
+                        } else if (S_ISDIR(s0.st_mode)) {
+                            if (DIR *d1 = ::opendir(p0.c_str())) {
+                                struct dirent *e1 = nullptr;
+                                while (!isDrmTakeover && (e1 = ::readdir(d1)) != nullptr) {
+                                    if (e1->d_name[0] == '.') continue;
+                                    if (elfContainsDrmTakeover(p0 + "/" + e1->d_name)) isDrmTakeover = true;
+                                }
+                                ::closedir(d1);
+                            }
+                        }
+                    }
+                    ::closedir(d0);
+                }
+                std::lock_guard<std::mutex> lk(sDrmScanMu);
+                sDrmScanCache[workspaceDir] = isDrmTakeover;
+            }
+        }
+    drm_scan_done:
         if (!isDrmTakeover) return false;
         outTitle = "独占屏幕应用需在原厂系统运行";
-        outDetail = "「" + appNameForUi + "」自带独立 DRM/Weston 显示进程，需要独占 /dev/dri/card0，与 OpenFalcon 合成器冲突。请在 OpenFalcon Hub 切回原厂系统后运行。";
+        outDetail = "「" + appNameForUi + "」自带独立 DRM/Weston 显示进程，需要独占 " +
+                    mProfile.display.drmDevice + "，与 OpenFalcon 合成器冲突。请在 OpenFalcon Hub 切回原厂系统后运行。";
         return true;
     }
 
@@ -12457,6 +12631,8 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     std::string mPendingLaunchPage;
     bool mWakeScreenOnLaunch = false;
     bool mPendingForceCloseCurrent = false;
+    std::string mLastMissingToastAppId;
+    int64_t mLastMissingToastMs = 0;
     bool mPendingBackKey = false;
     std::vector<std::pair<std::string, bool>> mPendingCloseApps;
     std::vector<std::pair<std::string, std::string>> mPendingAidEvents;
@@ -12699,21 +12875,30 @@ extern "C" __attribute__((visibility("default"))) int falcon_entry(int argc, cha
 #endif
 #endif
     g_quitSignal = 0;
+    {
+        const std::string crashPath = openfalcon::resolveOpenFalconRootDir() + "/last_crash.log";
+        if (crashPath.size() < sizeof(g_crashLogPath)) {
+            std::snprintf(g_crashLogPath, sizeof(g_crashLogPath), "%s", crashPath.c_str());
+        }
+    }
     setenv("LC_ALL", "zh_CN.utf8", 0);
     setenv("LANG", "zh_CN.utf8", 0);
     if (!getenv("PATH") || !getenv("PATH")[0]) {
         setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
     }
     if (const char *curPath = getenv("PATH")) {
+        const std::string ofRoot = openfalcon::resolveOpenFalconRootDir();
+        const std::string curBinDir = ofRoot + "/current/bin";
+        const std::string rootBinDir = ofRoot + "/bin";
         std::string pStr(curPath);
         std::string prefix;
-        if (access("/userdisk/openfalcon/current/bin/miniapp_cli", X_OK) == 0 &&
-            pStr.find("/userdisk/openfalcon/current/bin") == std::string::npos) {
-            prefix += "/userdisk/openfalcon/current/bin:";
+        if (access((curBinDir + "/miniapp_cli").c_str(), X_OK) == 0 &&
+            pStr.find(curBinDir) == std::string::npos) {
+            prefix += curBinDir + ":";
         }
-        if (access("/userdisk/openfalcon/bin/of-agent", X_OK) == 0 &&
-            pStr.find("/userdisk/openfalcon/bin") == std::string::npos) {
-            prefix += "/userdisk/openfalcon/bin:";
+        if (access((rootBinDir + "/of-agent").c_str(), X_OK) == 0 &&
+            pStr.find(rootBinDir) == std::string::npos) {
+            prefix += rootBinDir + ":";
         }
         if (!prefix.empty()) {
             pStr = prefix + pStr;
@@ -12731,7 +12916,9 @@ extern "C" __attribute__((visibility("default"))) int falcon_entry(int argc, cha
             }
             appendColonEnvUnique("LD_LIBRARY_PATH", d);
         }
-        appendColonEnvUnique("LD_LIBRARY_PATH", "/oem/YoudaoDictPen/output/libs");
+        if (::access("/oem/YoudaoDictPen/output/libs", F_OK) == 0) {
+            appendColonEnvUnique("LD_LIBRARY_PATH", "/oem/YoudaoDictPen/output/libs");
+        }
     }
 #endif
     bool earlySubEngine = false;

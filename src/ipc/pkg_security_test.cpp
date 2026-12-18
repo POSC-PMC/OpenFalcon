@@ -571,6 +571,74 @@ void testGstPipelineAppSinkRewrite() {
     std::printf("[PASS] testGstPipelineAppSinkRewrite\n");
 }
 
+void testGstPipelineDynamicPlaneAndFlipVariants() {
+    ::setenv("OPENFALCON_VIDEO_SINK", "appsink-underlay", 1);
+
+    const std::string altPlanePipe =
+        "playbin3 video-sink=\"videoflip method=3 ! videocrop name=shota_vcrop ! "
+        "kmssink name=shota_vsink plane-id=57 sync=false\" audio-sink=\"alsasink\"";
+    const std::string rewritten = openfalcon::rewriteGstPipelineForDevice(altPlanePipe);
+    assert(rewritten.find("videoflip") == std::string::npos);
+    assert(rewritten.find("plane-id=57") == std::string::npos);
+    assert(rewritten.find("appsink name=shota_vsink") != std::string::npos);
+    assert(rewritten.find("sync=false\" audio-sink=\"alsasink\"") != std::string::npos);
+
+    const std::string noQosFlipPipe =
+        "videoconvert ! videoflip video-direction=90l ! kmssink plane-id=81 sync=true";
+    const std::string rewrittenNoQos = openfalcon::rewriteGstPipelineForDevice(noQosFlipPipe);
+    assert(rewrittenNoQos.find("videoflip") == std::string::npos);
+    assert(rewrittenNoQos.find("plane-id=81") == std::string::npos);
+    assert(rewrittenNoQos.find("appsink name=shota_vsink") != std::string::npos);
+
+    ::unsetenv("OPENFALCON_VIDEO_SINK");
+    std::printf("[PASS] testGstPipelineDynamicPlaneAndFlipVariants\n");
+}
+
+void testModelDisambiguationAndBackgroundCategories() {
+    {
+        openfalcon::RuntimePlatformProfile prof;
+        prof.screenWidth = 1020;
+        openfalcon::inferModelFromSkuAndScreenForTest(
+            "OVERHEAD_Y01_SKU_CHN_PRO",
+            "Rockchip RV1106 for Y09P V10 Board",
+            prof);
+        assert(prof.platformId == "y09p_platform");
+        assert(prof.boardId == "youdao-y09p");
+    }
+    {
+        openfalcon::RuntimePlatformProfile prof;
+        prof.screenWidth = 1020;
+        openfalcon::inferModelFromSkuAndScreenForTest("OVERHEAD_Y01_SKU_CHN_PRO", "", prof);
+        assert(prof.platformId == "y09p_platform");
+    }
+    {
+        openfalcon::RuntimePlatformProfile prof;
+        prof.screenWidth = 960;
+        openfalcon::inferModelFromSkuAndScreenForTest(
+            "OVERHEAD_Y01_SKU_CHN_PRO",
+            "Rockchip RK3562 ORANGE LP4 V10 Board",
+            prof);
+        assert(prof.platformId == "orange_platform");
+    }
+    {
+        openfalcon::RuntimePlatformProfile prof;
+        prof.screenWidth = 960;
+        openfalcon::inferModelFromSkuAndScreenForTest(
+            "",
+            "Rockchip RK3566 Youdao Almond V2 Board",
+            prof);
+        assert(prof.platformId == "almond_platform");
+        assert(prof.boardId == "youdao-p5");
+    }
+
+    assert(openfalcon::isBackgroundOrOverlayStockCategory("PARENTCONTROL"));
+    assert(openfalcon::isBackgroundOrOverlayStockCategory("IM_PANEL_DICT"));
+    assert(openfalcon::isBackgroundOrOverlayStockCategory("RECORD_SERVICES"));
+    assert(!openfalcon::isBackgroundOrOverlayStockCategory("SCANTRANS"));
+    assert(!openfalcon::isBackgroundOrOverlayStockCategory("SETTING"));
+    std::printf("[PASS] testModelDisambiguationAndBackgroundCategories\n");
+}
+
 } // namespace
 
 int main() {
@@ -586,6 +654,8 @@ int main() {
     testReadOnlyStockRegistryUnmodified(baseRoot);
     testGuardrailPackagePathProtection();
     testGstPipelineAppSinkRewrite();
+    testGstPipelineDynamicPlaneAndFlipVariants();
+    testModelDisambiguationAndBackgroundCategories();
 
     rmTree(baseRoot);
     std::printf("ALL pkg_security_test PASSED\n");

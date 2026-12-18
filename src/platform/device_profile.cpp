@@ -76,7 +76,9 @@ struct StockModelPreset {
 
 constexpr StockModelPreset kKnownYoudaoModels[] = {
     {"Y11",        640,  "youdao-r3",    "y11_platform",        "Youdao Dictionary Pen R3",     "Youdao R3",     false, false},
+    {"Y09P",       1020, "youdao-y09p",  "y09p_platform",       "Youdao Dictionary Pen Y09P",   "Youdao Y09P",   true,  false},
     {"P5",         960,  "youdao-p5",    "almond_platform",     "Youdao Dictionary Pen P5",     "Youdao P5",     true,  false},
+    {"ALMOND",     960,  "youdao-p5",    "almond_platform",     "Youdao Dictionary Pen P5",     "Youdao P5",     true,  false},
     {"Y02-1",      0,    "youdao-x7pro", "y02_1_platform",      "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  false},
     {"YDPY02",     936,  "youdao-x7pro", "popcorn_platform",    "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  false},
     {"Y02",        936,  "youdao-x7pro", "popcorn_platform",    "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  false},
@@ -102,7 +104,25 @@ constexpr StockModelPreset kKnownYoudaoModels[] = {
     {"X3",         800,  "youdao-x3",    "cherry3326_platform", "Youdao Dictionary Pen X3",     "Youdao X3",     true,  false},
 };
 
-void applyStockCfgJson(const JQuick::Json &cfg, RuntimePlatformProfile &prof) {
+struct StockCfgFacts {
+    bool hasScreen = false;
+    int screenWidth = 0;
+    int screenHeight = 0;
+    int xOffset = 0;
+    int yOffset = 0;
+    bool hasRotation = false;
+    int panelRotation = 0;
+    bool hasTpDir = false;
+    int tpDirection = 0;
+    bool hasTpXOff = false;
+    int tpXOffset = 0;
+    bool hasTpYOff = false;
+    int tpYOffset = 0;
+    bool hasExistingTouchDev = false;
+    std::string touchDevice;
+};
+
+void applyStockCfgJson(const JQuick::Json &cfg, RuntimePlatformProfile &prof, StockCfgFacts *facts = nullptr) {
     if (!cfg.is_object()) return;
     if (cfg["platform"].is_string() && !cfg["platform"].string_value().empty()) {
         prof.platformId = cfg["platform"].string_value();
@@ -122,21 +142,44 @@ void applyStockCfgJson(const JQuick::Json &cfg, RuntimePlatformProfile &prof) {
             prof.yOffset = scr["yoffset"].int_value();
             prof.surfaceWidth = scr["surfaceWidth"].is_number() ? scr["surfaceWidth"].int_value() : 0;
             prof.surfaceHeight = scr["surfaceHeight"].is_number() ? scr["surfaceHeight"].int_value() : 0;
+            if (facts) {
+                facts->hasScreen = true;
+                facts->screenWidth = prof.screenWidth;
+                facts->screenHeight = prof.screenHeight;
+                facts->xOffset = prof.xOffset;
+                facts->yOffset = prof.yOffset;
+            }
         }
         if (scr["bpp"].is_number() && scr["bpp"].int_value() > 0) {
             prof.display.drmBpp = scr["bpp"].int_value();
         }
         if (scr["direction"].is_number()) {
             prof.display.panelRotation = scr["direction"].int_value();
+            if (facts) {
+                facts->hasRotation = true;
+                facts->panelRotation = prof.display.panelRotation;
+            }
         }
         if (scr["tp_direction"].is_number()) {
             prof.display.tpDirection = scr["tp_direction"].int_value();
+            if (facts) {
+                facts->hasTpDir = true;
+                facts->tpDirection = prof.display.tpDirection;
+            }
         }
         if (scr["tp_xoffset"].is_number()) {
             prof.display.tpXOffset = scr["tp_xoffset"].int_value();
+            if (facts) {
+                facts->hasTpXOff = true;
+                facts->tpXOffset = prof.display.tpXOffset;
+            }
         }
         if (scr["tp_yoffset"].is_number()) {
             prof.display.tpYOffset = scr["tp_yoffset"].int_value();
+            if (facts) {
+                facts->hasTpYOff = true;
+                facts->tpYOffset = prof.display.tpYOffset;
+            }
         }
     } else {
         int w = cfg["width"].int_value();
@@ -146,12 +189,23 @@ void applyStockCfgJson(const JQuick::Json &cfg, RuntimePlatformProfile &prof) {
             prof.screenHeight = h;
             prof.surfaceWidth = 0;
             prof.surfaceHeight = 0;
+            if (facts) {
+                facts->hasScreen = true;
+                facts->screenWidth = w;
+                facts->screenHeight = h;
+                facts->xOffset = prof.xOffset;
+                facts->yOffset = prof.yOffset;
+            }
         }
     }
     const JQuick::Json &dev = cfg["device"];
     if (dev.is_object()) {
         if (dev["tp"].is_string() && !dev["tp"].string_value().empty()) {
             prof.display.touchDevice = dev["tp"].string_value();
+            if (facts && ::access(prof.display.touchDevice.c_str(), F_OK) == 0) {
+                facts->hasExistingTouchDev = true;
+                facts->touchDevice = prof.display.touchDevice;
+            }
         }
     }
     const JQuick::Json &imgLdr = cfg["imageloader"];
@@ -163,77 +217,97 @@ void applyStockCfgJson(const JQuick::Json &cfg, RuntimePlatformProfile &prof) {
     }
 }
 
-void inferModelFromSkuAndScreen(const std::string &sku, RuntimePlatformProfile &prof) {
+void inferModelFromSkuAndScreenWithDt(const std::string &sku,
+                                      const std::string &dtModel,
+                                      RuntimePlatformProfile &prof) {
+    auto applyPreset = [&](const StockModelPreset &m) {
+        prof.boardId = m.boardId;
+        prof.platformId = m.platformId;
+        prof.deviceModel = m.deviceModel;
+        prof.shortModel = m.shortModel;
+        prof.supportsLeftHandMode = m.supportsLeftHandMode;
+        prof.gripRightRotates180 = m.gripRightRotates180;
+        prof.theme = deriveThemeFromPlatformId(prof.platformId);
+    };
+    auto findPresetByToken = [&](const char *tok) -> const StockModelPreset * {
+        if (!tok || !tok[0]) return nullptr;
+        for (const auto &m : kKnownYoudaoModels) {
+            if (std::strcmp(m.skuToken, tok) == 0) return &m;
+        }
+        return nullptr;
+    };
+
+    std::string dtLower = dtModel;
+    for (char &c : dtLower) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    // Step A: Specific board names in DeviceTree take priority so cross-SoC SKU collisions (e.g. OVERHEAD_Y01 on Y09P vs X7) never misroute.
+    const char *specificDtToken = nullptr;
+    if (dtLower.find("y09p") != std::string::npos) {
+        specificDtToken = "Y09P";
+    } else if (dtLower.find("almond") != std::string::npos) {
+        specificDtToken = "ALMOND";
+    } else if (dtLower.find("melon") != std::string::npos) {
+#if defined(__aarch64__)
+        specificDtToken = "X62";
+#else
+        specificDtToken = (dtLower.find("rk3562") != std::string::npos) ? "X62" : "X61";
+#endif
+    } else if (dtLower.find("plum") != std::string::npos) {
+        specificDtToken = "S6";
+    } else if (dtLower.find("orange") != std::string::npos) {
+        specificDtToken = "ORANGE";
+    } else if (dtLower.find("olive") != std::string::npos) {
+        specificDtToken = "OLIVE";
+    } else if (dtLower.find("y02-1") != std::string::npos) {
+        specificDtToken = "Y02-1";
+    } else if (dtLower.find("y02") != std::string::npos) {
+        specificDtToken = "Y02";
+    } else if (dtLower.find("rk3326") != std::string::npos && dtLower.find("cherry") != std::string::npos) {
+        specificDtToken = "CHERRY3326";
+    } else if (dtLower.find("cherry3566") != std::string::npos ||
+               (dtLower.find("rk3566") != std::string::npos && dtLower.find("cherry") != std::string::npos)) {
+        specificDtToken = "CHERRY3566";
+    } else if (dtLower.find("cv182") != std::string::npos ||
+               dtLower.find("youdao cherry") != std::string::npos) {
+        specificDtToken = "X5";
+    }
+    if (const StockModelPreset *m = findPresetByToken(specificDtToken)) {
+        applyPreset(*m);
+        return;
+    }
+
+    // Step B: SKU match (respecting panel width when both matchWidth and screenWidth are known).
     for (const auto &m : kKnownYoudaoModels) {
         if (!sku.empty() && m.skuToken[0] && sku.find(m.skuToken) != std::string::npos) {
-            prof.boardId = m.boardId;
-            prof.platformId = m.platformId;
-            prof.deviceModel = m.deviceModel;
-            prof.shortModel = m.shortModel;
-            prof.supportsLeftHandMode = m.supportsLeftHandMode;
-            prof.gripRightRotates180 = m.gripRightRotates180;
-            prof.theme = deriveThemeFromPlatformId(prof.platformId);
+            if (m.matchWidth > 0 && prof.screenWidth > 0 && prof.screenWidth != m.matchWidth) {
+                continue;
+            }
+            applyPreset(m);
             return;
         }
     }
-    {
-        std::string dtModel = readWholeFile("/proc/device-tree/model");
-        std::string dtLower = dtModel;
-        for (char &c : dtLower) {
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        }
-        const char *dtToken = nullptr;
-        if (dtLower.find("melon") != std::string::npos) {
-#if defined(__aarch64__)
-            dtToken = "X62";
-#else
-            dtToken = (dtLower.find("rk3562") != std::string::npos) ? "X62" : "X61";
-#endif
-        } else if (dtLower.find("plum") != std::string::npos) {
-            dtToken = "S6";
-        } else if (dtLower.find("orange") != std::string::npos) {
-            dtToken = "Y01";
-        } else if (dtLower.find("olive") != std::string::npos) {
-            dtToken = "P61";
-        } else if (dtLower.find("y02-1") != std::string::npos) {
-            dtToken = "Y02-1";
-        } else if (dtLower.find("y02") != std::string::npos) {
-            dtToken = "Y02";
-        } else if (dtLower.find("rk3326") != std::string::npos && dtLower.find("cherry") != std::string::npos) {
-            dtToken = "D3";
-        } else if (dtLower.find("cherry3566") != std::string::npos || dtLower.find("rk3566") != std::string::npos) {
-            dtToken = "X3S";
-        } else if (dtLower.find("cv182") != std::string::npos ||
-                   dtLower.find("youdao cherry") != std::string::npos) {
-            dtToken = "X5";
-        }
-        if (dtToken) {
-            for (const auto &m : kKnownYoudaoModels) {
-                if (std::strcmp(m.skuToken, dtToken) == 0) {
-                    prof.boardId = m.boardId;
-                    prof.platformId = m.platformId;
-                    prof.deviceModel = m.deviceModel;
-                    prof.shortModel = m.shortModel;
-                    prof.supportsLeftHandMode = m.supportsLeftHandMode;
-                    prof.gripRightRotates180 = m.gripRightRotates180;
-                    prof.theme = deriveThemeFromPlatformId(prof.platformId);
-                    return;
-                }
-            }
+
+    // Step C: Generic SoC DT fallback when neither specific DT nor SKU matched.
+    if (dtLower.find("rk3566") != std::string::npos) {
+        const char *socToken = (prof.screenWidth == 960) ? "P5" : "X3S";
+        if (const StockModelPreset *m = findPresetByToken(socToken)) {
+            applyPreset(*m);
+            return;
         }
     }
+
+    // Step D: Panel width fallback.
     for (const auto &m : kKnownYoudaoModels) {
         if (m.matchWidth > 0 && prof.screenWidth == m.matchWidth) {
-            prof.boardId = m.boardId;
-            prof.platformId = m.platformId;
-            prof.deviceModel = m.deviceModel;
-            prof.shortModel = m.shortModel;
-            prof.supportsLeftHandMode = m.supportsLeftHandMode;
-            prof.gripRightRotates180 = m.gripRightRotates180;
-            prof.theme = deriveThemeFromPlatformId(prof.platformId);
+            applyPreset(m);
             return;
         }
     }
+}
+
+void inferModelFromSkuAndScreen(const std::string &sku, RuntimePlatformProfile &prof) {
+    inferModelFromSkuAndScreenWithDt(sku, readWholeFile("/proc/device-tree/model"), prof);
 }
 
 void readJsonStringArray(const JQuick::Json &arr, std::vector<std::string> &out) {
@@ -283,7 +357,9 @@ void promoteFrontUnique(std::vector<std::string> &vec, const std::string &val) {
     vec.insert(vec.begin(), val);
 }
 
-bool applyDeviceProfileJsonText(const std::string &txt, RuntimePlatformProfile &prof) {
+bool applyDeviceProfileJsonText(const std::string &txt,
+                                RuntimePlatformProfile &prof,
+                                const StockCfgFacts *cfgFacts = nullptr) {
     if (txt.empty()) return false;
     std::string err;
     JQuick::Json j = JQuick::Json::parse(txt, err, JQuick::COMMENTS);
@@ -356,23 +432,33 @@ bool applyDeviceProfileJsonText(const std::string &txt, RuntimePlatformProfile &
     }
 
     const JQuick::Json &scr = j["screen"];
+    const bool geometryExplicit = scr.is_object() && scr["geometryExplicit"].is_bool() && scr["geometryExplicit"].bool_value();
     if (scr.is_object()) {
-        if (scr["width"].is_number()) prof.screenWidth = scr["width"].int_value();
-        if (scr["height"].is_number()) prof.screenHeight = scr["height"].int_value();
-        if (scr["xOffset"].is_number()) prof.xOffset = scr["xOffset"].int_value();
-        if (scr["xoffset"].is_number()) prof.xOffset = scr["xoffset"].int_value();
-        if (scr["yOffset"].is_number()) prof.yOffset = scr["yOffset"].int_value();
-        if (scr["yoffset"].is_number()) prof.yOffset = scr["yoffset"].int_value();
+        if (!cfgFacts || !cfgFacts->hasScreen || geometryExplicit) {
+            if (scr["width"].is_number()) prof.screenWidth = scr["width"].int_value();
+            if (scr["height"].is_number()) prof.screenHeight = scr["height"].int_value();
+            if (scr["xOffset"].is_number()) prof.xOffset = scr["xOffset"].int_value();
+            if (scr["xoffset"].is_number()) prof.xOffset = scr["xoffset"].int_value();
+            if (scr["yOffset"].is_number()) prof.yOffset = scr["yOffset"].int_value();
+            if (scr["yoffset"].is_number()) prof.yOffset = scr["yoffset"].int_value();
+        } else {
+            prof.screenWidth = cfgFacts->screenWidth;
+            prof.screenHeight = cfgFacts->screenHeight;
+            prof.xOffset = cfgFacts->xOffset;
+            prof.yOffset = cfgFacts->yOffset;
+        }
         if (scr["surfaceWidth"].is_number()) prof.surfaceWidth = scr["surfaceWidth"].int_value();
         if (scr["surfaceHeight"].is_number()) prof.surfaceHeight = scr["surfaceHeight"].int_value();
         if (scr["stripMode"].is_bool()) prof.stripMode = scr["stripMode"].bool_value();
         if (scr["supportsLeftHandMode"].is_bool()) prof.supportsLeftHandMode = scr["supportsLeftHandMode"].bool_value();
         if (scr["gripRightRotates180"].is_bool()) prof.gripRightRotates180 = scr["gripRightRotates180"].bool_value();
     }
-    intField("screenWidth", prof.screenWidth);
-    intField("screenHeight", prof.screenHeight);
-    intField("xOffset", prof.xOffset);
-    intField("yOffset", prof.yOffset);
+    if (!cfgFacts || !cfgFacts->hasScreen || geometryExplicit) {
+        intField("screenWidth", prof.screenWidth);
+        intField("screenHeight", prof.screenHeight);
+        intField("xOffset", prof.xOffset);
+        intField("yOffset", prof.yOffset);
+    }
     intField("surfaceWidth", prof.surfaceWidth);
     intField("surfaceHeight", prof.surfaceHeight);
     boolField("stripMode", prof.stripMode);
@@ -429,13 +515,38 @@ bool applyDeviceProfileJsonText(const std::string &txt, RuntimePlatformProfile &
         if (disp["drmConnectorId"].is_number()) prof.display.drmConnectorId = disp["drmConnectorId"].int_value();
         if (disp["bpp"].is_number()) prof.display.drmBpp = disp["bpp"].int_value();
         if (disp["drmBpp"].is_number()) prof.display.drmBpp = disp["drmBpp"].int_value();
-        if (disp["rotation"].is_number()) prof.display.panelRotation = disp["rotation"].int_value();
-        if (disp["panelRotation"].is_number()) prof.display.panelRotation = disp["panelRotation"].int_value();
+        const bool rotExplicit = disp["rotationExplicit"].is_bool() && disp["rotationExplicit"].bool_value();
+        if (!cfgFacts || !cfgFacts->hasRotation || rotExplicit) {
+            if (disp["rotation"].is_number()) prof.display.panelRotation = disp["rotation"].int_value();
+            if (disp["panelRotation"].is_number()) prof.display.panelRotation = disp["panelRotation"].int_value();
+        } else {
+            prof.display.panelRotation = cfgFacts->panelRotation;
+        }
         if (disp["useTslib"].is_bool()) prof.display.useTslib = disp["useTslib"].bool_value();
-        if (disp["touchDevice"].is_string()) prof.display.touchDevice = disp["touchDevice"].string_value();
-        if (disp["tpDirection"].is_number()) prof.display.tpDirection = disp["tpDirection"].int_value();
-        if (disp["tpXOffset"].is_number()) prof.display.tpXOffset = disp["tpXOffset"].int_value();
-        if (disp["tpYOffset"].is_number()) prof.display.tpYOffset = disp["tpYOffset"].int_value();
+        const bool touchExplicit = disp["touchDeviceExplicit"].is_bool() && disp["touchDeviceExplicit"].bool_value();
+        if (!cfgFacts || !cfgFacts->hasExistingTouchDev || touchExplicit) {
+            if (disp["touchDevice"].is_string()) prof.display.touchDevice = disp["touchDevice"].string_value();
+        } else {
+            prof.display.touchDevice = cfgFacts->touchDevice;
+        }
+        const bool tpDirExplicit = disp["tpDirectionExplicit"].is_bool() && disp["tpDirectionExplicit"].bool_value();
+        if (!cfgFacts || !cfgFacts->hasTpDir || tpDirExplicit) {
+            if (disp["tpDirection"].is_number()) prof.display.tpDirection = disp["tpDirection"].int_value();
+        } else {
+            prof.display.tpDirection = cfgFacts->tpDirection;
+        }
+        const bool tpXExplicit = disp["tpXOffsetExplicit"].is_bool() && disp["tpXOffsetExplicit"].bool_value();
+        if (!cfgFacts || !cfgFacts->hasTpXOff || tpXExplicit) {
+            if (disp["tpXOffset"].is_number()) prof.display.tpXOffset = disp["tpXOffset"].int_value();
+        } else {
+            prof.display.tpXOffset = cfgFacts->tpXOffset;
+        }
+        const bool tpYExplicit = disp["tpYOffsetExplicit"].is_bool() && disp["tpYOffsetExplicit"].bool_value();
+        if (!cfgFacts || !cfgFacts->hasTpYOff || tpYExplicit) {
+            if (disp["tpYOffset"].is_number()) prof.display.tpYOffset = disp["tpYOffset"].int_value();
+        } else {
+            prof.display.tpYOffset = cfgFacts->tpYOffset;
+        }
         if (disp["videoSinkPolicy"].is_string()) prof.display.videoSinkPolicy = disp["videoSinkPolicy"].string_value();
         if (disp["drmOverlayPlaneId"].is_number()) prof.display.drmOverlayPlaneId = disp["drmOverlayPlaneId"].int_value();
     }
@@ -727,6 +838,46 @@ std::string resolveUserStorageDirectory(const RuntimePlatformProfile &prof) {
     return fallback;
 }
 
+std::string resolveOpenFalconRootDir() {
+    if (const char *envRoot = std::getenv("OPENFALCON_ROOT"); envRoot && envRoot[0]) {
+        std::string r(envRoot);
+        while (r.size() > 1 && r.back() == '/') r.pop_back();
+        if (!r.empty()) return r;
+    }
+    static constexpr const char *kRootDirs[] = {
+        "/userdisk/openfalcon",
+        "/userdata/openfalcon",
+        "/data/openfalcon",
+    };
+    for (const char *d : kRootDirs) {
+        if (dirExists(d) && ::access(d, W_OK) == 0) {
+            return std::string(d);
+        }
+    }
+    for (const char *d : kRootDirs) {
+        if (dirExists(d)) {
+            return std::string(d);
+        }
+    }
+    static constexpr const char *kParentMounts[] = {
+        "/userdisk",
+        "/userdata",
+        "/data",
+    };
+    for (const char *p : kParentMounts) {
+        if (dirExists(p) && ::access(p, W_OK) == 0) {
+            return std::string(p) + "/openfalcon";
+        }
+    }
+    return "/tmp/openfalcon";
+}
+
+void inferModelFromSkuAndScreenForTest(const std::string &sku,
+                                       const std::string &dtModel,
+                                       RuntimePlatformProfile &prof) {
+    inferModelFromSkuAndScreenWithDt(sku, dtModel, prof);
+}
+
 std::string resolveConfigStorageDirectory(const RuntimePlatformProfile &prof) {
     if (const char *envDir = std::getenv("OPENFALCON_CONFIG_DIR")) {
         if (envDir[0]) {
@@ -735,10 +886,13 @@ std::string resolveConfigStorageDirectory(const RuntimePlatformProfile &prof) {
             return d;
         }
     }
-    if (dirExists("/userdisk/openfalcon")) {
-        std::string d = "/userdisk/openfalcon/config";
+    const std::string root = resolveOpenFalconRootDir();
+    if (root != "/tmp/openfalcon") {
+        std::string d = root + "/config";
         mkdirsLocal(d);
-        return d;
+        if (dirExists(d)) {
+            return d;
+        }
     }
     std::string baseTmp = trimTrailingSlashesLocal(prof.storage.tempDir.empty() ? "/tmp" : prof.storage.tempDir);
     std::string fallback = baseTmp + "/openfalcon-config";
@@ -1007,7 +1161,9 @@ std::string resolveFlutterV1AddonDir() {
     if (const char *envDir = std::getenv("OPENFALCON_COMPAT_FLUTTER_V1_DIR")) {
         if (envDir[0] && isValidBase(envDir)) return envDir;
     }
+    const std::string ofRoot = resolveOpenFalconRootDir();
     std::vector<std::string> cands = {
+        ofRoot + "/compat-flutter-v1",
         "/userdisk/openfalcon/compat-flutter-v1",
         "/userdata/openfalcon/compat-flutter-v1",
     };
@@ -1054,6 +1210,7 @@ std::string resolveAddonDir(const std::string &addonId) {
     if (const char *envDir = std::getenv("OPENFALCON_ADDONS_DIR")) {
         if (envDir[0]) cands.push_back(std::string(envDir) + "/" + addonId);
     }
+    cands.push_back(resolveOpenFalconRootDir() + "/addons/" + addonId);
     cands.push_back("/userdisk/openfalcon/addons/" + addonId);
     cands.push_back("/userdata/openfalcon/addons/" + addonId);
     cands.push_back("/usr/share/openfalcon/addons/" + addonId);
@@ -1272,10 +1429,13 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
     // 0. Auto-tune safe RAM defaults (128 MB RV1106 R3 vs <=1.2 GB RK3562 X7P/X3S) before JSON profile overrides
     size_t memTotalKb = detectSystemMemTotalKb();
     if (memTotalKb > 0 && memTotalKb < 196608) {
-        if (dirExists("/userdisk")) {
-            mkdir("/userdisk/openfalcon", 0755);
-            mkdir("/userdisk/openfalcon/tmp", 0755);
-            prof.storage.tempDir = "/userdisk/openfalcon/tmp";
+        const std::string root = resolveOpenFalconRootDir();
+        if (root != "/tmp/openfalcon") {
+            mkdir(root.c_str(), 0755);
+            mkdir((root + "/tmp").c_str(), 0755);
+            if (::access((root + "/tmp").c_str(), W_OK) == 0) {
+                prof.storage.tempDir = root + "/tmp";
+            }
         }
         prof.memory.jsHeapLimitBytes = 24ULL * 1024ULL * 1024ULL;
         prof.memory.jsStackLimitBytes = 512ULL * 1024ULL;
@@ -1293,13 +1453,14 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
     }
 
     // 1. Parse /etc/miniapp/resources/cfg.json if present (on both Stock and OpenPenOS)
+    StockCfgFacts cfgFacts;
     if (fileExists(kStockCfgPath)) {
         std::string cfgTxt = readWholeFile(kStockCfgPath);
         if (!cfgTxt.empty()) {
             std::string err;
             JQuick::Json cfg = JQuick::Json::parse(cfgTxt, err, JQuick::COMMENTS);
             if (err.empty()) {
-                applyStockCfgJson(cfg, prof);
+                applyStockCfgJson(cfg, prof, &cfgFacts);
             }
         }
     }
@@ -1315,8 +1476,8 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
     } else if (prof.platformId == "almond_platform") {
         // P5 Stock runs a 960x266 strip centered inside a 960x480 Weston fullscreen surface
         prof.hal.alsaCard = 1;
-        prof.hal.alsaVolumeControl = "Master Playback Volume";
-        prof.hal.alsaFallbackControl = "Master";
+        prof.hal.alsaVolumeControl = "Master";
+        prof.hal.alsaFallbackControl = "Master Playback Volume";
         prof.hal.volumeCurve = VolumeCurveKind::LinearPercent;
         prof.hal.alsaCapturePcm = "hw:0,1";
         prof.hal.powerKeyCode = 116;
@@ -1388,11 +1549,15 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
         };
     }
 
-    // 3. Apply board-level /etc/openfalcon/device_profile.json (or /userdisk/openfalcon/device_profile.json on read-only stock OS)
+    // 3. Apply board-level /etc/openfalcon/device_profile.json (or <root>/device_profile.json on read-only stock OS)
+    const StockCfgFacts *cfgFactsForProfile = explicitProfilePath.empty() ? &cfgFacts : nullptr;
+    const std::string rootDevProfile = resolveOpenFalconRootDir() + "/device_profile.json";
     if (fileExists(kDefaultDeviceProfilePath)) {
-        applyDeviceProfileJsonText(readWholeFile(kDefaultDeviceProfilePath), prof);
+        applyDeviceProfileJsonText(readWholeFile(kDefaultDeviceProfilePath), prof, cfgFactsForProfile);
+    } else if (fileExists(rootDevProfile)) {
+        applyDeviceProfileJsonText(readWholeFile(rootDevProfile), prof, cfgFactsForProfile);
     } else if (fileExists("/userdisk/openfalcon/device_profile.json")) {
-        applyDeviceProfileJsonText(readWholeFile("/userdisk/openfalcon/device_profile.json"), prof);
+        applyDeviceProfileJsonText(readWholeFile("/userdisk/openfalcon/device_profile.json"), prof, cfgFactsForProfile);
     }
 
     // 4. Apply explicit CLI --profile or OPENFALCON_PROFILE override
@@ -1403,7 +1568,7 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
         }
     }
     if (!overridePath.empty()) {
-        if (!applyDeviceProfileJsonText(readWholeFile(overridePath), prof)) {
+        if (!applyDeviceProfileJsonText(readWholeFile(overridePath), prof, cfgFactsForProfile)) {
             fprintf(stderr, "[OpenFalcon] Warning: failed loading profile '%s'\n", overridePath.c_str());
         }
     }
@@ -1476,8 +1641,13 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
 }
 
 std::string shellPrefsPath(const RuntimePlatformProfile &prof) {
-    if (dirExists("/userdisk/openfalcon") || dirExists("/userdisk")) {
-        return "/userdisk/openfalcon/shell_prefs.json";
+    const std::string root = resolveOpenFalconRootDir();
+    if (root != "/tmp/openfalcon") {
+        const size_t sl = root.rfind('/');
+        const std::string parent = (sl != std::string::npos && sl > 0) ? root.substr(0, sl) : std::string("/");
+        if (dirExists(root) || ::access(parent.c_str(), W_OK) == 0) {
+            return root + "/shell_prefs.json";
+        }
     }
     std::string base = prof.storage.tempDir.empty() ? std::string("/tmp") : prof.storage.tempDir;
     while (base.size() > 1 && base.back() == '/') base.pop_back();

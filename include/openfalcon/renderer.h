@@ -386,6 +386,7 @@ private:
     bool mConfigured = false;
     std::atomic<bool> mDirty{true};
     bool mFrameCallbackPending = false;
+    int64_t mFrameCallbackArmedMs = 0;
     int64_t mLastPresentMs = 0;
     double mPointerX = 0.0;
     double mPointerY = 0.0;

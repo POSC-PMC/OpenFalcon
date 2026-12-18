@@ -54,9 +54,13 @@
     ]
   },
   "hal": {
+    "backlightPath": "/sys/class/backlight/backlight/brightness",
+    "backlightMax": 255,
+    "backlightDefault": 127,
+    "backlightDim": 12,
     "alsaCard": 1,
-    "alsaVolumeControl": "Master Playback Volume",
-    "alsaFallbackControl": "Master",
+    "alsaVolumeControl": "Master",
+    "alsaFallbackControl": "Master Playback Volume",
     "alsaCapturePcm": "hw:0,1",
     "volumeCurve": "linear",
     "powerKeyCode": 116,

@@ -114,6 +114,7 @@
   },
   "quirks": {
     "readOnlyStockFs": true,
+    "useStockFalconSidecar": true,
     "useStockJsapiExport": true,
     "useStockPackageBridge": true,
     "resolveHomeAliasFromRegistry": true,

@@ -69,6 +69,7 @@ std::string appVisibilityConfigPath();
 bool isSystemShellOrOverlayAppId(const std::string &appId);
 bool isSystemNonDesktopCategory(const std::string &category);
 bool isStockSystemCategory(const std::string &category);
+bool isBackgroundOrOverlayStockCategory(const std::string &category);
 bool isCoreNonOverwritableSystemApp(const std::string &appId,
                                     const std::string &category,
                                     uint32_t flag);

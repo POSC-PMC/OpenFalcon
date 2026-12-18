@@ -2018,7 +2018,8 @@ int64_t DeviceHalHub::pollScreenAndTouchHealth(int64_t nowMs) {
 
 bool DeviceHalHub::setScreenOff(bool off) {
     const int64_t now = halNowMs();
-    mLogicalScreenOff.store(off, std::memory_order_release);
+    const bool wasLogicalOff = mLogicalScreenOff.exchange(off, std::memory_order_acq_rel);
+    const bool wasPhysOff = mLastObservedPhysicalOff.load(std::memory_order_acquire);
     mLastScreenTransitionMs.store(now, std::memory_order_release);
     mLastScreenProbeMs.store(now, std::memory_order_release);
 
@@ -2070,10 +2071,23 @@ bool DeviceHalHub::setScreenOff(bool off) {
     int restoreRaw = mSavedPreOffBrightnessRaw.load(std::memory_order_acquire);
     if (restoreRaw <= 0) restoreRaw = std::max(12, mCachedBrightnessRaw);
     const std::string blPath = resolveBacklightBrightnessPath();
+    const std::string curBlTxt = blPath.empty() ? std::string() : readSmallText(blPath);
+    const int curBlRaw = !curBlTxt.empty() ? std::atoi(curBlTxt.c_str()) : -1;
+
+    // Fast path: display is already powered on; never re-invoke hal-screen on or rebound/kill self-managed Weston.
+    if (!wasLogicalOff && !wasPhysOff && curBlRaw > 0) {
+        if (!blPath.empty() && curBlRaw < restoreRaw && isScreenDimmed()) {
+            writeSmallText(blPath, (std::to_string(restoreRaw) + "\n").c_str());
+        }
+        if (win) {
+            win->setScreenPower(true);
+            win->markDirty();
+        }
+        return true;
+    }
+
     if (!hasHalScreen && !hasScreenOnoff) {
-        const std::string wakeBlTxt = readSmallText(blPath);
-        const int wakeBlRaw = !wakeBlTxt.empty() ? std::atoi(wakeBlTxt.c_str()) : -1;
-        if (wakeBlRaw <= 0) {
+        if (curBlRaw <= 0 && !blPath.empty()) {
             writeSmallText(blPath, (std::to_string(restoreRaw) + "\n").c_str());
         }
     }

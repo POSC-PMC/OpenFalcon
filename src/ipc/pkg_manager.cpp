@@ -584,6 +584,19 @@ bool isStockSystemCategory(const std::string &category) {
            category == "SYSTEM";
 }
 
+bool isBackgroundOrOverlayStockCategory(const std::string &category) {
+    if (category.empty()) return false;
+    return category == "GUIDE" ||
+           category == "IM_PANEL_DICT" ||
+           category == "IM_PANEL" ||
+           category == "Youdao_IM" ||
+           category == "INPUT_METHOD" ||
+           category == "PARENTCONTROL" ||
+           category == "USER_CENTER" ||
+           category == "RECORD_SERVICES" ||
+           category == "HOME_MODE";
+}
+
 bool isSystemShellOrOverlayAppId(const std::string &appId) {
     if (appId.empty()) return true;
     const auto &prof = activeDeviceProfile();
@@ -632,9 +645,14 @@ bool isCoreNonOverwritableSystemApp(const std::string &appId,
 }
 
 std::string appVisibilityConfigPath() {
-    struct stat st{};
-    if (stat("/userdisk/openfalcon", &st) == 0 || stat("/userdisk", &st) == 0) {
-        return "/userdisk/openfalcon/app_visibility.json";
+    const std::string root = resolveOpenFalconRootDir();
+    if (root != "/tmp/openfalcon") {
+        struct stat st{};
+        const size_t sl = root.rfind('/');
+        const std::string parent = (sl != std::string::npos && sl > 0) ? root.substr(0, sl) : std::string("/");
+        if (stat(root.c_str(), &st) == 0 || ::access(parent.c_str(), W_OK) == 0) {
+            return root + "/app_visibility.json";
+        }
     }
     std::string tmp = activeDeviceProfile().storage.tempDir;
     if (tmp.empty()) tmp = "/tmp";
