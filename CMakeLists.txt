@@ -556,10 +556,16 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
     endif()
 
     if(OF_PLATFORM STREQUAL "youdao_stock")
-        add_library(of_stock_sidecar SHARED
+        set(OF_SIDECAR_SRCS
             src/stock_sidecar/stock_sidecar_preload.cpp
             src/platform/stock_ocr_voice.cpp
             ${OF_COMPAT_SRCS}
+        )
+        if(OF_DISPLAY STREQUAL "wayland" AND OF_HAS_WAYLAND_SERVER)
+            list(APPEND OF_SIDECAR_SRCS src/renderer/xdg-shell-protocol.c)
+        endif()
+        add_library(of_stock_sidecar SHARED
+            ${OF_SIDECAR_SRCS}
         )
         set_target_properties(of_stock_sidecar PROPERTIES
             OUTPUT_NAME "of_stock_sidecar"

@@ -3777,21 +3777,7 @@ public:
             homeOk = false;
         }
         if (!mIsSubEngine && !homeOk && bootApp != "openpen-home" && !mHomeAppDir.empty()) {
-            fprintf(stderr, "[OpenFalcon] Home app '%s' failed or missing; falling back to built-in openpen-home\n",
-                    bootApp.c_str());
-            auto prefs = openfalcon::loadShellPrefs(mProfile);
-            if (prefs.selectedHomeAppId == bootApp) {
-                prefs.selectedHomeAppId = "openpen-home";
-            }
-            prefs.shellMode = "openfalcon";
-            openfalcon::saveShellPrefs(prefs, mProfile);
-            openfalcon::applyShellPrefsToProfile(mProfile, prefs);
-            openfalcon::setActiveDeviceProfile(mProfile);
-            {
-                std::lock_guard<std::mutex> lk(mControlMutex);
-                mHomeAppId = "openpen-home";
-            }
-            homeOk = launchApp(mHomeAppId, "index", /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
+            homeOk = fallbackToBuiltinOpenpenHome(bootApp, /*forceCloseCurrent=*/true);
         }
 #if defined(OF_DISPLAY_SHM_PROXY)
         if (auto *shm = mWindow.shmProxyBackend()) {
@@ -4743,6 +4729,27 @@ public:
         return false;
     }
 
+    bool fallbackToBuiltinOpenpenHome(const std::string &failedAppId, bool forceCloseCurrent) {
+        if (mIsSubEngine || failedAppId == "openpen-home" || mHomeAppDir.empty()) {
+            return false;
+        }
+        fprintf(stderr, "[OpenFalcon] Home app '%s' failed or missing; falling back to built-in openpen-home\n",
+                failedAppId.c_str());
+        auto prefs = openfalcon::loadShellPrefs(mProfile);
+        if (prefs.selectedHomeAppId == failedAppId) {
+            prefs.selectedHomeAppId = "openpen-home";
+        }
+        prefs.shellMode = "openfalcon";
+        openfalcon::saveShellPrefs(prefs, mProfile);
+        openfalcon::applyShellPrefsToProfile(mProfile, prefs);
+        openfalcon::setActiveDeviceProfile(mProfile);
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            mHomeAppId = "openpen-home";
+        }
+        return launchApp(mHomeAppId, "index", forceCloseCurrent, /*recordBackStack=*/false);
+    }
+
     bool launchApp(const std::string &rawAppId, const std::string &entryPage,
                    bool forceCloseCurrent = false, bool recordBackStack = true) {
         const int64_t launchT0Ms = monotonicNowMs();
@@ -5261,6 +5268,8 @@ public:
             mWindow.showToast("原厂子引擎启动失败", 2200);
             if (appId != mHomeAppId) {
                 launchApp(popPreviousAppOrHome(), "index", false, false);
+            } else {
+                (void)fallbackToBuiltinOpenpenHome(appId, /*forceCloseCurrent=*/false);
             }
             return false;
         }

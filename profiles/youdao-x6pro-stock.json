@@ -13,7 +13,7 @@
   "topPanelAppId": "openfalcon-sysui",
   "stockHomeAppId": "8080222437664451",
   "stockTopPanelAppId": "8080222501178405",
-  "protectedResidentAppIds": [],
+  "protectedResidentAppIds": ["openfalcon-sysui", "8080222501178405"],
   "bootServices": ["falcon://8080252464522508/lookup"],
   "desktopFallbackPlatforms": [
     "melon_platform",
@@ -106,6 +106,7 @@
   },
   "quirks": {
     "readOnlyStockFs": true,
+    "useStockFalconSidecar": true,
     "useStockJsapiExport": true,
     "useStockPackageBridge": true,
     "resolveHomeAliasFromRegistry": true,

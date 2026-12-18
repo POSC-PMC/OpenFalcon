@@ -21,6 +21,7 @@ extern "C" {
 #if defined(OF_SIDECAR_HAS_WAYLAND) && OF_SIDECAR_HAS_WAYLAND
 #include <wayland-server-core.h>
 #include <wayland-server-protocol.h>
+#include "xdg-shell-server-protocol.h"
 #endif
 
 #include <algorithm>
@@ -1908,6 +1909,276 @@ void bindShell(struct wl_client *client, void * /*data*/, uint32_t version, uint
     wl_resource_set_implementation(res, &kShellIface, nullptr, nullptr);
 }
 
+// xdg_wm_base / xdg_surface / xdg_toplevel / xdg_popup / xdg_positioner
+struct XdgSurfaceState {
+    struct wl_resource *wlSurf = nullptr;
+    struct wl_resource *xdgSurf = nullptr;
+    struct wl_resource *xdgToplevel = nullptr;
+    bool maximized = false;
+    bool fullscreen = false;
+};
+
+void sendXdgToplevelConfigure(XdgSurfaceState *xst) {
+    if (!xst || !xst->xdgSurf || !xst->xdgToplevel || !g_wlDisplay) return;
+    struct wl_array states;
+    wl_array_init(&states);
+    if (xst->maximized) {
+        if (auto *s = static_cast<uint32_t *>(wl_array_add(&states, sizeof(uint32_t)))) {
+            *s = XDG_TOPLEVEL_STATE_MAXIMIZED;
+        }
+    }
+    if (xst->fullscreen) {
+        if (auto *s = static_cast<uint32_t *>(wl_array_add(&states, sizeof(uint32_t)))) {
+            *s = XDG_TOPLEVEL_STATE_FULLSCREEN;
+        }
+    }
+    if (auto *s = static_cast<uint32_t *>(wl_array_add(&states, sizeof(uint32_t)))) {
+        *s = XDG_TOPLEVEL_STATE_ACTIVATED;
+    }
+    xdg_toplevel_send_configure(xst->xdgToplevel, g_surfaceW, g_surfaceH, &states);
+    wl_array_release(&states);
+    xdg_surface_send_configure(xst->xdgSurf, wl_display_next_serial(g_wlDisplay));
+}
+
+void xdgPosDestroy(struct wl_client * /*c*/, struct wl_resource *res) {
+    wl_resource_destroy(res);
+}
+void xdgPosSetSize(struct wl_client * /*c*/, struct wl_resource * /*r*/, int32_t /*w*/, int32_t /*h*/) {}
+void xdgPosSetAnchorRect(struct wl_client * /*c*/, struct wl_resource * /*r*/, int32_t /*x*/, int32_t /*y*/, int32_t /*w*/, int32_t /*h*/) {}
+void xdgPosSetAnchor(struct wl_client * /*c*/, struct wl_resource * /*r*/, uint32_t /*a*/) {}
+void xdgPosSetGravity(struct wl_client * /*c*/, struct wl_resource * /*r*/, uint32_t /*g*/) {}
+void xdgPosSetConstraintAdj(struct wl_client * /*c*/, struct wl_resource * /*r*/, uint32_t /*ca*/) {}
+void xdgPosSetOffset(struct wl_client * /*c*/, struct wl_resource * /*r*/, int32_t /*x*/, int32_t /*y*/) {}
+void xdgPosSetReactive(struct wl_client * /*c*/, struct wl_resource * /*r*/) {}
+void xdgPosSetParentSize(struct wl_client * /*c*/, struct wl_resource * /*r*/, int32_t /*w*/, int32_t /*h*/) {}
+void xdgPosSetParentConfigure(struct wl_client * /*c*/, struct wl_resource * /*r*/, uint32_t /*serial*/) {}
+
+const struct xdg_positioner_interface kXdgPositionerIface = {
+    xdgPosDestroy,
+    xdgPosSetSize,
+    xdgPosSetAnchorRect,
+    xdgPosSetAnchor,
+    xdgPosSetGravity,
+    xdgPosSetConstraintAdj,
+    xdgPosSetOffset,
+    xdgPosSetReactive,
+    xdgPosSetParentSize,
+    xdgPosSetParentConfigure,
+};
+
+void xdgToplevelDestroyRes(struct wl_resource *res) {
+    auto *xst = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
+    if (xst && xst->xdgToplevel == res) {
+        xst->xdgToplevel = nullptr;
+    }
+}
+void xdgToplevelDestroy(struct wl_client * /*c*/, struct wl_resource *res) {
+    wl_resource_destroy(res);
+}
+void xdgToplevelSetParent(struct wl_client * /*c*/, struct wl_resource * /*r*/, struct wl_resource * /*p*/) {}
+void xdgToplevelSetTitle(struct wl_client * /*c*/, struct wl_resource * /*r*/, const char * /*title*/) {}
+void xdgToplevelSetAppId(struct wl_client * /*c*/, struct wl_resource * /*r*/, const char * /*app_id*/) {}
+void xdgToplevelShowWindowMenu(struct wl_client * /*c*/, struct wl_resource * /*r*/, struct wl_resource * /*seat*/, uint32_t /*serial*/, int32_t /*x*/, int32_t /*y*/) {}
+void xdgToplevelMove(struct wl_client * /*c*/, struct wl_resource * /*r*/, struct wl_resource * /*seat*/, uint32_t /*serial*/) {}
+void xdgToplevelResize(struct wl_client * /*c*/, struct wl_resource * /*r*/, struct wl_resource * /*seat*/, uint32_t /*serial*/, uint32_t /*edges*/) {}
+void xdgToplevelSetMaxSize(struct wl_client * /*c*/, struct wl_resource * /*r*/, int32_t /*w*/, int32_t /*h*/) {}
+void xdgToplevelSetMinSize(struct wl_client * /*c*/, struct wl_resource * /*r*/, int32_t /*w*/, int32_t /*h*/) {}
+void xdgToplevelSetMaximized(struct wl_client * /*c*/, struct wl_resource *res) {
+    auto *xst = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
+    if (xst) {
+        xst->maximized = true;
+        sendXdgToplevelConfigure(xst);
+    }
+}
+void xdgToplevelUnsetMaximized(struct wl_client * /*c*/, struct wl_resource *res) {
+    auto *xst = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
+    if (xst) {
+        xst->maximized = false;
+        sendXdgToplevelConfigure(xst);
+    }
+}
+void xdgToplevelSetFullscreen(struct wl_client * /*c*/, struct wl_resource *res, struct wl_resource * /*output*/) {
+    auto *xst = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
+    if (xst) {
+        xst->fullscreen = true;
+        sendXdgToplevelConfigure(xst);
+    }
+}
+void xdgToplevelUnsetFullscreen(struct wl_client * /*c*/, struct wl_resource *res) {
+    auto *xst = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
+    if (xst) {
+        xst->fullscreen = false;
+        sendXdgToplevelConfigure(xst);
+    }
+}
+void xdgToplevelSetMinimized(struct wl_client * /*c*/, struct wl_resource * /*r*/) {}
+
+const struct xdg_toplevel_interface kXdgToplevelIface = {
+    xdgToplevelDestroy,
+    xdgToplevelSetParent,
+    xdgToplevelSetTitle,
+    xdgToplevelSetAppId,
+    xdgToplevelShowWindowMenu,
+    xdgToplevelMove,
+    xdgToplevelResize,
+    xdgToplevelSetMaxSize,
+    xdgToplevelSetMinSize,
+    xdgToplevelSetMaximized,
+    xdgToplevelUnsetMaximized,
+    xdgToplevelSetFullscreen,
+    xdgToplevelUnsetFullscreen,
+    xdgToplevelSetMinimized,
+};
+
+void xdgPopupDestroy(struct wl_client * /*c*/, struct wl_resource *res) {
+    wl_resource_destroy(res);
+}
+void xdgPopupGrab(struct wl_client * /*c*/, struct wl_resource * /*r*/, struct wl_resource * /*seat*/, uint32_t /*serial*/) {}
+void xdgPopupReposition(struct wl_client * /*c*/, struct wl_resource *res, struct wl_resource * /*pos*/, uint32_t token) {
+    auto *xst = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
+    xdg_popup_send_repositioned(res, token);
+    xdg_popup_send_configure(res, 0, 0, g_surfaceW, g_surfaceH);
+    if (xst && xst->xdgSurf && g_wlDisplay) {
+        xdg_surface_send_configure(xst->xdgSurf, wl_display_next_serial(g_wlDisplay));
+    }
+}
+
+const struct xdg_popup_interface kXdgPopupIface = {
+    xdgPopupDestroy,
+    xdgPopupGrab,
+    xdgPopupReposition,
+};
+
+void xdgSurfaceDestroyRes(struct wl_resource *res) {
+    auto *xst = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
+    delete xst;
+}
+void xdgSurfaceDestroy(struct wl_client * /*c*/, struct wl_resource *res) {
+    wl_resource_destroy(res);
+}
+void xdgSurfaceGetToplevel(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+    auto *xst = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
+    if (xst && xst->wlSurf) {
+        g_mainSurface = xst->wlSurf;
+    }
+    struct wl_resource *tr = wl_resource_create(
+        client, &xdg_toplevel_interface, wl_resource_get_version(res), id);
+    if (!tr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    if (xst) {
+        xst->xdgToplevel = tr;
+    }
+    wl_resource_set_implementation(tr, &kXdgToplevelIface, xst, xdgToplevelDestroyRes);
+    sendXdgToplevelConfigure(xst);
+}
+void xdgSurfaceGetPopup(struct wl_client *client,
+                        struct wl_resource *res,
+                        uint32_t id,
+                        struct wl_resource * /*parent*/,
+                        struct wl_resource * /*positioner*/) {
+    auto *xst = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
+    if (xst && xst->wlSurf && !g_mainSurface) {
+        g_mainSurface = xst->wlSurf;
+    }
+    struct wl_resource *pr = wl_resource_create(
+        client, &xdg_popup_interface, wl_resource_get_version(res), id);
+    if (!pr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(pr, &kXdgPopupIface, xst, nullptr);
+    xdg_popup_send_configure(pr, 0, 0, g_surfaceW, g_surfaceH);
+    if (g_wlDisplay) {
+        xdg_surface_send_configure(res, wl_display_next_serial(g_wlDisplay));
+    }
+}
+void xdgSurfaceSetWindowGeom(struct wl_client * /*c*/, struct wl_resource * /*r*/, int32_t /*x*/, int32_t /*y*/, int32_t /*w*/, int32_t /*h*/) {}
+void xdgSurfaceAckConfigure(struct wl_client * /*c*/, struct wl_resource * /*r*/, uint32_t /*serial*/) {}
+
+const struct xdg_surface_interface kXdgSurfaceIface = {
+    xdgSurfaceDestroy,
+    xdgSurfaceGetToplevel,
+    xdgSurfaceGetPopup,
+    xdgSurfaceSetWindowGeom,
+    xdgSurfaceAckConfigure,
+};
+
+void xdgWmDestroy(struct wl_client * /*c*/, struct wl_resource *res) {
+    wl_resource_destroy(res);
+}
+void xdgWmCreatePositioner(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+    struct wl_resource *pr = wl_resource_create(
+        client, &xdg_positioner_interface, wl_resource_get_version(res), id);
+    if (!pr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(pr, &kXdgPositionerIface, nullptr, nullptr);
+}
+void xdgWmGetXdgSurface(struct wl_client *client,
+                        struct wl_resource *res,
+                        uint32_t id,
+                        struct wl_resource *surface) {
+    if (surface && !g_mainSurface) {
+        g_mainSurface = surface;
+    }
+    struct wl_resource *xs = wl_resource_create(
+        client, &xdg_surface_interface, wl_resource_get_version(res), id);
+    if (!xs) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    auto *xst = new XdgSurfaceState();
+    xst->wlSurf = surface;
+    xst->xdgSurf = xs;
+    wl_resource_set_implementation(xs, &kXdgSurfaceIface, xst, xdgSurfaceDestroyRes);
+}
+void xdgWmPong(struct wl_client * /*c*/, struct wl_resource * /*r*/, uint32_t /*serial*/) {}
+
+const struct xdg_wm_base_interface kXdgWmBaseIface = {
+    xdgWmDestroy,
+    xdgWmCreatePositioner,
+    xdgWmGetXdgSurface,
+    xdgWmPong,
+};
+
+void bindXdgWmBase(struct wl_client *client, void * /*data*/, uint32_t version, uint32_t id) {
+    uint32_t ver = std::min<uint32_t>(version, 3u);
+    struct wl_resource *res = wl_resource_create(client, &xdg_wm_base_interface, ver, id);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &kXdgWmBaseIface, nullptr, nullptr);
+}
+
+// wl_output
+void outputRelease(struct wl_client * /*c*/, struct wl_resource *res) {
+    wl_resource_destroy(res);
+}
+const struct wl_output_interface kOutputIface = {
+    outputRelease,
+};
+void bindOutput(struct wl_client *client, void * /*data*/, uint32_t version, uint32_t id) {
+    uint32_t ver = std::min<uint32_t>(version, 3u);
+    struct wl_resource *res = wl_resource_create(client, &wl_output_interface, ver, id);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &kOutputIface, nullptr, nullptr);
+    wl_output_send_geometry(res, 0, 0, 0, 0, WL_OUTPUT_SUBPIXEL_UNKNOWN,
+                            "OpenFalcon", "VirtualOutput", WL_OUTPUT_TRANSFORM_NORMAL);
+    wl_output_send_mode(res, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
+                        g_surfaceW, g_surfaceH, 60000);
+    if (ver >= 2) {
+        wl_output_send_scale(res, 1);
+        wl_output_send_done(res);
+    }
+}
+
 // wl_seat / wl_touch
 void touchDestroyRes(struct wl_resource *res) {
     for (size_t i = 0; i < g_touchResourceCount; ++i) {
@@ -3025,7 +3296,9 @@ __attribute__((constructor)) void initStockSidecar() {
         wl_display_init_shm(g_wlDisplay);
         wl_global_create(g_wlDisplay, &wl_compositor_interface, 4, nullptr, bindCompositor);
         wl_global_create(g_wlDisplay, &wl_subcompositor_interface, 1, nullptr, bindSubcompositor);
+        wl_global_create(g_wlDisplay, &wl_output_interface, 3, nullptr, bindOutput);
         wl_global_create(g_wlDisplay, &wl_shell_interface, 1, nullptr, bindShell);
+        wl_global_create(g_wlDisplay, &xdg_wm_base_interface, 3, nullptr, bindXdgWmBase);
         wl_global_create(g_wlDisplay, &wl_seat_interface, 3, nullptr, bindSeat);
 
         g_wlLoop = wl_display_get_event_loop(g_wlDisplay);
