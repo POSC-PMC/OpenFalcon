@@ -3568,12 +3568,49 @@ JSValue js_pm_getPackagesByCategory(JSContext *ctx, JSValueConst, int argc, JSVa
 
 JSValue js_am_startApp(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     std::string appId, page = "index";
+    JSValue paramsObj = JS_UNDEFINED;
+
+    auto serializeParamsIntoPage = [&](JSValueConst obj) {
+        if (!JS_IsObject(obj)) return;
+        JSPropertyEnum *tab = nullptr;
+        uint32_t len = 0;
+        if (JS_GetOwnPropertyNames(ctx, &tab, &len, obj, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) != 0) {
+            return;
+        }
+        std::string qs;
+        for (uint32_t i = 0; i < len; ++i) {
+            const char *k = JS_AtomToCString(ctx, tab[i].atom);
+            JSValue vv = JS_GetProperty(ctx, obj, tab[i].atom);
+            if (JS_IsString(vv) || JS_IsNumber(vv) || JS_IsBool(vv)) {
+                const char *vs = JS_ToCString(ctx, vv);
+                if (k && vs) {
+                    if (!qs.empty()) qs.push_back('&');
+                    qs += urlEncodeComponent(k) + "=" + urlEncodeComponent(vs);
+                }
+                if (vs) JS_FreeCString(ctx, vs);
+            }
+            if (k) JS_FreeCString(ctx, k);
+            JS_FreeValue(ctx, vv);
+            JS_FreeAtom(ctx, tab[i].atom);
+        }
+        js_free(ctx, tab);
+        if (!qs.empty()) {
+            page += (page.find('?') == std::string::npos ? "?" : "&") + qs;
+        }
+    };
+
     if (argc > 0 && JS_IsString(argv[0])) {
         const char *s = JS_ToCString(ctx, argv[0]);
         if (s) { appId = s; JS_FreeCString(ctx, s); }
         if (argc > 1 && JS_IsString(argv[1])) {
             const char *p = JS_ToCString(ctx, argv[1]);
             if (p) { page = p; JS_FreeCString(ctx, p); }
+        } else if (argc > 1 && JS_IsObject(argv[1])) {
+            paramsObj = JS_DupValue(ctx, argv[1]);
+        }
+        if (argc > 2 && JS_IsObject(argv[2])) {
+            if (!JS_IsUndefined(paramsObj)) JS_FreeValue(ctx, paramsObj);
+            paramsObj = JS_DupValue(ctx, argv[2]);
         }
     } else if (argc > 0 && JS_IsObject(argv[0])) {
         JSValue av = JS_GetPropertyStr(ctx, argv[0], "appid");
@@ -3589,6 +3626,20 @@ JSValue js_am_startApp(JSContext *ctx, JSValueConst, int argc, JSValueConst *arg
             if (p) { page = p; JS_FreeCString(ctx, p); }
         }
         JS_FreeValue(ctx, pv);
+
+        static const char *kParamKeys[] = {"params", "param", "query", "options"};
+        for (const char *pk : kParamKeys) {
+            JSValue cand = JS_GetPropertyStr(ctx, argv[0], pk);
+            if (JS_IsObject(cand)) {
+                paramsObj = cand;
+                break;
+            }
+            JS_FreeValue(ctx, cand);
+        }
+    }
+    if (!JS_IsUndefined(paramsObj)) {
+        serializeParamsIntoPage(paramsObj);
+        JS_FreeValue(ctx, paramsObj);
     }
     if (appId.empty()) return JS_FALSE;
 

@@ -18,6 +18,34 @@
 extern "C" {
 
 #if defined(OF_GLIBC_COMPAT_229)
+#if defined(__aarch64__)
+// Pin glibc 2.29+ double math symbols back to GLIBC_2.17 so p5-stock binaries also run on glibc 2.27 targets (e.g. Youdao X3).
+__asm__(".symver __of_glibc217_exp, exp@GLIBC_2.17");
+__asm__(".symver __of_glibc217_log, log@GLIBC_2.17");
+__asm__(".symver __of_glibc217_log2, log2@GLIBC_2.17");
+__asm__(".symver __of_glibc217_pow, pow@GLIBC_2.17");
+extern double __of_glibc217_exp(double x) noexcept;
+extern double __of_glibc217_log(double x) noexcept;
+extern double __of_glibc217_log2(double x) noexcept;
+extern double __of_glibc217_pow(double x, double y) noexcept;
+
+__attribute__((visibility("hidden"))) double exp(double x) noexcept {
+    return __of_glibc217_exp(x);
+}
+
+__attribute__((visibility("hidden"))) double log(double x) noexcept {
+    return __of_glibc217_log(x);
+}
+
+__attribute__((visibility("hidden"))) double log2(double x) noexcept {
+    return __of_glibc217_log2(x);
+}
+
+__attribute__((visibility("hidden"))) double pow(double x, double y) noexcept {
+    return __of_glibc217_pow(x, y);
+}
+#endif // __aarch64__
+
 // AArch64 _STAT_VER_LINUX is 0 in glibc <= 2.32
 #ifndef _STAT_VER_LINUX
 #define _STAT_VER_LINUX 0

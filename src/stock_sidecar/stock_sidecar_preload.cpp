@@ -109,7 +109,86 @@ struct SidecarRuntimeState {
     bool hasPendingLaunch = false;
     std::string pendingApp;
     std::string pendingPage = "index";
+    std::map<std::string, std::string> pendingParams;
 };
+
+std::string sidecarUrlEncodeComponent(const std::string &s) {
+    static const char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size() * 2);
+    for (unsigned char c : s) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0xF]);
+            out.push_back(kHex[c & 0xF]);
+        }
+    }
+    return out;
+}
+
+std::string sidecarUrlDecodeComponent(const std::string &s) {
+    auto hexVal = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size()) {
+            int hi = hexVal(s[i + 1]);
+            int lo = hexVal(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+void splitStockPageAndParams(const std::string &rawPage,
+                             std::string &outCleanPage,
+                             std::map<std::string, std::string> &outParams,
+                             bool &outExplicitMarker) {
+    outParams.clear();
+    outExplicitMarker = false;
+    size_t qPos = rawPage.find('?');
+    if (qPos == std::string::npos) {
+        outCleanPage = rawPage.empty() ? std::string("index") : rawPage;
+        return;
+    }
+    outCleanPage = rawPage.substr(0, qPos);
+    if (outCleanPage.empty()) outCleanPage = "index";
+    if (rawPage == "index?explicit=1") {
+        outExplicitMarker = true;
+        return;
+    }
+    std::string query = rawPage.substr(qPos + 1);
+    size_t start = 0;
+    while (start <= query.size()) {
+        size_t amp = query.find('&', start);
+        std::string part = (amp == std::string::npos) ? query.substr(start) : query.substr(start, amp - start);
+        if (!part.empty()) {
+            size_t eq = part.find('=');
+            if (eq != std::string::npos) {
+                std::string k = sidecarUrlDecodeComponent(part.substr(0, eq));
+                std::string v = sidecarUrlDecodeComponent(part.substr(eq + 1));
+                if (!k.empty()) outParams[k] = v;
+            } else {
+                std::string k = sidecarUrlDecodeComponent(part);
+                if (!k.empty()) outParams[k] = "";
+            }
+        }
+        if (amp == std::string::npos) break;
+        start = amp + 1;
+    }
+}
 
 SidecarRuntimeState &runtimeState() {
     static SidecarRuntimeState *s = new SidecarRuntimeState();
@@ -1117,7 +1196,181 @@ void onSidecarVisibilityChanged(bool vis) {
     }
 }
 
-void callStockStartApp(const std::string &appId, const std::string &page) {
+struct SidecarCompositorState {
+    std::mutex mu;
+    std::vector<uint32_t> uiBuf;
+    std::vector<uint32_t> uiScratch;
+    int uiW = 0;
+    int uiH = 0;
+    bool uiHasAlphaCutout = false;
+
+    bool videoActive = false;
+    uint64_t videoToken = 0;
+    std::vector<uint32_t> videoBuf;
+    int videoW = 0;
+    int videoH = 0;
+    int videoDstX = 0;
+    int videoDstY = 0;
+    int videoDstW = 0;
+    int videoDstH = 0;
+    bool videoExplicitRect = false;
+};
+
+SidecarCompositorState &sidecarComp() {
+    static SidecarCompositorState *s = new SidecarCompositorState();
+    return *s;
+}
+
+void compositeAndPresentLocked(SidecarCompositorState &comp, bool notifyHost) {
+    if (!g_shmMap || !g_hdr || comp.uiBuf.empty() || comp.uiW <= 0 || comp.uiH <= 0) return;
+
+    const int lw = static_cast<int>(g_hdr->width);
+    const int lh = static_cast<int>(g_hdr->height);
+    const int dstStride32 = static_cast<int>(g_hdr->stride / 4);
+    if (lw <= 0 || lh <= 0 || dstStride32 < lw || lw != comp.uiW || lh != comp.uiH) return;
+
+    const int nextSlot = g_curSlot ^ 1;
+    auto *dst32 = reinterpret_cast<uint32_t *>(g_shmMap + g_hdr->uiOffset[nextSlot]);
+
+    const bool hasVid = comp.videoActive && !comp.videoBuf.empty() && comp.videoW > 0 && comp.videoH > 0;
+    if (!hasVid) {
+        for (int y = 0; y < lh; ++y) {
+            const uint32_t *uRow = comp.uiBuf.data() + static_cast<size_t>(y) * static_cast<size_t>(lw);
+            uint32_t *dRow = dst32 + static_cast<size_t>(y) * static_cast<size_t>(dstStride32);
+            for (int x = 0; x < lw; ++x) {
+                dRow[x] = uRow[x] | 0xFF000000u;
+            }
+        }
+    } else {
+        int vx0 = 0, vy0 = 0, vwDst = lw, vhDst = lh;
+        if (comp.videoExplicitRect && comp.videoDstW > 0 && comp.videoDstH > 0) {
+            vx0 = comp.videoDstX;
+            vy0 = comp.videoDstY;
+            vwDst = comp.videoDstW;
+            vhDst = comp.videoDstH;
+        } else {
+            double sxScale = static_cast<double>(lw) / static_cast<double>(comp.videoW);
+            double syScale = static_cast<double>(lh) / static_cast<double>(comp.videoH);
+            double sc = std::min(sxScale, syScale);
+            vwDst = std::max(1, std::min(lw, static_cast<int>(comp.videoW * sc)));
+            vhDst = std::max(1, std::min(lh, static_cast<int>(comp.videoH * sc)));
+            vx0 = (lw - vwDst) / 2;
+            vy0 = (lh - vhDst) / 2;
+        }
+
+        const int vwSrc = comp.videoW;
+        const int vhSrc = comp.videoH;
+        const uint32_t *vid = comp.videoBuf.data();
+        const bool alphaCutout = comp.uiHasAlphaCutout;
+
+        for (int y = 0; y < lh; ++y) {
+            const uint32_t *uRow = comp.uiBuf.data() + static_cast<size_t>(y) * static_cast<size_t>(lw);
+            uint32_t *dRow = dst32 + static_cast<size_t>(y) * static_cast<size_t>(dstStride32);
+            const bool yInVid = (y >= vy0 && y < vy0 + vhDst);
+            const uint32_t *vRow = nullptr;
+            if (yInVid) {
+                int sy = static_cast<int>((static_cast<int64_t>(y - vy0) * vhSrc) / vhDst);
+                if (sy < 0) sy = 0;
+                if (sy >= vhSrc) sy = vhSrc - 1;
+                vRow = vid + static_cast<size_t>(sy) * static_cast<size_t>(vwSrc);
+            }
+            for (int x = 0; x < lw; ++x) {
+                uint32_t bg = 0xFF000000u;
+                if (vRow && x >= vx0 && x < vx0 + vwDst) {
+                    int sx = static_cast<int>((static_cast<int64_t>(x - vx0) * vwSrc) / vwDst);
+                    if (sx < 0) sx = 0;
+                    if (sx >= vwSrc) sx = vwSrc - 1;
+                    bg = vRow[sx] | 0xFF000000u;
+                }
+                const uint32_t fg = uRow[x];
+                if (alphaCutout) {
+                    const uint32_t a = (fg >> 24) & 0xFFu;
+                    if (a >= 250u) {
+                        dRow[x] = fg | 0xFF000000u;
+                    } else if (a <= 5u) {
+                        dRow[x] = bg;
+                    } else {
+                        const uint32_t inv = 255u - a;
+                        const uint32_t r = ((((fg >> 16) & 0xFFu) * a) + (((bg >> 16) & 0xFFu) * inv)) / 255u;
+                        const uint32_t g = ((((fg >> 8) & 0xFFu) * a) + (((bg >> 8) & 0xFFu) * inv)) / 255u;
+                        const uint32_t b = (((fg & 0xFFu) * a) + ((bg & 0xFFu) * inv)) / 255u;
+                        dRow[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                    }
+                } else {
+                    if ((fg & 0x00FFFFFFu) != 0u) {
+                        dRow[x] = fg | 0xFF000000u;
+                    } else {
+                        dRow[x] = bg;
+                    }
+                }
+            }
+        }
+    }
+
+    g_curSlot = nextSlot;
+    __atomic_store_n(&g_hdr->uiReadySlot, static_cast<uint32_t>(nextSlot), __ATOMIC_RELEASE);
+    const uint32_t seq = __atomic_add_fetch(&g_hdr->uiFrameSeq, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&g_hdr->bootDone, 1u, __ATOMIC_RELEASE);
+    if (notifyHost) {
+        sendHostMsg(openfalcon::OfSubMsgType::FramePresented, seq, static_cast<uint32_t>(nextSlot));
+    }
+}
+
+void updateSidecarVideoFrame(uint64_t token,
+                             const uint32_t *argbPixels,
+                             int vw,
+                             int vh,
+                             int srcStridePixels,
+                             bool explicitRect,
+                             int dstX,
+                             int dstY,
+                             int dstW,
+                             int dstH) {
+    if (!argbPixels || vw <= 0 || vh <= 0 || srcStridePixels < vw) return;
+    if (!__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE)) return;
+
+    auto &comp = sidecarComp();
+    std::lock_guard<std::mutex> lk(comp.mu);
+    comp.videoActive = true;
+    comp.videoToken = token;
+    comp.videoW = vw;
+    comp.videoH = vh;
+    comp.videoExplicitRect = explicitRect;
+    comp.videoDstX = dstX;
+    comp.videoDstY = dstY;
+    comp.videoDstW = dstW;
+    comp.videoDstH = dstH;
+    comp.videoBuf.resize(static_cast<size_t>(vw) * static_cast<size_t>(vh));
+    for (int y = 0; y < vh; ++y) {
+        const uint32_t *src = argbPixels + static_cast<size_t>(y) * static_cast<size_t>(srcStridePixels);
+        uint32_t *dst = comp.videoBuf.data() + static_cast<size_t>(y) * static_cast<size_t>(vw);
+        for (int x = 0; x < vw; ++x) {
+            dst[x] = src[x] | 0xFF000000u;
+        }
+    }
+    compositeAndPresentLocked(comp, true);
+}
+
+void clearSidecarVideoFrameIfToken(uint64_t token) {
+    auto &comp = sidecarComp();
+    std::lock_guard<std::mutex> lk(comp.mu);
+    if (!comp.videoActive) return;
+    if (token != 0 && comp.videoToken != token) return;
+    comp.videoActive = false;
+    comp.videoToken = 0;
+    comp.videoBuf.clear();
+    comp.videoW = 0;
+    comp.videoH = 0;
+    if (__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE)) {
+        compositeAndPresentLocked(comp, true);
+    }
+}
+
+std::atomic<uint64_t> g_nextVideoToken{1};
+
+void callStockStartApp(const std::string &appId,
+                       const std::string &page,
+                       const std::map<std::string, std::string> &params = {}) {
     if (appId.empty()) return;
     setSidecarChoreographerPaused(false);
     static auto fn = reinterpret_cast<StartFalconAppFn>(::dlsym(
@@ -1128,8 +1381,16 @@ void callStockStartApp(const std::string &appId, const std::string &page) {
         return;
     }
     std::string effectivePage = page.empty() ? std::string("index") : page;
-    std::map<std::string, std::string> emptyParams;
-    fn(appId, effectivePage, emptyParams);
+    std::map<std::string, std::string> effectiveParams = params;
+    if (effectiveParams.empty() && effectivePage.find('?') != std::string::npos) {
+        bool explicitMarker = false;
+        std::string splitPage;
+        splitStockPageAndParams(effectivePage, splitPage, effectiveParams, explicitMarker);
+        effectivePage = splitPage;
+    }
+    std::fprintf(stderr, "[StockSidecar] startFalconApp('%s', page='%s', params=%zu)\n",
+                 appId.c_str(), effectivePage.c_str(), effectiveParams.size());
+    fn(appId, effectivePage, effectiveParams);
 }
 
 void callStockCloseApp(const std::string &appId, bool force) {
@@ -1147,7 +1408,7 @@ void callStockCloseApp(const std::string &appId, bool force) {
 
 bool onStockStartAppIntercept(const std::string &appId,
                               const std::string &page,
-                              const std::map<std::string, std::string> & /*params*/) {
+                              const std::map<std::string, std::string> &params) {
     if (!g_sidecarEnabled) return false;
     if (isHostImeOrOcrCapturing() && !isOpenFalconOwnedApp(appId)) {
         std::fprintf(stderr, "[StockSidecar] Suppressed stock startApp('%s') while Host IME/OCR capture is active\n",
@@ -1178,10 +1439,21 @@ bool onStockStartAppIntercept(const std::string &appId,
     if (!isOpenFalconOwnedApp(appId)) {
         return false;
     }
+    std::string forwardedPage = page.empty() ? std::string("index") : page;
+    if (!params.empty()) {
+        std::string qs;
+        for (const auto &kv : params) {
+            if (!qs.empty()) qs.push_back('&');
+            qs += sidecarUrlEncodeComponent(kv.first) + "=" + sidecarUrlEncodeComponent(kv.second);
+        }
+        if (!qs.empty()) {
+            forwardedPage += (forwardedPage.find('?') == std::string::npos ? "?" : "&") + qs;
+        }
+    }
     std::fprintf(stderr, "[StockSidecar] Intercepted OpenFalcon-owned app '%s' (page='%s'); bouncing to Host\n",
-                 appId.c_str(), page.c_str());
+                 appId.c_str(), forwardedPage.c_str());
     onSidecarVisibilityChanged(false);
-    sendHostMsg(openfalcon::OfSubMsgType::NavRequest, 1u, 0u, appId, page);
+    sendHostMsg(openfalcon::OfSubMsgType::NavRequest, 1u, 0u, appId, forwardedPage);
     return true;
 }
 
@@ -1207,6 +1479,9 @@ void surfaceDestroyRes(struct wl_resource *res) {
         st->frameCbs.clear();
         if (g_mainSurface == res) {
             g_mainSurface = nullptr;
+        }
+        if (st->isSubsurface) {
+            clearSidecarVideoFrameIfToken(reinterpret_cast<uint64_t>(res));
         }
         delete st;
     }
@@ -1287,7 +1562,27 @@ void surfaceCommit(struct wl_client * /*client*/, struct wl_resource *res) {
             return;
         }
         struct wl_shm_buffer *shm = wl_shm_buffer_get(st->pendingBuf);
-        if (shm && !st->isSubsurface && g_shmMap && g_hdr) {
+        if (shm && st->isSubsurface && g_shmMap && g_hdr) {
+            wl_shm_buffer_begin_access(shm);
+            const uint32_t fmt = wl_shm_buffer_get_format(shm);
+            const int32_t bw = wl_shm_buffer_get_width(shm);
+            const int32_t bh = wl_shm_buffer_get_height(shm);
+            const int32_t bstride = wl_shm_buffer_get_stride(shm);
+            const uint8_t *srcBase = static_cast<const uint8_t *>(wl_shm_buffer_get_data(shm));
+            if (srcBase && bw > 0 && bh > 0 && bstride >= bw * 4 && fmt != WL_SHM_FORMAT_RGB565) {
+                updateSidecarVideoFrame(reinterpret_cast<uint64_t>(res),
+                                        reinterpret_cast<const uint32_t *>(srcBase),
+                                        bw,
+                                        bh,
+                                        bstride / 4,
+                                        true,
+                                        st->subX - g_xOffset,
+                                        st->subY - g_yOffset,
+                                        bw,
+                                        bh);
+            }
+            wl_shm_buffer_end_access(shm);
+        } else if (shm && !st->isSubsurface && g_shmMap && g_hdr) {
             wl_shm_buffer_begin_access(shm);
             const uint32_t fmt = wl_shm_buffer_get_format(shm);
             const int32_t bw = wl_shm_buffer_get_width(shm);
@@ -1298,22 +1593,28 @@ void surfaceCommit(struct wl_client * /*client*/, struct wl_resource *res) {
             if (srcBase && bw > 0 && bh > 0 && bstride > 0) {
                 const int lw = static_cast<int>(g_hdr->width);
                 const int lh = static_cast<int>(g_hdr->height);
-                const int dstStride = static_cast<int>(g_hdr->stride);
                 const int srcX = (g_xOffset >= 0 && bw >= g_xOffset + lw) ? g_xOffset : 0;
                 const int srcY = (g_yOffset >= 0 && bh >= g_yOffset + lh) ? g_yOffset : 0;
                 const int copyW = std::max(0, std::min(lw, bw - srcX));
                 const int copyH = std::max(0, std::min(lh, bh - srcY));
                 const bool isRgb565 = (fmt == WL_SHM_FORMAT_RGB565);
+                const bool hasAlphaFmt = (fmt == WL_SHM_FORMAT_ARGB8888);
                 const int maxStrideW = isRgb565 ? (bstride / 2) : (bstride / 4);
                 const int safeCopyW = std::max(0, std::min(copyW, maxStrideW - srcX));
 
-                const int nextSlot = g_curSlot ^ 1;
-                uint8_t *dstBase = g_shmMap + g_hdr->uiOffset[nextSlot];
+                auto &comp = sidecarComp();
+                std::lock_guard<std::mutex> lk(comp.mu);
+                comp.uiW = lw;
+                comp.uiH = lh;
+                comp.uiBuf.assign(static_cast<size_t>(lw) * static_cast<size_t>(lh), 0xFF000000u);
+                bool sawTransparent = false;
+                bool sawOpaque = false;
+                bool sawNonZeroAlpha = false;
+
                 for (int y = 0; y < copyH; ++y) {
                     const uint8_t *srcLine =
                         srcBase + static_cast<size_t>(srcY + y) * static_cast<size_t>(bstride);
-                    auto *dstRow = reinterpret_cast<uint32_t *>(
-                        dstBase + static_cast<size_t>(y) * static_cast<size_t>(dstStride));
+                    uint32_t *dstRow = comp.uiBuf.data() + static_cast<size_t>(y) * static_cast<size_t>(lw);
                     if (isRgb565) {
                         const auto *src16 = reinterpret_cast<const uint16_t *>(srcLine) + srcX;
                         for (int x = 0; x < safeCopyW; ++x) {
@@ -1326,31 +1627,26 @@ void surfaceCommit(struct wl_client * /*client*/, struct wl_resource *res) {
                             const uint32_t b8 = (b5 << 3) | (b5 >> 2);
                             dstRow[x] = 0xFF000000u | (r8 << 16) | (g8 << 8) | b8;
                         }
+                    } else if (hasAlphaFmt) {
+                        const auto *src32 = reinterpret_cast<const uint32_t *>(srcLine) + srcX;
+                        for (int x = 0; x < safeCopyW; ++x) {
+                            const uint32_t px = src32[x];
+                            const uint32_t a = (px >> 24) & 0xFFu;
+                            if (a < 250u) sawTransparent = true;
+                            if (a >= 250u) sawOpaque = true;
+                            if (a > 0u) sawNonZeroAlpha = true;
+                            dstRow[x] = px;
+                        }
                     } else {
                         const auto *src32 = reinterpret_cast<const uint32_t *>(srcLine) + srcX;
                         for (int x = 0; x < safeCopyW; ++x) {
                             dstRow[x] = src32[x] | 0xFF000000u;
                         }
                     }
-                    if (safeCopyW < lw) {
-                        for (int x = safeCopyW; x < lw; ++x) {
-                            dstRow[x] = 0xFF000000u;
-                        }
-                    }
                 }
-                for (int y = copyH; y < lh; ++y) {
-                    auto *dstRow = reinterpret_cast<uint32_t *>(
-                        dstBase + static_cast<size_t>(y) * static_cast<size_t>(dstStride));
-                    for (int x = 0; x < lw; ++x) {
-                        dstRow[x] = 0xFF000000u;
-                    }
-                }
-                g_curSlot = nextSlot;
-                __atomic_store_n(&g_hdr->uiReadySlot, static_cast<uint32_t>(nextSlot), __ATOMIC_RELEASE);
-                const uint32_t seq = __atomic_add_fetch(&g_hdr->uiFrameSeq, 1u, __ATOMIC_ACQ_REL);
-                __atomic_store_n(&g_hdr->bootDone, 1u, __ATOMIC_RELEASE);
-                sendHostMsg(openfalcon::OfSubMsgType::FramePresented,
-                            seq, static_cast<uint32_t>(nextSlot));
+                comp.uiHasAlphaCutout =
+                    (hasAlphaFmt && sawTransparent && (sawOpaque || sawNonZeroAlpha || comp.videoActive));
+                compositeAndPresentLocked(comp, true);
                 if (!__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) &&
                     __atomic_load_n(&g_bootCompleted, __ATOMIC_ACQUIRE)) {
                     setSidecarChoreographerPaused(true);
@@ -1362,6 +1658,9 @@ void surfaceCommit(struct wl_client * /*client*/, struct wl_resource *res) {
         st->pendingBuf = nullptr;
         st->hasNewBuf = false;
     } else if (st->hasNewBuf) {
+        if (st->isSubsurface && !st->pendingBuf) {
+            clearSidecarVideoFrameIfToken(reinterpret_cast<uint64_t>(res));
+        }
         st->hasNewBuf = false;
     }
 }
@@ -1744,8 +2043,13 @@ void presentRotatedOrLinearBufferToHostShm(const uint8_t *srcBase,
     const int dstStride32 = static_cast<int>(g_hdr->stride / 4);
     if (lw <= 0 || lh <= 0 || dstStride32 < lw) return;
 
-    const int nextSlot = g_curSlot ^ 1;
-    uint32_t *dst32 = reinterpret_cast<uint32_t *>(g_shmMap + g_hdr->uiOffset[nextSlot]);
+    auto &comp = sidecarComp();
+    std::lock_guard<std::mutex> lk(comp.mu);
+    comp.uiW = lw;
+    comp.uiH = lh;
+    comp.uiHasAlphaCutout = false;
+    comp.uiBuf.resize(static_cast<size_t>(lw) * static_cast<size_t>(lh));
+    uint32_t *dst32 = comp.uiBuf.data();
     const int rot = ((g_fbRotation % 360) + 360) % 360;
 
     auto rgb565ToXrgb8888 = [](uint16_t p) -> uint32_t {
@@ -1763,21 +2067,21 @@ void presentRotatedOrLinearBufferToHostShm(const uint8_t *srcBase,
         const int srcStride16 = static_cast<int>(lineLen / 2);
         if (rot == 270 && static_cast<int>(physW) >= lh && static_cast<int>(physH) >= lw) {
             for (int ly = 0; ly < lh; ++ly) {
-                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(lw);
                 for (int lx = 0; lx < lw; ++lx) {
                     drow[lx] = rgb565ToXrgb8888(src16[static_cast<size_t>(lw - 1 - lx) * static_cast<size_t>(srcStride16) + ly]);
                 }
             }
         } else if (rot == 90 && static_cast<int>(physW) >= lh && static_cast<int>(physH) >= lw) {
             for (int ly = 0; ly < lh; ++ly) {
-                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(lw);
                 for (int lx = 0; lx < lw; ++lx) {
                     drow[lx] = rgb565ToXrgb8888(src16[static_cast<size_t>(lx) * static_cast<size_t>(srcStride16) + (lh - 1 - ly)]);
                 }
             }
         } else if (rot == 180 && static_cast<int>(physW) >= lw && static_cast<int>(physH) >= lh) {
             for (int ly = 0; ly < lh; ++ly) {
-                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(lw);
                 const uint16_t *srow = src16 + static_cast<size_t>(lh - 1 - ly) * static_cast<size_t>(srcStride16);
                 for (int lx = 0; lx < lw; ++lx) {
                     drow[lx] = rgb565ToXrgb8888(srow[lw - 1 - lx]);
@@ -1787,7 +2091,7 @@ void presentRotatedOrLinearBufferToHostShm(const uint8_t *srcBase,
             const int copyW = std::min<int>(lw, static_cast<int>(physW));
             const int copyH = std::min<int>(lh, static_cast<int>(physH));
             for (int ly = 0; ly < copyH; ++ly) {
-                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(lw);
                 const uint16_t *srow = src16 + static_cast<size_t>(ly) * static_cast<size_t>(srcStride16);
                 for (int lx = 0; lx < copyW; ++lx) {
                     drow[lx] = rgb565ToXrgb8888(srow[lx]);
@@ -1797,7 +2101,7 @@ void presentRotatedOrLinearBufferToHostShm(const uint8_t *srcBase,
                 }
             }
             for (int ly = copyH; ly < lh; ++ly) {
-                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(lw);
                 for (int lx = 0; lx < lw; ++lx) {
                     drow[lx] = 0xFF000000u;
                 }
@@ -1808,21 +2112,21 @@ void presentRotatedOrLinearBufferToHostShm(const uint8_t *srcBase,
         const int vfbStride32 = static_cast<int>(lineLen / 4);
         if (rot == 270 && static_cast<int>(physW) >= lh && static_cast<int>(physH) >= lw) {
             for (int ly = 0; ly < lh; ++ly) {
-                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(lw);
                 for (int lx = 0; lx < lw; ++lx) {
                     drow[lx] = src32[static_cast<size_t>(lw - 1 - lx) * static_cast<size_t>(vfbStride32) + ly] | 0xFF000000u;
                 }
             }
         } else if (rot == 90 && static_cast<int>(physW) >= lh && static_cast<int>(physH) >= lw) {
             for (int ly = 0; ly < lh; ++ly) {
-                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(lw);
                 for (int lx = 0; lx < lw; ++lx) {
                     drow[lx] = src32[static_cast<size_t>(lx) * static_cast<size_t>(vfbStride32) + (lh - 1 - ly)] | 0xFF000000u;
                 }
             }
         } else if (rot == 180 && static_cast<int>(physW) >= lw && static_cast<int>(physH) >= lh) {
             for (int ly = 0; ly < lh; ++ly) {
-                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(lw);
                 const uint32_t *srow = src32 + static_cast<size_t>(lh - 1 - ly) * static_cast<size_t>(vfbStride32);
                 for (int lx = 0; lx < lw; ++lx) {
                     drow[lx] = srow[lw - 1 - lx] | 0xFF000000u;
@@ -1832,7 +2136,7 @@ void presentRotatedOrLinearBufferToHostShm(const uint8_t *srcBase,
             const int copyW = std::min<int>(lw, static_cast<int>(physW));
             const int copyH = std::min<int>(lh, static_cast<int>(physH));
             for (int ly = 0; ly < copyH; ++ly) {
-                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(lw);
                 const uint32_t *srow = src32 + static_cast<size_t>(ly) * static_cast<size_t>(vfbStride32);
                 for (int lx = 0; lx < copyW; ++lx) {
                     drow[lx] = srow[lx] | 0xFF000000u;
@@ -1842,7 +2146,7 @@ void presentRotatedOrLinearBufferToHostShm(const uint8_t *srcBase,
                 }
             }
             for (int ly = copyH; ly < lh; ++ly) {
-                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(dstStride32);
+                uint32_t *drow = dst32 + static_cast<size_t>(ly) * static_cast<size_t>(lw);
                 for (int lx = 0; lx < lw; ++lx) {
                     drow[lx] = 0xFF000000u;
                 }
@@ -1850,12 +2154,8 @@ void presentRotatedOrLinearBufferToHostShm(const uint8_t *srcBase,
         }
     }
 
-    g_curSlot = nextSlot;
-    __atomic_store_n(&g_hdr->uiReadySlot, static_cast<uint32_t>(nextSlot), __ATOMIC_RELEASE);
-    const uint32_t seq = __atomic_add_fetch(&g_hdr->uiFrameSeq, 1u, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&g_hdr->bootDone, 1u, __ATOMIC_RELEASE);
+    compositeAndPresentLocked(comp, true);
     g_vfbPresentedSeq.fetch_add(1u, std::memory_order_release);
-    sendHostMsg(openfalcon::OfSubMsgType::FramePresented, seq, static_cast<uint32_t>(nextSlot));
 }
 
 void presentVirtualFbToHostShm() {
@@ -2312,14 +2612,13 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
                 }
                 onSidecarVisibilityChanged(true);
 
-                std::string cleanPage = targetPage;
-                bool explicitPageNav = false;
-                if (cleanPage == "index?explicit=1") {
-                    cleanPage = "index";
-                    explicitPageNav = true;
-                } else if (!cleanPage.empty() && cleanPage != "index" && cleanPage != "__stock_resumed__") {
-                    explicitPageNav = true;
-                }
+                std::string cleanPage;
+                std::map<std::string, std::string> launchParams;
+                bool explicitMarker = false;
+                splitStockPageAndParams(targetPage, cleanPage, launchParams, explicitMarker);
+                const bool explicitPageNav =
+                    explicitMarker || !launchParams.empty() ||
+                    (!cleanPage.empty() && cleanPage != "index" && cleanPage != "__stock_resumed__");
                 bool needLaunchNow = false;
                 {
                     auto &rs = runtimeState();
@@ -2329,6 +2628,7 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
                         rs.hasPendingLaunch = true;
                         rs.pendingApp = targetApp;
                         rs.pendingPage = cleanPage;
+                        rs.pendingParams = launchParams;
                     } else if (rs.currentStockApp != targetApp ||
                                (targetApp != g_stockHomeId && explicitPageNav)) {
                         needLaunchNow = true;
@@ -2336,7 +2636,7 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
                     }
                 }
                 if (needLaunchNow) {
-                    callStockStartApp(targetApp, cleanPage);
+                    callStockStartApp(targetApp, cleanPage, launchParams);
                 }
                 break;
             }
@@ -5464,6 +5764,7 @@ extern "C" void _ZN7greenui12NativeWindow12bootCompleteEv(void *self) {
     }
 
     std::string pendingApp, pendingPage;
+    std::map<std::string, std::string> pendingParams;
     bool hasPending = false;
     {
         auto &rs = runtimeState();
@@ -5473,13 +5774,15 @@ extern "C" void _ZN7greenui12NativeWindow12bootCompleteEv(void *self) {
             hasPending = true;
             pendingApp = std::move(rs.pendingApp);
             pendingPage = std::move(rs.pendingPage);
+            pendingParams = std::move(rs.pendingParams);
+            rs.pendingParams.clear();
             rs.hasPendingLaunch = false;
         }
     }
     std::fprintf(stderr, "[StockSidecar] Stock bootComplete() finished (pendingLaunch=%s)\n",
                  hasPending ? pendingApp.c_str() : "none");
     if (hasPending) {
-        callStockStartApp(pendingApp, pendingPage);
+        callStockStartApp(pendingApp, pendingPage, pendingParams);
     } else if (!__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE) &&
                g_hdr && __atomic_load_n(&g_hdr->bootDone, __ATOMIC_ACQUIRE) != 0) {
         setSidecarChoreographerPaused(true);
@@ -6166,4 +6469,363 @@ extern "C" int yd_hal_tap(uint64_t packedXY, unsigned int action) {
     static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "yd_hal_tap"));
     if (orig) return orig(packedXY, action);
     return 0;
+}
+
+// Virtualize Stock GStreamer video sinks (kmssink / waylandsink / rkximagesink) inside
+// StockSidecar into an appsink feeding updateSidecarVideoFrame(), fixing black-screen playback
+// on both DRM and Wayland devices without hardware plane collisions.
+namespace {
+
+struct SidecarGstMapInfoAbi {
+    void *memory;
+    int flags;
+    uint8_t *data;
+    size_t size;
+    size_t maxsize;
+    void *user_data[4];
+    void *_gst_reserved[4];
+    void *_extra_guard[8];
+};
+
+struct SidecarGstApi {
+    void *hApp = nullptr;
+    void (*g_object_set)(void *, const char *, ...) = nullptr;
+    void *(*g_object_ref)(void *) = nullptr;
+    void (*g_object_unref)(void *) = nullptr;
+    void (*g_object_weak_ref)(void *, void (*)(void *, void *), void *) = nullptr;
+    void *(*gst_element_factory_make)(const char *, const char *) = nullptr;
+    void *(*gst_bin_new)(const char *) = nullptr;
+    void (*gst_bin_add_many)(void *, void *, ...) = nullptr;
+    int (*gst_element_link_many)(void *, void *, ...) = nullptr;
+    void *(*gst_element_get_static_pad)(void *, const char *) = nullptr;
+    void *(*gst_ghost_pad_new)(const char *, void *) = nullptr;
+    int (*gst_element_add_pad)(void *, void *) = nullptr;
+    int (*gst_element_get_state)(void *, int *, int *, uint64_t) = nullptr;
+    void *(*gst_caps_from_string)(const char *) = nullptr;
+    void *(*gst_sample_get_buffer)(void *) = nullptr;
+    void *(*gst_sample_get_caps)(void *) = nullptr;
+    void *(*gst_caps_get_structure)(void *, unsigned int) = nullptr;
+    int (*gst_structure_get_int)(void *, const char *, int *) = nullptr;
+    int (*gst_buffer_map)(void *, SidecarGstMapInfoAbi *, int) = nullptr;
+    void (*gst_buffer_unmap)(void *, SidecarGstMapInfoAbi *) = nullptr;
+    void (*gst_mini_object_unref)(void *) = nullptr;
+    void (*gst_app_sink_set_caps)(void *, void *) = nullptr;
+    void (*gst_app_sink_set_drop)(void *, int) = nullptr;
+    void (*gst_app_sink_set_emit_signals)(void *, int) = nullptr;
+    void (*gst_app_sink_set_max_buffers)(void *, unsigned int) = nullptr;
+    void (*gst_app_sink_set_wait_on_eos)(void *, int) = nullptr;
+    void *(*gst_app_sink_try_pull_sample)(void *, uint64_t) = nullptr;
+    bool loaded = false;
+};
+
+SidecarGstApi &sidecarGstApi(void *(*origFactory)(const char *, const char *)) {
+    static SidecarGstApi api;
+    static std::once_flag once;
+    std::call_once(once, [origFactory]() {
+        api.gst_element_factory_make = origFactory;
+        auto resolve = [](void *hAlt, const char *sym) -> void * {
+            void *p = ::dlsym(RTLD_DEFAULT, sym);
+            if (!p && hAlt) p = ::dlsym(hAlt, sym);
+            return p;
+        };
+        api.hApp = ::dlopen("libgstapp-1.0.so.0", RTLD_LAZY | RTLD_GLOBAL);
+        if (!api.hApp) api.hApp = ::dlopen("libgstapp-1.0.so", RTLD_LAZY | RTLD_GLOBAL);
+        void *hGst = ::dlopen("libgstreamer-1.0.so.0", RTLD_LAZY | RTLD_NOLOAD);
+        void *hGobj = ::dlopen("libgobject-2.0.so.0", RTLD_LAZY | RTLD_NOLOAD);
+
+        api.g_object_set = reinterpret_cast<decltype(api.g_object_set)>(resolve(hGobj, "g_object_set"));
+        api.g_object_ref = reinterpret_cast<decltype(api.g_object_ref)>(resolve(hGobj, "g_object_ref"));
+        api.g_object_unref = reinterpret_cast<decltype(api.g_object_unref)>(resolve(hGobj, "g_object_unref"));
+        api.g_object_weak_ref = reinterpret_cast<decltype(api.g_object_weak_ref)>(resolve(hGobj, "g_object_weak_ref"));
+        api.gst_bin_new = reinterpret_cast<decltype(api.gst_bin_new)>(resolve(hGst, "gst_bin_new"));
+        api.gst_bin_add_many = reinterpret_cast<decltype(api.gst_bin_add_many)>(resolve(hGst, "gst_bin_add_many"));
+        api.gst_element_link_many = reinterpret_cast<decltype(api.gst_element_link_many)>(resolve(hGst, "gst_element_link_many"));
+        api.gst_element_get_static_pad = reinterpret_cast<decltype(api.gst_element_get_static_pad)>(resolve(hGst, "gst_element_get_static_pad"));
+        api.gst_ghost_pad_new = reinterpret_cast<decltype(api.gst_ghost_pad_new)>(resolve(hGst, "gst_ghost_pad_new"));
+        api.gst_element_add_pad = reinterpret_cast<decltype(api.gst_element_add_pad)>(resolve(hGst, "gst_element_add_pad"));
+        api.gst_element_get_state = reinterpret_cast<decltype(api.gst_element_get_state)>(resolve(hGst, "gst_element_get_state"));
+        api.gst_caps_from_string = reinterpret_cast<decltype(api.gst_caps_from_string)>(resolve(hGst, "gst_caps_from_string"));
+        api.gst_sample_get_buffer = reinterpret_cast<decltype(api.gst_sample_get_buffer)>(resolve(hGst, "gst_sample_get_buffer"));
+        api.gst_sample_get_caps = reinterpret_cast<decltype(api.gst_sample_get_caps)>(resolve(hGst, "gst_sample_get_caps"));
+        api.gst_caps_get_structure = reinterpret_cast<decltype(api.gst_caps_get_structure)>(resolve(hGst, "gst_caps_get_structure"));
+        api.gst_structure_get_int = reinterpret_cast<decltype(api.gst_structure_get_int)>(resolve(hGst, "gst_structure_get_int"));
+        api.gst_buffer_map = reinterpret_cast<decltype(api.gst_buffer_map)>(resolve(hGst, "gst_buffer_map"));
+        api.gst_buffer_unmap = reinterpret_cast<decltype(api.gst_buffer_unmap)>(resolve(hGst, "gst_buffer_unmap"));
+        api.gst_mini_object_unref = reinterpret_cast<decltype(api.gst_mini_object_unref)>(resolve(hGst, "gst_mini_object_unref"));
+
+        api.gst_app_sink_set_caps = reinterpret_cast<decltype(api.gst_app_sink_set_caps)>(resolve(api.hApp, "gst_app_sink_set_caps"));
+        api.gst_app_sink_set_drop = reinterpret_cast<decltype(api.gst_app_sink_set_drop)>(resolve(api.hApp, "gst_app_sink_set_drop"));
+        api.gst_app_sink_set_emit_signals = reinterpret_cast<decltype(api.gst_app_sink_set_emit_signals)>(resolve(api.hApp, "gst_app_sink_set_emit_signals"));
+        api.gst_app_sink_set_max_buffers = reinterpret_cast<decltype(api.gst_app_sink_set_max_buffers)>(resolve(api.hApp, "gst_app_sink_set_max_buffers"));
+        api.gst_app_sink_set_wait_on_eos = reinterpret_cast<decltype(api.gst_app_sink_set_wait_on_eos)>(resolve(api.hApp, "gst_app_sink_set_wait_on_eos"));
+        api.gst_app_sink_try_pull_sample = reinterpret_cast<decltype(api.gst_app_sink_try_pull_sample)>(resolve(api.hApp, "gst_app_sink_try_pull_sample"));
+
+        api.loaded = (api.gst_element_factory_make && api.g_object_set && api.g_object_ref &&
+                      api.g_object_unref && api.g_object_weak_ref && api.gst_bin_new &&
+                      api.gst_bin_add_many && api.gst_element_link_many &&
+                      api.gst_element_get_static_pad && api.gst_ghost_pad_new &&
+                      api.gst_element_add_pad && api.gst_caps_from_string &&
+                      api.gst_sample_get_buffer && api.gst_sample_get_caps &&
+                      api.gst_caps_get_structure && api.gst_structure_get_int &&
+                      api.gst_buffer_map && api.gst_buffer_unmap && api.gst_mini_object_unref &&
+                      api.gst_app_sink_set_caps && api.gst_app_sink_set_drop &&
+                      api.gst_app_sink_set_emit_signals && api.gst_app_sink_set_max_buffers &&
+                      api.gst_app_sink_set_wait_on_eos && api.gst_app_sink_try_pull_sample);
+    });
+    return api;
+}
+
+struct SidecarGstSinkCtx {
+    SidecarGstApi *api = nullptr;
+    void *bin = nullptr;
+    void *appsink = nullptr;
+    uint64_t token = 0;
+    std::atomic<bool> hasExplicitRect{false};
+    std::atomic<int> rectX{0};
+    std::atomic<int> rectY{0};
+    std::atomic<int> rectW{0};
+    std::atomic<int> rectH{0};
+    std::atomic<bool> stop{false};
+    std::atomic<int> refs{2};
+};
+
+std::mutex g_sidecarSinkBinsMutex;
+std::unordered_map<void *, SidecarGstSinkCtx *> g_sidecarSinkBins;
+
+void onSidecarGstBinFinalized(void *data, void * /*whereTheObjectWas*/) {
+    auto *ctx = static_cast<SidecarGstSinkCtx *>(data);
+    if (!ctx) return;
+    {
+        std::lock_guard<std::mutex> lk(g_sidecarSinkBinsMutex);
+        if (ctx->bin) {
+            g_sidecarSinkBins.erase(ctx->bin);
+        }
+    }
+    ctx->stop.store(true, std::memory_order_release);
+    clearSidecarVideoFrameIfToken(ctx->token);
+    if (ctx->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete ctx;
+    }
+}
+
+void *sidecarGstVideoPullThread(void *arg) {
+    pthread_detach(pthread_self());
+    auto *ctx = static_cast<SidecarGstSinkCtx *>(arg);
+    SidecarGstApi *api = ctx->api;
+    bool hadPlaying = false;
+    while (!ctx->stop.load(std::memory_order_acquire)) {
+        void *sample = api->gst_app_sink_try_pull_sample(ctx->appsink, 25ULL * 1000000ULL);
+        if (sample) {
+            hadPlaying = true;
+            void *caps = api->gst_sample_get_caps(sample);
+            void *buf = api->gst_sample_get_buffer(sample);
+            if (caps && buf) {
+                void *st = api->gst_caps_get_structure(caps, 0);
+                int fw = 0, fh = 0;
+                if (st && api->gst_structure_get_int(st, "width", &fw) &&
+                    api->gst_structure_get_int(st, "height", &fh) && fw > 0 && fh > 0) {
+                    SidecarGstMapInfoAbi map{};
+                    if (api->gst_buffer_map(buf, &map, 1 /* GST_MAP_READ */)) {
+                        if (map.data && map.size >= static_cast<size_t>(fw) * 4u) {
+                            size_t rowBytes = (map.size >= static_cast<size_t>(fh) * static_cast<size_t>(fw) * 4u)
+                                                  ? (map.size / static_cast<size_t>(fh))
+                                                  : (static_cast<size_t>(fw) * 4u);
+                            int stridePx = static_cast<int>(rowBytes / 4u);
+                            if (stridePx >= fw) {
+                                const bool hasRect = ctx->hasExplicitRect.load(std::memory_order_acquire);
+                                const int dx = hasRect ? ctx->rectX.load(std::memory_order_relaxed) : 0;
+                                const int dy = hasRect ? ctx->rectY.load(std::memory_order_relaxed) : 0;
+                                const int dw = hasRect ? ctx->rectW.load(std::memory_order_relaxed) : 0;
+                                const int dh = hasRect ? ctx->rectH.load(std::memory_order_relaxed) : 0;
+                                updateSidecarVideoFrame(ctx->token,
+                                                        reinterpret_cast<const uint32_t *>(map.data),
+                                                        fw, fh, stridePx,
+                                                        hasRect, dx, dy, dw, dh);
+                            }
+                        }
+                        api->gst_buffer_unmap(buf, &map);
+                    }
+                }
+            }
+            api->gst_mini_object_unref(sample);
+        } else if (hadPlaying && api->gst_element_get_state) {
+            int curState = 0;
+            api->gst_element_get_state(ctx->appsink, &curState, nullptr, 0);
+            if (curState <= 2 /* GST_STATE_READY */) {
+                hadPlaying = false;
+                clearSidecarVideoFrameIfToken(ctx->token);
+            }
+        }
+    }
+    if (ctx->appsink) api->g_object_unref(ctx->appsink);
+    if (ctx->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete ctx;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+extern "C" int gst_video_overlay_set_render_rectangle(void *overlay, int x, int y, int width, int height) {
+    using Fn = int (*)(void *, int, int, int, int);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "gst_video_overlay_set_render_rectangle"));
+
+    SidecarGstSinkCtx *foundCtx = nullptr;
+    if (overlay && isSidecarOwner()) {
+        std::lock_guard<std::mutex> lk(g_sidecarSinkBinsMutex);
+        auto it = g_sidecarSinkBins.find(overlay);
+        if (it != g_sidecarSinkBins.end()) {
+            foundCtx = it->second;
+        }
+    }
+    if (foundCtx) {
+        const int offX = (g_displayMode == SidecarDisplayMode::Wayland) ? g_xOffset : 0;
+        const int offY = (g_displayMode == SidecarDisplayMode::Wayland) ? g_yOffset : 0;
+        const int adjX = x - offX;
+        const int adjY = y - offY;
+        if (width > 0 && height > 0) {
+            foundCtx->rectX.store(adjX, std::memory_order_relaxed);
+            foundCtx->rectY.store(adjY, std::memory_order_relaxed);
+            foundCtx->rectW.store(width, std::memory_order_relaxed);
+            foundCtx->rectH.store(height, std::memory_order_relaxed);
+            foundCtx->hasExplicitRect.store(true, std::memory_order_release);
+            auto &comp = sidecarComp();
+            std::lock_guard<std::mutex> lk(comp.mu);
+            if (comp.videoActive && comp.videoToken == foundCtx->token) {
+                comp.videoExplicitRect = true;
+                comp.videoDstX = adjX;
+                comp.videoDstY = adjY;
+                comp.videoDstW = width;
+                comp.videoDstH = height;
+                if (__atomic_load_n(&g_visible, __ATOMIC_ACQUIRE)) {
+                    compositeAndPresentLocked(comp, true);
+                }
+            }
+        }
+        return 1;
+    }
+    return orig ? orig(overlay, x, y, width, height) : 0;
+}
+
+extern "C" void gst_video_overlay_set_window_handle(void *overlay, uintptr_t handle) {
+    using Fn = void (*)(void *, uintptr_t);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "gst_video_overlay_set_window_handle"));
+
+    if (overlay && isSidecarOwner()) {
+        std::lock_guard<std::mutex> lk(g_sidecarSinkBinsMutex);
+        if (g_sidecarSinkBins.find(overlay) != g_sidecarSinkBins.end()) {
+            return;
+        }
+    }
+    if (orig) orig(overlay, handle);
+}
+
+extern "C" void *gst_element_factory_make(const char *factoryname, const char *name) {
+    using Fn = void *(*)(const char *, const char *);
+    static auto orig = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "gst_element_factory_make"));
+    if (!orig) return nullptr;
+
+    if (!isSidecarOwner() || !g_shmMap || !g_hdr || !factoryname) {
+        return orig(factoryname, name);
+    }
+
+    if (std::strcmp(factoryname, "souphttpsrc") == 0) {
+        void *src = orig(factoryname, name);
+        if (src) {
+            SidecarGstApi &api = sidecarGstApi(orig);
+            if (api.g_object_set) {
+                api.g_object_set(src, "ssl-strict", 0, nullptr);
+            }
+        }
+        return src;
+    }
+
+    const bool isKms = (std::strcmp(factoryname, "kmssink") == 0);
+    const bool isWayland = (std::strcmp(factoryname, "waylandsink") == 0);
+    const bool isRk = (std::strcmp(factoryname, "rkximagesink") == 0);
+    if (!isKms && !isWayland && !isRk) {
+        return orig(factoryname, name);
+    }
+
+    SidecarGstApi &api = sidecarGstApi(orig);
+    if (!api.loaded) {
+        return orig(factoryname, name);
+    }
+
+    const int rot = ((g_fbRotation % 360) + 360) % 360;
+    int flipMethod = 0;
+    if (isKms && g_displayMode != SidecarDisplayMode::Wayland) {
+        if (rot == 270) flipMethod = 1;       /* clockwise */
+        else if (rot == 90) flipMethod = 3;   /* counterclockwise */
+        else if (rot == 180) flipMethod = 2;  /* rotate-180 */
+    }
+    const bool needFlip = (flipMethod != 0);
+
+    void *bin = api.gst_bin_new(name ? name : "of_sidecar_vsink_bin");
+    void *conv = orig("videoconvert", nullptr);
+    void *flip = needFlip ? orig("videoflip", nullptr) : nullptr;
+    void *appsink = orig("appsink", "of_sidecar_appsink");
+    if (!bin || !conv || !appsink || (needFlip && !flip)) {
+        if (bin) api.g_object_unref(bin);
+        if (conv) api.g_object_unref(conv);
+        if (flip) api.g_object_unref(flip);
+        if (appsink) api.g_object_unref(appsink);
+        return orig(factoryname, name);
+    }
+
+    if (flip) {
+        // Undo Stock DRM VideoPlayer's pre-kmssink rotation so composite receives landscape frames
+        api.g_object_set(flip, "method", flipMethod, nullptr);
+    }
+
+    void *caps = api.gst_caps_from_string("video/x-raw,format=BGRx");
+    if (caps) {
+        api.gst_app_sink_set_caps(appsink, caps);
+        api.gst_mini_object_unref(caps);
+    }
+    api.gst_app_sink_set_emit_signals(appsink, 0);
+    api.gst_app_sink_set_drop(appsink, 1);
+    api.gst_app_sink_set_max_buffers(appsink, 2u);
+    api.gst_app_sink_set_wait_on_eos(appsink, 0);
+    api.g_object_set(appsink, "sync", 1, nullptr);
+
+    bool linked = false;
+    if (flip) {
+        api.gst_bin_add_many(bin, conv, flip, appsink, nullptr);
+        linked = (api.gst_element_link_many(conv, flip, appsink, nullptr) != 0);
+    } else {
+        api.gst_bin_add_many(bin, conv, appsink, nullptr);
+        linked = (api.gst_element_link_many(conv, appsink, nullptr) != 0);
+    }
+    void *sinkPad = linked ? api.gst_element_get_static_pad(conv, "sink") : nullptr;
+    if (!linked || !sinkPad) {
+        if (sinkPad) api.g_object_unref(sinkPad);
+        api.g_object_unref(bin);
+        return orig(factoryname, name);
+    }
+    void *ghost = api.gst_ghost_pad_new("sink", sinkPad);
+    api.gst_element_add_pad(bin, ghost);
+    api.g_object_unref(sinkPad);
+
+    auto *ctx = new SidecarGstSinkCtx();
+    ctx->api = &api;
+    ctx->bin = bin;
+    ctx->appsink = api.g_object_ref(appsink);
+    ctx->token = g_nextVideoToken.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(g_sidecarSinkBinsMutex);
+        g_sidecarSinkBins[bin] = ctx;
+    }
+    api.g_object_weak_ref(bin, onSidecarGstBinFinalized, ctx);
+
+    pthread_t th{};
+    if (pthread_create(&th, nullptr, sidecarGstVideoPullThread, ctx) != 0) {
+        api.g_object_unref(ctx->appsink);
+        ctx->appsink = nullptr;
+        ctx->stop.store(true, std::memory_order_release);
+        ctx->refs.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    std::fprintf(stderr, "[StockSidecar] Virtualized GStreamer '%s' into appsink compositor (token=%llu)\n",
+                 factoryname, static_cast<unsigned long long>(ctx->token));
+    return bin;
 }

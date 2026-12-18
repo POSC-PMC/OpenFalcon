@@ -24,6 +24,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <pthread.h>
 #include <set>
 #include <unordered_set>
 #include <signal.h>
@@ -105,6 +106,7 @@ enum class VideoSinkKind : uint8_t {
     Blocked = 0,
     WaylandBottom = 1,
     KmsOverlay = 2,
+    AppSinkUnderlay = 3,
 };
 
 struct VideoProbeFacts {
@@ -157,7 +159,12 @@ bool hasActiveWaylandCompositorSocket() {
         struct stat st{};
         if (::stat(p.c_str(), &st) == 0) return true;
     }
-    static const char *kSocks[] = {"/var/run/wayland-0", "/run/wayland-0", "/tmp/wayland-0"};
+    static const char *kSocks[] = {
+        "/tmp/of-wayland/wayland-of-0",
+        "/var/run/wayland-0",
+        "/run/wayland-0",
+        "/tmp/wayland-0",
+    };
     for (const char *s : kSocks) {
         struct stat st{};
         if (::stat(s, &st) == 0) return true;
@@ -313,11 +320,21 @@ ResolvedVideoBackend resolveVideoBackend() {
         return out;
     }
 
-    // "auto": prefer compositor-managed Rockchip waylandsink (layer=bottom) when available,
-    // then unused KMS overlay plane (e.g. X7P plane 75 or P5 plane 96).
-    if (facts.hasRockchipWaylandLayer) {
-        out.kind = VideoSinkKind::WaylandBottom;
-        out.summary = "waylandsink";
+    if (policy == "appsink" || policy == "underlay" || policy == "appsink-underlay") {
+        out.kind = VideoSinkKind::AppSinkUnderlay;
+        out.summary = "appsink-underlay";
+        return out;
+    }
+
+    // "auto":
+    // 1. Prefer virtualized appsink underlay when a Wayland compositor owns the display
+    //    so portrait DRM pipelines composite cleanly at exact <hole> geometry;
+    // 2. Else free KMS overlay plane when no Wayland compositor owns /dev/dri/card0;
+    // 3. Else virtualized appsink underlay fallback.
+    const bool wlActive = hasActiveWaylandCompositorSocket();
+    if (wlActive) {
+        out.kind = VideoSinkKind::AppSinkUnderlay;
+        out.summary = "appsink-underlay";
         return out;
     }
     int pid = pickKmsPlane();
@@ -327,8 +344,8 @@ ResolvedVideoBackend resolveVideoBackend() {
         out.summary = "kmssink:plane-" + std::to_string(pid);
         return out;
     }
-    out.kind = VideoSinkKind::Blocked;
-    out.summary = "block";
+    out.kind = VideoSinkKind::AppSinkUnderlay;
+    out.summary = "appsink-underlay";
     return out;
 }
 
@@ -389,6 +406,84 @@ std::string rewriteGstPipelineForDeviceImpl(const std::string &desc) {
             replaceAllInStr(out, " driver-name=rockchip", "");
             replaceAllInStr(out, " force-aspect-ratio=true", "");
         }
+    } else if (vb.kind == VideoSinkKind::AppSinkUnderlay) {
+        // WlCairoWindow / Gles2Renderer handle <hole> rotation/flip themselves; keep frames upright.
+        replaceAllInStr(out, "mppvideodec rotation=270", "mppvideodec");
+        replaceAllInStr(out, "mppvideodec rotation=90", "mppvideodec");
+        replaceAllInStr(out, "mppvideodec rotation=180", "mppvideodec");
+        replaceAllInStr(out, "mppvideodec rotation=0", "mppvideodec");
+        replaceAllInStr(out, "videoconvert ! videoflip video-direction=90l qos=false ! ", "videoconvert ! ");
+        replaceAllInStr(out, "! videoflip video-direction=90l qos=false", "");
+        size_t kmsPos = out.find("kmssink");
+        if (kmsPos != std::string::npos) {
+            size_t endPos = kmsPos + 7; // right after "kmssink"
+            while (endPos < out.size()) {
+                size_t ws = endPos;
+                while (ws < out.size() && (out[ws] == ' ' || out[ws] == '\t')) {
+                    ++ws;
+                }
+                if (ws >= out.size()) {
+                    endPos = ws;
+                    break;
+                }
+                size_t keyStart = ws;
+                size_t p = keyStart;
+                while (p < out.size() &&
+                       (std::isalnum(static_cast<unsigned char>(out[p])) ||
+                        out[p] == '_' || out[p] == '-')) {
+                    ++p;
+                }
+                if (p == keyStart || p >= out.size() || out[p] != '=') {
+                    break; // stop before pad branches (e.g. "d.audio_0 !"), "!", or outer closing quote
+                }
+                ++p; // skip '='
+                if (p < out.size() && (out[p] == '"' || out[p] == '\'')) {
+                    const char q = out[p++];
+                    while (p < out.size()) {
+                        if (out[p] == '\\' && p + 1 < out.size()) {
+                            p += 2;
+                            continue;
+                        }
+                        if (out[p] == q) {
+                            ++p;
+                            break;
+                        }
+                        ++p;
+                    }
+                } else if (p + 1 < out.size() && out[p] == '\\' &&
+                           (out[p + 1] == '"' || out[p + 1] == '\'')) {
+                    const char q = out[p + 1];
+                    p += 2;
+                    while (p < out.size()) {
+                        if (out[p] == '\\' && p + 1 < out.size() && out[p + 1] == q) {
+                            p += 2;
+                            break;
+                        }
+                        ++p;
+                    }
+                } else {
+                    while (p < out.size()) {
+                        if (out[p] == ' ' || out[p] == '\t' || out[p] == '\n' ||
+                            out[p] == '\r' || out[p] == '!' || out[p] == '"' ||
+                            out[p] == '\'') {
+                            break;
+                        }
+                        if (out[p] == '\\' && p + 1 < out.size() &&
+                            (out[p + 1] == '"' || out[p + 1] == '\'')) {
+                            break;
+                        }
+                        ++p;
+                    }
+                }
+                endPos = p;
+            }
+            const std::string kmsSeg = out.substr(kmsPos, endPos - kmsPos);
+            const bool syncFalse = (kmsSeg.find("sync=false") != std::string::npos);
+            const std::string appsinkDesc =
+                std::string("videoconvert ! appsink name=shota_vsink caps=video/x-raw,format=BGRx max-buffers=2 drop=true emit-signals=false sync=") +
+                (syncFalse ? "false" : "true");
+            out.replace(kmsPos, endPos - kmsPos, appsinkDesc);
+        }
     } else if (vb.kind == VideoSinkKind::KmsOverlay) {
         if (vb.kmsPlaneId > 0) {
             replaceAllInStr(out, "plane-id=75", "plane-id=" + std::to_string(vb.kmsPlaneId));
@@ -417,17 +512,262 @@ std::string rewriteGstPipelineForDeviceImpl(const std::string &desc) {
 using GstParseLaunchFn = void *(*)(const char *, void **);
 std::atomic<GstParseLaunchFn> g_realGstParseLaunch{nullptr};
 
+struct ExternalUnderlayState {
+    std::mutex mu;
+    std::vector<uint32_t> argb;
+    int width = 0;
+    int height = 0;
+    std::string ownerAppId;
+    std::atomic<uint64_t> seq{0};
+    std::atomic<uint64_t> ownerToken{0};
+    std::mutex wakeMu;
+    std::function<void()> wakeCb;
+};
+
+ExternalUnderlayState &externalUnderlay() {
+    static ExternalUnderlayState *s = new ExternalUnderlayState();
+    return *s;
+}
+
+std::atomic<uint64_t> g_nextExternalToken{1};
+
+struct ExtMapInfoAbi {
+    void *memory;
+    int flags;
+    uint8_t *data;
+    size_t size;
+    size_t maxsize;
+    void *user_data[4];
+    void *_gst_reserved[4];
+    void *_extra_guard[8];
+};
+
+struct ExtGstApi {
+    void *(*gst_bin_get_by_name)(void *, const char *) = nullptr;
+    void *(*g_object_ref)(void *) = nullptr;
+    void (*g_object_unref)(void *) = nullptr;
+    void (*g_object_weak_ref)(void *, void (*)(void *, void *), void *) = nullptr;
+    int (*gst_element_get_state)(void *, int *, int *, uint64_t) = nullptr;
+    void *(*gst_app_sink_try_pull_sample)(void *, uint64_t) = nullptr;
+    void *(*gst_sample_get_caps)(void *) = nullptr;
+    void *(*gst_sample_get_buffer)(void *) = nullptr;
+    void *(*gst_caps_get_structure)(void *, unsigned int) = nullptr;
+    int (*gst_structure_get_int)(void *, const char *, int *) = nullptr;
+    int (*gst_buffer_map)(void *, ExtMapInfoAbi *, int) = nullptr;
+    void (*gst_buffer_unmap)(void *, ExtMapInfoAbi *) = nullptr;
+    void (*gst_mini_object_unref)(void *) = nullptr;
+    bool loaded = false;
+};
+
+ExtGstApi &extGstApi() {
+    static ExtGstApi api;
+    static std::once_flag once;
+    std::call_once(once, []() {
+        void *hApp = ::dlopen("libgstapp-1.0.so.0", RTLD_LAZY | RTLD_GLOBAL);
+        if (!hApp) hApp = ::dlopen("libgstapp-1.0.so", RTLD_LAZY | RTLD_GLOBAL);
+        void *hGst = ::dlopen("libgstreamer-1.0.so.0", RTLD_LAZY | RTLD_NOLOAD);
+        void *hGobj = ::dlopen("libgobject-2.0.so.0", RTLD_LAZY | RTLD_NOLOAD);
+        auto res = [](void *h, const char *s) -> void * {
+            void *p = ::dlsym(RTLD_DEFAULT, s);
+            if (!p && h) p = ::dlsym(h, s);
+            return p;
+        };
+        api.gst_bin_get_by_name = reinterpret_cast<decltype(api.gst_bin_get_by_name)>(res(hGst, "gst_bin_get_by_name"));
+        api.g_object_ref = reinterpret_cast<decltype(api.g_object_ref)>(res(hGobj, "g_object_ref"));
+        api.g_object_unref = reinterpret_cast<decltype(api.g_object_unref)>(res(hGobj, "g_object_unref"));
+        api.g_object_weak_ref = reinterpret_cast<decltype(api.g_object_weak_ref)>(res(hGobj, "g_object_weak_ref"));
+        api.gst_element_get_state = reinterpret_cast<decltype(api.gst_element_get_state)>(res(hGst, "gst_element_get_state"));
+        api.gst_app_sink_try_pull_sample = reinterpret_cast<decltype(api.gst_app_sink_try_pull_sample)>(res(hApp, "gst_app_sink_try_pull_sample"));
+        api.gst_sample_get_caps = reinterpret_cast<decltype(api.gst_sample_get_caps)>(res(hGst, "gst_sample_get_caps"));
+        api.gst_sample_get_buffer = reinterpret_cast<decltype(api.gst_sample_get_buffer)>(res(hGst, "gst_sample_get_buffer"));
+        api.gst_caps_get_structure = reinterpret_cast<decltype(api.gst_caps_get_structure)>(res(hGst, "gst_caps_get_structure"));
+        api.gst_structure_get_int = reinterpret_cast<decltype(api.gst_structure_get_int)>(res(hGst, "gst_structure_get_int"));
+        api.gst_buffer_map = reinterpret_cast<decltype(api.gst_buffer_map)>(res(hGst, "gst_buffer_map"));
+        api.gst_buffer_unmap = reinterpret_cast<decltype(api.gst_buffer_unmap)>(res(hGst, "gst_buffer_unmap"));
+        api.gst_mini_object_unref = reinterpret_cast<decltype(api.gst_mini_object_unref)>(res(hGst, "gst_mini_object_unref"));
+
+        api.loaded = (api.gst_bin_get_by_name && api.g_object_ref && api.g_object_unref &&
+                      api.g_object_weak_ref && api.gst_app_sink_try_pull_sample &&
+                      api.gst_sample_get_caps && api.gst_sample_get_buffer &&
+                      api.gst_caps_get_structure && api.gst_structure_get_int &&
+                      api.gst_buffer_map && api.gst_buffer_unmap && api.gst_mini_object_unref);
+    });
+    return api;
+}
+
+void clearUnderlayIfToken(uint64_t tok, const std::string &appIdFilter = {}) {
+    auto &u = externalUnderlay();
+    bool cleared = false;
+    {
+        std::lock_guard<std::mutex> lk(u.mu);
+        if (u.seq.load(std::memory_order_acquire) != 0 &&
+            (tok == 0 || u.ownerToken.load(std::memory_order_acquire) == tok) &&
+            (appIdFilter.empty() || u.ownerAppId.empty() || u.ownerAppId == appIdFilter)) {
+            u.argb.clear();
+            u.width = 0;
+            u.height = 0;
+            u.ownerAppId.clear();
+            u.ownerToken.store(0, std::memory_order_release);
+            u.seq.store(0, std::memory_order_release);
+            cleared = true;
+        }
+    }
+    if (cleared) {
+        std::lock_guard<std::mutex> wlk(u.wakeMu);
+        if (u.wakeCb) u.wakeCb();
+    }
+}
+
+struct ExtUnderlayCtx {
+    ExtGstApi *api = nullptr;
+    void *appsink = nullptr;
+    uint64_t token = 0;
+    std::atomic<bool> stop{false};
+    std::atomic<int> refs{2};
+};
+
+void onExtPipelineFinalized(void *data, void * /*whereTheObjectWas*/) {
+    auto *ctx = static_cast<ExtUnderlayCtx *>(data);
+    if (!ctx) return;
+    ctx->stop.store(true, std::memory_order_release);
+    clearUnderlayIfToken(ctx->token);
+    if (ctx->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete ctx;
+    }
+}
+
+void *extUnderlayPullThread(void *arg) {
+    pthread_detach(pthread_self());
+    auto *ctx = static_cast<ExtUnderlayCtx *>(arg);
+    ExtGstApi *api = ctx->api;
+    bool hadPlaying = false;
+    while (!ctx->stop.load(std::memory_order_acquire)) {
+        void *sample = api->gst_app_sink_try_pull_sample(ctx->appsink, 25ULL * 1000000ULL);
+        if (sample) {
+            hadPlaying = true;
+            void *caps = api->gst_sample_get_caps(sample);
+            void *buf = api->gst_sample_get_buffer(sample);
+            if (caps && buf) {
+                void *st = api->gst_caps_get_structure(caps, 0);
+                int fw = 0, fh = 0;
+                if (st && api->gst_structure_get_int(st, "width", &fw) &&
+                    api->gst_structure_get_int(st, "height", &fh) && fw > 0 && fh > 0) {
+                    ExtMapInfoAbi map{};
+                    if (api->gst_buffer_map(buf, &map, 1 /* GST_MAP_READ */)) {
+                        if (map.data && map.size >= static_cast<size_t>(fw) * 4u) {
+                            size_t rowBytes = (map.size >= static_cast<size_t>(fh) * static_cast<size_t>(fw) * 4u)
+                                                  ? (map.size / static_cast<size_t>(fh))
+                                                  : (static_cast<size_t>(fw) * 4u);
+                            auto &u = externalUnderlay();
+                            {
+                                std::lock_guard<std::mutex> lk(u.mu);
+                                u.width = fw;
+                                u.height = fh;
+                                u.ownerToken.store(ctx->token, std::memory_order_release);
+                                u.argb.resize(static_cast<size_t>(fw) * static_cast<size_t>(fh));
+                                for (int y = 0; y < fh; ++y) {
+                                    const auto *srow = reinterpret_cast<const uint32_t *>(
+                                        map.data + static_cast<size_t>(y) * rowBytes);
+                                    uint32_t *drow = u.argb.data() + static_cast<size_t>(y) * static_cast<size_t>(fw);
+                                    for (int x = 0; x < fw; ++x) {
+                                        drow[x] = srow[x] | 0xFF000000u;
+                                    }
+                                }
+                                u.seq.fetch_add(1u, std::memory_order_acq_rel);
+                                if (u.seq.load(std::memory_order_acquire) == 0) {
+                                    u.seq.store(1u, std::memory_order_release);
+                                }
+                            }
+                            std::lock_guard<std::mutex> wlk(u.wakeMu);
+                            if (u.wakeCb) u.wakeCb();
+                        }
+                        api->gst_buffer_unmap(buf, &map);
+                    }
+                }
+            }
+            api->gst_mini_object_unref(sample);
+        } else if (hadPlaying && api->gst_element_get_state) {
+            int curState = 0;
+            api->gst_element_get_state(ctx->appsink, &curState, nullptr, 0);
+            if (curState <= 2 /* GST_STATE_READY */) {
+                hadPlaying = false;
+                clearUnderlayIfToken(ctx->token);
+            }
+        }
+    }
+    if (ctx->appsink) api->g_object_unref(ctx->appsink);
+    if (ctx->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete ctx;
+    }
+    return nullptr;
+}
+
+std::string currentGuardAppIdCopy() {
+    std::lock_guard<std::mutex> lk(g_policyMutex);
+    return g_activeGuardAppId;
+}
+
+void attachExternalAppsinkUnderlay(void *pipeline) {
+    if (!pipeline) return;
+    ExtGstApi &api = extGstApi();
+    if (!api.loaded) return;
+    void *sink = api.gst_bin_get_by_name(pipeline, "shota_vsink");
+    if (!sink) return;
+
+    auto *ctx = new ExtUnderlayCtx();
+    ctx->api = &api;
+    ctx->appsink = sink; // gst_bin_get_by_name already returns a strong ref
+    ctx->token = g_nextExternalToken.fetch_add(1, std::memory_order_relaxed);
+    {
+        auto &u = externalUnderlay();
+        std::lock_guard<std::mutex> lk(u.mu);
+        u.ownerAppId = currentGuardAppIdCopy();
+        u.ownerToken.store(ctx->token, std::memory_order_release);
+    }
+    api.g_object_weak_ref(pipeline, onExtPipelineFinalized, ctx);
+
+    pthread_t th{};
+    if (pthread_create(&th, nullptr, extUnderlayPullThread, ctx) != 0) {
+        api.g_object_unref(ctx->appsink);
+        ctx->appsink = nullptr;
+        ctx->stop.store(true, std::memory_order_release);
+        ctx->refs.fetch_sub(1, std::memory_order_acq_rel);
+    }
+}
+
 void *wrappedGstParseLaunch(const char *desc, void **err) {
     GstParseLaunchFn realFn = g_realGstParseLaunch.load(std::memory_order_acquire);
     if (!realFn) return nullptr;
     if (!desc) return realFn(desc, err);
     std::string rewritten = rewriteGstPipelineForDeviceImpl(desc);
-    return realFn(rewritten.c_str(), err);
+    void *pipeline = realFn(rewritten.c_str(), err);
+    if (pipeline && resolveVideoBackend().kind == VideoSinkKind::AppSinkUnderlay &&
+        rewritten.find("shota_vsink") != std::string::npos) {
+        attachExternalAppsinkUnderlay(pipeline);
+    }
+    return pipeline;
+}
+
+struct PluginMediaCleanupEntry {
+    std::string appId;
+    void (*fn)() = nullptr;
+};
+
+std::string inferAppIdForPluginPath(const std::string &canonPath) {
+    size_t pos = canonPath.find("/pkg/");
+    if (pos != std::string::npos) {
+        size_t start = pos + 5;
+        size_t slash = canonPath.find('/', start);
+        if (slash != std::string::npos && slash > start) {
+            return canonPath.substr(start, slash - start);
+        }
+    }
+    return currentGuardAppIdCopy();
 }
 
 std::mutex g_pluginHookMutex;
 std::unordered_set<std::string> g_hookedPluginPaths;
-std::vector<void (*)()> g_mediaCleanupFns;
+std::vector<PluginMediaCleanupEntry> g_mediaCleanupFns;
 
 int64_t guardrailNowMs() {
     using namespace std::chrono;
@@ -1694,16 +2034,18 @@ void installPluginMediaHooks(const std::string &pluginSoPath) {
         using CleanupFn = void (*)();
         auto vidClean = reinterpret_cast<CleanupFn>(::dlsym(h, "_ZN11VideoBridge15ForceReleaseAllEv"));
         auto camClean = reinterpret_cast<CleanupFn>(::dlsym(h, "_ZN12CameraBridge15ForceReleaseAllEv"));
+        const std::string ownerAppId = inferAppIdForPluginPath(canon);
+        auto addEntry = [&](CleanupFn fn) {
+            if (!fn) return;
+            for (const auto &existing : g_mediaCleanupFns) {
+                if (existing.fn == fn && existing.appId == ownerAppId) return;
+            }
+            g_mediaCleanupFns.push_back({ownerAppId, fn});
+        };
         {
             std::lock_guard<std::mutex> lk(g_pluginHookMutex);
-            if (vidClean && std::find(g_mediaCleanupFns.begin(), g_mediaCleanupFns.end(), vidClean) ==
-                                g_mediaCleanupFns.end()) {
-                g_mediaCleanupFns.push_back(vidClean);
-            }
-            if (camClean && std::find(g_mediaCleanupFns.begin(), g_mediaCleanupFns.end(), camClean) ==
-                                g_mediaCleanupFns.end()) {
-                g_mediaCleanupFns.push_back(camClean);
-            }
+            addEntry(vidClean);
+            addEntry(camClean);
         }
         ::dlclose(h);
     }
@@ -1729,14 +2071,66 @@ std::string rewriteGstPipelineForDevice(const std::string &desc) {
 }
 
 void forceReleasePluginMediaPipelines() {
-    std::vector<void (*)()> fns;
+    clearUnderlayIfToken(0);
+    std::vector<PluginMediaCleanupEntry> entries;
     {
         std::lock_guard<std::mutex> lk(g_pluginHookMutex);
-        fns = g_mediaCleanupFns;
+        entries = g_mediaCleanupFns;
     }
-    for (auto fn : fns) {
-        if (fn) fn();
+    for (const auto &e : entries) {
+        if (e.fn) e.fn();
     }
+}
+
+void forceReleasePluginMediaPipelinesForApp(const std::string &appId) {
+    if (appId.empty()) return;
+    clearUnderlayIfToken(0, appId);
+    std::vector<PluginMediaCleanupEntry> entries;
+    {
+        std::lock_guard<std::mutex> lk(g_pluginHookMutex);
+        entries = g_mediaCleanupFns;
+    }
+    for (const auto &e : entries) {
+        if (e.fn && e.appId == appId) e.fn();
+    }
+}
+
+uint64_t getExternalVideoUnderlaySeq() {
+    return externalUnderlay().seq.load(std::memory_order_acquire);
+}
+
+bool lockExternalVideoUnderlayFrame(const uint32_t **outArgb,
+                                    int *outW,
+                                    int *outH,
+                                    int *outStrideBytes,
+                                    uint64_t *outSeq) {
+    auto &u = externalUnderlay();
+    u.mu.lock();
+    const uint64_t s = u.seq.load(std::memory_order_acquire);
+    if (s == 0 || u.argb.empty() || u.width <= 0 || u.height <= 0) {
+        u.mu.unlock();
+        return false;
+    }
+    if (outArgb) *outArgb = u.argb.data();
+    if (outW) *outW = u.width;
+    if (outH) *outH = u.height;
+    if (outStrideBytes) *outStrideBytes = u.width * 4;
+    if (outSeq) *outSeq = s;
+    return true;
+}
+
+void unlockExternalVideoUnderlayFrame() {
+    externalUnderlay().mu.unlock();
+}
+
+void clearExternalVideoUnderlayFrame() {
+    clearUnderlayIfToken(0);
+}
+
+void setExternalVideoUnderlayWakeCallback(std::function<void()> cb) {
+    auto &u = externalUnderlay();
+    std::lock_guard<std::mutex> lk(u.wakeMu);
+    u.wakeCb = std::move(cb);
 }
 
 bool probeDrmOverlayPlane(int planeId) {

@@ -74,7 +74,7 @@ X5_SYSROOT ?= $(abspath ../build/x5-sysroot)
 X5_DEPS_DIR ?= $(abspath ../build/x5-deps)
 X5_BUILD_DIR ?= build/x5-stock
 
-.PHONY: all p5-stock x3s-stock r3-stock compat32-uclibc-deps compat32-uclibc compat32-uclibc-pack compat-flutter-v1-deps compat-flutter-v1 compat-flutter-v1-pack host-flutter-v1-pack addon-mpv-v1-pack flutter-demo-amr addons-all x7p-stock x5-stock x6p-cv1826-stock x6p-rk3562-stock x6p-stock stock-all clean install
+.PHONY: all p5-stock x3s-stock x3-stock r3-stock compat32-uclibc-deps compat32-uclibc compat32-uclibc-pack compat-flutter-v1-deps compat-flutter-v1 compat-flutter-v1-pack host-flutter-v1-pack addon-mpv-v1-pack flutter-demo-amr addons-all x7p-stock x7-stock p6-stock x5-stock x6p-cv1826-stock x6p-rk3562-stock x6p-stock stock-all clean install
 
 all:
 	@cmake -S . -B $(BUILD_DIR) $(CMAKE_GEN) \
@@ -127,9 +127,10 @@ p5-stock:
 		done; \
 	fi
 
-# X3S stock firmware shares the AArch64 Buildroot glibc 2.29 Wayland runtime binary with P5
-# paired with profiles/youdao-x3s-stock.json at packaging/deployment time.
+# X3S and X3 stock firmware share the AArch64 Buildroot glibc <= 2.29 Wayland runtime binary with P5
+# paired with their board device_profile.json at packaging/deployment time.
 x3s-stock: p5-stock
+x3-stock: p5-stock
 
 r3-stock:
 	@cmake -S . -B $(R3_BUILD_DIR) $(CMAKE_GEN) \
@@ -265,6 +266,8 @@ x5-stock:
 x6p-cv1826-stock: x5-stock
 x6p-rk3562-stock: x7p-stock
 x6p-stock: x6p-cv1826-stock x6p-rk3562-stock
+x7-stock: x7p-stock
+p6-stock: x7p-stock
 
 stock-all: r3-stock x5-stock x6p-stock p5-stock x7p-stock compat32-uclibc-pack
 
@@ -273,6 +276,7 @@ install: all
 	install -d $(DESTDIR)/usr/lib/$(MULTIARCH)
 	install -d $(DESTDIR)/usr/share/openfalcon/apps/openpen-home
 	install -d $(DESTDIR)/usr/share/openfalcon/apps/openfalcon-sysui
+	install -d $(DESTDIR)/usr/share/openfalcon/apps/openfalcon-video
 	install -d $(DESTDIR)/usr/share/openfalcon/profiles
 	@if [ -f $(BUILD_DIR)/miniapp ]; then \
 		install -m 0755 $(BUILD_DIR)/miniapp $(DESTDIR)/usr/bin/miniapp; \
@@ -297,6 +301,9 @@ install: all
 	@if [ -f $(BUILD_DIR)/of-mpv-worker ]; then \
 		install -m 0755 $(BUILD_DIR)/of-mpv-worker $(DESTDIR)/usr/bin/of-mpv-worker; \
 	fi
+	@if [ -f $(BUILD_DIR)/of-gst-worker ]; then \
+		install -m 0755 $(BUILD_DIR)/of-gst-worker $(DESTDIR)/usr/bin/of-gst-worker; \
+	fi
 	install -m 0755 $(BUILD_DIR)/miniapp_cli $(DESTDIR)/usr/bin/miniapp_cli
 	install -m 0755 $(BUILD_DIR)/libquickjs.so $(DESTDIR)/usr/lib/$(MULTIARCH)/libquickjs.so
 	install -m 0755 $(BUILD_DIR)/libJQuickBase.so $(DESTDIR)/usr/lib/$(MULTIARCH)/libJQuickBase.so
@@ -304,6 +311,7 @@ install: all
 	install -m 0644 third_party/vue2/vue.runtime.common.prod.js $(DESTDIR)/usr/share/openfalcon/vue.runtime.common.prod.js
 	install -m 0644 apps/openpen-home/* $(DESTDIR)/usr/share/openfalcon/apps/openpen-home/
 	install -m 0644 apps/openfalcon-sysui/* $(DESTDIR)/usr/share/openfalcon/apps/openfalcon-sysui/
+	install -m 0644 apps/openfalcon-video/* $(DESTDIR)/usr/share/openfalcon/apps/openfalcon-video/
 	@if ls profiles/*.json >/dev/null 2>&1; then \
 		install -m 0644 profiles/*.json $(DESTDIR)/usr/share/openfalcon/profiles/; \
 	fi

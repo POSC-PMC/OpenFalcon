@@ -3,6 +3,7 @@
 
 #include "wl_gles_renderer.h"
 #include "openfalcon/font_manager.h"
+#include "openfalcon/guardrail.h"
 #include "openfalcon/platform_config.h"
 #include "openfalcon/richtext.h"
 
@@ -396,6 +397,10 @@ void Gles2Renderer::clearCaches() {
         mTextTexBytes = 0;
         mCanvasTexCache.clear();
         mRotSubtreeTex = 0;
+        mUnderlayTex = 0;
+        mUnderlayTexW = 0;
+        mUnderlayTexH = 0;
+        mUnderlayTexSeq = 0;
         return;
     }
     eglMakeCurrent(static_cast<EGLDisplay>(mEglDisplay),
@@ -445,6 +450,14 @@ void Gles2Renderer::clearCaches() {
         GLuint t = mRotSubtreeTex;
         glDeleteTextures(1, &t);
         mRotSubtreeTex = 0;
+    }
+    if (mUnderlayTex) {
+        GLuint t = mUnderlayTex;
+        glDeleteTextures(1, &t);
+        mUnderlayTex = 0;
+        mUnderlayTexW = 0;
+        mUnderlayTexH = 0;
+        mUnderlayTexSeq = 0;
     }
 }
 
@@ -1795,11 +1808,41 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
                              nx + originPivX, ny + originPivY);
         }
     } else if (node->tag == "hole") {
-        // Transparent overlay punch-through for external hardware planes (camera/video)
-        pushClip(nx, ny, box.w, box.h, 0.0f);
-        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-        popClip();
+        const uint32_t *vidPx = nullptr;
+        int vw = 0, vh = 0, vstride = 0;
+        uint64_t vseq = 0;
+        if (openfalcon::lockExternalVideoUnderlayFrame(&vidPx, &vw, &vh, &vstride, &vseq)) {
+            if (vseq != mUnderlayTexSeq || !mUnderlayTex) {
+                cairo_surface_t *vsuf = cairo_image_surface_create_for_data(
+                    reinterpret_cast<unsigned char *>(const_cast<uint32_t *>(vidPx)),
+                    CAIRO_FORMAT_ARGB32, vw, vh, vstride);
+                if (vsuf && cairo_surface_status(vsuf) == CAIRO_STATUS_SUCCESS) {
+                    mUnderlayTex = uploadCairoSurface(vsuf, mUnderlayTex, &mUnderlayTexW, &mUnderlayTexH);
+                    mUnderlayTexSeq = vseq;
+                }
+                if (vsuf) cairo_surface_destroy(vsuf);
+            }
+            openfalcon::unlockExternalVideoUnderlayFrame();
+            emitSolidRoundedRect(nx, ny, box.w, box.h, radii4, 0.0f, 0.0f, 0.0f, effOpacity);
+            if (mUnderlayTex && mUnderlayTexW > 0 && mUnderlayTexH > 0) {
+                float sc = std::min(box.w / static_cast<float>(mUnderlayTexW),
+                                    box.h / static_cast<float>(mUnderlayTexH));
+                float dw = static_cast<float>(mUnderlayTexW) * sc;
+                float dh = static_cast<float>(mUnderlayTexH) * sc;
+                float dx = (box.w - dw) * 0.5f;
+                float dy = (box.h - dh) * 0.5f;
+                emitTexturedQuad(mUnderlayTex,
+                                 nx + dx, ny + dy, dw, dh,
+                                 nx, ny, box.w, box.h,
+                                 radii4, effOpacity);
+            }
+        } else {
+            // Transparent overlay punch-through for external hardware planes (camera/video)
+            pushClip(nx, ny, box.w, box.h, 0.0f);
+            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            popClip();
+        }
     } else if ((node->tag == "canvas" || node->tag == "video") && node->canvasSurface) {
         const CanvasTexEntry *ct = resolveCanvasTex(node);
         if (ct) {

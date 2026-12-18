@@ -258,6 +258,10 @@ private:
     int mRotSubtreeW = 0;
     int mRotSubtreeH = 0;
     uint32_t mRotSubtreeTex = 0;
+    uint32_t mUnderlayTex = 0;
+    int mUnderlayTexW = 0;
+    int mUnderlayTexH = 0;
+    uint64_t mUnderlayTexSeq = 0;
 };
 
 } // namespace openfalcon

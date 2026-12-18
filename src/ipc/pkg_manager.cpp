@@ -608,6 +608,7 @@ bool isCoreNonOverwritableSystemApp(const std::string &appId,
                                     uint32_t flag) {
     if (appId.empty()) return false;
     if (appId == "openpen-home" || appId == "openfalcon-sysui" ||
+        appId == "openfalcon-video" ||
         appId == "8080261207849201" ||
         appId == "8080222437664451" || appId == "8080222501178405" ||
         appId == "8080282888534774") {
@@ -1771,6 +1772,43 @@ std::vector<MiniAppInfo> PackageManager::listInstalledApps(JSContext *parseCtx, 
         scanRegistry(kUserPackagesJson, false);
     }
 
+    if (byId.find("openfalcon-video") == byId.end()) {
+        std::string vdir;
+        static const char *kVidDirs[] = {
+            "/userdisk/openfalcon/current/apps/openfalcon-video",
+            "/userdisk/openfalcon/apps/openfalcon-video",
+            "/userdata/openfalcon/current/apps/openfalcon-video",
+            "/usr/share/openfalcon/apps/openfalcon-video",
+            "./apps/openfalcon-video",
+            "../apps/openfalcon-video",
+        };
+        for (const char *cand : kVidDirs) {
+            if (::access((std::string(cand) + "/manifest.json").c_str(), R_OK) == 0) {
+                vdir = cand;
+                break;
+            }
+        }
+        if (!vdir.empty()) {
+            MiniAppInfo vi;
+            (void)readManifestFile(parseCtx, vdir, vi);
+            vi.appid = "openfalcon-video";
+            if (vi.appName.empty()) vi.appName = "媒体播放器";
+            if (vi.version.empty()) vi.version = "1.0.0";
+            vi.pkgDir = vdir;
+            vi.installPath = ensureTrailingSlash(vdir);
+            if (vi.iconPath.empty() && ::access((vdir + "/icon.png").c_str(), R_OK) == 0) {
+                vi.iconPath = vdir + "/icon.png";
+            }
+            vi.flag = 0x3;
+            vi.isSystem = true;
+            vi.isSystemPreset = false;
+            vi.supportUninstall = false;
+            vi.stockShowOnDesktop = true;
+            vi.showOnDesktop = evaluateEffectiveDesktopVisibility("openfalcon-video", true, vdir, "", "");
+            byId[vi.appid] = std::move(vi);
+        }
+    }
+
     mCachedAllApps.clear();
     mCachedAllApps.reserve(byId.size());
     for (const auto &kv : byId) {
@@ -2162,6 +2200,7 @@ std::set<std::string> PackageManager::collectProtectedPackageIds(JSContext *pars
     std::set<std::string> protectedIds = loadSystemPresetAppIds(parseCtx);
     protectedIds.insert("openpen-home");
     protectedIds.insert("openfalcon-sysui");
+    protectedIds.insert("openfalcon-video");
     protectedIds.insert("8080261207849201");
     protectedIds.insert("8080222437664451");
     protectedIds.insert("8080222501178405");

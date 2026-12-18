@@ -1,0 +1,13 @@
+{
+  "appName": "媒体播放器",
+  "appid": "openfalcon-video",
+  "version": "1.0.0",
+  "icon": "icon.png",
+  "props": {
+    "addDesktop": true,
+    "supportUnInstall": false
+  },
+  "openfalcon": {
+    "runtime": "quickjs"
+  }
+}

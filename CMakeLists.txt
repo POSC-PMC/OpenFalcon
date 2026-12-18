@@ -262,6 +262,10 @@ set(OF_COMPAT_SRCS "")
 if(OF_GLIBC_COMPAT_229 OR OF_GLIBC_COMPAT_236)
     if(OF_GLIBC_COMPAT_229)
         add_compile_definitions(OF_GLIBC_COMPAT_229=1)
+        if(OF_MULTIARCH STREQUAL "aarch64-linux-gnu")
+            set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fno-builtin-exp -fno-builtin-log -fno-builtin-log2 -fno-builtin-pow")
+            set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-builtin-exp -fno-builtin-log -fno-builtin-log2 -fno-builtin-pow")
+        endif()
     endif()
     if(OF_GLIBC_COMPAT_236)
         add_compile_definitions(OF_GLIBC_COMPAT_236=1)
@@ -273,6 +277,7 @@ if(OF_GLIBC_COMPAT_229 OR OF_GLIBC_COMPAT_236)
         set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-semantic-interposition")
     endif()
     set(OF_COMPAT_SRCS src/platform/glibc_229_compat.cpp)
+    set_source_files_properties(src/platform/glibc_229_compat.cpp PROPERTIES COMPILE_OPTIONS "-fno-builtin")
 endif()
 
 include_directories(
@@ -485,8 +490,10 @@ elseif(OF_DISPLAY STREQUAL "shm_proxy")
         list(APPEND OF_EXTRA_TARGET_LINK_OPTS "-Wl,--gc-sections" "-Wl,--exclude-libs,ALL")
     elseif(OF_SHM_PROXY_HAS_FREETYPE)
         list(APPEND OF_DISPLAY_LIBS cairo freetype png16 jpeg z)
+        list(APPEND OF_EXTRA_TARGET_LINK_OPTS "-Wl,--as-needed")
     else()
         list(APPEND OF_DISPLAY_LIBS cairo jpeg z)
+        list(APPEND OF_EXTRA_TARGET_LINK_OPTS "-Wl,--as-needed")
     endif()
 endif()
 
@@ -650,6 +657,17 @@ set_target_properties(of-mpv-worker PROPERTIES
 )
 target_include_directories(of-mpv-worker PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(of-mpv-worker PRIVATE dl pthread m)
+
+# 5c. Pure-C GStreamer worker executable (universal fallback using firmware GStreamer)
+add_executable(of-gst-worker
+    src/media/of_gst_worker.c
+)
+set_target_properties(of-gst-worker PROPERTIES
+    C_STANDARD 99
+    C_STANDARD_REQUIRED ON
+)
+target_include_directories(of-gst-worker PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(of-gst-worker PRIVATE dl pthread m)
 
 # 6. amr_compat_scan offline zero-execution .amr & ELF compatibility scanner (host tool)
 if(NOT CMAKE_CROSSCOMPILING)

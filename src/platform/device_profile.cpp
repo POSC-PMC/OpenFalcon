@@ -75,20 +75,31 @@ struct StockModelPreset {
 };
 
 constexpr StockModelPreset kKnownYoudaoModels[] = {
-    {"Y11",     640,  "youdao-r3",    "y11_platform",     "Youdao Dictionary Pen R3",     "Youdao R3",     false, false},
-    {"P5",      960,  "youdao-p5",    "almond_platform",  "Youdao Dictionary Pen P5",     "Youdao P5",     true,  false},
-    {"Y02-1",   0,    "youdao-x7pro", "y02_1_platform",   "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
-    {"YDPY02",  936,  "youdao-x7pro", "popcorn_platform", "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
-    {"Y02",     936,  "youdao-x7pro", "popcorn_platform", "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
-    {"POPCORN", 936,  "youdao-x7pro", "popcorn_platform", "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
-    {"X7",      936,  "youdao-x7pro", "popcorn_platform", "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  true},
-    {"X61",     0,    "youdao-x6pro", "melon_platform",   "Youdao Dictionary Pen X6 Pro", "Youdao X6 Pro", true,  false},
-    {"X62",     0,    "youdao-x6pro", "melon_platform",   "Youdao Dictionary Pen X6 Pro", "Youdao X6 Pro", true,  false},
-    {"X6",      0,    "youdao-x6pro", "melon_platform",   "Youdao Dictionary Pen X6 Pro", "Youdao X6 Pro", true,  false},
-    {"S6",      0,    "youdao-s6",    "plum_platform",    "Youdao Dictionary Pen S6",     "Youdao S6",     true,  false},
-    {"X5",      0,    "youdao-x5",    "coco_platform",    "Youdao Dictionary Pen X5",     "Youdao X5",     true,  false},
-    {"P6",      0,    "youdao-p6",    "coco_platform",    "Youdao Dictionary Pen P6",     "Youdao P6",     true,  true},
-    {"X3S",     800,  "youdao-x3s",   "x3s_platform",     "Youdao Dictionary Pen X3S",    "Youdao X3S",    true,  true},
+    {"Y11",        640,  "youdao-r3",    "y11_platform",        "Youdao Dictionary Pen R3",     "Youdao R3",     false, false},
+    {"P5",         960,  "youdao-p5",    "almond_platform",     "Youdao Dictionary Pen P5",     "Youdao P5",     true,  false},
+    {"Y02-1",      0,    "youdao-x7pro", "y02_1_platform",      "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  false},
+    {"YDPY02",     936,  "youdao-x7pro", "popcorn_platform",    "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  false},
+    {"Y02",        936,  "youdao-x7pro", "popcorn_platform",    "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  false},
+    {"POPCORN",    936,  "youdao-x7pro", "popcorn_platform",    "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  false},
+    {"X7PRO",      0,    "youdao-x7pro", "popcorn_platform",    "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  false},
+    {"X7 PRO",     0,    "youdao-x7pro", "popcorn_platform",    "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  false},
+    {"X7P",        0,    "youdao-x7pro", "popcorn_platform",    "Youdao Dictionary Pen X7 Pro", "Youdao X7 Pro", true,  false},
+    {"Y01",        960,  "youdao-x7",    "orange_platform",     "Youdao Dictionary Pen X7",     "Youdao X7",     true,  false},
+    {"ORANGE",     960,  "youdao-x7",    "orange_platform",     "Youdao Dictionary Pen X7",     "Youdao X7",     true,  false},
+    {"X7",         960,  "youdao-x7",    "orange_platform",     "Youdao Dictionary Pen X7",     "Youdao X7",     true,  false},
+    {"X61",        0,    "youdao-x6pro", "melon_platform",      "Youdao Dictionary Pen X6 Pro", "Youdao X6 Pro", true,  false},
+    {"X62",        0,    "youdao-x6pro", "melon_platform",      "Youdao Dictionary Pen X6 Pro", "Youdao X6 Pro", true,  false},
+    {"X6",         0,    "youdao-x6pro", "melon_platform",      "Youdao Dictionary Pen X6 Pro", "Youdao X6 Pro", true,  false},
+    {"S6",         0,    "youdao-s6",    "plum_platform",       "Youdao Dictionary Pen S6",     "Youdao S6",     true,  false},
+    {"X5",         0,    "youdao-x5",    "coco_platform",       "Youdao Dictionary Pen X5",     "Youdao X5",     true,  false},
+    {"P61",        960,  "youdao-p6",    "olive_platform",      "Youdao Dictionary Pen P6",     "Youdao P6",     true,  false},
+    {"OLIVE",      960,  "youdao-p6",    "olive_platform",      "Youdao Dictionary Pen P6",     "Youdao P6",     true,  false},
+    {"P6",         960,  "youdao-p6",    "olive_platform",      "Youdao Dictionary Pen P6",     "Youdao P6",     true,  false},
+    {"X3S",        800,  "youdao-x3s",   "x3s_platform",        "Youdao Dictionary Pen X3S",    "Youdao X3S",    true,  false},
+    {"CHERRY3566", 800,  "youdao-x3s",   "cherry3566_platform", "Youdao Dictionary Pen X3S",    "Youdao X3S",    true,  false},
+    {"D3",         800,  "youdao-x3",    "cherry3326_platform", "Youdao Dictionary Pen X3",     "Youdao X3",     true,  false},
+    {"CHERRY3326", 800,  "youdao-x3",    "cherry3326_platform", "Youdao Dictionary Pen X3",     "Youdao X3",     true,  false},
+    {"X3",         800,  "youdao-x3",    "cherry3326_platform", "Youdao Dictionary Pen X3",     "Youdao X3",     true,  false},
 };
 
 void applyStockCfgJson(const JQuick::Json &cfg, RuntimePlatformProfile &prof) {
@@ -180,10 +191,18 @@ void inferModelFromSkuAndScreen(const std::string &sku, RuntimePlatformProfile &
 #endif
         } else if (dtLower.find("plum") != std::string::npos) {
             dtToken = "S6";
+        } else if (dtLower.find("orange") != std::string::npos) {
+            dtToken = "Y01";
+        } else if (dtLower.find("olive") != std::string::npos) {
+            dtToken = "P61";
         } else if (dtLower.find("y02-1") != std::string::npos) {
             dtToken = "Y02-1";
         } else if (dtLower.find("y02") != std::string::npos) {
             dtToken = "Y02";
+        } else if (dtLower.find("rk3326") != std::string::npos && dtLower.find("cherry") != std::string::npos) {
+            dtToken = "D3";
+        } else if (dtLower.find("cherry3566") != std::string::npos || dtLower.find("rk3566") != std::string::npos) {
+            dtToken = "X3S";
         } else if (dtLower.find("cv182") != std::string::npos ||
                    dtLower.find("youdao cherry") != std::string::npos) {
             dtToken = "X5";
@@ -1307,8 +1326,9 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
             prof.yOffset = 107;
             prof.surfaceHeight = 480;
         }
-    } else if (prof.platformId == "x3s_platform" || prof.platformId == "cherry3566_platform") {
-        // X3S strip mode (800x254 centered inside 800x480 Weston fullscreen surface)
+    } else if (prof.platformId == "x3s_platform" || prof.platformId == "cherry3566_platform" ||
+               prof.platformId == "cherry3326_platform") {
+        // X3S / X3 strip mode (800x254 centered inside 800x480 Weston fullscreen surface)
 #if defined(OF_PLATFORM_YOUDAO_STOCK)
         prof.hal.homeKeyCodes = {102, 115};
         prof.hal.penTipKeyCodes = {134, 183, 184};
@@ -1319,13 +1339,16 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
             prof.surfaceHeight = 480;
         }
         prof.desktopFallbackPlatforms = {
-            "x3s_platform", "cherry3566_platform", "almond_platform", "coco_platform", "apollo_platform"
+            prof.platformId, "cherry3326_platform", "x3s_platform", "cherry3566_platform",
+            "almond_platform", "coco_platform", "apollo_platform"
         };
         prof.iconFallbackKeys = {
+            prof.platformId, prof.theme, "cherry3326_platform", "theme-cherry",
             "x3s_platform", "theme-x3s", "cherry3566_platform", "theme-cherry3566",
             "almond_platform", "theme-almond", "coco_platform", "theme-coco", "default"
         };
-    } else if (prof.platformId == "melon_platform" || prof.platformId == "melon_pro_platform") {
+    } else if (prof.platformId == "melon_platform" || prof.platformId == "melon_pro_platform" ||
+               prof.platformId == "olive_platform") {
 #if defined(__aarch64__)
         prof.defaultFontFamily = "HarmonyOS Sans SC";
         prof.hal.alsaCard = 1;
@@ -1342,22 +1365,26 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
 #endif
 #endif
         prof.desktopFallbackPlatforms = {
-            "melon_pro_platform", "melon_platform", "popcorn_platform", "coco_platform", "almond_platform", "x3s_platform", "apollo_platform"
+            prof.platformId, "olive_platform", "melon_pro_platform", "melon_platform",
+            "popcorn_platform", "coco_platform", "almond_platform", "x3s_platform", "apollo_platform"
         };
         prof.iconFallbackKeys = {
-            "melon_pro_platform", "theme-melon-pro", "melon_platform", "theme-melon", "popcorn_platform", "theme-popcorn",
-            "coco_platform", "theme-coco", "almond_platform", "theme-almond", "x3s_platform", "theme-x3s", "default"
+            prof.platformId, prof.theme, "olive_platform", "theme-olive",
+            "melon_pro_platform", "theme-melon-pro", "melon_platform", "theme-melon",
+            "popcorn_platform", "theme-popcorn", "coco_platform", "theme-coco",
+            "almond_platform", "theme-almond", "x3s_platform", "theme-x3s", "default"
         };
-    } else if (prof.platformId == "popcorn_platform" || prof.platformId == "y02_1_platform") {
+    } else if (prof.platformId == "popcorn_platform" || prof.platformId == "y02_1_platform" ||
+               prof.platformId == "orange_platform") {
         prof.defaultFontFamily = "HarmonyOS Sans SC";
         prof.desktopFallbackPlatforms = {
-            prof.platformId, "popcorn_platform", "y02_1_platform",
+            prof.platformId, "orange_platform", "popcorn_platform", "y02_1_platform",
             "coco_platform", "almond_platform", "x3s_platform"
         };
         prof.iconFallbackKeys = {
-            prof.platformId, prof.theme, "popcorn_platform", "theme-popcorn",
-            "y02_1_platform", "theme-y02-1", "coco_platform", "theme-coco",
-            "almond_platform", "x3s_platform", "default"
+            prof.platformId, prof.theme, "orange_platform", "theme-orange",
+            "popcorn_platform", "theme-popcorn", "y02_1_platform", "theme-y02-1",
+            "coco_platform", "theme-coco", "almond_platform", "x3s_platform", "default"
         };
     }
 

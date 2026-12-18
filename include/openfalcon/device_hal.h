@@ -5,11 +5,13 @@
 #include "openfalcon/platform_config.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
 #include <poll.h>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace openfalcon {
@@ -139,6 +141,12 @@ private:
     void closeInputKeyDevicesLocked();
     std::string resolveBacklightPowerPath() const;
     std::string resolveBacklightBrightnessPath() const;
+    bool setBacklightRawInternal(int raw, bool syncStockStore);
+    void persistStockBrightnessConfig(int pct) const;
+    void scheduleHalScreenBrightnessSync(int pct);
+    void stopHalScreenSyncWorker();
+    int64_t pollScreenAndTouchHealth(int64_t nowMs);
+    void healStrandedWifiIfNeeded(const std::string &iface) const;
 
     mutable std::mutex mMutex;
     RuntimePlatformProfile mProfile;
@@ -171,6 +179,21 @@ private:
     mutable int mCachedVolumePct = 65;
     mutable int mCachedBtVolumePct = 70;
     mutable int mCachedBrightnessRaw = 80;
+    mutable std::atomic<int> mUserBrightnessPct{-1};
+    mutable std::atomic<int> mUserBrightnessRawExpected{-1};
+    mutable std::atomic<int64_t> mUserBrightnessSetMs{0};
+    std::atomic<bool> mLastObservedPhysicalOff{false};
+    int64_t mLastHealthCheckMs = 0;
+    int64_t mTouchResumeCooldownUntilMs = 0;
+    mutable std::atomic<bool> mUserDisabledWifi{false};
+    mutable std::atomic<int64_t> mLastWifiAutoHealMs{0};
+
+    std::mutex mHalScreenSyncMtx;
+    std::condition_variable mHalScreenSyncCv;
+    int mPendingHalScreenPct = -1;
+    bool mHalScreenSyncThreadStarted = false;
+    bool mHalScreenSyncStopping = false;
+    std::thread mHalScreenSyncThread;
 
     mutable int64_t mLastWifiProbeMs = 0;
     mutable HalWifiSummary mCachedWifi;

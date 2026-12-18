@@ -1,0 +1,126 @@
+{
+  "boardId": "youdao-p6",
+  "platformId": "olive_platform",
+  "theme": "theme-olive",
+  "deviceModel": "Youdao Dictionary Pen P6",
+  "shortModel": "Youdao P6",
+  "osName": "YoudaoOS",
+  "osVersion": "YoudaoOS",
+  "fallbackSn": "YOUDAO-P6",
+  "fallbackSku": "OVERHEAD_P61_SKU_CHN_MAX",
+  "defaultFontFamily": "HarmonyOS Sans SC",
+  "defaultHomeAppId": "openpen-home",
+  "topPanelAppId": "openfalcon-sysui",
+  "stockHomeAppId": "8080222437664451",
+  "stockTopPanelAppId": "8080222501178405",
+  "protectedResidentAppIds": ["openfalcon-sysui", "8080222501178405"],
+  "bootServices": ["falcon://8080252464522508/lookup", "falcon://8080282263329158/userCenter"],
+  "desktopFallbackPlatforms": [
+    "olive_platform",
+    "melon_pro_platform",
+    "melon_platform",
+    "popcorn_platform",
+    "coco_platform",
+    "almond_platform",
+    "x3s_platform"
+  ],
+  "iconFallbackKeys": [
+    "olive_platform",
+    "theme-olive",
+    "melon_pro_platform",
+    "theme-melon-pro",
+    "melon_platform",
+    "theme-melon",
+    "popcorn_platform",
+    "theme-popcorn",
+    "coco_platform",
+    "theme-coco",
+    "almond_platform",
+    "theme-almond",
+    "x3s_platform",
+    "default"
+  ],
+  "screen": {
+    "width": 960,
+    "height": 266,
+    "xOffset": 0,
+    "yOffset": 107,
+    "surfaceWidth": 960,
+    "surfaceHeight": 480,
+    "stripMode": true,
+    "supportsLeftHandMode": true,
+    "gripRightRotates180": false
+  },
+  "display": {
+    "drmDevice": "/dev/dri/card0",
+    "fbDevice": "/dev/fb0",
+    "drmConnectorId": -1,
+    "bpp": 32,
+    "rotation": 270,
+    "useTslib": false,
+    "touchDevice": "/dev/input/by-path/platform-ffa00000.i2c-event",
+    "tpDirection": 270,
+    "tpXOffset": 113,
+    "tpYOffset": 0
+  },
+  "memory": {
+    "jsHeapLimitMB": 48,
+    "maxIdleBackgroundApps": 3,
+    "imageCacheMaxBytes": 16777216,
+    "maxImageDecodeWidth": 1280,
+    "maxImageDecodeHeight": 720
+  },
+  "hal": {
+    "backlightPath": "/sys/class/backlight/backlight/brightness",
+    "backlightMax": 255,
+    "backlightDefault": 127,
+    "backlightDim": 12,
+    "batteryPaths": [
+      "/sys/class/power_supply/battery",
+      "/sys/class/power_supply/rk817-battery"
+    ],
+    "wifiIface": "wlan0",
+    "alsaCard": 1,
+    "alsaVolumeControl": "Master",
+    "alsaFallbackControl": "Master",
+    "volumeCurve": "linear_percent",
+    "powerKeyCode": 116,
+    "homeKeyCodes": [102],
+    "penTipKeyCodes": [134, 183, 184]
+  },
+  "storage": {
+    "tempDir": "/tmp",
+    "fontsXmlPath": "/etc/miniapp/resources/fonts/fonts.xml",
+    "packageRegistryFiles": [
+      "/etc/miniapp/resources/local_packages.json",
+      "/etc/miniapp/resources/local_packages_thirdparty.json",
+      "/userdisk/miniapp/data/mini_app/pkg/packages.json",
+      "/userdata/miniapp/data/mini_app/pkg/packages.json"
+    ],
+    "packageSearchRoots": [
+      "/userdisk/miniapp/data/mini_app/pkg",
+      "/userdata/miniapp/data/mini_app/pkg"
+    ],
+    "presetPackageDirs": [
+      "/etc/miniapp/resources/presetpkgs"
+    ],
+    "appDataRoot": "/userdisk/miniapp/data/mini_app/data",
+    "extraAppDataRoots": [
+      "/userdata/miniapp/data/mini_app/data"
+    ],
+    "stockJsapiLibs": [
+      "/etc/miniapp/jsapis/libjsapi_export.so"
+    ]
+  },
+  "quirks": {
+    "readOnlyStockFs": true,
+    "useStockJsapiExport": true,
+    "useStockPackageBridge": true,
+    "resolveHomeAliasFromRegistry": true,
+    "suppressSliderEcho": true,
+    "interceptStockTextEdit": true,
+    "filterSyntheticKeepAwakeTap": true,
+    "enableStockEdgeGestures": true,
+    "westonHandlesSpinRotation": true
+  }
+}

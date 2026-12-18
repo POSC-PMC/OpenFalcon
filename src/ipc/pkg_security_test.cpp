@@ -536,6 +536,41 @@ void testGuardrailPackagePathProtection() {
     std::printf("[PASS] testGuardrailPackagePathProtection\n");
 }
 
+void testGstPipelineAppSinkRewrite() {
+    ::setenv("OPENFALCON_VIDEO_SINK", "appsink-underlay", 1);
+
+    const std::string qtdemuxPipe =
+        "souphttpsrc location=\"http://127.0.0.1:18180/__video_proxy__/10\" blocksize=65536 ! "
+        "queue max-size-buffers=0 ! qtdemux name=d d.video_0 ! queue ! h264parse ! "
+        "mppvideodec rotation=270 ! videocrop name=shota_vcrop ! "
+        "kmssink name=shota_vsink plane-id=75 driver-name=rockchip sync=true "
+        "force-aspect-ratio=true render-rectangle=\"<0,244,266,472>\" "
+        "d.audio_0 ! queue max-size-buffers=0 ! decodebin ! audioconvert ! audioresample ! alsasink device=default";
+    const std::string rewritten1 = openfalcon::rewriteGstPipelineForDevice(qtdemuxPipe);
+    assert(rewritten1.find("appsink name=shota_vsink caps=video/x-raw,format=BGRx max-buffers=2 drop=true emit-signals=false sync=true d.audio_0 ! queue max-size-buffers=0 ! decodebin ! audioconvert ! audioresample ! alsasink device=default") != std::string::npos);
+
+    const std::string decodebinPipe =
+        "souphttpsrc location=\"http://127.0.0.1:18180/__video_proxy__/10\" ! decodebin name=d "
+        "d. ! queue ! videoflip video-direction=90l qos=false ! videocrop name=shota_vcrop ! "
+        "kmssink name=shota_vsink plane-id=75 render-rectangle=\"<0,244,266,472>\" "
+        "d. ! queue ! audioconvert ! audioresample ! alsasink device=default";
+    const std::string rewritten2 = openfalcon::rewriteGstPipelineForDevice(decodebinPipe);
+    assert(rewritten2.find("sync=true d. ! queue ! audioconvert ! audioresample ! alsasink device=default") != std::string::npos);
+
+    const std::string playbinPipe =
+        "playbin3 uri=\"https://example.com/a.m3u8\" "
+        "video-sink=\"videoflip video-direction=90l qos=false ! videocrop name=shota_vcrop ! "
+        "kmssink name=shota_vsink plane-id=75 sync=false render-rectangle=\\\"<0,244,266,472>\\\"\" "
+        "audio-sink=\"audioconvert ! alsasink\"";
+    const std::string rewritten3 = openfalcon::rewriteGstPipelineForDevice(playbinPipe);
+    const std::string expectedTail = "sync=false\" audio-sink=\"audioconvert ! alsasink\"";
+    assert(rewritten3.size() >= expectedTail.size());
+    assert(rewritten3.compare(rewritten3.size() - expectedTail.size(), expectedTail.size(), expectedTail) == 0);
+
+    ::unsetenv("OPENFALCON_VIDEO_SINK");
+    std::printf("[PASS] testGstPipelineAppSinkRewrite\n");
+}
+
 } // namespace
 
 int main() {
@@ -550,6 +585,7 @@ int main() {
     testX3sHiddenAppsAndDesktopVisibility(baseRoot);
     testReadOnlyStockRegistryUnmodified(baseRoot);
     testGuardrailPackagePathProtection();
+    testGstPipelineAppSinkRewrite();
 
     rmTree(baseRoot);
     std::printf("ALL pkg_security_test PASSED\n");

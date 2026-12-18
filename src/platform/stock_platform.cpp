@@ -273,6 +273,7 @@ public:
                 (void)system("/usr/bin/hal-screen on >/dev/null 2>&1");
             }
             if (mProfile.supportsLeftHandMode && mWindow) {
+                migrateInvertedX7pGripHandOnce();
                 if (hasSavedGripHandPref()) {
                     seedWestonSpinStatBaseline();
                     JQuick::setCustomEnvBool("IsRightHandMode", mWindow->gripHand() == PenGripHand::Right);
@@ -281,6 +282,7 @@ public:
                 }
             }
         } else {
+            migrateInvertedX7pGripHandOnce();
             syncInitialHandedness(exportHandle);
         }
         return true;
@@ -579,6 +581,26 @@ private:
         JQuick::setIsSecondaryStartUp(true);
         JQuick::setCustomEnvBool("secondary_section_initialed", true);
         if (mWindow) mWindow->markDirty();
+    }
+
+    void migrateInvertedX7pGripHandOnce() {
+        if (mProfile.boardId != "youdao-x7pro" || !mProfile.supportsLeftHandMode || !mWindow) {
+            return;
+        }
+        if (detail::readSysConfigValue("x7p_grip_v2") == "1") {
+            return;
+        }
+        if (pollWestonSpinConfig()) {
+            detail::writeSysConfigValue("x7p_grip_v2", "1");
+            return;
+        }
+        if (hasSavedGripHandPref() && queryGripHand() == PenGripHand::Left) {
+            saveGripHand(PenGripHand::Right);
+            mWindow->setGripHand(PenGripHand::Right);
+            setActiveWindowRotated180(mWindow->isRotated180());
+            JQuick::setCustomEnvBool("IsRightHandMode", true);
+        }
+        detail::writeSysConfigValue("x7p_grip_v2", "1");
     }
 
     void seedWestonSpinStatBaseline() {

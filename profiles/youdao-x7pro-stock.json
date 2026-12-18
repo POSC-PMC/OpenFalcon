@@ -42,7 +42,7 @@
     "surfaceHeight": 280,
     "stripMode": true,
     "supportsLeftHandMode": true,
-    "gripRightRotates180": true
+    "gripRightRotates180": false
   },
   "display": {
     "drmDevice": "/dev/dri/card0",

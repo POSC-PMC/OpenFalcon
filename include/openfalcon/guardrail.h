@@ -155,7 +155,20 @@ bool isActiveWindowRotated180();
 // Patch third-party plugin ELF GOT/PLT hooks (e.g. VHAL + gst_parse_launch via dlsym) and register media cleanup callbacks.
 void installPluginMediaHooks(const std::string &pluginSoPath);
 void forceReleasePluginMediaPipelines();
+void forceReleasePluginMediaPipelinesForApp(const std::string &appId);
 std::string rewriteGstPipelineForDevice(const std::string &desc);
+
+// Shared BGRx underlay frame bridge when third-party GStreamer pipelines (e.g. shota/loli)
+// run inside an active Wayland compositor without Rockchip bottom-layer waylandsink.
+uint64_t getExternalVideoUnderlaySeq();
+bool lockExternalVideoUnderlayFrame(const uint32_t **outArgb,
+                                    int *outW,
+                                    int *outH,
+                                    int *outStrideBytes,
+                                    uint64_t *outSeq);
+void unlockExternalVideoUnderlayFrame();
+void clearExternalVideoUnderlayFrame();
+void setExternalVideoUnderlayWakeCallback(std::function<void()> cb);
 
 // Classifies a shell command string (and any referenced script file on disk) for hazardous operations.
 GuardrailVerdict classifyShellCommand(const std::string &cmd, const std::string &appId = "");

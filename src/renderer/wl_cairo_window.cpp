@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/renderer.h"
 #include "openfalcon/font_manager.h"
+#include "openfalcon/guardrail.h"
 #include "openfalcon/ime/ime_controller.h"
 #include "openfalcon/platform_config.h"
 #include "openfalcon/qrcode_gen.h"
@@ -1821,6 +1822,7 @@ bool WlCairoWindow::bootstrapSelfManagedWeston(int bufW, int bufH) {
     }
 
     mSelfWestonPid = static_cast<int>(pid);
+    mSelfManagedWestonActive = true;
     mSelfWestonRuntimeDir = runtimeDir;
     mSelfWestonSocketPath = sockPath;
 
@@ -2234,6 +2236,9 @@ bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stri
             gripHandToString(mGripHand),
             screenRotationDeg(),
             ocrStitchDirectionToString(mGripHand));
+    openfalcon::setExternalVideoUnderlayWakeCallback([this]() {
+        mDirty.store(true, std::memory_order_release);
+    });
 
 #if defined(OF_DISPLAY_KMS)
     mKms = std::make_unique<KmsDisplayBackend>();
@@ -2266,8 +2271,16 @@ bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stri
     mDirty = true;
     return true;
 #elif defined(OF_DISPLAY_WAYLAND)
+    return connectWaylandClientAndRenderer(/*allowBootstrapWeston=*/true);
+#else
+    return false;
+#endif
+}
+
+#if defined(OF_DISPLAY_WAYLAND)
+bool WlCairoWindow::connectWaylandClientAndRenderer(bool allowBootstrapWeston) {
     mDisplay = wl_display_connect(nullptr);
-    if (!mDisplay && bootstrapSelfManagedWeston(mBufW, mBufH)) {
+    if (!mDisplay && allowBootstrapWeston && bootstrapSelfManagedWeston(mBufW, mBufH)) {
         for (int attempt = 0; attempt < 5 && !mDisplay; ++attempt) {
             mDisplay = wl_display_connect(nullptr);
             if (!mDisplay) usleep(30000);
@@ -2288,7 +2301,8 @@ bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stri
     if (!mCompositor || !mWmBase) {
         fprintf(stderr, "[OpenFalcon] Missing Wayland globals (compositor=%p shm=%p wm_base=%p)\n",
                 (void *)mCompositor, (void *)mShm, (void *)mWmBase);
-        shutdown();
+        disconnectWaylandClientOnly();
+        stopSelfManagedWeston();
         return false;
     }
 
@@ -2296,6 +2310,7 @@ bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stri
         initWaylandEvdevFallback();
     }
 
+    mConfigured = false;
     mSurface = wl_compositor_create_surface(mCompositor);
     mXdgSurface = xdg_wm_base_get_xdg_surface(mWmBase, mSurface);
     xdg_surface_add_listener(mXdgSurface, &kXdgSurfaceListener, this);
@@ -2308,15 +2323,19 @@ bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stri
         xdg_toplevel_set_fullscreen(mXdgToplevel, nullptr);
     }
 
-    // Mark entire surface opaque so Weston skips alpha blending
     struct wl_region *region = wl_compositor_create_region(mCompositor);
     wl_region_add(region, 0, 0, mBufW, mBufH);
     wl_surface_set_opaque_region(mSurface, region);
     wl_region_destroy(region);
+    mOpaqueRegionSig = "full";
 
     wl_surface_commit(mSurface);
     while (!mConfigured && wl_display_roundtrip(mDisplay) != -1) {}
-    if (!mConfigured) return false;
+    if (!mConfigured) {
+        disconnectWaylandClientOnly();
+        stopSelfManagedWeston();
+        return false;
+    }
 
     mGlRenderer = std::make_unique<Gles2Renderer>();
     if (!mGlRenderer->init(mDisplay, mSurface, mBufW, mBufH)) {
@@ -2324,17 +2343,67 @@ bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stri
         if (!mShm ||
             !createShmBuffer(mBuffers[0], mBufW, mBufH) ||
             !createShmBuffer(mBuffers[1], mBufW, mBufH)) {
+            disconnectWaylandClientOnly();
+            stopSelfManagedWeston();
             return false;
         }
         fprintf(stderr, "[OpenFalcon] Using software Cairo-SHM renderer (%dx%d)\n", mBufW, mBufH);
+    } else if (!mWorkspaceDir.empty()) {
+        mGlRenderer->setWorkspaceDir(mWorkspaceDir);
     }
+    mDirty = true;
     return true;
-#else
-    return false;
-#endif
 }
 
+void WlCairoWindow::disconnectWaylandClientOnly() {
+    if (mFrameCallback) {
+        wl_callback_destroy(mFrameCallback);
+        mFrameCallback = nullptr;
+    }
+    mFrameCallbackPending = false;
+    if (mGlRenderer) {
+        mGlRenderer->shutdown();
+        mGlRenderer.reset();
+    }
+    destroyShmBuffer(mBuffers[0]);
+    destroyShmBuffer(mBuffers[1]);
+    mCurBuf = 0;
+    if (mTouch) { wl_touch_destroy(mTouch); mTouch = nullptr; }
+    if (mPointer) { wl_pointer_destroy(mPointer); mPointer = nullptr; }
+    if (mSeat) { wl_seat_destroy(mSeat); mSeat = nullptr; }
+    if (mXdgToplevel) { xdg_toplevel_destroy(mXdgToplevel); mXdgToplevel = nullptr; }
+    if (mXdgSurface) { xdg_surface_destroy(mXdgSurface); mXdgSurface = nullptr; }
+    if (mSurface) { wl_surface_destroy(mSurface); mSurface = nullptr; }
+    if (mWmBase) { xdg_wm_base_destroy(mWmBase); mWmBase = nullptr; }
+    if (mShm) { wl_shm_destroy(mShm); mShm = nullptr; }
+    if (mCompositor) { wl_compositor_destroy(mCompositor); mCompositor = nullptr; }
+    if (mRegistry) { wl_registry_destroy(mRegistry); mRegistry = nullptr; }
+    if (mDisplay) { wl_display_disconnect(mDisplay); mDisplay = nullptr; }
+    mOpaqueRegionSig = "full";
+    mConfigured = false;
+}
+
+bool WlCairoWindow::rebindSelfManagedWeston() {
+    if (!mSelfManagedWestonActive && mSelfWestonPid <= 0) {
+        return false;
+    }
+    mLastWestonRebindMs = monotonicMs();
+    disconnectWaylandClientOnly();
+    stopSelfManagedWeston();
+    if (!connectWaylandClientAndRenderer(/*allowBootstrapWeston=*/true)) {
+        fprintf(stderr, "[OpenFalcon/Weston] Rebind failed\n");
+        return false;
+    }
+    mLastPresentMs = 0;
+    mDirty = true;
+    fprintf(stderr, "[OpenFalcon/Weston] Rebound self-managed compositor pid=%d\n", mSelfWestonPid);
+    return true;
+}
+#endif
+
 void WlCairoWindow::shutdown() {
+    openfalcon::setExternalVideoUnderlayWakeCallback(nullptr);
+    openfalcon::clearExternalVideoUnderlayFrame();
 #if !defined(OF_DISPLAY_SHM_PROXY)
     shutdownHostVfb();
 #endif
@@ -2349,30 +2418,10 @@ void WlCairoWindow::shutdown() {
         mShmProxy.reset();
     }
 #elif defined(OF_DISPLAY_WAYLAND)
-    if (mFrameCallback) {
-        wl_callback_destroy(mFrameCallback);
-        mFrameCallback = nullptr;
-    }
-    mFrameCallbackPending = false;
-    if (mGlRenderer) {
-        mGlRenderer->shutdown();
-        mGlRenderer.reset();
-    }
-    destroyShmBuffer(mBuffers[0]);
-    destroyShmBuffer(mBuffers[1]);
-    if (mTouch) { wl_touch_destroy(mTouch); mTouch = nullptr; }
-    if (mPointer) { wl_pointer_destroy(mPointer); mPointer = nullptr; }
-    if (mSeat) { wl_seat_destroy(mSeat); mSeat = nullptr; }
-    if (mXdgToplevel) { xdg_toplevel_destroy(mXdgToplevel); mXdgToplevel = nullptr; }
-    if (mXdgSurface) { xdg_surface_destroy(mXdgSurface); mXdgSurface = nullptr; }
-    if (mSurface) { wl_surface_destroy(mSurface); mSurface = nullptr; }
-    if (mWmBase) { xdg_wm_base_destroy(mWmBase); mWmBase = nullptr; }
-    if (mShm) { wl_shm_destroy(mShm); mShm = nullptr; }
-    if (mCompositor) { wl_compositor_destroy(mCompositor); mCompositor = nullptr; }
-    if (mRegistry) { wl_registry_destroy(mRegistry); mRegistry = nullptr; }
-    if (mDisplay) { wl_display_disconnect(mDisplay); mDisplay = nullptr; }
+    disconnectWaylandClientOnly();
     closeWaylandEvdevFallback();
     stopSelfManagedWeston();
+    mSelfManagedWestonActive = false;
 #endif
     clearScaledSprites();
     if (mMeasureCr) {
@@ -2594,6 +2643,24 @@ void WlCairoWindow::setScreenPower(bool on) {
 #endif
 }
 
+void WlCairoWindow::onDisplayHardwareWoke() {
+#if defined(OF_DISPLAY_WAYLAND)
+    setScreenPower(true);
+    if (!mTouch) {
+        closeWaylandEvdevFallback();
+        initWaylandEvdevFallback();
+    }
+    if (mSelfManagedWestonActive || mSelfWestonPid > 0) {
+        (void)rebindSelfManagedWeston();
+    } else {
+        mDirty = true;
+    }
+#else
+    setScreenPower(true);
+    mDirty = true;
+#endif
+}
+
 void WlCairoWindow::setAppWorkspace(const std::string &workspaceDir,
                                     const std::string &dataDir,
                                     const std::string &appId) {
@@ -2692,6 +2759,53 @@ int64_t WlCairoWindow::checkTimers(int64_t nowMs) {
         mergeWait(33);
     }
 #endif
+#if defined(OF_DISPLAY_WAYLAND)
+    if (mSelfManagedWestonActive || mSelfWestonPid > 0) {
+        const bool canRecover = !mWlScreenPowerOff &&
+                                (mLastWestonRebindMs == 0 || (nowMs - mLastWestonRebindMs) >= 3000);
+        bool deadCompositor = false;
+        if (mSelfWestonPid > 0) {
+            int wst = 0;
+            pid_t wr = waitpid(static_cast<pid_t>(mSelfWestonPid), &wst, WNOHANG);
+            if (wr == static_cast<pid_t>(mSelfWestonPid) || (wr < 0 && errno == ECHILD)) {
+                mSelfWestonPid = -1;
+                deadCompositor = true;
+            }
+        } else if (mSelfManagedWestonActive) {
+            deadCompositor = true;
+        }
+        bool stalledFrame = false;
+        if (!deadCompositor && canRecover && mFrameCallbackPending && mLastPresentMs > 0) {
+            const int64_t pendingMs = nowMs - mLastPresentMs;
+            if (pendingMs >= 900) {
+                const auto &prof = activeDeviceProfile();
+                const std::string blTxt = prof.hal.backlightPath.empty()
+                                              ? std::string()
+                                              : readSmallSysfsText(prof.hal.backlightPath.c_str());
+                const int blVal = !blTxt.empty() ? std::atoi(blTxt.c_str()) : 1;
+                if (blVal > 0) {
+                    stalledFrame = true;
+                }
+            } else {
+                mergeWait(900 - pendingMs);
+            }
+        }
+        if (canRecover && (deadCompositor || stalledFrame)) {
+            fprintf(stderr, "[OpenFalcon/Weston] Recovering %s compositor...\n",
+                    deadCompositor ? "exited" : "wedged");
+            (void)rebindSelfManagedWeston();
+            return 0;
+        }
+    }
+#endif
+    const uint64_t extVidSeq = openfalcon::getExternalVideoUnderlaySeq();
+    if (extVidSeq != mLastExternalVideoSeq) {
+        mLastExternalVideoSeq = extVidSeq;
+        mDirty.store(true, std::memory_order_release);
+    }
+    if (extVidSeq != 0) {
+        mergeWait(33);
+    }
     return nextWait;
 }
 
@@ -3742,11 +3856,38 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
             }
         }
     } else if (node->tag == "hole") {
-        cairo_save(cr);
-        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
-        cairo_rectangle(cr, 0.0, 0.0, box.w, box.h);
-        cairo_fill(cr);
-        cairo_restore(cr);
+        const uint32_t *vidPx = nullptr;
+        int vw = 0, vh = 0, vstride = 0;
+        uint64_t vseq = 0;
+        if (openfalcon::lockExternalVideoUnderlayFrame(&vidPx, &vw, &vh, &vstride, &vseq)) {
+            cairo_save(cr);
+            cairo_rectangle(cr, 0.0, 0.0, box.w, box.h);
+            cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
+            cairo_fill_preserve(cr);
+            cairo_clip(cr);
+            cairo_surface_t *vsuf = cairo_image_surface_create_for_data(
+                reinterpret_cast<unsigned char *>(const_cast<uint32_t *>(vidPx)),
+                CAIRO_FORMAT_ARGB32, vw, vh, vstride);
+            if (vsuf && cairo_surface_status(vsuf) == CAIRO_STATUS_SUCCESS && vw > 0 && vh > 0) {
+                double sc = std::min(box.w / static_cast<double>(vw),
+                                     box.h / static_cast<double>(vh));
+                double dx = (box.w - vw * sc) * 0.5;
+                double dy = (box.h - vh * sc) * 0.5;
+                cairo_translate(cr, dx, dy);
+                cairo_scale(cr, sc, sc);
+                cairo_set_source_surface(cr, vsuf, 0.0, 0.0);
+                cairo_paint(cr);
+            }
+            if (vsuf) cairo_surface_destroy(vsuf);
+            cairo_restore(cr);
+            openfalcon::unlockExternalVideoUnderlayFrame();
+        } else {
+            cairo_save(cr);
+            cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+            cairo_rectangle(cr, 0.0, 0.0, box.w, box.h);
+            cairo_fill(cr);
+            cairo_restore(cr);
+        }
     } else if ((node->tag == "canvas" || node->tag == "video") && node->canvasSurface) {
         int cw = cairo_image_surface_get_width(node->canvasSurface);
         int ch = cairo_image_surface_get_height(node->canvasSurface);
@@ -5128,7 +5269,7 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
     mLastPresentMs = monotonicMs();
     mDirty = false;
 #elif defined(OF_DISPLAY_WAYLAND)
-    if (!mConfigured || !mSurface) return;
+    if (!mConfigured || !mSurface || !mDisplay || mWlScreenPowerOff) return;
 
     auto syncOpaqueRegionForHoles = [&]() {
         if (!mCompositor || !mSurface) return;
@@ -5162,7 +5303,7 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
                 self(self, ch, x - n->scrollX, y - n->scrollY);
             }
         };
-        if (!mPowerMenu.active && !isImeActive()) {
+        if (!mPowerMenu.active && !isImeActive() && openfalcon::getExternalVideoUnderlaySeq() == 0) {
             const bool overlayCoversAll = (mSlideOverlay.root != nullptr && mSlideOverlay.offsetY >= -0.5f);
             if (root && !overlayCoversAll) {
                 computeFlexLayout(root, static_cast<float>(mLogicalW), static_cast<float>(mLogicalH), mMeasureCr);

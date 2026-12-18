@@ -118,6 +118,7 @@ public:
     void processPollEvents(const std::vector<struct pollfd> &pfds, size_t startIdx);
     int64_t checkTouchTimers(int64_t nowMs);
     void setScreenPower(bool on);
+    void onDisplayHardwareWoke();
 
     void setAppWorkspace(const std::string &workspaceDir,
                          const std::string &dataDir = "",
@@ -134,6 +135,13 @@ public:
 
     void markDirty() { mDirty.store(true, std::memory_order_release); }
     bool isDirty() const { return mDirty.load(std::memory_order_acquire); }
+    bool isSelfManagedWestonActive() const {
+#if defined(OF_DISPLAY_WAYLAND)
+        return mSelfManagedWestonActive;
+#else
+        return false;
+#endif
+    }
 
     void showToast(const std::string &msg, int64_t durationMs = 2200);
     void clearToast();
@@ -264,6 +272,9 @@ public:
 
 private:
 #if defined(OF_DISPLAY_WAYLAND)
+    bool connectWaylandClientAndRenderer(bool allowBootstrapWeston);
+    void disconnectWaylandClientOnly();
+    bool rebindSelfManagedWeston();
     bool createShmBuffer(ShmBuffer &buf, int w, int h);
     void destroyShmBuffer(ShmBuffer &buf);
     bool bootstrapSelfManagedWeston(int bufW, int bufH);
@@ -392,6 +403,8 @@ private:
     int64_t mLastShmFrameUs = 0;
     std::unique_ptr<Gles2Renderer> mGlRenderer;
     int mSelfWestonPid = -1;
+    bool mSelfManagedWestonActive = false;
+    int64_t mLastWestonRebindMs = 0;
     std::string mSelfWestonRuntimeDir;
     std::string mSelfWestonSocketPath;
     int mWlEvdevFd = -1;
@@ -516,6 +529,7 @@ private:
         int pressedIdx = -1; // >=0 card index, -2 cancel, -3 always
         IntentChooserCallback cb;
     } mIntentChooser;
+    uint64_t mLastExternalVideoSeq = 0;
 };
 
 } // namespace openfalcon

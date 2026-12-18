@@ -4023,7 +4023,7 @@ public:
     openfalcon::AppOpenFalconManifest loadManifestForApp(const std::string &appId, std::string *outPkgDir = nullptr) {
         if (outPkgDir) outPkgDir->clear();
         if (appId.empty()) return {};
-        if (appId == "openpen-home" || appId == "openfalcon-sysui") {
+        if (appId == "openpen-home" || appId == "openfalcon-sysui" || appId == "openfalcon-video") {
             std::string bdir = resolveBuiltinAppDir(appId);
             if (outPkgDir) *outPkgDir = bdir;
             return bdir.empty() ? openfalcon::AppOpenFalconManifest{} : openfalcon::parseAppOpenFalconManifest(bdir);
@@ -4608,6 +4608,7 @@ public:
             mBackgroundSessions.pop_back();
             destroySession(std::move(bg));
         }
+        openfalcon::forceReleasePluginMediaPipelines();
 #if !defined(OF_DISPLAY_SHM_PROXY)
         if (mStockSidecar) {
             mStockSidecar->shutdown();
@@ -5029,7 +5030,7 @@ public:
             openfalcon::reloadStockPackageBridge();
         }
         std::string builtinDir;
-        if (appId == "openpen-home" || appId == "openfalcon-sysui") {
+        if (appId == "openpen-home" || appId == "openfalcon-sysui" || appId == "openfalcon-video") {
             builtinDir = resolveBuiltinAppDir(appId);
         }
         if (!builtinDir.empty()) {
@@ -5037,12 +5038,25 @@ public:
         } else {
             openfalcon::MiniAppInfo info;
             if (!findAppFast(appId, info) || info.pkgDir.empty()) {
-                fprintf(stderr, "[OpenFalcon] App not found: %s\n", appId.c_str());
-                mWindow.showToast("未找到应用: " + appId);
-                return false;
+                if (appId == "8001661999525016") {
+                    std::string fallbackVideoDir = resolveBuiltinAppDir("openfalcon-video");
+                    if (!fallbackVideoDir.empty()) {
+                        fprintf(stderr,
+                                "[OpenFalcon] Stock system player '%s' missing on disk; falling back to 'openfalcon-video'\n",
+                                appId.c_str());
+                        appId = "openfalcon-video";
+                        workspaceDir = fallbackVideoDir;
+                    }
+                }
+                if (workspaceDir.empty()) {
+                    fprintf(stderr, "[OpenFalcon] App not found: %s\n", appId.c_str());
+                    mWindow.showToast("未找到应用: " + appId);
+                    return false;
+                }
+            } else {
+                appId = info.appid;
+                workspaceDir = info.pkgDir;
             }
-            appId = info.appid;
-            workspaceDir = info.pkgDir;
         }
 
         if (mWindow.isImeActive()) mWindow.closeIme("", false);
@@ -6065,7 +6079,24 @@ public:
                                         wantStock = shouldRouteAppToStockSidecar(
                                             navApp, "", openfalcon::AppOpenFalconManifest{});
                                     }
-                                    if (!wantStock) {
+                                    if (!mProfile.stockHomeAppId.empty() && navApp == mProfile.stockHomeAppId &&
+                                        mSession && mSession->isStockSidecarProxy &&
+                                        mCurrentAppId != mProfile.stockHomeAppId &&
+                                        !mAppBackStack.empty() && mAppBackStack.back() != mProfile.stockHomeAppId) {
+                                        if (mStockSidecar) {
+                                            mStockSidecar->sendLifecycleShow(false);
+                                            if (mStockSidecarHiddenSinceMs == 0) {
+                                                mStockSidecarHiddenSinceMs = monotonicNowMs();
+                                            }
+                                        }
+                                        std::string prevApp = popPreviousAppOrHome();
+                                        fprintf(stderr,
+                                                "[OpenFalcon] Stock app '%s' finished to stock home; returning to '%s'\n",
+                                                mCurrentAppId.c_str(), prevApp.c_str());
+                                        launchApp(prevApp, "index",
+                                                  /*forceCloseCurrent=*/true,
+                                                  /*recordBackStack=*/false);
+                                    } else if (!wantStock) {
                                         if (mStockSidecar) {
                                             mStockSidecar->sendCloseStockApp(navApp, true);
                                             mStockSidecar->sendLifecycleShow(false);
@@ -6929,7 +6960,7 @@ private:
             openfalcon::reloadStockPackageBridge();
         }
         std::string builtinDir;
-        if (appId == "openpen-home" || appId == "openfalcon-sysui") {
+        if (appId == "openpen-home" || appId == "openfalcon-sysui" || appId == "openfalcon-video") {
             builtinDir = resolveBuiltinAppDir(appId);
         }
         if (!builtinDir.empty()) {
@@ -9107,10 +9138,18 @@ private:
         scheduleDeferredLaunchCleanup();
     }
 
+    bool isVideoProxyOwnerPinned(const std::string &id) const {
+        if (id.empty() || mLastNativePluginAppId.empty() || id != mLastNativePluginAppId) return false;
+        if (mCurrentAppId == "8001661999525016" || mCurrentAppId == "openfalcon-video") return true;
+        return std::find(mAppBackStack.begin(), mAppBackStack.end(), "8001661999525016") != mAppBackStack.end() ||
+               std::find(mAppBackStack.begin(), mAppBackStack.end(), "openfalcon-video") != mAppBackStack.end();
+    }
+
     bool isSessionPinnedFromEviction(const std::string &id) const {
         if (id.empty()) return false;
         if (isProtectedResidentApp(id)) return true;
         if (isAppPlayingAudio(id)) return true;
+        if (isVideoProxyOwnerPinned(id)) return true;
         return std::find(mAppBackStack.begin(), mAppBackStack.end(), id) != mAppBackStack.end();
     }
 
@@ -9153,6 +9192,7 @@ private:
                 const auto &s = mBackgroundSessions[i];
                 if (!s) continue;
                 if (isProtectedResidentApp(s->appId)) continue;
+                if (isVideoProxyOwnerPinned(s->appId)) continue;
                 if (std::find(mAppBackStack.begin(), mAppBackStack.end(), s->appId) != mAppBackStack.end()) {
                     continue;
                 }
@@ -9202,6 +9242,7 @@ private:
                 const auto &s = mBackgroundSessions[i];
                 if (!s) continue;
                 if (isProtectedResidentApp(s->appId)) continue;
+                if (isVideoProxyOwnerPinned(s->appId)) continue;
                 if (!mHomeAppId.empty() && s->appId == mHomeAppId) continue;
                 if (isAppPlayingAudio(s->appId)) continue;
                 if (!mAppBackStack.empty() && s->appId == mAppBackStack.back()) continue;
@@ -9260,7 +9301,9 @@ private:
             JQuick::notifyAppLifecycle(JQuick::LifecycleOnDestroy, s->appId);
         }
         terminateOrphanAppProcesses(s->workspaceDir);
-        openfalcon::forceReleasePluginMediaPipelines();
+        if (!s->appId.empty()) {
+            openfalcon::forceReleasePluginMediaPipelinesForApp(s->appId);
+        }
         (void)openfalcon::reapStrayInputGrabs("session_destroy");
         const bool usedExternalCMod = s->domBridge && s->domBridge->usedExternalCModule();
         if (s->domBridge) {
@@ -12223,7 +12266,8 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
                                       const openfalcon::AppOpenFalconManifest &ofManifest) {
         if (!mProfile.quirks.useStockFalconSidecar || mIsSubEngine || appId.empty()) return false;
         const bool isOfExclusive =
-            (appId == "openpen-home" || appId == "openfalcon-sysui" || appId == "8080261207849201" ||
+            (appId == "openpen-home" || appId == "openfalcon-sysui" || appId == "openfalcon-video" ||
+             appId == "8080261207849201" ||
              workspaceDir.find("/openfalcon/") != std::string::npos ||
              !ofManifest.runtime.empty() ||
              openfalcon::isOpenFalconExclusiveManifest(appId, workspaceDir) ||
@@ -12241,6 +12285,56 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
             (subCand.kind == SubEngineKind::Compat32Uclibc ||
              subCand.kind == SubEngineKind::Compat32Glibc ||
              subCand.kind == SubEngineKind::Compat64Glibc);
+
+        // Third-party native CModule video players (shota / loli / VideoBridge) rely on
+        // OpenFalcon Host's VHAL + gst_parse_launch plugin hooks (waylandsink/kmssink/appsink);
+        // route them directly to OpenFalcon Host unless the user explicitly forced StockSidecar.
+        if (!isSystemPreset &&
+            openfalcon::getAppRuntimePolicyOverride(appId).engine == openfalcon::AppEngineChoice::Auto) {
+            auto hasThirdPartyNativeVideoPlugin = [](const std::string &wsDir) -> bool {
+                static std::mutex sCacheMu;
+                static std::unordered_map<std::string, bool> sCache;
+                if (wsDir.empty()) return false;
+                {
+                    std::lock_guard<std::mutex> lk(sCacheMu);
+                    auto it = sCache.find(wsDir);
+                    if (it != sCache.end()) return it->second;
+                }
+                auto scanFile = [](const std::string &p) -> bool {
+                    std::ifstream ifs(p, std::ios::binary);
+                    if (!ifs.is_open()) return false;
+                    std::string buf((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                    return buf.find("VideoBridge") != std::string::npos ||
+                           buf.find("shota_vsink") != std::string::npos ||
+                           buf.find("gst_parse_launch") != std::string::npos;
+                };
+                bool hit = false;
+                for (const char *sub : {"", "/lib", "/libs", "/assets", "/assets/lib", "/plugins"}) {
+                    std::string d = wsDir + sub;
+                    DIR *dir = ::opendir(d.c_str());
+                    if (!dir) continue;
+                    struct dirent *ent = nullptr;
+                    while ((ent = ::readdir(dir)) != nullptr) {
+                        std::string nm(ent->d_name);
+                        if (nm.size() > 3 && nm.compare(nm.size() - 3, 3, ".so") == 0) {
+                            if (scanFile(d + "/" + nm)) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                    }
+                    ::closedir(dir);
+                    if (hit) break;
+                }
+                std::lock_guard<std::mutex> lk(sCacheMu);
+                sCache[wsDir] = hit;
+                return hit;
+            };
+            if (hasThirdPartyNativeVideoPlugin(workspaceDir)) {
+                return false;
+            }
+        }
+
         return openfalcon::resolveEffectiveEngine(
                    appId, isSystemPreset, isOfExclusive, requiresCompatSubEngine, true) ==
                openfalcon::AppEngineChoice::StockSidecar;
