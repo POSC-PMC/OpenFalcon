@@ -24,6 +24,7 @@
    - 已有常用 `.i64` 缓存：
      - `build/ida-cache/x6p_rk3562_libfalcon.i64`（RK3562 X6 Pro，`aarch64` glibc 2.36，`WLNativeWindow` + `xdg_wm_base`）
      - `build/ida-cache/x7p_y02_1_libfalcon.i64`（RK3562 X7 Pro，`aarch64` glibc 2.36，`DRMNativeWindow`）
+     - `build/ida-cache/x7_orange_libfalcon.i64`（RK3562 X7，`orange_platform`，`aarch64` glibc 2.36，`DRMNativeWindow` + `hyn_ts` `tp_xoffset=113`）
 
 ---
 
@@ -85,6 +86,14 @@
 
 ---
 
+## 三（附）、X7 (`orange_platform`) `greenui::DRMNativeWindow` 逆向细节
+
+来自 `build/ida-cache/x7_orange_libfalcon.i64`（`greenui::NativeWindow::create @ 0x2c9da0`、`greenui::winInputLoop @ 0x2cbeb0`、`greenui::DRMNativeWindow::drmPushBuffer @ 0x2c7930`）：
+- **显示物理与逻辑条带几何**：物理 DRM 面板为 `480x960`，`/etc/miniapp/resources/cfg.json` 配置逻辑视口 `960x266`、`xoffset=0, yoffset=107, direction=270`；`DRMNativeWindow::software_rotate` 将 `960x266` 旋转并写入 `480x960` FB 的对应条带偏移区，再通过 `drmModeSetPlane(0, 0, 480, 960)` 提交扫描输出。
+- **触控坐标契约**：触摸芯片 `/dev/input/by-path/hyn_ts` 上报原始 `ABS_MT_POSITION_X` `[0..480]`、`ABS_MT_POSITION_Y` `[0..960]`（`tp_direction=270, tp_xoffset=113, tp_yoffset=0`）。`winInputLoop` 读取 `EV_ABS` 后先执行 `(rawX - _tp_xoffset)` 与 `(rawY - _tp_yoffset)`，再在 `tp_direction == 270` 分支下映射为 `x_logical = logicalW - (rawY - tp_yoffset) - 1`、`y_logical = rawX - tp_xoffset`。因此 `libof_stock_sidecar.so` 在 `SidecarDisplayMode::DrmEvdev` 下通过环境变量 `OPENFALCON_STOCK_TP_XOFFSET=113`、`OPENFALCON_STOCK_YOFFSET=107` 与 `480x960` 虚拟 DRM 缓冲即可与原厂引擎完全对齐。
+
+---
+
 ## 四、其他 Sidecar Hook 校验要点
 
 适配新机型前，建议用 `nm -D build/<model>-stock-cache/syslibs/libfalcon.so` 确认以下符号签名完全一致：
@@ -100,7 +109,7 @@
 
 ## 五、远程真机调试防休眠手段
 
-有道 Buildroot 词典笔由 `/etc/input-event-daemon.conf` 触发定时休眠（典型阈值：`30s` 调暗 -> `60s` 灭屏降频 -> `600s` 执行 `/usr/bin/system_sleep_wakeup` 断 Wi-Fi 并进深休眠）。远程 `of-ctl` 排障期间避免失联与触控休眠的方式：
+有道 Buildroot 词典笔由 `/etc/input-event-daemon.conf` 触发定时休眠（不同机型阈值不同，例如部分机型为 `30s -> 60s -> 600s`，X7 为 `570s` 调暗 -> `600s` `hal-screen off` -> `1200s` 执行 `/usr/bin/system_sleep_wakeup`）。远程 `of-ctl` 排障期间避免失联与触控休眠的方式：
 1. 续期远程配对会话：
    ```bash
    ./target/release/of-ctl renew <6位码> 14400

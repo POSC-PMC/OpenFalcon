@@ -1500,12 +1500,42 @@ std::string readSmallSysfsText(const char *path) {
     return trimAsciiWhitespace(std::string(buf));
 }
 
+std::string readDtSmallText(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return {};
+    char buf[256]{};
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return {};
+    for (ssize_t i = 0; i < n; ++i) {
+        if (buf[i] == '\0') buf[i] = ' ';
+    }
+    buf[n] = '\0';
+    return trimAsciiWhitespace(std::string(buf));
+}
+
+bool isDtGpuNodeAvailable() {
+    if (access("/proc/device-tree/gpu@ff320000", F_OK) != 0) {
+        return true;
+    }
+    std::string status = readDtSmallText("/proc/device-tree/gpu@ff320000/status");
+    if (status.empty()) {
+        return true;
+    }
+    return status == "okay" || status == "ok";
+}
+
 bool isLowerHex16(const std::string &s) {
     if (s.size() != 16) return false;
     for (char c : s) {
         if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
     }
     return true;
+}
+
+bool isKernelModuleLoaded(const char *modName) {
+    if (!modName || !modName[0]) return false;
+    return access((std::string("/sys/module/") + modName).c_str(), F_OK) == 0;
 }
 
 bool loadKernelModuleFile(const std::string &koPath, const char *params, const char *modName) {
@@ -1517,13 +1547,16 @@ bool loadKernelModuleFile(const std::string &koPath, const char *params, const c
     int rc = static_cast<int>(syscall(SYS_finit_module, fd, params ? params : "", 0));
     int err = errno;
     close(fd);
-    if (rc != 0 && err != EEXIST) {
+    if (rc != 0 && err == EEXIST && isKernelModuleLoaded(modName)) {
+        fprintf(stderr, "[OpenFalcon/GPU] Loaded kernel module %s (already loaded)\n", modName);
+        return true;
+    }
+    if (rc != 0) {
         fprintf(stderr, "[OpenFalcon/GPU] finit_module(%s, '%s') failed: %s\n",
                 modName, params ? params : "", strerror(err));
         return false;
     }
-    fprintf(stderr, "[OpenFalcon/GPU] Loaded kernel module %s%s\n",
-            modName, (rc != 0 && err == EEXIST) ? " (already loaded)" : "");
+    fprintf(stderr, "[OpenFalcon/GPU] Loaded kernel module %s\n", modName);
     return true;
 }
 
@@ -1701,10 +1734,19 @@ bool WlCairoWindow::bootstrapSelfManagedWeston(int bufW, int bufH) {
             }
         }
         std::string trial = "6f70656e66616c63";
-        if (access("/sys/module/pen_gpu_platform", F_OK) != 0) {
-            std::string platParams = "admit_enabled=1 trial=" + trial;
-            if (!loadKernelModuleFile(modDir + "/pen_gpu_platform.ko", platParams.c_str(), "pen_gpu_platform")) {
-                return false;
+        if (!isKernelModuleLoaded("pen_gpu_platform")) {
+            const bool hasGpuPlatformDev = (access("/sys/bus/platform/devices/ff320000.gpu", F_OK) == 0);
+            const bool preferAdmitEnabled = isDtGpuNodeAvailable() || hasGpuPlatformDev;
+            const char *primaryAdmit = preferAdmitEnabled ? "admit_enabled=1" : "admit_disabled=1";
+            const char *fallbackAdmit = preferAdmitEnabled ? "admit_disabled=1" : "admit_enabled=1";
+            std::string primaryParams = std::string(primaryAdmit) + " trial=" + trial;
+            if (!loadKernelModuleFile(modDir + "/pen_gpu_platform.ko", primaryParams.c_str(), "pen_gpu_platform")) {
+                if (!isKernelModuleLoaded("pen_gpu_platform")) {
+                    std::string fallbackParams = std::string(fallbackAdmit) + " trial=" + trial;
+                    if (!loadKernelModuleFile(modDir + "/pen_gpu_platform.ko", fallbackParams.c_str(), "pen_gpu_platform")) {
+                        return false;
+                    }
+                }
             }
         } else {
             std::string ov = readSmallSysfsText("/sys/bus/platform/devices/ff320000.gpu/driver_override");
@@ -1713,6 +1755,11 @@ bool WlCairoWindow::bootstrapSelfManagedWeston(int bufW, int bufH) {
                 std::string tok = ov.substr(prefix.size());
                 if (isLowerHex16(tok)) {
                     trial = tok;
+                }
+            } else {
+                std::string paramTrial = readSmallSysfsText("/sys/module/pen_gpu_platform/parameters/trial");
+                if (isLowerHex16(paramTrial)) {
+                    trial = paramTrial;
                 }
             }
         }
