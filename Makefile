@@ -325,6 +325,7 @@ check:
 	@./build/host/profile_matrix_test
 	@./build/host/jsfm_bootstrap_test
 	@./build/host/lifecycle_policy_test
+	@./build/host/display_power_test
 
 clean:
 	rm -rf build

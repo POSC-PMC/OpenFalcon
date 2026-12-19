@@ -180,9 +180,10 @@ public:
                 // Ensure fresh frame and hardware wake when a key wakes DSI/DPI panel from DPMS Off
                 if (DeviceHalHub::instance().isScreenOff()) {
                     DeviceHalHub::instance().setScreenOff(false);
+                } else {
+                    g_stockWin->setScreenPower(true);
+                    g_stockWin->markDirty();
                 }
-                g_stockWin->setScreenPower(true);
-                g_stockWin->markDirty();
             }
             // Return false so YKeyEventTranslator forwards Power, Home, and Head keys to YButtonEventModule
             return false;

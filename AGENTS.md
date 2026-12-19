@@ -16,7 +16,7 @@
 | `src/layout/` | Flexbox 布局与富文本 (`flexbox.cpp`, `richtext.cpp`) |
 | `src/renderer/` | `wl_gles_renderer.cpp`、`wl_cairo_window.cpp` (5.2k LOC，**三后端共用编译**)、`kms_display.cpp`、`shm_proxy_display.cpp`、`font_manager.cpp` |
 | `src/platform/` | 拆分后的平台模块：`device_profile.cpp` (1.2k LOC)、`runtime_env.cpp`（统一 `RuntimeEnvConfig`）、`self_weston_supervisor.cpp` (549 LOC，RK3562 Mali `.ko` & Weston)、`vfs_storage.cpp`、`app_manifest.cpp`、`runtime_capabilities.cpp`、`shell_prefs.cpp`、`edge_gesture.cpp`、`profile_matrix_test.cpp`、`glibc_229_compat.cpp` |
-| `src/hal/` | `device_hal.cpp`、`host_audio_mixer.cpp`、`alsa_pcm_ofshm.c` |
+| `src/hal/` | `device_hal.cpp`、`hal_display_power.cpp`（背光/亮灭屏/DPMS 门控/触摸唤醒/Wi-Fi 自愈）、`device_hal_internal.h`、`display_power_test.cpp`、`host_audio_mixer.cpp`、`alsa_pcm_ofshm.c` |
 | `src/ime/` | 拼音输入法引擎、绘制、LocalSend 接收与单测 (`ime_engine_test.cpp`) |
 | `src/ipc/` | `.amr` 包管理 (`pkg_manager.cpp`) 与安全/覆盖单测 (`pkg_security_test.cpp`) |
 | `src/jsapi/` | `jsapi_internal.h`、`jsapi_fs_storage.cpp` (1.0k)、`jsapi_crypto_zip_sqlite.cpp` (1.3k)、`jsapi_http_ws.cpp` (2.4k)、`system_jsapis.cpp` (7.5k LOC) |
@@ -66,12 +66,12 @@ make addon-mpv-v1-pack          # mpv 硬件/软件视频解码扩展包
 
 ## 4. 改完代码后的强制最小验证与诊断
 
-任何 C++ 运行时修改提交前，必须通过 Host 构建与 **6 套单测**（或在根仓执行 `make check` 联动契约校验与 Hub Rust 测试）：
+任何 C++ 运行时修改提交前，必须通过 Host 构建与 **7 套单测**（或在根仓执行 `make check` 联动契约校验与 Hub Rust 测试）：
 
 ```bash
-make check                      # 构建 build/host 并运行全部 6 套单测：
+make check                      # 构建 build/host 并运行全部 7 套单测：
 # ime_engine_test / touch_filter_test / pkg_security_test /
-# profile_matrix_test / jsfm_bootstrap_test / lifecycle_policy_test
+# profile_matrix_test / jsfm_bootstrap_test / lifecycle_policy_test / display_power_test
 
 # 诊断生效设备配置、能力枚举、resolutionTrace 溯源与活跃环境变量
 miniapp_cli profile-diag        # 对应运行时 HTTP 端点 /profile-diag

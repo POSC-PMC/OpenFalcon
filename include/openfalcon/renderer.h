@@ -408,6 +408,10 @@ private:
     int64_t mLastWestonRebindMs = 0;
     std::string mSelfWestonRuntimeDir;
     std::string mSelfWestonSocketPath;
+    std::string mSelfWestonDrmDpmsPath;
+    int64_t mDpmsWaitStartMs = 0;
+    bool mWakeFrameProbeArmed = false;
+    int64_t mWakeFrameProbeDeadlineMs = 0;
     int mWlEvdevFd = -1;
     int mWlEvdevMinX = 0;
     int mWlEvdevMaxX = 0;

@@ -170,6 +170,7 @@ private:
     mutable std::atomic<int64_t> mLastScreenTransitionMs{0};
     mutable std::atomic<int64_t> mLastScreenProbeMs{0};
     mutable std::atomic<int> mSavedPreOffBrightnessRaw{0};
+    std::string mDrmDpmsPath;
 
     AudioRouteState mRoute;
     bool mManualSpeakerOverride = false;

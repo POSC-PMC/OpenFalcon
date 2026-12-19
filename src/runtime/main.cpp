@@ -2782,6 +2782,7 @@ public:
             if (screenOff && !mWasScreenOff) {
                 mWindow.clearToast();
             } else if (!screenOff && mWasScreenOff) {
+                mWindow.setScreenPower(true);
                 mWindow.markDirty();
             }
             mWasScreenOff = screenOff;

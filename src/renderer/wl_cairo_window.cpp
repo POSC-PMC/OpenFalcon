@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/renderer.h"
+#include "openfalcon/display_power_policy.h"
 #include "openfalcon/self_weston_supervisor.h"
 #include "openfalcon/font_manager.h"
 #include "openfalcon/guardrail.h"
@@ -1512,7 +1513,10 @@ bool WlCairoWindow::bootstrapSelfManagedWeston(int bufW, int bufH) {
     mSelfWestonPid = res.pid;
     if (!res.runtimeDir.empty()) mSelfWestonRuntimeDir = res.runtimeDir;
     if (!res.socketPath.empty()) mSelfWestonSocketPath = res.socketPath;
-    if (res.ok) mSelfManagedWestonActive = true;
+    if (res.ok) {
+        mSelfManagedWestonActive = true;
+        mSelfWestonDrmDpmsPath = display_power::resolveConnectedDrmDpmsPath(activeDeviceProfile().display.drmDevice);
+    }
     return res.ok;
 }
 
@@ -2001,6 +2005,9 @@ void WlCairoWindow::disconnectWaylandClientOnly() {
     }
     mFrameCallbackPending = false;
     mFrameCallbackArmedMs = 0;
+    mDpmsWaitStartMs = 0;
+    mWakeFrameProbeArmed = false;
+    mWakeFrameProbeDeadlineMs = 0;
     if (mGlRenderer) {
         mGlRenderer->shutdown();
         mGlRenderer.reset();
@@ -2145,6 +2152,8 @@ void WlCairoWindow::onSurfaceFrameDone() {
         wl_callback_destroy(mFrameCallback);
         mFrameCallback = nullptr;
     }
+    mWakeFrameProbeArmed = false;
+    mWakeFrameProbeDeadlineMs = 0;
 #endif
     mFrameCallbackPending = false;
     mFrameCallbackArmedMs = 0;
@@ -2274,6 +2283,9 @@ void WlCairoWindow::setScreenPower(bool on) {
         mWlTouchDown = false;
         mWlEvdevHasCoords = false;
         mWlEvdevSyntheticFrame = false;
+        mDpmsWaitStartMs = 0;
+        mWakeFrameProbeArmed = false;
+        mWakeFrameProbeDeadlineMs = 0;
     }
     mWlScreenPowerOff = !on;
     if (on) {
@@ -2292,7 +2304,27 @@ void WlCairoWindow::onDisplayHardwareWoke() {
         initWaylandEvdevFallback();
     }
     if (mSelfManagedWestonActive || mSelfWestonPid > 0) {
-        (void)rebindSelfManagedWeston();
+        bool deadCompositor = false;
+        if (mSelfWestonPid > 0) {
+            int wst = 0;
+            pid_t wr = waitpid(static_cast<pid_t>(mSelfWestonPid), &wst, WNOHANG);
+            if (wr == static_cast<pid_t>(mSelfWestonPid) || (wr < 0 && errno == ECHILD)) {
+                mSelfWestonPid = -1;
+                deadCompositor = true;
+            }
+        } else {
+            deadCompositor = true;
+        }
+        if (deadCompositor) {
+            (void)rebindSelfManagedWeston();
+        } else {
+            // Avoid unconditional Weston teardown on every wake (causes visible screen flash).
+            // Defer commits until DRM DPMS reaches On, and arm a fast post-wake frame probe.
+            mDpmsWaitStartMs = 0;
+            mWakeFrameProbeArmed = true;
+            mWakeFrameProbeDeadlineMs = 0;
+            mDirty = true;
+        }
     } else {
         mDirty = true;
     }
@@ -2402,8 +2434,14 @@ int64_t WlCairoWindow::checkTimers(int64_t nowMs) {
 #endif
 #if defined(OF_DISPLAY_WAYLAND)
     if (mSelfManagedWestonActive || mSelfWestonPid > 0) {
+        if (!mWlScreenPowerOff && mDpmsWaitStartMs > 0) {
+            mergeWait(20);
+        }
+        const bool fastWakeProbe = (mWakeFrameProbeDeadlineMs > 0);
+        const int64_t stallLimitMs = fastWakeProbe ? 220 : 900;
+        const int64_t rebindCooldownMs = fastWakeProbe ? 600 : 3000;
         const bool canRecover = !mWlScreenPowerOff &&
-                                (mLastWestonRebindMs == 0 || (nowMs - mLastWestonRebindMs) >= 3000);
+                                (mLastWestonRebindMs == 0 || (nowMs - mLastWestonRebindMs) >= rebindCooldownMs);
         bool deadCompositor = false;
         if (mSelfWestonPid > 0) {
             int wst = 0;
@@ -2420,17 +2458,18 @@ int64_t WlCairoWindow::checkTimers(int64_t nowMs) {
             const int64_t armedSince = (mFrameCallbackArmedMs > 0) ? mFrameCallbackArmedMs : mLastPresentMs;
             if (armedSince > 0) {
                 const int64_t pendingMs = nowMs - armedSince;
-                if (pendingMs >= 900) {
+                if (pendingMs >= stallLimitMs) {
                     const auto &prof = activeDeviceProfile();
                     const std::string blTxt = prof.hal.backlightPath.empty()
                                                   ? std::string()
                                                   : readSmallSysfsText(prof.hal.backlightPath.c_str());
                     const int blVal = !blTxt.empty() ? std::atoi(blTxt.c_str()) : 1;
-                    if (blVal > 0) {
+                    const auto dpms = display_power::readDrmConnectorDpmsState(mSelfWestonDrmDpmsPath);
+                    if (blVal > 0 && dpms != display_power::DrmDpmsState::Off) {
                         stalledFrame = true;
                     }
                 } else {
-                    mergeWait(900 - pendingMs);
+                    mergeWait(stallLimitMs - pendingMs);
                 }
             }
         }
@@ -4914,6 +4953,43 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
     mDirty = false;
 #elif defined(OF_DISPLAY_WAYLAND)
     if (!mConfigured || !mSurface || !mDisplay || mWlScreenPowerOff) return;
+    if (mSelfManagedWestonActive) {
+        const auto &prof = activeDeviceProfile();
+        display_power::DisplayHardwareSample gateSample;
+        if (!prof.hal.backlightPath.empty()) {
+            const std::string blTxt = readSmallSysfsText(prof.hal.backlightPath.c_str());
+            if (!blTxt.empty()) {
+                gateSample.backlightRaw = std::atoi(blTxt.c_str());
+            }
+            const size_t sl = prof.hal.backlightPath.rfind('/');
+            if (sl != std::string::npos && sl > 0) {
+                const std::string blPowPath = prof.hal.backlightPath.substr(0, sl) + "/bl_power";
+                const std::string blPowTxt = readSmallSysfsText(blPowPath.c_str());
+                if (!blPowTxt.empty()) {
+                    gateSample.blPower = std::atoi(blPowTxt.c_str());
+                }
+            }
+        }
+        gateSample.drmDpms = display_power::readDrmConnectorDpmsState(mSelfWestonDrmDpmsPath);
+        const int64_t nowGateMs = monotonicMs();
+        const int64_t dpmsElapsed = (mDpmsWaitStartMs > 0) ? (nowGateMs - mDpmsWaitStartMs) : 0;
+        const auto gate = display_power::evaluateSelfWestonCommitGate(
+            true, mWlScreenPowerOff, gateSample, dpmsElapsed, 450);
+        if (gate == display_power::SelfWestonCommitGate::BlockScreenOff) {
+            mWlScreenPowerOff = true;
+            mDpmsWaitStartMs = 0;
+            mDirty = true;
+            return;
+        }
+        if (gate == display_power::SelfWestonCommitGate::DeferWaitForDpmsOn) {
+            if (mDpmsWaitStartMs == 0) {
+                mDpmsWaitStartMs = nowGateMs;
+            }
+            mDirty = true;
+            return;
+        }
+        mDpmsWaitStartMs = 0;
+    }
 
     auto syncOpaqueRegionForHoles = [&]() {
         if (!mCompositor || !mSurface) return;
@@ -4988,6 +5064,10 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
                 wl_callback_add_listener(mFrameCallback, &kFrameListener, this);
                 mFrameCallbackPending = true;
                 mFrameCallbackArmedMs = presentNow;
+                if (mWakeFrameProbeArmed) {
+                    mWakeFrameProbeDeadlineMs = presentNow + 220;
+                    mWakeFrameProbeArmed = false;
+                }
             }
         }
         mLastPresentMs = presentNow;

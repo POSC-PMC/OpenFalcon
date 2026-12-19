@@ -437,6 +437,7 @@ set(OF_RUNTIME_SRCS
     src/jsapi/jsapi_http_ws.cpp
     ${OF_PLATFORM_CORE_SRCS}
     src/hal/device_hal.cpp
+    src/hal/hal_display_power.cpp
     src/hal/host_audio_mixer.cpp
     src/renderer/font_manager.cpp
     src/ime/pinyin_dict_blob.S
@@ -793,4 +794,9 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_compile_options(lifecycle_policy_test PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(lifecycle_policy_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
     target_link_libraries(lifecycle_policy_test PRIVATE JQuickBase quickjs dl pthread m)
+
+    # 13. Display power, DRM DPMS commit gate, wake transition & Sitronix touch-resume policy unit test
+    add_executable(display_power_test
+        src/hal/display_power_test.cpp
+    )
 endif()
