@@ -287,7 +287,23 @@ include_directories(
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/quickjs"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/renderer"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated"
 )
+
+# Generate jsfm_bootstrap.h from standalone JS source files
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(OF_JSFM_PRE_JS "${CMAKE_CURRENT_SOURCE_DIR}/src/dom/jsfm_pre_vue.js")
+set(OF_JSFM_POST_JS "${CMAKE_CURRENT_SOURCE_DIR}/src/dom/jsfm_post_vue.js")
+set(OF_JSFM_GEN_HDR "${CMAKE_CURRENT_BINARY_DIR}/generated/jsfm_bootstrap.h")
+add_custom_command(
+    OUTPUT "${OF_JSFM_GEN_HDR}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_jsfm_header.py"
+            "${OF_JSFM_PRE_JS}" "${OF_JSFM_POST_JS}" "${OF_JSFM_GEN_HDR}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_jsfm_header.py"
+            "${OF_JSFM_PRE_JS}" "${OF_JSFM_POST_JS}"
+    COMMENT "Generating jsfm_bootstrap.h from standalone JS sources"
+)
+add_custom_target(of_jsfm_header DEPENDS "${OF_JSFM_GEN_HDR}")
 
 if(OF_BUILD_FLUTTER_SUBENGINE)
     add_executable(flutter_subengine
@@ -397,16 +413,26 @@ set_source_files_properties(src/ime/pinyin_dict_blob.S PROPERTIES
 )
 
 # 4. Core runtime sources (platform-agnostic core + runtime JSON DeviceProfile)
+set(OF_PLATFORM_CORE_SRCS
+    src/platform/device_profile.cpp
+    src/platform/runtime_env.cpp
+    src/platform/vfs_storage.cpp
+    src/platform/app_manifest.cpp
+    src/platform/runtime_capabilities.cpp
+    src/platform/shell_prefs.cpp
+    src/platform/edge_gesture.cpp
+)
+
 set(OF_RUNTIME_SRCS
     src/abi/jquick_json.cpp
     src/abi/jquick_pkg_bridge.cpp
     src/layout/flexbox.cpp
     src/layout/richtext.cpp
     src/dom/dom_bindings.cpp
+    src/dom/dom_video.cpp
     src/ipc/pkg_manager.cpp
     src/jsapi/system_jsapis.cpp
-    src/platform/device_profile.cpp
-    src/platform/runtime_env.cpp
+    ${OF_PLATFORM_CORE_SRCS}
     src/hal/device_hal.cpp
     src/hal/host_audio_mixer.cpp
     src/renderer/font_manager.cpp
@@ -438,6 +464,7 @@ if(OF_DISPLAY STREQUAL "wayland")
         src/renderer/xdg-shell-protocol.c
         src/renderer/wl_gles_renderer.cpp
         src/renderer/wl_cairo_window.cpp
+        src/platform/self_weston_supervisor.cpp
     )
     if(OF_STATIC_CAIRO AND OF_DEPS_DIR)
         set(OF_FALCON_RPATH "\$ORIGIN:/usr/lib:\$ORIGIN/../gpu-runtime/lib:/userdisk/openfalcon/gpu-runtime/lib:\$ORIGIN/../gpu-runtime/mali/lib:/userdisk/openfalcon/gpu-runtime/mali/lib")
@@ -519,6 +546,7 @@ endif()
 
 if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
     add_library(falcon SHARED ${OF_RUNTIME_SRCS})
+    add_dependencies(falcon of_jsfm_header)
     set_target_properties(falcon PROPERTIES
         OUTPUT_NAME "falcon"
         BUILD_WITH_INSTALL_RPATH TRUE
@@ -625,6 +653,7 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
     endif()
 else()
     add_executable(miniapp ${OF_RUNTIME_SRCS})
+    add_dependencies(miniapp of_jsfm_header)
     set(OF_BIN_RPATH "\$ORIGIN/../lib/${OF_MULTIARCH}:\$ORIGIN")
     if(OF_CUSTOM_RPATH)
         set(OF_BIN_RPATH "\$ORIGIN/../lib:${OF_CUSTOM_RPATH}:\$ORIGIN")
@@ -713,8 +742,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         src/ipc/pkg_manager.cpp
         src/abi/jquick_pkg_bridge.cpp
         src/abi/jquick_json.cpp
-        src/platform/device_profile.cpp
-        src/platform/runtime_env.cpp
+        ${OF_PLATFORM_CORE_SRCS}
         src/runtime/intent_broker.cpp
         src/runtime/guardrail.cpp
     )
@@ -725,8 +753,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     # 10. 12-device profile resolution & sibling-preservation golden matrix test
     add_executable(profile_matrix_test
         src/platform/profile_matrix_test.cpp
-        src/platform/device_profile.cpp
-        src/platform/runtime_env.cpp
+        ${OF_PLATFORM_CORE_SRCS}
         src/abi/jquick_json.cpp
         src/runtime/intent_broker.cpp
     )
@@ -736,4 +763,12 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_compile_options(profile_matrix_test PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(profile_matrix_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
     target_link_libraries(profile_matrix_test PRIVATE JQuickBase quickjs dl pthread m)
+
+    # 11. Standalone JS bootstrap compilation & runtime smoke test
+    add_executable(jsfm_bootstrap_test
+        src/dom/jsfm_bootstrap_test.cpp
+    )
+    add_dependencies(jsfm_bootstrap_test of_jsfm_header)
+    target_link_options(jsfm_bootstrap_test PRIVATE "-Wl,-rpath,\$ORIGIN")
+    target_link_libraries(jsfm_bootstrap_test PRIVATE quickjs dl pthread m)
 endif()
