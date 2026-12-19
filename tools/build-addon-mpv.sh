@@ -409,6 +409,11 @@ build_ffmpeg() {
     )
 }
 
+patch_mpv_rga() {
+    local src_dir="$1"
+    cp -f "${OF_DIR}/tools/patches/libmpv_sw_rga2.c" "${src_dir}/video/out/libmpv_sw.c"
+}
+
 build_mpv() {
     if [[ -f "${ADDON_SYSROOT}/usr/lib/aarch64-linux-gnu/libmpv.so.2" ]]; then
         echo "[addon-mpv-v1] Reusing libmpv.so.2 in sysroot"
@@ -420,6 +425,7 @@ build_mpv() {
     mkdir -p "${work}"
     tar -xf "${MPV_DL}/mpv-0.35.1.tar.gz" -C "${work}"
     local src_dir="${work}/mpv-0.35.1"
+    patch_mpv_rga "${src_dir}"
 
     cat > "${work}/cross-aarch64.ini" <<EOF
 [binaries]
@@ -810,7 +816,7 @@ PYEOF
   "ffmpeg": "5.1.8",
   "mpv": "0.35.1",
   "mpp": "jellyfin-mpp",
-  "features": ["rkmpp-copy", "openssl", "dav1d", "libass", "alsa-speexrate", "sw-bgra-bridge"]
+  "features": ["rkmpp-copy", "rga2-dmabuf-blit", "openssl", "dav1d", "libass", "alsa-speexrate", "sw-bgra-bridge"]
 }
 EOF
 

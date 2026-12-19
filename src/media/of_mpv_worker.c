@@ -429,11 +429,20 @@ static void render_video_frame_if_ready(WorkerState *ws) {
     }
     ws->api.render_context_report_swap(ws->rctx);
 
-    /* Ensure alpha byte is 0xFF for Cairo ARGB32 */
-    for (uint32_t y = 0; y < hdr->height; ++y) {
-        uint32_t *row = (uint32_t *)(slot_base + (size_t)y * stride);
-        for (uint32_t x = 0; x < hdr->width; ++x) {
-            row[x] |= 0xFF000000u;
+    /* Skip full-frame CPU alpha fixup when RGA/bgr0 already writes opaque 0xFF alpha */
+    if (hdr->height > 0 && hdr->width > 0) {
+        const uint32_t *top_row = (const uint32_t *)slot_base;
+        const uint32_t *mid_row = (const uint32_t *)(slot_base + (size_t)(hdr->height / 2u) * stride);
+        const int need_alpha =
+            ((top_row[0] & 0xFF000000u) != 0xFF000000u) ||
+            ((mid_row[hdr->width / 2u] & 0xFF000000u) != 0xFF000000u);
+        if (need_alpha) {
+            for (uint32_t y = 0; y < hdr->height; ++y) {
+                uint32_t *row = (uint32_t *)(slot_base + (size_t)y * stride);
+                for (uint32_t x = 0; x < hdr->width; ++x) {
+                    row[x] |= 0xFF000000u;
+                }
+            }
         }
     }
 
@@ -474,6 +483,17 @@ int main(void) {
                     void *full_map = mmap(NULL, vshm_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, vfd, 0);
                     if (full_map != MAP_FAILED) {
                         vshm = (OfMpvVideoShmHeader *)full_map;
+                        /* Pre-fault both SHM slots and initialize to opaque black */
+                        for (uint32_t s = 0; s < 2u; ++s) {
+                            uint8_t *sbase = (uint8_t *)vshm + sizeof(OfMpvVideoShmHeader) +
+                                             (size_t)s * (size_t)vshm->slotBytes;
+                            for (uint32_t y = 0; y < vshm->height; ++y) {
+                                uint32_t *row = (uint32_t *)(sbase + (size_t)y * (size_t)vshm->stride);
+                                for (uint32_t x = 0; x < vshm->width; ++x) {
+                                    row[x] = 0xFF000000u;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -570,8 +590,16 @@ int main(void) {
     }
 
     if (ws.has_video) {
+        const int has_mpp = (access("/dev/mpp_service", R_OK | W_OK) == 0);
+        const int has_rga = (access("/dev/rga", R_OK | W_OK) == 0) &&
+                            (access("/usr/lib/librga.so.2", R_OK) == 0 ||
+                             access("/usr/lib/librga.so", R_OK) == 0);
+        /* mpv 0.35.1 vd_lavc.c matches --hwdec literally (no comma-separated lists). */
+        const char *hwdec_mode = has_mpp ? (has_rga ? "rkmpp" : "rkmpp-copy") : "auto-copy";
         ws.api.set_option_string(ws.mpv, "vo", "libmpv");
-        ws.api.set_option_string(ws.mpv, "hwdec", "rkmpp-copy,auto-copy");
+        ws.api.set_option_string(ws.mpv, "hwdec", hwdec_mode);
+        ws.api.set_option_string(ws.mpv, "sws-scaler", "fast-bilinear");
+        ws.api.set_option_string(ws.mpv, "sws-fast", "yes");
         ws.api.set_option_string(ws.mpv, "vd-lavc-threads", "2");
         ws.api.set_option_string(ws.mpv, "video-timing-offset", "0");
     } else {
