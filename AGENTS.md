@@ -1,0 +1,75 @@
+# OpenFalcon 子模块 Agent 速查指南
+
+> 当在 `OpenPenOS` 工作区内工作时，请同时遵守根级 [../AGENTS.md](../AGENTS.md) 中的多仓拓扑、跨机型矩阵与 IDA 缓存规范。  
+> 完整架构复盘、3 处现存隐患与四期重构路线图见 [docs/ARCHITECTURE_REVIEW_AND_ROADMAP.md](docs/ARCHITECTURE_REVIEW_AND_ROADMAP.md)。
+
+---
+
+## 1. 目录职责边界
+
+| 目录 | 职责说明 |
+| :--- | :--- |
+| `src/abi/` | Clean-room `JQuick::Json` 与 `IotPackageManager` 桥接 |
+| `src/jquick_base/` | `libJQuickBase.so`：`Looper` / `Handler` / `ThreadPool` / `sp<T>` |
+| `src/jsapi_proxy/` | `libjsapi_proxy.so`：`ObjectTemplate` 与跨平台 JSAPI 追踪 (`jsapi_trace.cpp`) |
+| `src/dom/` | DOM 绑定 (`dom_bindings.cpp`, 6.9k LOC)、Canvas 2D、`<video>` 触发、`jsfm_bootstrap.h` (4.5k LOC) |
+| `src/layout/` | Flexbox 布局与富文本 (`flexbox.cpp`, `richtext.cpp`) |
+| `src/renderer/` | `wl_gles_renderer.cpp`、`wl_cairo_window.cpp` (**三后端共用编译**)、`kms_display.cpp`、`shm_proxy_display.cpp`、`font_manager.cpp` |
+| `src/platform/` | `device_profile.cpp`（配置/VFS/清单/能力/手势）、`openpenos_platform.cpp`、`stock_platform.cpp`、`stock_ocr_voice.cpp`、`glibc_229_compat.cpp` |
+| `src/hal/` | `device_hal.cpp`、`host_audio_mixer.cpp`、`alsa_pcm_ofshm.c` |
+| `src/ime/` | 拼音输入法引擎、绘制、LocalSend 接收与单测 (`ime_engine_test.cpp`) |
+| `src/ipc/` | `.amr` 包管理 (`pkg_manager.cpp`) 与安全/覆盖单测 (`pkg_security_test.cpp`) |
+| `src/media/` | `mpv_addon_runner.cpp`、`of_mpv_worker.c`、`of_gst_worker.c` |
+| `src/runtime/` | 主运行时 `main.cpp` (13.2k LOC)、`guardrail.cpp`、`vhal.cpp`、`intent_broker.cpp`、`audio_player.cpp`、`sfx_mixer.cpp`、`power_manager.cpp`、`media_session.cpp`、`touch_filter_test.cpp` |
+| `src/stock_sidecar/` | `libof_stock_sidecar.so` (`stock_sidecar_preload.cpp`, 7.2k LOC：Wayland `wl_shell`/`xdg_wm_base` + DRM/FBDEV 虚拟化 + stat/C++ Hook) |
+| `apps/` | 内置 MiniApp：`openpen-home`、`openfalcon-sysui`、`openfalcon-video` |
+| `profiles/` | 12 份设备能力 JSON 配置（改硬件差异优先改这里，不硬编码机型名） |
+
+---
+
+## 2. 构建矩阵与关键编译宏
+
+`Makefile` 为 `CMakeLists.txt` 的薄封装，核心宏决定编译分支：
+
+- `OF_PLATFORM`: `openpenos` | `youdao_stock` | `host`
+- `OF_BUILD_TARGET`: `miniapp_bin` | `libfalcon_so`
+- `OF_DISPLAY`: `wayland` | `kms` | `shm_proxy`（注意 `wl_cairo_window.cpp` 在三者下均参与编译）
+- `OF_GLIBC_COMPAT_229=ON`（`p5-stock`: P5 / X3S / X3 `glibc 2.27`）| `OF_GLIBC_COMPAT_236=ON`（`x7p-stock`: RK3562 全系）
+- `OF_STATIC_CAIRO=ON`（`r3-stock` / `x5-stock` / `x7p-stock`）
+- `OF_USE_DRM=OFF`（`x5-stock` 强制直写 `fbdev`）
+
+常用构建目标：
+```bash
+make -j$(nproc)                 # Host (x86_64)
+make p5-stock -j$(nproc)        # P5 / X3S / X3 (aarch64 glibc<=2.29 + miniapp64)
+make x7p-stock -j$(nproc)       # X7P Std / Y02-1 / X7 / X6P-RK3562 / P6 (aarch64 glibc<=2.36)
+make x5-stock -j$(nproc)        # X5 / X6P-CV1826 (armv7l glibc 2.23 fbdev)
+make r3-stock -j$(nproc)        # R3 (armv7l uClibc-ng DRM)
+make compat32-uclibc-pack       # 32-bit uClibc shm_proxy 子引擎包
+make compat-flutter-v1-pack     # FlutterV1 子引擎包
+make addon-mpv-v1-pack          # mpv 硬件/软件视频解码扩展包
+```
+
+---
+
+## 3. 核心文档与 RE 指南
+
+- [docs/ARCHITECTURE_REVIEW_AND_ROADMAP.md](docs/ARCHITECTURE_REVIEW_AND_ROADMAP.md) — 架构复盘、3 处现存隐患与拆分路线图
+- [docs/STOCK_SIDECAR_RE_AND_ADAPTATION.md](docs/STOCK_SIDECAR_RE_AND_ADAPTATION.md) — `wl_shell` vs `xdg_wm_base` / `DRMNativeWindow` / `FBNativeWindow` 逆向契约
+- [docs/RK3562_GPU_RUNTIME_RE_AND_ADAPTATION.md](docs/RK3562_GPU_RUNTIME_RE_AND_ADAPTATION.md) — RK3562 四变体 Mali/DT 准入与 `finit_module` `-EEXIST` 陷阱
+- [docs/ROCKCHIP_VPU_RGA_RE_AND_ACCEL.md](docs/ROCKCHIP_VPU_RGA_RE_AND_ACCEL.md) — Rockchip VPU `rkmpp` + `RGA2` DMA-BUF 视频管线
+- [docs/device-sleep-prevention.md](docs/device-sleep-prevention.md) — 全机型休眠/唤醒与防休眠机制
+- [docs/stock-falcon-symbols.md](docs/stock-falcon-symbols.md) — 原厂 `libfalcon.so` 关键符号表
+
+---
+
+## 4. 改完代码后的强制最小验证
+
+任何 C++ 运行时修改提交前，至少通过 Host 构建与 3 个现成单测：
+
+```bash
+cmake -S . -B build/host && cmake --build build/host --parallel
+./build/host/ime_engine_test && ./build/host/touch_filter_test && ./build/host/pkg_security_test
+```
+
+同时留意双仓共享文件：`include/openfalcon/openfalcon_game.h` 与 `src/platform/glibc_229_compat.cpp`（与 `../openfalcon-sdk/native/` 保持同步）。
