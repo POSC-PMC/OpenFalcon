@@ -1,7 +1,7 @@
 # OpenFalcon 架构复盘、混乱根因剖析与维护演进路线图
 
 > **审计基线**：`OpenPenOS` 主仓 + `openfalcon` (`5da5b0c` / `0.4.3-beta.31`) + `openfalcon-hub` (`v0.2.19`) + `openfalcon-sdk`（审计时间：2026-12-20）  
-> **审计范围**：纯只读架构盘点与风险定位，未修改任何业务代码。配套的零冷启动协作索引见 [AGENTS.md](../../AGENTS.md) 与 [openfalcon/AGENTS.md](../AGENTS.md)。
+> **重构状态更新**：Phase 0–3 已全部落地并逐阶段验证通过（详见文末[六、Phase 0–3 落地记录与前后对比](#六phase-03-落地记录与前后对比)）。配套的零冷启动协作索引见 [AGENTS.md](../../AGENTS.md) 与 [openfalcon/AGENTS.md](../AGENTS.md)。
 
 ---
 
@@ -112,9 +112,9 @@
 - `openfalcon-sdk/packages/cli/src/presets.ts`
 - `scripts/deploy-*-stock.sh`
 
-### 3. 本次复盘新发现的 3 个现存 Bug / 代码漂移（待醒后优先处理）
+### 3. 审计发现的 3 个现存 Bug / 代码漂移（**均已在 Phase 0 修复并纳入 `scripts/check-contracts.sh` 门禁**）
 
-> **重要**：本次复盘严格遵守只读原则，未直接改动下列生产代码。请在清醒确认后按 Phase 0 逐一修复。
+> **状态**：以下 3 项隐患已在 Phase 0 修复并提交验证，由 `scripts/check-contracts.sh` 持续拦截回归。
 
 1. **[LIVE BUG #1] `BOARD=youdao-p5` 构建 Rootfs 时静默装入过期且方向反转的 Profile**
    - **位置**：`rootfs/build-debian-rootfs.sh:939-945`
@@ -225,3 +225,34 @@
 - **已有 Hub Rust 单测**：`openfalcon-hub/crates/{of-agent,of-relay,of-ctl}` 共 **34 个 `#[test]`**
 - **已有 SDK CI**：`openfalcon-sdk/.github/workflows/ci.yml`、`packages/cli/test/`
 - **已有 IDA Pro 9.3 缓存**：`build/ida-cache/*.i64`（20 个数据库，453 MB），详见 [docs/re-archive/README.md](../../docs/re-archive/README.md)
+
+---
+
+## 六、Phase 0–3 落地记录与前后对比
+
+> 所有阶段均以本地原子 commit 提交（未 `git push`），回退锚点：`OpenPenOS@eb15796`、`openfalcon@5da5b0c`、`openfalcon-sdk@d8ea233`。
+
+| 阶段 | 核心交付 | 状态 |
+| :--- | :--- | :--- |
+| **Phase 0（止血与防线）** | 修复 `build-debian-rootfs.sh` `youdao-p5` profile 路径映射并将 `boards/youdao-{p5,x3s}/openfalcon_profile.json` 改为符号链接；取并集同步两仓 `glibc_229_compat.cpp`；CMake 注入 `kOpenFalconVersion="0.4.3-beta.31"`；新增 `scripts/check-contracts.sh` 与 12 机型 Golden `profile_matrix_test` | **已落地完成** |
+| **Phase 1（能力轴与可观测）** | 新增 `RuntimeEnvConfig` (`include/openfalcon/runtime_env.h`, `src/platform/runtime_env.cpp`)；`RuntimePlatformProfile` 引入 4 组正交能力枚举与 `resolutionTrace` 溯源；`wl_cairo_window.cpp` 移除硬编码 `y02_1_platform`；新增 `/profile-diag` 与 `miniapp_cli profile-diag` | **已落地完成** |
+| **Phase 2A（平台/渲染/DOM 拆分）** | `device_profile.cpp` 拆出 6 个单一职责模块；抽离 `self_weston_supervisor.{h,cpp}`（Mali `.ko` & Weston）；`jsfm_bootstrap.h` 还原为 `jsfm_pre_vue.js` + `jsfm_post_vue.js` + `tools/gen_jsfm_header.py` + `jsfm_bootstrap_test`；抽离 `dom_video.cpp` | **已落地完成** |
+| **Phase 2B（运行时/JSAPI/Sidecar 拆分）** | `main.cpp` 抽离 `crash_diagnostics.{h,cpp}`、`elf_abi_probe.{h,cpp}`、`subengine_host.{h,cpp}`；`system_jsapis.cpp` 抽离 `jsapi_internal.h` + `jsapi_{fs_storage,crypto_zip_sqlite,http_ws}.cpp`；`stock_sidecar_preload.cpp` 抽离 `sidecar_qjs_polyfills.{h,cpp}` | **已落地完成** |
+| **Phase 3（状态机单测与统一门禁）** | 新增 `lifecycle_policy_test.cpp`（低内存 R3 / 1GB 保活 / `ShellPreferences` / `Guardrail` 引擎路由）；新增 `scripts/check-all.sh` 与根级/`openfalcon/` `make check` 门禁；刷新 `AGENTS.md` 与本文档 | **已落地完成** |
+
+### 巨石文件瘦身对比
+
+| 原文件 | 重构前 | 重构后 | 抽离出的独立模块 |
+| :--- | ---: | ---: | :--- |
+| `src/runtime/main.cpp` | 13,198 | **10,268** | `crash_diagnostics` (520)、`elf_abi_probe` (627)、`subengine_host` (439) |
+| `src/jsapi/system_jsapis.cpp` | 12,038 | **7,502** | `jsapi_fs_storage` (1,020)、`jsapi_crypto_zip_sqlite` (1,330)、`jsapi_http_ws` (2,356) |
+| `src/stock_sidecar/stock_sidecar_preload.cpp` | 7,237 | **5,664** | `sidecar_qjs_polyfills` (1,626) |
+| `src/dom/dom_bindings.cpp` | 6,917 | **5,330** | `dom_video` (1,641) |
+| `src/renderer/wl_cairo_window.cpp` | 5,720 | **5,244** | `self_weston_supervisor` (549) |
+| `src/dom/jsfm_bootstrap.h` | 4,572 | **已移除** | `jsfm_pre_vue.js` (2,115) + `jsfm_post_vue.js` (2,443) + 构建期生成 |
+| `src/platform/device_profile.cpp` | 1,985 | **1,164** | `vfs_storage` (292)、`app_manifest` (201)、`runtime_capabilities` (250)、`shell_prefs` (194)、`edge_gesture` (163)、`runtime_env` (131) |
+
+### 后续演进建议（Phase 4，按需渐进）
+当后续业务需要改动对应子系统时，再顺势继续拆分：
+- `main.cpp` 中的 `RuntimeHost`（`debug_http_server`、`panel_slide_controller`、`stock_sidecar_manager`、`session_manager`）；
+- `wl_cairo_window.cpp` 按 `OF_DISPLAY` 后端解耦（Wayland / KMS / SHM proxy）。

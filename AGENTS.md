@@ -12,18 +12,19 @@
 | `src/abi/` | Clean-room `JQuick::Json` 与 `IotPackageManager` 桥接 |
 | `src/jquick_base/` | `libJQuickBase.so`：`Looper` / `Handler` / `ThreadPool` / `sp<T>` |
 | `src/jsapi_proxy/` | `libjsapi_proxy.so`：`ObjectTemplate` 与跨平台 JSAPI 追踪 (`jsapi_trace.cpp`) |
-| `src/dom/` | DOM 绑定 (`dom_bindings.cpp`, 6.9k LOC)、Canvas 2D、`<video>` 触发、`jsfm_bootstrap.h` (4.5k LOC) |
+| `src/dom/` | DOM 绑定与 Canvas 2D (`dom_bindings.cpp`, 5.3k LOC)、`<video>` worker (`dom_video.cpp`, 1.6k LOC)、独立 JS 引导 (`jsfm_pre_vue.js` 2.1k / `jsfm_post_vue.js` 2.4k + `tools/gen_jsfm_header.py`) 与单测 (`jsfm_bootstrap_test.cpp`) |
 | `src/layout/` | Flexbox 布局与富文本 (`flexbox.cpp`, `richtext.cpp`) |
-| `src/renderer/` | `wl_gles_renderer.cpp`、`wl_cairo_window.cpp` (**三后端共用编译**)、`kms_display.cpp`、`shm_proxy_display.cpp`、`font_manager.cpp` |
-| `src/platform/` | `device_profile.cpp`（配置/VFS/清单/能力/手势）、`openpenos_platform.cpp`、`stock_platform.cpp`、`stock_ocr_voice.cpp`、`glibc_229_compat.cpp` |
+| `src/renderer/` | `wl_gles_renderer.cpp`、`wl_cairo_window.cpp` (5.2k LOC，**三后端共用编译**)、`kms_display.cpp`、`shm_proxy_display.cpp`、`font_manager.cpp` |
+| `src/platform/` | 拆分后的平台模块：`device_profile.cpp` (1.2k LOC)、`runtime_env.cpp`（统一 `RuntimeEnvConfig`）、`self_weston_supervisor.cpp` (549 LOC，RK3562 Mali `.ko` & Weston)、`vfs_storage.cpp`、`app_manifest.cpp`、`runtime_capabilities.cpp`、`shell_prefs.cpp`、`edge_gesture.cpp`、`profile_matrix_test.cpp`、`glibc_229_compat.cpp` |
 | `src/hal/` | `device_hal.cpp`、`host_audio_mixer.cpp`、`alsa_pcm_ofshm.c` |
 | `src/ime/` | 拼音输入法引擎、绘制、LocalSend 接收与单测 (`ime_engine_test.cpp`) |
 | `src/ipc/` | `.amr` 包管理 (`pkg_manager.cpp`) 与安全/覆盖单测 (`pkg_security_test.cpp`) |
+| `src/jsapi/` | `jsapi_internal.h`、`jsapi_fs_storage.cpp` (1.0k)、`jsapi_crypto_zip_sqlite.cpp` (1.3k)、`jsapi_http_ws.cpp` (2.4k)、`system_jsapis.cpp` (7.5k LOC) |
 | `src/media/` | `mpv_addon_runner.cpp`、`of_mpv_worker.c`、`of_gst_worker.c` |
-| `src/runtime/` | 主运行时 `main.cpp` (13.2k LOC)、`guardrail.cpp`、`vhal.cpp`、`intent_broker.cpp`、`audio_player.cpp`、`sfx_mixer.cpp`、`power_manager.cpp`、`media_session.cpp`、`touch_filter_test.cpp` |
-| `src/stock_sidecar/` | `libof_stock_sidecar.so` (`stock_sidecar_preload.cpp`, 7.2k LOC：Wayland `wl_shell`/`xdg_wm_base` + DRM/FBDEV 虚拟化 + stat/C++ Hook) |
+| `src/runtime/` | 主运行时 `main.cpp` (10.3k LOC)、`crash_diagnostics.{h,cpp}` (520)、`elf_abi_probe.{h,cpp}` (627)、`subengine_host.{h,cpp}` (439)、`guardrail.cpp`、`vhal.cpp`、`intent_broker.cpp`、`touch_filter_test.cpp`、`lifecycle_policy_test.cpp` |
+| `src/stock_sidecar/` | `libof_stock_sidecar.so`：`stock_sidecar_preload.cpp` (5.7k LOC：Wayland `wl_shell`/`xdg_wm_base` + DRM/FBDEV 虚拟化 + stat/C++ Hook) 与 `sidecar_qjs_polyfills.{h,cpp}` (1.6k LOC) |
 | `apps/` | 内置 MiniApp：`openpen-home`、`openfalcon-sysui`、`openfalcon-video` |
-| `profiles/` | 12 份设备能力 JSON 配置（改硬件差异优先改这里，不硬编码机型名） |
+| `profiles/` | 12 份设备能力 JSON 配置（改硬件差异优先改这里；运行时使用正交能力解析器 `effectiveCompositorTopology()` / `effectiveStockSidecarBackend()` / `effectiveGpuBootstrapPolicy()` / `effectiveRamTier()`） |
 
 ---
 
@@ -63,13 +64,17 @@ make addon-mpv-v1-pack          # mpv 硬件/软件视频解码扩展包
 
 ---
 
-## 4. 改完代码后的强制最小验证
+## 4. 改完代码后的强制最小验证与诊断
 
-任何 C++ 运行时修改提交前，至少通过 Host 构建与 3 个现成单测：
+任何 C++ 运行时修改提交前，必须通过 Host 构建与 **6 套单测**（或在根仓执行 `make check` 联动契约校验与 Hub Rust 测试）：
 
 ```bash
-cmake -S . -B build/host && cmake --build build/host --parallel
-./build/host/ime_engine_test && ./build/host/touch_filter_test && ./build/host/pkg_security_test
+make check                      # 构建 build/host 并运行全部 6 套单测：
+# ime_engine_test / touch_filter_test / pkg_security_test /
+# profile_matrix_test / jsfm_bootstrap_test / lifecycle_policy_test
+
+# 诊断生效设备配置、能力枚举、resolutionTrace 溯源与活跃环境变量
+miniapp_cli profile-diag        # 对应运行时 HTTP 端点 /profile-diag
 ```
 
-同时留意双仓共享文件：`include/openfalcon/openfalcon_game.h` 与 `src/platform/glibc_229_compat.cpp`（与 `../openfalcon-sdk/native/` 保持同步）。
+环境变量读取统一收口于 `include/openfalcon/runtime_env.h`（`readRuntimeEnvSnapshot()`）。同时留意双仓共享文件：`include/openfalcon/openfalcon_game.h` 与 `src/platform/glibc_229_compat.cpp`（与 `../openfalcon-sdk/native/` 保持一致，由 `../scripts/check-contracts.sh` 字节级校验）。

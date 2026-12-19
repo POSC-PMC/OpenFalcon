@@ -74,7 +74,7 @@ X5_SYSROOT ?= $(abspath ../build/x5-sysroot)
 X5_DEPS_DIR ?= $(abspath ../build/x5-deps)
 X5_BUILD_DIR ?= build/x5-stock
 
-.PHONY: all p5-stock x3s-stock x3-stock r3-stock compat32-uclibc-deps compat32-uclibc compat32-uclibc-pack compat-flutter-v1-deps compat-flutter-v1 compat-flutter-v1-pack host-flutter-v1-pack addon-mpv-v1-pack flutter-demo-amr addons-all x7p-stock x7-stock p6-stock x5-stock x6p-cv1826-stock x6p-rk3562-stock x6p-stock stock-all clean install
+.PHONY: all check p5-stock x3s-stock x3-stock r3-stock compat32-uclibc-deps compat32-uclibc compat32-uclibc-pack compat-flutter-v1-deps compat-flutter-v1 compat-flutter-v1-pack host-flutter-v1-pack addon-mpv-v1-pack flutter-demo-amr addons-all x7p-stock x7-stock p6-stock x5-stock x6p-cv1826-stock x6p-rk3562-stock x6p-stock stock-all clean install
 
 all:
 	@cmake -S . -B $(BUILD_DIR) $(CMAKE_GEN) \
@@ -315,6 +315,16 @@ install: all
 	@if ls profiles/*.json >/dev/null 2>&1; then \
 		install -m 0644 profiles/*.json $(DESTDIR)/usr/share/openfalcon/profiles/; \
 	fi
+
+check:
+	@cmake -S . -B build/host $(CMAKE_GEN)
+	@cmake --build build/host --parallel
+	@./build/host/ime_engine_test
+	@./build/host/touch_filter_test
+	@./build/host/pkg_security_test
+	@./build/host/profile_matrix_test
+	@./build/host/jsfm_bootstrap_test
+	@./build/host/lifecycle_policy_test
 
 clean:
 	rm -rf build

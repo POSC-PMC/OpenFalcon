@@ -778,4 +778,19 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_dependencies(jsfm_bootstrap_test of_jsfm_header)
     target_link_options(jsfm_bootstrap_test PRIVATE "-Wl,-rpath,\$ORIGIN")
     target_link_libraries(jsfm_bootstrap_test PRIVATE quickjs dl pthread m)
+
+    # 12. Lifecycle memory tier, shell preferences & guardrail engine-routing unit test
+    add_executable(lifecycle_policy_test
+        src/runtime/lifecycle_policy_test.cpp
+        ${OF_PLATFORM_CORE_SRCS}
+        src/runtime/guardrail.cpp
+        src/abi/jquick_json.cpp
+        src/runtime/intent_broker.cpp
+    )
+    target_compile_definitions(lifecycle_policy_test PRIVATE
+        OF_PROFILES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/profiles"
+    )
+    target_compile_options(lifecycle_policy_test PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(lifecycle_policy_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
+    target_link_libraries(lifecycle_policy_test PRIVATE JQuickBase quickjs dl pthread m)
 endif()
