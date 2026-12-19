@@ -201,6 +201,48 @@ void testRegressionGuards() {
         assert(ver.find("0.4.3") == 0);
     }
 
+    // 9. Orthogonal capability axes & provenance diagnostics
+    {
+        auto x7 = evalFile("youdao-x7-stock.json", true, 1048576);
+        assert(x7.effectiveCompositorTopology() == CompositorTopology::SelfManagedWeston);
+        assert(x7.effectiveStockSidecarBackend() == StockSidecarBackend::DrmEvdev);
+        assert(x7.effectiveGpuBootstrapPolicy() == GpuBootstrapPolicy::GuardedKernelModule);
+        assert(!x7.isLowMemorySub256M());
+
+        auto y021 = evalFile("youdao-x7pro-stock.json", true, 1048576,
+                             R"({"platform":"y02_1_platform","screen":{"width":936,"height":280,"xoffset":0,"yoffset":0,"direction":270}})",
+                             "OVERHEAD_Y02-1_SKU_CHN_PRO",
+                             "Youdao RK3562 Y02-1");
+        assert(y021.effectiveGpuBootstrapPolicy() == GpuBootstrapPolicy::PreloadedFwMali);
+        assert(y021.effectiveCompositorTopology() == CompositorTopology::SelfManagedWeston);
+
+        auto r3 = evalFile("youdao-r3-stock.json", true, 131072);
+        assert(r3.effectiveCompositorTopology() == CompositorTopology::DirectDrm);
+        assert(r3.effectiveStockSidecarBackend() == StockSidecarBackend::Disabled);
+        assert(r3.effectiveGpuBootstrapPolicy() == GpuBootstrapPolicy::None);
+        assert(r3.isLowMemorySub256M());
+
+        auto x5 = evalFile("youdao-x5-stock.json", true, 262144);
+        assert(x5.effectiveCompositorTopology() == CompositorTopology::DirectFbdev);
+        assert(x5.effectiveStockSidecarBackend() == StockSidecarBackend::FbdevEvdev);
+
+        auto p6 = evalFile("youdao-p6-stock.json", true, 1048576);
+        assert(p6.effectiveCompositorTopology() == CompositorTopology::ExternalWayland);
+        assert(p6.effectiveStockSidecarBackend() == StockSidecarBackend::WaylandXdg);
+        assert(p6.effectiveGpuBootstrapPolicy() == GpuBootstrapPolicy::PreloadedFwMali);
+
+        auto p5 = evalFile("youdao-p5-stock.json", true, 1048576);
+        assert(p5.effectiveCompositorTopology() == CompositorTopology::ExternalWayland);
+        assert(p5.effectiveStockSidecarBackend() == StockSidecarBackend::WaylandWlShell);
+        assert(!p5.resolutionTrace.empty());
+
+        std::string diagJson = exportEffectiveProfileDiagJson(y021);
+        assert(diagJson.find("\"platformId\":\"y02_1_platform\"") != std::string::npos);
+        assert(diagJson.find("\"gpuBootstrap\":\"preloaded_fw_mali\"") != std::string::npos);
+        assert(diagJson.find("\"resolutionTrace\":[") != std::string::npos);
+        assert(diagJson.find("\"activeEnv\":{") != std::string::npos);
+    }
+
     printf("[PASS] testRegressionGuards\n");
 }
 

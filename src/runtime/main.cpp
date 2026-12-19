@@ -10097,6 +10097,10 @@ private:
             return out;
         };
 
+        if (uri == "/profile-diag" || uri == "/profileDiag") {
+            return openfalcon::exportEffectiveProfileDiagJson(mProfile);
+        }
+
         if (uri == "/touch") {
             std::string act = parseField("action");
             if (act == "down" || act == "move" || act == "up" || act == "cancel") {

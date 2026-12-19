@@ -406,6 +406,7 @@ set(OF_RUNTIME_SRCS
     src/ipc/pkg_manager.cpp
     src/jsapi/system_jsapis.cpp
     src/platform/device_profile.cpp
+    src/platform/runtime_env.cpp
     src/hal/device_hal.cpp
     src/hal/host_audio_mixer.cpp
     src/renderer/font_manager.cpp
@@ -713,6 +714,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         src/abi/jquick_pkg_bridge.cpp
         src/abi/jquick_json.cpp
         src/platform/device_profile.cpp
+        src/platform/runtime_env.cpp
         src/runtime/intent_broker.cpp
         src/runtime/guardrail.cpp
     )
@@ -724,6 +726,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_executable(profile_matrix_test
         src/platform/profile_matrix_test.cpp
         src/platform/device_profile.cpp
+        src/platform/runtime_env.cpp
         src/abi/jquick_json.cpp
         src/runtime/intent_broker.cpp
     )

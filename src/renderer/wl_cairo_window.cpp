@@ -1725,7 +1725,8 @@ bool WlCairoWindow::bootstrapSelfManagedWeston(int bufW, int bufH) {
     }
 
     const bool hasFwMali = (::access("/usr/lib/libmali.so.1", R_OK) == 0);
-    const bool isY021FwGpu = (prof.platformId == "y02_1_platform" && hasFwMali);
+    const bool isY021FwGpu =
+        (prof.effectiveGpuBootstrapPolicy() == GpuBootstrapPolicy::PreloadedFwMali && hasFwMali);
 
     if (!isY021FwGpu && access("/dev/mali0", R_OK | W_OK) != 0) {
         if (access("/sys/module/pen_gpu_power", F_OK) != 0) {

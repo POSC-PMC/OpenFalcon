@@ -20,6 +20,54 @@ enum class VolumeCurveKind : uint8_t {
     Rk817Db = 1,
 };
 
+enum class CompositorTopology : uint8_t {
+    Auto = 0,
+    ExternalWayland = 1,
+    SelfManagedWeston = 2,
+    DirectDrm = 3,
+    DirectFbdev = 4,
+};
+
+enum class StockSidecarBackend : uint8_t {
+    Auto = 0,
+    Disabled = 1,
+    WaylandWlShell = 2,
+    WaylandXdg = 3,
+    DrmEvdev = 4,
+    FbdevEvdev = 5,
+};
+
+enum class GpuBootstrapPolicy : uint8_t {
+    Auto = 0,
+    None = 1,
+    PreloadedFwMali = 2,
+    GuardedKernelModule = 3,
+};
+
+enum class DeviceRamTier : uint8_t {
+    Auto = 0,
+    Sub192M = 1,
+    Sub256M = 2,
+    Standard512M = 3,
+    High1GPlus = 4,
+};
+
+const char *compositorTopologyToString(CompositorTopology v);
+CompositorTopology parseCompositorTopology(const std::string &s);
+const char *stockSidecarBackendToString(StockSidecarBackend v);
+StockSidecarBackend parseStockSidecarBackend(const std::string &s);
+const char *gpuBootstrapPolicyToString(GpuBootstrapPolicy v);
+GpuBootstrapPolicy parseGpuBootstrapPolicy(const std::string &s);
+const char *deviceRamTierToString(DeviceRamTier v);
+DeviceRamTier parseDeviceRamTier(const std::string &s);
+
+struct PlatformCapabilitiesConfig {
+    CompositorTopology compositor = CompositorTopology::Auto;
+    StockSidecarBackend stockSidecar = StockSidecarBackend::Auto;
+    GpuBootstrapPolicy gpuBootstrap = GpuBootstrapPolicy::Auto;
+    DeviceRamTier ramTier = DeviceRamTier::Auto;
+};
+
 struct PlatformQuirks {
     bool readOnlyStockFs = false;
     bool useStockJsapiExport = false;
@@ -159,10 +207,76 @@ struct RuntimePlatformProfile {
     bool gripRightRotates180 = true;
 
     PlatformQuirks quirks;
+    PlatformCapabilitiesConfig capabilities;
     HardwareHalConfig hal;
     DisplayHalConfig display;
     MemoryPolicyConfig memory;
     StoragePathsConfig storage;
+    size_t detectedMemTotalKb = 0;
+    std::vector<std::string> resolutionTrace;
+
+    CompositorTopology effectiveCompositorTopology() const {
+        if (capabilities.compositor != CompositorTopology::Auto) {
+            return capabilities.compositor;
+        }
+        if (platformId == "y11_platform") return CompositorTopology::DirectDrm;
+        if (platformId == "coco_platform" || (platformId == "melon_platform" && display.drmDevice.empty())) {
+            return CompositorTopology::DirectFbdev;
+        }
+        if (platformId == "popcorn_platform" || platformId == "y02_1_platform" || platformId == "orange_platform") {
+            return CompositorTopology::SelfManagedWeston;
+        }
+        return CompositorTopology::ExternalWayland;
+    }
+
+    StockSidecarBackend effectiveStockSidecarBackend() const {
+        if (capabilities.stockSidecar != StockSidecarBackend::Auto) {
+            return capabilities.stockSidecar;
+        }
+        if (!quirks.useStockFalconSidecar) return StockSidecarBackend::Disabled;
+        if (platformId == "melon_pro_platform" || platformId == "olive_platform" ||
+            (platformId == "melon_platform" && !display.drmDevice.empty())) {
+            return StockSidecarBackend::WaylandXdg;
+        }
+        if (platformId == "popcorn_platform" || platformId == "y02_1_platform" || platformId == "orange_platform") {
+            return StockSidecarBackend::DrmEvdev;
+        }
+        if (platformId == "y11_platform" || platformId == "coco_platform" ||
+            (platformId == "melon_platform" && display.drmDevice.empty())) {
+            return StockSidecarBackend::FbdevEvdev;
+        }
+        return StockSidecarBackend::WaylandWlShell;
+    }
+
+    GpuBootstrapPolicy effectiveGpuBootstrapPolicy() const {
+        // On sibling Y02-1 hardware sharing youdao-x7pro-stock.json, preloaded firmware Mali always wins.
+        if (platformId == "y02_1_platform" || platformId == "melon_pro_platform" || platformId == "olive_platform") {
+            return GpuBootstrapPolicy::PreloadedFwMali;
+        }
+        if (capabilities.gpuBootstrap != GpuBootstrapPolicy::Auto) {
+            return capabilities.gpuBootstrap;
+        }
+        if (platformId == "popcorn_platform" || platformId == "orange_platform") {
+            return GpuBootstrapPolicy::GuardedKernelModule;
+        }
+        return GpuBootstrapPolicy::None;
+    }
+
+    DeviceRamTier effectiveRamTier(size_t memKbOverride = 0) const {
+        const size_t kb = (memKbOverride > 0) ? memKbOverride : detectedMemTotalKb;
+        if (capabilities.ramTier != DeviceRamTier::Auto) {
+            return capabilities.ramTier;
+        }
+        if (kb > 0 && kb < 196608) return DeviceRamTier::Sub192M;
+        if (memory.maxIdleBackgroundApps == 0 || (kb > 0 && kb <= 262144)) return DeviceRamTier::Sub256M;
+        if (kb > 0 && kb <= 786432) return DeviceRamTier::Standard512M;
+        return DeviceRamTier::High1GPlus;
+    }
+
+    bool isLowMemorySub256M(size_t memKbOverride = 0) const {
+        const DeviceRamTier t = effectiveRamTier(memKbOverride);
+        return t == DeviceRamTier::Sub192M || t == DeviceRamTier::Sub256M;
+    }
 
     bool isProtectedResidentApp(const std::string &appId) const {
         if (appId.empty() || memory.maxIdleBackgroundApps <= 0) return false;
@@ -286,6 +400,8 @@ RuntimePlatformProfile evaluatePlatformProfileForTest(const ProfileDetectTestInp
 RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
                                              const std::string &explicitProfilePath = "",
                                              int stripOverride = -1);
+
+std::string exportEffectiveProfileDiagJson(const RuntimePlatformProfile &prof = activeDeviceProfile());
 
 std::string shellPrefsPath(const RuntimePlatformProfile &prof = activeDeviceProfile());
 ShellPreferences loadShellPrefs(const RuntimePlatformProfile &prof = activeDeviceProfile());

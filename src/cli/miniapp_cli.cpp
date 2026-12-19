@@ -102,6 +102,7 @@ void printUsage() {
         "  pkg-reload                Reload packages.json from disk and notify Stock HOME live\n"
         "  mod-diag                  Inspect loaded native .so plugins, C modules, shims, and JS logs\n"
         "  net-diag                  Inspect runtime/sub-engine network libs, DNS/TLS, sockets, threads & JS errors\n"
+        "  profile-diag              Dump effective device profile, capability axes, provenance trace & active env\n"
         "  ime-diag [status|voice-toggle|voice-start|voice-stop|voice-cancel|test-ocr <text>] Inspect/drive IME OCR & voice\n");
 }
 
@@ -427,6 +428,10 @@ int main(int argc, char **argv) {
     } else if (cmd == "net-diag" || cmd == "netDiag") {
         method = "GET";
         uri = "/net-diag";
+        body.clear();
+    } else if (cmd == "profile-diag" || cmd == "profileDiag") {
+        method = "GET";
+        uri = "/profile-diag";
         body.clear();
     } else if (cmd == "ime-diag" || cmd == "imeDiag") {
         method = "POST";

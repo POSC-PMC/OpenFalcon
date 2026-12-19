@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/platform_config.h"
 #include "openfalcon/platform_backend.h"
+#include "openfalcon/runtime_env.h"
 #include "jquick/jquick_abi.h"
 #include "jquick/jquick_json.h"
 #include "openfalcon/device_identity.h"
@@ -589,6 +590,22 @@ bool applyDeviceProfileJsonText(const std::string &txt,
         }
         if (mem["maxImageDecodeHeight"].is_number() && mem["maxImageDecodeHeight"].int_value() > 0) {
             prof.memory.maxImageDecodeHeight = mem["maxImageDecodeHeight"].int_value();
+        }
+    }
+
+    const JQuick::Json &cap = j["capabilities"];
+    if (cap.is_object()) {
+        if (cap["compositor"].is_string()) {
+            prof.capabilities.compositor = parseCompositorTopology(cap["compositor"].string_value());
+        }
+        if (cap["stockSidecar"].is_string()) {
+            prof.capabilities.stockSidecar = parseStockSidecarBackend(cap["stockSidecar"].string_value());
+        }
+        if (cap["gpuBootstrap"].is_string()) {
+            prof.capabilities.gpuBootstrap = parseGpuBootstrapPolicy(cap["gpuBootstrap"].string_value());
+        }
+        if (cap["ramTier"].is_string()) {
+            prof.capabilities.ramTier = parseDeviceRamTier(cap["ramTier"].string_value());
         }
     }
 
@@ -1416,6 +1433,134 @@ void setActiveDeviceProfile(const RuntimePlatformProfile &profile) {
     clearLayoutFontCaches();
 }
 
+const char *compositorTopologyToString(CompositorTopology v) {
+    switch (v) {
+        case CompositorTopology::ExternalWayland: return "external_wayland";
+        case CompositorTopology::SelfManagedWeston: return "self_managed_weston";
+        case CompositorTopology::DirectDrm: return "direct_drm";
+        case CompositorTopology::DirectFbdev: return "direct_fbdev";
+        default: return "auto";
+    }
+}
+
+CompositorTopology parseCompositorTopology(const std::string &s) {
+    if (s == "external_wayland") return CompositorTopology::ExternalWayland;
+    if (s == "self_managed_weston") return CompositorTopology::SelfManagedWeston;
+    if (s == "direct_drm") return CompositorTopology::DirectDrm;
+    if (s == "direct_fbdev") return CompositorTopology::DirectFbdev;
+    return CompositorTopology::Auto;
+}
+
+const char *stockSidecarBackendToString(StockSidecarBackend v) {
+    switch (v) {
+        case StockSidecarBackend::Disabled: return "disabled";
+        case StockSidecarBackend::WaylandWlShell: return "wayland_wl_shell";
+        case StockSidecarBackend::WaylandXdg: return "wayland_xdg";
+        case StockSidecarBackend::DrmEvdev: return "drm_evdev";
+        case StockSidecarBackend::FbdevEvdev: return "fbdev_evdev";
+        default: return "auto";
+    }
+}
+
+StockSidecarBackend parseStockSidecarBackend(const std::string &s) {
+    if (s == "disabled") return StockSidecarBackend::Disabled;
+    if (s == "wayland_wl_shell") return StockSidecarBackend::WaylandWlShell;
+    if (s == "wayland_xdg") return StockSidecarBackend::WaylandXdg;
+    if (s == "drm_evdev") return StockSidecarBackend::DrmEvdev;
+    if (s == "fbdev_evdev") return StockSidecarBackend::FbdevEvdev;
+    return StockSidecarBackend::Auto;
+}
+
+const char *gpuBootstrapPolicyToString(GpuBootstrapPolicy v) {
+    switch (v) {
+        case GpuBootstrapPolicy::None: return "none";
+        case GpuBootstrapPolicy::PreloadedFwMali: return "preloaded_fw_mali";
+        case GpuBootstrapPolicy::GuardedKernelModule: return "guarded_kernel_module";
+        default: return "auto";
+    }
+}
+
+GpuBootstrapPolicy parseGpuBootstrapPolicy(const std::string &s) {
+    if (s == "none") return GpuBootstrapPolicy::None;
+    if (s == "preloaded_fw_mali") return GpuBootstrapPolicy::PreloadedFwMali;
+    if (s == "guarded_kernel_module") return GpuBootstrapPolicy::GuardedKernelModule;
+    return GpuBootstrapPolicy::Auto;
+}
+
+const char *deviceRamTierToString(DeviceRamTier v) {
+    switch (v) {
+        case DeviceRamTier::Sub192M: return "sub_192m";
+        case DeviceRamTier::Sub256M: return "sub_256m";
+        case DeviceRamTier::Standard512M: return "standard_512m";
+        case DeviceRamTier::High1GPlus: return "high_1g_plus";
+        default: return "auto";
+    }
+}
+
+DeviceRamTier parseDeviceRamTier(const std::string &s) {
+    if (s == "sub_192m") return DeviceRamTier::Sub192M;
+    if (s == "sub_256m") return DeviceRamTier::Sub256M;
+    if (s == "standard_512m") return DeviceRamTier::Standard512M;
+    if (s == "high_1g_plus") return DeviceRamTier::High1GPlus;
+    return DeviceRamTier::Auto;
+}
+
+static std::string jsonEscDiag(const std::string &s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+std::string exportEffectiveProfileDiagJson(const RuntimePlatformProfile &prof) {
+    std::string out = "{";
+    out += "\"ret\":0,\"code\":0";
+    out += ",\"version\":\"" + jsonEscDiag(kOpenFalconVersion) + "\"";
+    out += ",\"apiLevel\":" + std::to_string(kOpenFalconApiLevel);
+    out += ",\"boardId\":\"" + jsonEscDiag(prof.boardId) + "\"";
+    out += ",\"platformId\":\"" + jsonEscDiag(prof.platformId) + "\"";
+    out += ",\"osName\":\"" + jsonEscDiag(prof.osName) + "\"";
+    out += ",\"deviceModel\":\"" + jsonEscDiag(prof.deviceModel) + "\"";
+    out += ",\"screen\":{\"width\":" + std::to_string(prof.screenWidth) +
+           ",\"height\":" + std::to_string(prof.screenHeight) +
+           ",\"xOffset\":" + std::to_string(prof.xOffset) +
+           ",\"yOffset\":" + std::to_string(prof.yOffset) +
+           ",\"surfaceWidth\":" + std::to_string(prof.surfaceWidth) +
+           ",\"surfaceHeight\":" + std::to_string(prof.surfaceHeight) +
+           ",\"supportsLeftHandMode\":" + std::string(prof.supportsLeftHandMode ? "true" : "false") +
+           ",\"gripRightRotates180\":" + std::string(prof.gripRightRotates180 ? "true" : "false") + "}";
+    out += ",\"capabilities\":{";
+    out += "\"compositor\":\"" + std::string(compositorTopologyToString(prof.effectiveCompositorTopology())) + "\"";
+    out += ",\"stockSidecar\":\"" + std::string(stockSidecarBackendToString(prof.effectiveStockSidecarBackend())) + "\"";
+    out += ",\"gpuBootstrap\":\"" + std::string(gpuBootstrapPolicyToString(prof.effectiveGpuBootstrapPolicy())) + "\"";
+    out += ",\"ramTier\":\"" + std::string(deviceRamTierToString(prof.effectiveRamTier())) + "\"";
+    out += "}";
+    out += ",\"memory\":{\"detectedMemTotalKb\":" + std::to_string(prof.detectedMemTotalKb) +
+           ",\"jsHeapLimitBytes\":" + std::to_string(prof.memory.jsHeapLimitBytes) +
+           ",\"maxIdleBackgroundApps\":" + std::to_string(prof.memory.maxIdleBackgroundApps) +
+           ",\"protectedResidentCount\":" + std::to_string(prof.protectedResidentAppIds.size()) + "}";
+    out += ",\"quirks\":{\"readOnlyStockFs\":" + std::string(prof.quirks.readOnlyStockFs ? "true" : "false") +
+           ",\"useStockFalconSidecar\":" + std::string(prof.quirks.useStockFalconSidecar ? "true" : "false") +
+           ",\"westonHandlesSpinRotation\":" + std::string(prof.quirks.westonHandlesSpinRotation ? "true" : "false") +
+           ",\"filterSyntheticKeepAwakeTap\":" + std::string(prof.quirks.filterSyntheticKeepAwakeTap ? "true" : "false") + "}";
+    out += ",\"resolutionTrace\":[";
+    for (size_t i = 0; i < prof.resolutionTrace.size(); ++i) {
+        if (i > 0) out += ",";
+        out += "\"" + jsonEscDiag(prof.resolutionTrace[i]) + "\"";
+    }
+    out += "]";
+    out += ",\"activeEnv\":" + dumpActiveOpenFalconEnvJson();
+    out += "}";
+    return out;
+}
+
 namespace {
 
 RuntimePlatformProfile resolvePlatformProfileCore(bool stripModeFlag,
@@ -1431,8 +1576,11 @@ RuntimePlatformProfile resolvePlatformProfileCore(bool stripModeFlag,
                                                   bool applyEnvAndShellPrefs) {
     RuntimePlatformProfile prof;
     prof.stripMode = stripModeFlag;
+    prof.detectedMemTotalKb = memTotalKb;
+    const RuntimeEnvConfig envCfg = applyEnvAndShellPrefs ? readRuntimeEnvSnapshot() : RuntimeEnvConfig{};
 
     if (youdaoStockDefaults) {
+        prof.resolutionTrace.emplace_back("base:youdao_stock");
         prof.osName = "YoudaoOS";
         prof.osVersion = "YoudaoOS";
         prof.defaultFontFamily = "Noto Sans SC";
@@ -1452,6 +1600,7 @@ RuntimePlatformProfile resolvePlatformProfileCore(bool stripModeFlag,
         prof.quirks.filterSyntheticKeepAwakeTap = true;
         prof.quirks.enableStockEdgeGestures = true;
     } else {
+        prof.resolutionTrace.emplace_back("base:openpenos");
         prof.hal.alsaCard = 0;
         prof.hal.alsaVolumeControl = "DAC Playback Volume";
         prof.hal.alsaFallbackControl = "DAC";
@@ -1462,6 +1611,7 @@ RuntimePlatformProfile resolvePlatformProfileCore(bool stripModeFlag,
 
     // 0. Auto-tune safe RAM defaults (128 MB RV1106 R3 vs <=1.2 GB RK3562 X7P/X3S) before JSON profile overrides
     if (memTotalKb > 0 && memTotalKb < 196608) {
+        prof.resolutionTrace.push_back("ram_autotune:sub192m:" + std::to_string(memTotalKb) + "kB");
         if (applyEnvAndShellPrefs) {
             const std::string root = resolveOpenFalconRootDir();
             if (root != "/tmp/openfalcon") {
@@ -1480,6 +1630,7 @@ RuntimePlatformProfile resolvePlatformProfileCore(bool stripModeFlag,
         prof.memory.maxImageDecodeWidth = 640;
         prof.memory.maxImageDecodeHeight = 320;
     } else if (memTotalKb > 0 && memTotalKb <= 1228800) {
+        prof.resolutionTrace.push_back("ram_autotune:mid:" + std::to_string(memTotalKb) + "kB");
         prof.memory.jsHeapLimitBytes = 48ULL * 1024ULL * 1024ULL;
         prof.memory.maxIdleBackgroundApps = 3;
         prof.memory.imageCacheMaxBytes = 8ULL * 1024ULL * 1024ULL;
@@ -1494,6 +1645,7 @@ RuntimePlatformProfile resolvePlatformProfileCore(bool stripModeFlag,
         JQuick::Json cfg = JQuick::Json::parse(stockCfgJsonText, err, JQuick::COMMENTS);
         if (err.empty()) {
             applyStockCfgJson(cfg, prof, &cfgFacts);
+            prof.resolutionTrace.push_back("stock_cfg:" + prof.platformId);
         }
     }
 
@@ -1502,6 +1654,11 @@ RuntimePlatformProfile resolvePlatformProfileCore(bool stripModeFlag,
         inferModelFromSkuAndScreenWithDt(sku, *dtModelOverride, prof);
     } else {
         inferModelFromSkuAndScreen(sku, prof);
+    }
+    if (!sku.empty()) {
+        prof.resolutionTrace.push_back("infer_sku:" + sku + "->" + prof.platformId);
+    } else {
+        prof.resolutionTrace.push_back("infer_default:" + prof.platformId);
     }
     if (prof.platformId == "y11_platform") {
         prof.supportsLeftHandMode = false;
@@ -1587,11 +1744,13 @@ RuntimePlatformProfile resolvePlatformProfileCore(bool stripModeFlag,
     const StockCfgFacts *cfgFactsForProfile = hasExplicitProfile ? nullptr : &cfgFacts;
     if (!boardProfileJsonText.empty()) {
         applyDeviceProfileJsonText(boardProfileJsonText, prof, cfgFactsForProfile);
+        prof.resolutionTrace.push_back("board_json:" + prof.boardId + ":" + prof.platformId);
     }
 
     // 4. Apply explicit CLI --profile or OPENFALCON_PROFILE override
     if (!explicitProfileJsonText.empty()) {
         applyDeviceProfileJsonText(explicitProfileJsonText, prof, cfgFactsForProfile);
+        prof.resolutionTrace.push_back("explicit_json:" + prof.boardId + ":" + prof.platformId);
     }
     if (prof.memory.maxIdleBackgroundApps <= 0) {
         prof.protectedResidentAppIds.clear();
@@ -1604,27 +1763,28 @@ RuntimePlatformProfile resolvePlatformProfileCore(bool stripModeFlag,
         prof.stripMode = true;
     }
     if (applyEnvAndShellPrefs) {
-        if (const char *envW = std::getenv("OPENFALCON_SCREEN_WIDTH")) {
-            int w = std::atoi(envW);
+        if (!envCfg.screenWidthOverride.empty()) {
+            int w = std::atoi(envCfg.screenWidthOverride.c_str());
             if (w >= 200 && w <= 3840 && w != prof.screenWidth) {
                 prof.screenWidth = w;
                 prof.xOffset = 0;
                 prof.surfaceWidth = 0;
+                prof.resolutionTrace.push_back("env:OPENFALCON_SCREEN_WIDTH=" + std::to_string(w));
             }
         }
-        if (const char *envH = std::getenv("OPENFALCON_SCREEN_HEIGHT")) {
-            int h = std::atoi(envH);
+        if (!envCfg.screenHeightOverride.empty()) {
+            int h = std::atoi(envCfg.screenHeightOverride.c_str());
             if (h >= 100 && h <= 2160 && h != prof.screenHeight) {
                 prof.screenHeight = h;
                 prof.yOffset = 0;
                 prof.surfaceHeight = 0;
+                prof.resolutionTrace.push_back("env:OPENFALCON_SCREEN_HEIGHT=" + std::to_string(h));
             }
         }
-        if (const char *envPlat = std::getenv("OPENFALCON_PLATFORM_ID")) {
-            if (envPlat[0]) {
-                prof.platformId = envPlat;
-                prof.theme = deriveThemeFromPlatformId(prof.platformId);
-            }
+        if (!envCfg.platformIdOverride.empty()) {
+            prof.platformId = envCfg.platformIdOverride;
+            prof.theme = deriveThemeFromPlatformId(prof.platformId);
+            prof.resolutionTrace.push_back("env:OPENFALCON_PLATFORM_ID=" + prof.platformId);
         }
     }
 
@@ -1710,9 +1870,7 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
 
     std::string overridePath = explicitProfilePath;
     if (overridePath.empty()) {
-        if (const char *envProf = std::getenv("OPENFALCON_PROFILE")) {
-            if (envProf[0]) overridePath = envProf;
-        }
+        overridePath = readRuntimeEnvSnapshot().profilePath;
     }
     std::string explicitTxt;
     if (!overridePath.empty()) {
