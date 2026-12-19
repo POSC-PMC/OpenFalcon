@@ -3055,6 +3055,10 @@ public:
                                                                 : mProfile.defaultHomeAppId;
         }
         mPkgMgr.setReadOnlyStockMode(mIsSubEngine ? true : mProfile.quirks.readOnlyStockFs);
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            mPinnedKeepAliveApps = openfalcon::loadShellPrefs(mProfile).pinnedApps;
+        }
         mTouchModePref = openfalcon::parseTouchModePref(openfalcon::loadTouchModePref(mProfile).c_str(),
                                                         openfalcon::TouchModePref::Auto);
 
@@ -4939,6 +4943,7 @@ public:
                     if (mBackend) mBackend->onActiveDomChanged(mSession->domBridge.get());
                     updateKeepScreenOnState();
                     mSession->domBridge->setForeground(true);
+                mSession->backgroundSinceMs = 0;
                     syncStockSidecarCanvas();
                     mStockSidecar->sendLifecycleShow(true);
                     mStockSidecarHiddenSinceMs = 0;
@@ -4982,6 +4987,7 @@ public:
                     if (mBackend) mBackend->onActiveDomChanged(mSession->domBridge.get());
                     updateKeepScreenOnState();
                     mSession->domBridge->setForeground(true);
+                mSession->backgroundSinceMs = 0;
                     mSession->subEngine->sendRotate180(mWindow.isRotated180());
                     {
                         bool dDirty = false, dNavReq = false, dNavForce = false;
@@ -5026,6 +5032,7 @@ public:
                 if (mBackend) mBackend->onActiveDomChanged(mSession->domBridge.get());
                 updateKeepScreenOnState();
                 mSession->domBridge->setForeground(true);
+                mSession->backgroundSinceMs = 0;
                 if (mCtx) {
                     openfalcon::flushDeferredServiceMessagesForContext(mCtx);
                 }
@@ -6258,6 +6265,7 @@ private:
         JQuick::AppContextOpaque ctxOpaque;
         std::unique_ptr<openfalcon::DomBridge> domBridge;
         int64_t lastActiveMs = 0;
+        int64_t backgroundSinceMs = 0;
         int reapAttempts = 0;
         int64_t nextReapMs = 0;
         bool hasNativeJsapi = false;
@@ -6424,20 +6432,101 @@ private:
         return mSession ? mSession->domBridge.get() : nullptr;
     }
 
+    int maxPinnedKeepAliveApps() const {
+        if (mProfile.memory.maxIdleBackgroundApps >= 2) return 4;
+        if (mProfile.memory.maxIdleBackgroundApps == 1) return 2;
+        return 0;
+    }
+
+    bool isUserKeepAlivePinned(const std::string &appId) const {
+        if (appId.empty()) return false;
+        std::lock_guard<std::mutex> lk(mControlMutex);
+        return std::find(mPinnedKeepAliveApps.begin(), mPinnedKeepAliveApps.end(), appId) != mPinnedKeepAliveApps.end();
+    }
+
+    std::vector<std::string> listUserKeepAlivePinned() const {
+        std::lock_guard<std::mutex> lk(mControlMutex);
+        return mPinnedKeepAliveApps;
+    }
+
+    bool setUserKeepAlivePinned(const std::string &appId, bool pinned, std::string &outErr) {
+        if (appId.empty()) {
+            outErr = "empty_appid";
+            return false;
+        }
+        if (pinned && isShellOrOverlayApp(appId)) {
+            outErr = "cannot_pin_system_shell";
+            return false;
+        }
+        std::vector<std::string> snapshot;
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            auto it = std::find(mPinnedKeepAliveApps.begin(), mPinnedKeepAliveApps.end(), appId);
+            if (pinned) {
+                if (it == mPinnedKeepAliveApps.end()) {
+                    const int limit = maxPinnedKeepAliveApps();
+                    if (static_cast<int>(mPinnedKeepAliveApps.size()) >= limit) {
+                        outErr = "max_pinned_reached";
+                        return false;
+                    }
+                    mPinnedKeepAliveApps.push_back(appId);
+                }
+            } else {
+                if (it != mPinnedKeepAliveApps.end()) {
+                    mPinnedKeepAliveApps.erase(it);
+                }
+            }
+            snapshot = mPinnedKeepAliveApps;
+        }
+        auto prefs = openfalcon::loadShellPrefs(mProfile);
+        prefs.pinnedApps = snapshot;
+        (void)openfalcon::saveShellPrefs(prefs, mProfile);
+        return true;
+    }
+
     openfalcon::SystemSessionHooks makeSessionHooks() {
         openfalcon::SystemSessionHooks hooks;
         hooks.listRunningApps = [this]() {
             std::vector<openfalcon::RunningAppStatus> out;
+            const auto ms = openfalcon::MediaSessionManager::instance().currentSession();
+            auto fill = [&](const JsSession *s, bool fg) {
+                openfalcon::RunningAppStatus st;
+                st.appId = s->appId;
+                st.foreground = fg;
+                st.playingAudio = isAppPlayingAudio(s->appId);
+                st.pausedAudio = !st.playingAudio && ms.active && ms.paused && ms.appId == s->appId;
+                st.pinned = isUserKeepAlivePinned(s->appId);
+                st.hasActiveServices = s->hasActiveServices;
+                st.backgroundSinceMs = fg ? 0 : s->backgroundSinceMs;
+                if (s->rt) {
+                    JSMemoryUsage mu{};
+                    JS_ComputeMemoryUsage(s->rt, &mu);
+                    st.jsHeapBytes = mu.memory_used_size;
+                }
+                return st;
+            };
             if (mSession && !mSession->appId.empty() && !isShellOrOverlayApp(mSession->appId)) {
-                out.push_back({mSession->appId, true, isAppPlayingAudio(mSession->appId)});
+                out.push_back(fill(mSession.get(), true));
             }
             for (auto it = mBackgroundSessions.rbegin(); it != mBackgroundSessions.rend(); ++it) {
                 const auto &bg = *it;
                 if (!bg || bg->appId.empty() || isShellOrOverlayApp(bg->appId)) continue;
                 if (!bg->domBridge || !bg->domBridge->activeRoot()) continue;
-                out.push_back({bg->appId, false, isAppPlayingAudio(bg->appId)});
+                out.push_back(fill(bg.get(), false));
             }
             return out;
+        };
+        hooks.listPinnedApps = [this]() {
+            return listUserKeepAlivePinned();
+        };
+        hooks.isAppPinned = [this](const std::string &targetAppId) {
+            return isUserKeepAlivePinned(targetAppId);
+        };
+        hooks.setAppPinned = [this](const std::string &targetAppId, bool pinned, std::string &outErr) {
+            return setUserKeepAlivePinned(targetAppId, pinned, outErr);
+        };
+        hooks.getMaxPinnedApps = [this]() {
+            return maxPinnedKeepAliveApps();
         };
         hooks.stopApp = [this](const std::string &targetAppId) {
             return stopAppById(targetAppId);
@@ -8496,7 +8585,11 @@ private:
                     if (mBackend) mBackend->stopAudioForApp(target);
                     stopAppById(target);
                     ok = mPkgMgr.uninstallApp(parser.ctx, target, err, &stockCode);
-                    if (ok) postMainCallback([this]() { syncPackagesAndNotifyHome(); });
+                    if (ok) {
+                        std::string dummyErr;
+                        if (isUserKeepAlivePinned(target)) (void)setUserKeepAlivePinned(target, false, dummyErr);
+                        postMainCallback([this]() { syncPackagesAndNotifyHome(); });
+                    }
                 }
             }
             std::string resp = std::string("{\"ok\":") + (ok ? "true" : "false");
@@ -9225,7 +9318,9 @@ private:
             JQuick::notifyAppLifecycle(JQuick::LifecycleOnHide, mSession->appId);
         }
         drainRuntimeJobs(mSession->rt);
+        if (mSession->rt) JS_RunGC(mSession->rt);
         mSession->lastActiveMs = monotonicNowMs();
+        mSession->backgroundSinceMs = mSession->lastActiveMs;
         mBackgroundSessions.push_back(std::move(mSession));
         mRt = nullptr;
         mCtx = nullptr;
@@ -9252,12 +9347,15 @@ private:
 
     void evictIdleUnpinnedHeavySubEngines() {
 #if !defined(OF_DISPLAY_SHM_PROXY)
+        const long availKb = readMemAvailableKB();
+        const bool criticalOom = (availKb > 0 && availKb < 140 * 1024);
         for (size_t i = 0; i < mBackgroundSessions.size();) {
             const auto &bg = mBackgroundSessions[i];
             if (bg && bg->subEngine &&
                 (bg->subEngine->kind() == SubEngineKind::FlutterV1 ||
                  bg->subEngine->kind() == SubEngineKind::NativeGameV1) &&
-                !isSessionPinnedFromEviction(bg->appId)) {
+                !isSessionPinnedFromEviction(bg->appId) &&
+                (criticalOom || !isUserKeepAlivePinned(bg->appId))) {
                 fprintf(stderr, "[OpenFalcon] Reclaiming idle background sub-engine '%s'\n",
                         bg->appId.c_str());
                 auto victim = std::move(mBackgroundSessions[i]);
@@ -9296,6 +9394,7 @@ private:
                 const bool hasMountedUi = s->domBridge && (s->domBridge->activeRoot() != nullptr);
                 if (s->hasActiveServices && !hasMountedUi) continue;
                 if (isAppPlayingAudio(s->appId)) continue;
+                if (isUserKeepAlivePinned(s->appId)) continue;
                 ++idleCount;
                 if (oldestAnyIdx == mBackgroundSessions.size()) {
                     oldestAnyIdx = i;
@@ -9331,10 +9430,13 @@ private:
         for (;;) {
             const long nowAvailKb = readMemAvailableKB();
             const bool lowMem = (nowAvailKb > 0 && nowAvailKb < 180 * 1024);
-            const bool tooManyBg = (mBackgroundSessions.size() > kMaxIdleMiniApps + 3);
+            const bool criticalLowMem = (nowAvailKb > 0 && nowAvailKb < 130 * 1024);
+            const size_t pinnedCount = listUserKeepAlivePinned().size();
+            const bool tooManyBg = (mBackgroundSessions.size() > kMaxIdleMiniApps + 3 + pinnedCount);
             if (!lowMem && !tooManyBg) break;
 
             size_t victimIdx = mBackgroundSessions.size();
+            bool reclaimedPinned = false;
             for (size_t i = 0; i < mBackgroundSessions.size(); ++i) {
                 const auto &s = mBackgroundSessions[i];
                 if (!s) continue;
@@ -9342,11 +9444,28 @@ private:
                 if (isVideoProxyOwnerPinned(s->appId)) continue;
                 if (!mHomeAppId.empty() && s->appId == mHomeAppId) continue;
                 if (isAppPlayingAudio(s->appId)) continue;
+                if (isUserKeepAlivePinned(s->appId)) continue;
                 if (!mAppBackStack.empty() && s->appId == mAppBackStack.back()) continue;
                 const bool hasMountedUi = s->domBridge && (s->domBridge->activeRoot() != nullptr);
                 if (s->hasActiveServices && !hasMountedUi) continue;
                 victimIdx = i;
                 break;
+            }
+            if (victimIdx >= mBackgroundSessions.size() && criticalLowMem) {
+                for (size_t i = 0; i < mBackgroundSessions.size(); ++i) {
+                    const auto &s = mBackgroundSessions[i];
+                    if (!s) continue;
+                    if (isProtectedResidentApp(s->appId)) continue;
+                    if (isVideoProxyOwnerPinned(s->appId)) continue;
+                    if (!mHomeAppId.empty() && s->appId == mHomeAppId) continue;
+                    if (isAppPlayingAudio(s->appId)) continue;
+                    if (!mAppBackStack.empty() && s->appId == mAppBackStack.back()) continue;
+                    const bool hasMountedUi = s->domBridge && (s->domBridge->activeRoot() != nullptr);
+                    if (s->hasActiveServices && !hasMountedUi) continue;
+                    victimIdx = i;
+                    reclaimedPinned = true;
+                    break;
+                }
             }
             if (victimIdx >= mBackgroundSessions.size()) break;
 
@@ -9364,7 +9483,9 @@ private:
             auto victim = std::move(mBackgroundSessions[victimIdx]);
             mBackgroundSessions.erase(mBackgroundSessions.begin() + static_cast<std::ptrdiff_t>(victimIdx));
             fprintf(stderr,
-                    "[OpenFalcon] Evicting deep back-stack session '%s' (MemAvailable=%ld KB, preserving back-stack)\n",
+                    reclaimedPinned
+                        ? "[OpenFalcon] Critical low-memory (<130MB) reclaiming pinned session '%s' (MemAvailable=%ld KB)\n"
+                        : "[OpenFalcon] Evicting deep back-stack session '%s' (MemAvailable=%ld KB, preserving back-stack)\n",
                     victim->appId.c_str(), nowAvailKb);
             destroySession(std::move(victim));
         }
@@ -10016,6 +10137,10 @@ private:
                 return "{\"ret\":-1,\"code\":-1,\"success\":false,\"message\":\"" + jsonEscapeStr(err) + "\"}";
             }
             (void)runOnMainThreadTimed([&]() {
+                if (isUserKeepAlivePinned(appId)) {
+                    std::string dummyErr;
+                    (void)setUserKeepAlivePinned(appId, false, dummyErr);
+                }
                 syncPackagesAndNotifyHome();
             });
             mWindow.markDirty();
@@ -10046,6 +10171,10 @@ private:
                        ",\"success\":false,\"message\":\"" + jsonEscapeStr(err) + "\"}";
             }
             (void)runOnMainThreadTimed([&]() {
+                if (isUserKeepAlivePinned(appId)) {
+                    std::string dummyErr;
+                    (void)setUserKeepAlivePinned(appId, false, dummyErr);
+                }
                 syncPackagesAndNotifyHome();
             });
             mWindow.markDirty();
@@ -11754,6 +11883,7 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     std::string mCurrentWorkspace;
     std::string mLastNativePluginAppId;
     std::vector<std::string> mAppBackStack;
+    std::vector<std::string> mPinnedKeepAliveApps;
     struct PanelSlideState {
         bool active = false;
         bool dragging = false;

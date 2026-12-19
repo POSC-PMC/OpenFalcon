@@ -3737,11 +3737,91 @@ JSValue js_pm_getRunningApps(JSContext *ctx, JSValueConst, int argc, JSValueCons
             JS_SetPropertyStr(ctx, item, "appid", JS_NewString(ctx, r.appId.c_str()));
             JS_SetPropertyStr(ctx, item, "foreground", JS_NewBool(ctx, r.foreground));
             JS_SetPropertyStr(ctx, item, "playingAudio", JS_NewBool(ctx, r.playingAudio));
+            JS_SetPropertyStr(ctx, item, "pausedAudio", JS_NewBool(ctx, r.pausedAudio));
+            JS_SetPropertyStr(ctx, item, "pinned", JS_NewBool(ctx, r.pinned));
+            JS_SetPropertyStr(ctx, item, "hasActiveServices", JS_NewBool(ctx, r.hasActiveServices));
+            JS_SetPropertyStr(ctx, item, "jsHeapBytes", JS_NewInt64(ctx, r.jsHeapBytes));
+            JS_SetPropertyStr(ctx, item, "backgroundSinceMs", JS_NewInt64(ctx, r.backgroundSinceMs));
             JS_SetPropertyUint32(ctx, arr, idx++, item);
         }
     }
     invokeSuccessIfPresent(ctx, argc, argv, arr);
     return arr;
+}
+
+JSValue js_pm_isAppPinned(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_FALSE;
+    std::string appId;
+    if (JS_IsString(argv[0])) {
+        const char *cs = JS_ToCString(ctx, argv[0]);
+        if (cs) { appId = cs; JS_FreeCString(ctx, cs); }
+    } else if (JS_IsObject(argv[0])) {
+        appId = extractOptStrProp(ctx, argv[0], "appid", extractOptStrProp(ctx, argv[0], "appId", ""));
+    }
+    if (appId.empty() || !g_hooks.isAppPinned) return JS_FALSE;
+    return JS_NewBool(ctx, g_hooks.isAppPinned(appId));
+}
+
+JSValue js_pm_getPinnedApps(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue arr = JS_NewArray(ctx);
+    if (g_hooks.listPinnedApps) {
+        const auto list = g_hooks.listPinnedApps();
+        for (uint32_t i = 0; i < list.size(); ++i) {
+            JS_SetPropertyUint32(ctx, arr, i, JS_NewString(ctx, list[i].c_str()));
+        }
+    }
+    invokeSuccessIfPresent(ctx, argc, argv, arr);
+    return arr;
+}
+
+JSValue js_pm_getMaxPinnedApps(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    return JS_NewInt32(ctx, g_hooks.getMaxPinnedApps ? g_hooks.getMaxPinnedApps() : 4);
+}
+
+JSValue js_pm_setAppPinned(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!checkCallerShellPermission(ctx, "shell.launcher|shell.sysui|shell.settings", "setAppPinned")) {
+        JSValue fail = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, fail, "ok", JS_FALSE);
+        JS_SetPropertyStr(ctx, fail, "appid", JS_NewString(ctx, ""));
+        JS_SetPropertyStr(ctx, fail, "pinned", JS_FALSE);
+        JS_SetPropertyStr(ctx, fail, "count", JS_NewInt32(ctx, g_hooks.listPinnedApps ? static_cast<int32_t>(g_hooks.listPinnedApps().size()) : 0));
+        JS_SetPropertyStr(ctx, fail, "maxPinned", JS_NewInt32(ctx, g_hooks.getMaxPinnedApps ? g_hooks.getMaxPinnedApps() : 4));
+        JS_SetPropertyStr(ctx, fail, "error", JS_NewString(ctx, "permission_denied"));
+        return fail;
+    }
+    std::string appId;
+    bool wantPinned = false;
+    if (argc >= 1 && JS_IsObject(argv[0])) {
+        appId = extractOptStrProp(ctx, argv[0], "appid", "");
+        if (appId.empty()) appId = extractOptStrProp(ctx, argv[0], "appId", "");
+        JSValue pv = JS_GetPropertyStr(ctx, argv[0], "pinned");
+        if (JS_IsBool(pv)) wantPinned = JS_ToBool(ctx, pv) > 0;
+        JS_FreeValue(ctx, pv);
+    } else if (argc >= 1 && JS_IsString(argv[0])) {
+        const char *cs = JS_ToCString(ctx, argv[0]);
+        if (cs) { appId = cs; JS_FreeCString(ctx, cs); }
+        if (argc >= 2) wantPinned = JS_ToBool(ctx, argv[1]) > 0;
+    }
+    std::string err;
+    bool ok = false;
+    if (g_hooks.setAppPinned && !appId.empty()) {
+        ok = g_hooks.setAppPinned(appId, wantPinned, err);
+    } else {
+        err = appId.empty() ? "empty_appid" : "unsupported";
+    }
+    const bool nowPinned = (!appId.empty() && g_hooks.isAppPinned) ? g_hooks.isAppPinned(appId) : (ok ? wantPinned : false);
+    const int32_t count = g_hooks.listPinnedApps ? static_cast<int32_t>(g_hooks.listPinnedApps().size()) : 0;
+    const int32_t maxPinned = g_hooks.getMaxPinnedApps ? g_hooks.getMaxPinnedApps() : 4;
+    JSValue res = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, res, "ok", JS_NewBool(ctx, ok));
+    JS_SetPropertyStr(ctx, res, "appid", JS_NewString(ctx, appId.c_str()));
+    JS_SetPropertyStr(ctx, res, "pinned", JS_NewBool(ctx, nowPinned));
+    JS_SetPropertyStr(ctx, res, "count", JS_NewInt32(ctx, count));
+    JS_SetPropertyStr(ctx, res, "maxPinned", JS_NewInt32(ctx, maxPinned));
+    if (!err.empty()) {
+        JS_SetPropertyStr(ctx, res, "error", JS_NewString(ctx, err.c_str()));
+    }
+    return res;
 }
 
 JSValue js_pm_getAudioStatus(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
@@ -3778,6 +3858,7 @@ JSValue js_pm_getAudioStatus(JSContext *ctx, JSValueConst, int argc, JSValueCons
     JS_SetPropertyStr(ctx, obj, "title", JS_NewString(ctx, ms.title.c_str()));
     JS_SetPropertyStr(ctx, obj, "artist", JS_NewString(ctx, ms.artist.c_str()));
     JS_SetPropertyStr(ctx, obj, "coverUri", JS_NewString(ctx, ms.coverUri.c_str()));
+    JS_SetPropertyStr(ctx, obj, "actionUrl", JS_NewString(ctx, ms.actionUrl.c_str()));
     JS_SetPropertyStr(ctx, obj, "durationMs", JS_NewInt64(ctx, ms.durationMs));
     JS_SetPropertyStr(ctx, obj, "explicitSdk", JS_NewBool(ctx, ms.explicitSdk));
     JS_SetPropertyStr(ctx, obj, "capabilitiesMask", JS_NewUint32(ctx, ms.capabilitiesMask));
@@ -6631,6 +6712,11 @@ JSModuleDef *loadPmModule(JSContext *ctx, const char *name) {
         {"removePackage", js_pm_uninstall, 1},
         {"getRunningApps", js_pm_getRunningApps, 1},
         {"listRunningApps", js_pm_getRunningApps, 1},
+        {"isAppPinned", js_pm_isAppPinned, 1},
+        {"getPinnedApps", js_pm_getPinnedApps, 1},
+        {"listPinnedApps", js_pm_getPinnedApps, 1},
+        {"getMaxPinnedApps", js_pm_getMaxPinnedApps, 0},
+        {"setAppPinned", js_pm_setAppPinned, 2},
         {"getAudioStatus", js_pm_getAudioStatus, 1},
         {"startApp", js_am_startApp, 2},
         {"launch", js_am_startApp, 2},
@@ -8641,6 +8727,7 @@ JSValue buildMediaSessionJsObj(JSContext *ctx, const MediaSessionRecord &ms) {
     JS_SetPropertyStr(ctx, obj, "title", JS_NewString(ctx, ms.title.c_str()));
     JS_SetPropertyStr(ctx, obj, "artist", JS_NewString(ctx, ms.artist.c_str()));
     JS_SetPropertyStr(ctx, obj, "coverUri", JS_NewString(ctx, ms.coverUri.c_str()));
+    JS_SetPropertyStr(ctx, obj, "actionUrl", JS_NewString(ctx, ms.actionUrl.c_str()));
     JS_SetPropertyStr(ctx, obj, "positionMs", JS_NewInt64(ctx, ms.estimatedPositionMs()));
     JS_SetPropertyStr(ctx, obj, "durationMs", JS_NewInt64(ctx, ms.durationMs));
     JS_SetPropertyStr(ctx, obj, "rate", JS_NewFloat64(ctx, ms.rate));
@@ -8898,6 +8985,7 @@ JSValue js_openfalcon_updateMediaSession(JSContext *ctx, JSValueConst, int argc,
     optStr("title", upd.hasTitle, upd.title);
     optStr("artist", upd.hasArtist, upd.artist);
     optStr("coverUri", upd.hasCoverUri, upd.coverUri);
+    optStr("actionUrl", upd.hasActionUrl, upd.actionUrl);
     JSValue dv = JS_GetPropertyStr(ctx, argv[0], "durationMs");
     if (JS_IsNumber(dv)) { JS_ToInt64(ctx, &upd.durationMs, dv); upd.hasDurationMs = true; }
     JS_FreeValue(ctx, dv);
@@ -11029,6 +11117,11 @@ JSModuleDef *loadOpenFalconModule(JSContext *ctx, const char *name) {
         {"listAppsWithVisibility", js_openfalcon_listAppsWithVisibility, 0},
         {"setAppVisibility", js_openfalcon_setAppVisibility, 2},
         {"hideOpenFalconOnlyOnStock", js_openfalcon_hideOpenFalconOnlyOnStock, 0},
+        {"isAppPinned", js_pm_isAppPinned, 1},
+        {"getPinnedApps", js_pm_getPinnedApps, 1},
+        {"listPinnedApps", js_pm_getPinnedApps, 1},
+        {"getMaxPinnedApps", js_pm_getMaxPinnedApps, 0},
+        {"setAppPinned", js_pm_setAppPinned, 2},
         {"hasNativeModule", js_openfalcon_hasNativeModule, 1},
         {"getGuardrailPolicy", js_openfalcon_getGuardrailPolicy, 0},
         {"setGuardrailPolicy", js_openfalcon_setGuardrailPolicy, 1},

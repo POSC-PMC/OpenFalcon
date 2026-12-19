@@ -586,10 +586,26 @@ export default {
     mediaAction(act) {
       ofMod.dispatchMediaControl(act, 0);
       setTimeout(() => this.refresh(), 80);
+      setTimeout(() => this.refresh(), 320);
     },
     openMediaApp() {
-      const ms = this.snap.mediaSession || {};
+      const ms = (this.snap && this.snap.mediaSession) || {};
       if (!ms.active || !ms.appId) return;
+      if (ms.actionUrl) {
+        let rest = String(ms.actionUrl);
+        if (rest.indexOf("falcon://") === 0) rest = rest.slice(9);
+        const sl = rest.indexOf("/");
+        const appId = sl >= 0 ? rest.slice(0, sl) : rest;
+        const page = sl >= 0 ? (rest.slice(sl + 1) || "index") : "index";
+        if (appId) {
+          pm.startApp(appId, page);
+          return;
+        }
+      }
+      if (this.snap && ms.appId === this.snap.homeAppId) {
+        this.closeShade();
+        return;
+      }
       pm.startApp(ms.appId, "index");
     },
     openNotification(n) {

@@ -1690,6 +1690,17 @@ ShellPreferences loadShellPrefs(const RuntimePlatformProfile &prof) {
             const std::string tm = j["touchMode"].string_value();
             prefs.touchMode = (tm == "standard" || tm == "game") ? tm : "auto";
         }
+        if (j["pinnedApps"].is_array()) {
+            for (const auto &it : j["pinnedApps"].array_items()) {
+                if (!it.is_string()) continue;
+                const std::string id = it.string_value();
+                if (id.empty()) continue;
+                if (std::find(prefs.pinnedApps.begin(), prefs.pinnedApps.end(), id) == prefs.pinnedApps.end()) {
+                    prefs.pinnedApps.push_back(id);
+                    if (prefs.pinnedApps.size() >= 16) break;
+                }
+            }
+        }
     }
     return prefs;
 }
@@ -1718,6 +1729,19 @@ bool saveShellPrefs(const ShellPreferences &prefs, const RuntimePlatformProfile 
     norm.selectedHomeAppId = prefs.selectedHomeAppId.empty() ? std::string("openpen-home") : prefs.selectedHomeAppId;
     norm.selectedSysUiAppId = prefs.selectedSysUiAppId.empty() ? std::string("openfalcon-sysui") : prefs.selectedSysUiAppId;
     norm.touchMode = (prefs.touchMode == "standard" || prefs.touchMode == "game") ? prefs.touchMode : std::string("auto");
+    for (const auto &id : prefs.pinnedApps) {
+        if (id.empty()) continue;
+        if (std::find(norm.pinnedApps.begin(), norm.pinnedApps.end(), id) == norm.pinnedApps.end()) {
+            norm.pinnedApps.push_back(id);
+            if (norm.pinnedApps.size() >= 16) break;
+        }
+    }
+    std::string pinnedJson = "[";
+    for (size_t i = 0; i < norm.pinnedApps.size(); ++i) {
+        if (i > 0) pinnedJson += ", ";
+        pinnedJson += "\"" + jsonEscapeShellField(norm.pinnedApps[i]) + "\"";
+    }
+    pinnedJson += "]";
 
     const std::string path = shellPrefsPath(prof);
     size_t sl = path.rfind('/');
@@ -1732,7 +1756,8 @@ bool saveShellPrefs(const ShellPreferences &prefs, const RuntimePlatformProfile 
         "  \"shellMode\": \"" + jsonEscapeShellField(norm.shellMode) + "\",\n"
         "  \"selectedHomeAppId\": \"" + jsonEscapeShellField(norm.selectedHomeAppId) + "\",\n"
         "  \"selectedSysUiAppId\": \"" + jsonEscapeShellField(norm.selectedSysUiAppId) + "\",\n"
-        "  \"touchMode\": \"" + jsonEscapeShellField(norm.touchMode) + "\"\n"
+        "  \"touchMode\": \"" + jsonEscapeShellField(norm.touchMode) + "\",\n"
+        "  \"pinnedApps\": " + pinnedJson + "\n"
         "}\n";
     size_t wr = std::fwrite(payload.data(), 1, payload.size(), fp);
     std::fflush(fp);

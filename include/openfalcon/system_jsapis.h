@@ -19,6 +19,11 @@ struct RunningAppStatus {
     std::string appId;
     bool foreground = false;
     bool playingAudio = false;
+    bool pausedAudio = false;
+    bool pinned = false;
+    bool hasActiveServices = false;
+    int64_t jsHeapBytes = 0;
+    int64_t backgroundSinceMs = 0;
 };
 
 struct SessionAudioSnapshot {
@@ -47,6 +52,10 @@ struct ShellConfigSnapshot {
 
 struct SystemSessionHooks {
     std::function<std::vector<RunningAppStatus>()> listRunningApps;
+    std::function<std::vector<std::string>()> listPinnedApps;
+    std::function<bool(const std::string &appId)> isAppPinned;
+    std::function<bool(const std::string &appId, bool pinned, std::string &outErr)> setAppPinned;
+    std::function<int()> getMaxPinnedApps;
     std::function<bool(const std::string &appId)> stopApp;
     std::function<void(const std::string &appId)> stopAudioForApp;
     std::function<SessionAudioSnapshot()> queryAudioStatus;

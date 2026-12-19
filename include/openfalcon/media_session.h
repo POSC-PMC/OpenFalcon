@@ -45,6 +45,7 @@ struct MediaSessionRecord {
     std::string title;
     std::string artist;
     std::string coverUri;
+    std::string actionUrl;
     int64_t durationMs = 0;
     int64_t positionMs = 0;
     double rate = 1.0;
@@ -64,6 +65,8 @@ struct MediaSessionUpdate {
     std::string artist;
     bool hasCoverUri = false;
     std::string coverUri;
+    bool hasActionUrl = false;
+    std::string actionUrl;
     bool hasDurationMs = false;
     int64_t durationMs = 0;
     bool hasPositionMs = false;

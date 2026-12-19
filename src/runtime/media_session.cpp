@@ -120,6 +120,7 @@ void MediaSessionManager::updateExplicitSession(const std::string &appId,
         if (upd.hasTitle) rec.title = upd.title;
         if (upd.hasArtist) rec.artist = upd.artist;
         if (upd.hasCoverUri) rec.coverUri = upd.coverUri;
+        if (upd.hasActionUrl) rec.actionUrl = upd.actionUrl;
         if (upd.hasDurationMs) rec.durationMs = std::max<int64_t>(0, upd.durationMs);
         if (upd.hasPositionMs) rec.positionMs = std::max<int64_t>(0, upd.positionMs);
         if (upd.hasRate && std::isfinite(upd.rate) && upd.rate > 0.05) rec.rate = upd.rate;

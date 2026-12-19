@@ -226,6 +226,7 @@ struct ShellPreferences {
     std::string selectedHomeAppId = "openpen-home";
     std::string selectedSysUiAppId = "openfalcon-sysui";
     std::string touchMode = "auto";               // "auto" | "standard" | "game"
+    std::vector<std::string> pinnedApps;          // User keep-alive apps exempted from Clear All & idle LRU
 };
 
 const RuntimePlatformProfile &activeDeviceProfile();
