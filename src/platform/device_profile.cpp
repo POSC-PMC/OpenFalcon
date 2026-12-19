@@ -279,6 +279,15 @@ void inferModelFromSkuAndScreenWithDt(const std::string &sku,
     }
 
     // Step B: SKU match (respecting panel width when both matchWidth and screenWidth are known).
+    if (prof.platformId == "melon_pro_platform" && sku.find("X62") != std::string::npos) {
+        prof.boardId = "youdao-x6pro";
+        prof.deviceModel = "Youdao Dictionary Pen X6 Pro";
+        prof.shortModel = "Youdao X6 Pro";
+        prof.supportsLeftHandMode = true;
+        prof.gripRightRotates180 = false;
+        prof.theme = deriveThemeFromPlatformId(prof.platformId);
+        return;
+    }
     for (const auto &m : kKnownYoudaoModels) {
         if (!sku.empty() && m.skuToken[0] && sku.find(m.skuToken) != std::string::npos) {
             if (m.matchWidth > 0 && prof.screenWidth > 0 && prof.screenWidth != m.matchWidth) {
@@ -1407,49 +1416,60 @@ void setActiveDeviceProfile(const RuntimePlatformProfile &profile) {
     clearLayoutFontCaches();
 }
 
-RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
-                                             const std::string &explicitProfilePath,
-                                             int stripOverride) {
+namespace {
+
+RuntimePlatformProfile resolvePlatformProfileCore(bool stripModeFlag,
+                                                  int stripOverride,
+                                                  bool youdaoStockDefaults,
+                                                  size_t memTotalKb,
+                                                  const std::string &stockCfgJsonText,
+                                                  const std::string &sku,
+                                                  const std::string *dtModelOverride,
+                                                  const std::string &boardProfileJsonText,
+                                                  const std::string &explicitProfileJsonText,
+                                                  bool hasExplicitProfile,
+                                                  bool applyEnvAndShellPrefs) {
     RuntimePlatformProfile prof;
     prof.stripMode = stripModeFlag;
 
-#if defined(OF_PLATFORM_YOUDAO_STOCK)
-    prof.osName = "YoudaoOS";
-    prof.osVersion = "YoudaoOS";
-    prof.defaultFontFamily = "Noto Sans SC";
-    prof.defaultHomeAppId = "openpen-home";
-    prof.topPanelAppId = "openfalcon-sysui";
-    prof.stockHomeAppId = "8080222437664451";
-    prof.stockTopPanelAppId = "8080222501178405";
-    prof.protectedResidentAppIds = {"openfalcon-sysui", "8080222501178405"};
-    prof.bootServices = {"falcon://8080252464522508/lookup"};
-    prof.yOffset = 0;
-    prof.quirks.readOnlyStockFs = true;
-    prof.quirks.useStockJsapiExport = true;
-    prof.quirks.useStockPackageBridge = true;
-    prof.quirks.resolveHomeAliasFromRegistry = true;
-    prof.quirks.suppressSliderEcho = true;
-    prof.quirks.interceptStockTextEdit = true;
-    prof.quirks.filterSyntheticKeepAwakeTap = true;
-    prof.quirks.enableStockEdgeGestures = true;
-#else
-    prof.hal.alsaCard = 0;
-    prof.hal.alsaVolumeControl = "DAC Playback Volume";
-    prof.hal.alsaFallbackControl = "DAC";
-    prof.hal.volumeCurve = VolumeCurveKind::Rk817Db;
-    prof.hal.volumeRawMin = 148;
-    prof.hal.volumeRawMax = 252;
-#endif
+    if (youdaoStockDefaults) {
+        prof.osName = "YoudaoOS";
+        prof.osVersion = "YoudaoOS";
+        prof.defaultFontFamily = "Noto Sans SC";
+        prof.defaultHomeAppId = "openpen-home";
+        prof.topPanelAppId = "openfalcon-sysui";
+        prof.stockHomeAppId = "8080222437664451";
+        prof.stockTopPanelAppId = "8080222501178405";
+        prof.protectedResidentAppIds = {"openfalcon-sysui", "8080222501178405"};
+        prof.bootServices = {"falcon://8080252464522508/lookup"};
+        prof.yOffset = 0;
+        prof.quirks.readOnlyStockFs = true;
+        prof.quirks.useStockJsapiExport = true;
+        prof.quirks.useStockPackageBridge = true;
+        prof.quirks.resolveHomeAliasFromRegistry = true;
+        prof.quirks.suppressSliderEcho = true;
+        prof.quirks.interceptStockTextEdit = true;
+        prof.quirks.filterSyntheticKeepAwakeTap = true;
+        prof.quirks.enableStockEdgeGestures = true;
+    } else {
+        prof.hal.alsaCard = 0;
+        prof.hal.alsaVolumeControl = "DAC Playback Volume";
+        prof.hal.alsaFallbackControl = "DAC";
+        prof.hal.volumeCurve = VolumeCurveKind::Rk817Db;
+        prof.hal.volumeRawMin = 148;
+        prof.hal.volumeRawMax = 252;
+    }
 
     // 0. Auto-tune safe RAM defaults (128 MB RV1106 R3 vs <=1.2 GB RK3562 X7P/X3S) before JSON profile overrides
-    size_t memTotalKb = detectSystemMemTotalKb();
     if (memTotalKb > 0 && memTotalKb < 196608) {
-        const std::string root = resolveOpenFalconRootDir();
-        if (root != "/tmp/openfalcon") {
-            mkdir(root.c_str(), 0755);
-            mkdir((root + "/tmp").c_str(), 0755);
-            if (::access((root + "/tmp").c_str(), W_OK) == 0) {
-                prof.storage.tempDir = root + "/tmp";
+        if (applyEnvAndShellPrefs) {
+            const std::string root = resolveOpenFalconRootDir();
+            if (root != "/tmp/openfalcon") {
+                mkdir(root.c_str(), 0755);
+                mkdir((root + "/tmp").c_str(), 0755);
+                if (::access((root + "/tmp").c_str(), W_OK) == 0) {
+                    prof.storage.tempDir = root + "/tmp";
+                }
             }
         }
         prof.memory.jsHeapLimitBytes = 24ULL * 1024ULL * 1024ULL;
@@ -1469,21 +1489,20 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
 
     // 1. Parse /etc/miniapp/resources/cfg.json if present (on both Stock and OpenPenOS)
     StockCfgFacts cfgFacts;
-    if (fileExists(kStockCfgPath)) {
-        std::string cfgTxt = readWholeFile(kStockCfgPath);
-        if (!cfgTxt.empty()) {
-            std::string err;
-            JQuick::Json cfg = JQuick::Json::parse(cfgTxt, err, JQuick::COMMENTS);
-            if (err.empty()) {
-                applyStockCfgJson(cfg, prof, &cfgFacts);
-            }
+    if (!stockCfgJsonText.empty()) {
+        std::string err;
+        JQuick::Json cfg = JQuick::Json::parse(stockCfgJsonText, err, JQuick::COMMENTS);
+        if (err.empty()) {
+            applyStockCfgJson(cfg, prof, &cfgFacts);
         }
     }
 
     // 2. Auto-detect known Youdao hardware models from vendor_storage / sys_config SKU or viewport
-    std::string sku = detail::readVendorStorageString(detail::kVendorSkuId);
-    if (sku.empty()) sku = detail::readSysConfigValue("sku");
-    inferModelFromSkuAndScreen(sku, prof);
+    if (dtModelOverride) {
+        inferModelFromSkuAndScreenWithDt(sku, *dtModelOverride, prof);
+    } else {
+        inferModelFromSkuAndScreen(sku, prof);
+    }
     if (prof.platformId == "y11_platform") {
         prof.supportsLeftHandMode = false;
         prof.gripRightRotates180 = false;
@@ -1505,10 +1524,10 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
     } else if (prof.platformId == "x3s_platform" || prof.platformId == "cherry3566_platform" ||
                prof.platformId == "cherry3326_platform") {
         // X3S / X3 strip mode (800x254 centered inside 800x480 Weston fullscreen surface)
-#if defined(OF_PLATFORM_YOUDAO_STOCK)
-        prof.hal.homeKeyCodes = {102, 115};
-        prof.hal.penTipKeyCodes = {134, 183, 184};
-#endif
+        if (youdaoStockDefaults) {
+            prof.hal.homeKeyCodes = {102, 115};
+            prof.hal.penTipKeyCodes = {134, 183, 184};
+        }
         if (prof.screenWidth == 800 && prof.screenHeight == 254 && prof.surfaceHeight == 0) {
             if (prof.yOffset == 0) prof.yOffset = 113;
             prof.surfaceWidth = 800;
@@ -1564,28 +1583,15 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
         };
     }
 
-    // 3. Apply board-level /etc/openfalcon/device_profile.json (or <root>/device_profile.json on read-only stock OS)
-    const StockCfgFacts *cfgFactsForProfile = explicitProfilePath.empty() ? &cfgFacts : nullptr;
-    const std::string rootDevProfile = resolveOpenFalconRootDir() + "/device_profile.json";
-    if (fileExists(kDefaultDeviceProfilePath)) {
-        applyDeviceProfileJsonText(readWholeFile(kDefaultDeviceProfilePath), prof, cfgFactsForProfile);
-    } else if (fileExists(rootDevProfile)) {
-        applyDeviceProfileJsonText(readWholeFile(rootDevProfile), prof, cfgFactsForProfile);
-    } else if (fileExists("/userdisk/openfalcon/device_profile.json")) {
-        applyDeviceProfileJsonText(readWholeFile("/userdisk/openfalcon/device_profile.json"), prof, cfgFactsForProfile);
+    // 3. Apply board-level device_profile.json
+    const StockCfgFacts *cfgFactsForProfile = hasExplicitProfile ? nullptr : &cfgFacts;
+    if (!boardProfileJsonText.empty()) {
+        applyDeviceProfileJsonText(boardProfileJsonText, prof, cfgFactsForProfile);
     }
 
     // 4. Apply explicit CLI --profile or OPENFALCON_PROFILE override
-    std::string overridePath = explicitProfilePath;
-    if (overridePath.empty()) {
-        if (const char *envProf = std::getenv("OPENFALCON_PROFILE")) {
-            if (envProf[0]) overridePath = envProf;
-        }
-    }
-    if (!overridePath.empty()) {
-        if (!applyDeviceProfileJsonText(readWholeFile(overridePath), prof, cfgFactsForProfile)) {
-            fprintf(stderr, "[OpenFalcon] Warning: failed loading profile '%s'\n", overridePath.c_str());
-        }
+    if (!explicitProfileJsonText.empty()) {
+        applyDeviceProfileJsonText(explicitProfileJsonText, prof, cfgFactsForProfile);
     }
     if (prof.memory.maxIdleBackgroundApps <= 0) {
         prof.protectedResidentAppIds.clear();
@@ -1597,26 +1603,28 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
     } else if (stripOverride == 1) {
         prof.stripMode = true;
     }
-    if (const char *envW = std::getenv("OPENFALCON_SCREEN_WIDTH")) {
-        int w = std::atoi(envW);
-        if (w >= 200 && w <= 3840 && w != prof.screenWidth) {
-            prof.screenWidth = w;
-            prof.xOffset = 0;
-            prof.surfaceWidth = 0;
+    if (applyEnvAndShellPrefs) {
+        if (const char *envW = std::getenv("OPENFALCON_SCREEN_WIDTH")) {
+            int w = std::atoi(envW);
+            if (w >= 200 && w <= 3840 && w != prof.screenWidth) {
+                prof.screenWidth = w;
+                prof.xOffset = 0;
+                prof.surfaceWidth = 0;
+            }
         }
-    }
-    if (const char *envH = std::getenv("OPENFALCON_SCREEN_HEIGHT")) {
-        int h = std::atoi(envH);
-        if (h >= 100 && h <= 2160 && h != prof.screenHeight) {
-            prof.screenHeight = h;
-            prof.yOffset = 0;
-            prof.surfaceHeight = 0;
+        if (const char *envH = std::getenv("OPENFALCON_SCREEN_HEIGHT")) {
+            int h = std::atoi(envH);
+            if (h >= 100 && h <= 2160 && h != prof.screenHeight) {
+                prof.screenHeight = h;
+                prof.yOffset = 0;
+                prof.surfaceHeight = 0;
+            }
         }
-    }
-    if (const char *envPlat = std::getenv("OPENFALCON_PLATFORM_ID")) {
-        if (envPlat[0]) {
-            prof.platformId = envPlat;
-            prof.theme = deriveThemeFromPlatformId(prof.platformId);
+        if (const char *envPlat = std::getenv("OPENFALCON_PLATFORM_ID")) {
+            if (envPlat[0]) {
+                prof.platformId = envPlat;
+                prof.theme = deriveThemeFromPlatformId(prof.platformId);
+            }
         }
     }
 
@@ -1637,22 +1645,95 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
         prof.surfaceHeight = prof.screenHeight;
     }
 
-    ShellPreferences prefs = loadShellPrefs(prof);
-    if (!fileExists(shellPrefsPath(prof))) {
-        if (!prof.defaultHomeAppId.empty() &&
-            prof.defaultHomeAppId != "openpen-home" &&
-            prof.defaultHomeAppId != prof.stockHomeAppId) {
-            prefs.selectedHomeAppId = prof.defaultHomeAppId;
+    if (applyEnvAndShellPrefs) {
+        ShellPreferences prefs = loadShellPrefs(prof);
+        if (!fileExists(shellPrefsPath(prof))) {
+            if (!prof.defaultHomeAppId.empty() &&
+                prof.defaultHomeAppId != "openpen-home" &&
+                prof.defaultHomeAppId != prof.stockHomeAppId) {
+                prefs.selectedHomeAppId = prof.defaultHomeAppId;
+            }
+            if (!prof.topPanelAppId.empty() &&
+                prof.topPanelAppId != "openfalcon-sysui" &&
+                prof.topPanelAppId != prof.stockTopPanelAppId) {
+                prefs.selectedSysUiAppId = prof.topPanelAppId;
+            }
         }
-        if (!prof.topPanelAppId.empty() &&
-            prof.topPanelAppId != "openfalcon-sysui" &&
-            prof.topPanelAppId != prof.stockTopPanelAppId) {
-            prefs.selectedSysUiAppId = prof.topPanelAppId;
+        applyShellPrefsToProfile(prof, prefs);
+        setActiveDeviceProfile(prof);
+    }
+    return prof;
+}
+
+} // namespace
+
+RuntimePlatformProfile evaluatePlatformProfileForTest(const ProfileDetectTestInputs &in) {
+    return resolvePlatformProfileCore(
+        in.stripModeFlag,
+        in.stripOverride,
+        in.simulateYoudaoStockDefaults,
+        in.memTotalKb,
+        in.stockCfgJsonText,
+        in.sku,
+        &in.dtModel,
+        in.boardProfileJsonText,
+        in.explicitProfileJsonText,
+        !in.explicitProfileJsonText.empty(),
+        /*applyEnvAndShellPrefs=*/false);
+}
+
+RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
+                                             const std::string &explicitProfilePath,
+                                             int stripOverride) {
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+    const bool youdaoStockDefaults = true;
+#else
+    const bool youdaoStockDefaults = false;
+#endif
+    const size_t memTotalKb = detectSystemMemTotalKb();
+    std::string cfgTxt;
+    if (fileExists(kStockCfgPath)) {
+        cfgTxt = readWholeFile(kStockCfgPath);
+    }
+    std::string sku = detail::readVendorStorageString(detail::kVendorSkuId);
+    if (sku.empty()) sku = detail::readSysConfigValue("sku");
+
+    std::string boardProfileTxt;
+    const std::string rootDevProfile = resolveOpenFalconRootDir() + "/device_profile.json";
+    if (fileExists(kDefaultDeviceProfilePath)) {
+        boardProfileTxt = readWholeFile(kDefaultDeviceProfilePath);
+    } else if (fileExists(rootDevProfile)) {
+        boardProfileTxt = readWholeFile(rootDevProfile);
+    } else if (fileExists("/userdisk/openfalcon/device_profile.json")) {
+        boardProfileTxt = readWholeFile("/userdisk/openfalcon/device_profile.json");
+    }
+
+    std::string overridePath = explicitProfilePath;
+    if (overridePath.empty()) {
+        if (const char *envProf = std::getenv("OPENFALCON_PROFILE")) {
+            if (envProf[0]) overridePath = envProf;
         }
     }
-    applyShellPrefsToProfile(prof, prefs);
-    setActiveDeviceProfile(prof);
-    return prof;
+    std::string explicitTxt;
+    if (!overridePath.empty()) {
+        explicitTxt = readWholeFile(overridePath);
+        if (explicitTxt.empty()) {
+            fprintf(stderr, "[OpenFalcon] Warning: failed loading profile '%s'\n", overridePath.c_str());
+        }
+    }
+
+    return resolvePlatformProfileCore(
+        stripModeFlag,
+        stripOverride,
+        youdaoStockDefaults,
+        memTotalKb,
+        cfgTxt,
+        sku,
+        nullptr,
+        boardProfileTxt,
+        explicitTxt,
+        !explicitProfilePath.empty(),
+        /*applyEnvAndShellPrefs=*/true);
 }
 
 std::string shellPrefsPath(const RuntimePlatformProfile &prof) {

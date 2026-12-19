@@ -23,6 +23,9 @@ set(OF_DEPS_DIR "" CACHE PATH "Optional staging prefix for cross-compiled static
 set(OF_DYNAMIC_LINKER "" CACHE STRING "Optional ELF PT_INTERP dynamic linker override (e.g. compat32 uClibc)")
 set(OF_CUSTOM_RPATH "" CACHE STRING "Optional custom RPATH for standalone sub-engine binary")
 
+set(OF_VERSION_STR "0.4.3-beta.31" CACHE STRING "OpenFalcon release version string")
+add_compile_definitions(OF_VERSION_STRING="${OF_VERSION_STR}")
+
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -716,4 +719,18 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_compile_options(pkg_security_test PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(pkg_security_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
     target_link_libraries(pkg_security_test PRIVATE JQuickBase quickjs z dl pthread m)
+
+    # 10. 12-device profile resolution & sibling-preservation golden matrix test
+    add_executable(profile_matrix_test
+        src/platform/profile_matrix_test.cpp
+        src/platform/device_profile.cpp
+        src/abi/jquick_json.cpp
+        src/runtime/intent_broker.cpp
+    )
+    target_compile_definitions(profile_matrix_test PRIVATE
+        OF_PROFILES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/profiles"
+    )
+    target_compile_options(profile_matrix_test PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(profile_matrix_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
+    target_link_libraries(profile_matrix_test PRIVATE JQuickBase quickjs dl pthread m)
 endif()

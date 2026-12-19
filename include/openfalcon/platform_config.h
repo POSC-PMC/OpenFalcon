@@ -10,7 +10,10 @@
 namespace openfalcon {
 
 constexpr int kOpenFalconApiLevel = 3;
-constexpr const char *kOpenFalconVersion = "0.4.0";
+#ifndef OF_VERSION_STRING
+#define OF_VERSION_STRING "0.4.3-beta.31"
+#endif
+constexpr const char *kOpenFalconVersion = OF_VERSION_STRING;
 
 enum class VolumeCurveKind : uint8_t {
     LinearPercent = 0,
@@ -265,6 +268,20 @@ bool hasRuntimeCapability(const std::string &cap,
                           const RuntimePlatformProfile &prof = activeDeviceProfile());
 std::vector<std::string> listRuntimeCapabilities(bool isGpuAccel = false,
                                                  const RuntimePlatformProfile &prof = activeDeviceProfile());
+
+struct ProfileDetectTestInputs {
+    bool stripModeFlag = true;
+    int stripOverride = -1;
+    bool simulateYoudaoStockDefaults = false;
+    size_t memTotalKb = 524288; // default 512 MiB
+    std::string stockCfgJsonText;
+    std::string sku;
+    std::string dtModel;
+    std::string boardProfileJsonText;
+    std::string explicitProfileJsonText;
+};
+
+RuntimePlatformProfile evaluatePlatformProfileForTest(const ProfileDetectTestInputs &in);
 
 RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag,
                                              const std::string &explicitProfilePath = "",

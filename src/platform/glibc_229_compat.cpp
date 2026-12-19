@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Compatibility shims when cross-compiling with modern GCC/glibc headers
-// against Buildroot glibc <= 2.29 / GLIBCXX <= 3.4.27 (OF_GLIBC_COMPAT_229, e.g. Youdao P5)
+// against Buildroot glibc <= 2.29 / GLIBCXX <= 3.4.27 (OF_GLIBC_COMPAT_229, e.g. Youdao P5/X3S/X3)
 // or Buildroot glibc <= 2.36 / GLIBCXX <= 3.4.29 (OF_GLIBC_COMPAT_236, e.g. Youdao X7 Pro).
 
 #if defined(OF_GLIBC_COMPAT_229) || defined(OF_GLIBC_COMPAT_236)
@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <exception>
 #include <new>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -46,9 +47,16 @@ __attribute__((visibility("hidden"))) double pow(double x, double y) noexcept {
 }
 #endif // __aarch64__
 
-// AArch64 _STAT_VER_LINUX is 0 in glibc <= 2.32
 #ifndef _STAT_VER_LINUX
+#if defined(__aarch64__) || defined(__riscv)
 #define _STAT_VER_LINUX 0
+#elif defined(__x86_64__)
+#define _STAT_VER_LINUX 1
+#elif defined(__arm__)
+#define _STAT_VER_LINUX 3
+#else
+#define _STAT_VER_LINUX 0
+#endif
 #endif
 
 extern int __xstat(int ver, const char *path, struct stat *buf);
@@ -169,6 +177,65 @@ __attribute__((visibility("hidden"))) int pthread_cond_clockwait(
     return pthread_cond_timedwait(cond, mutex, &target);
 }
 #endif // OF_GLIBC_COMPAT_229
+
+// GCC 14+ emits __cxa_call_terminate (CXXABI_1.3.15) inside throwing destructors / noexcept paths.
+extern void *__cxa_begin_catch(void *) noexcept;
+[[noreturn]] void __cxa_call_terminate(void *ue_header) noexcept {
+    __cxa_begin_catch(ue_header);
+    std::terminate();
+}
+__asm__(".hidden __cxa_call_terminate");
+
+#if defined(OF_GLIBC_COMPAT_229) && defined(OF_GLIBC_COMPAT_229_WRAP_START_MAIN)
+// Host glibc >= 2.34 Scrt1.o passes init=NULL to __libc_start_main, expecting glibc 2.34+
+// to run DT_INIT_ARRAY internally. On glibc <= 2.33 (e.g. P5 glibc 2.29), __libc_start_main
+// only runs static constructors via the `init` callback. Supply a hidden csu_init bridge
+// (which glibc >= 2.34 also honors without double-running DT_INIT_ARRAY).
+typedef void (*OfInitArrayFn)(int, char **, char **);
+extern void _init(void);
+extern OfInitArrayFn __preinit_array_start[] __attribute__((visibility("hidden")));
+extern OfInitArrayFn __preinit_array_end[] __attribute__((visibility("hidden")));
+extern OfInitArrayFn __init_array_start[] __attribute__((visibility("hidden")));
+extern OfInitArrayFn __init_array_end[] __attribute__((visibility("hidden")));
+
+__attribute__((visibility("hidden"))) void __of_glibc229_csu_init(int argc, char **argv, char **envp) {
+    static bool s_inited = false;
+    if (s_inited) return;
+    s_inited = true;
+    const size_t preCount = static_cast<size_t>(__preinit_array_end - __preinit_array_start);
+    for (size_t i = 0; i < preCount; ++i) {
+        if (__preinit_array_start[i]) __preinit_array_start[i](argc, argv, envp);
+    }
+    _init();
+    const size_t initCount = static_cast<size_t>(__init_array_end - __init_array_start);
+    for (size_t i = 0; i < initCount; ++i) {
+        if (__init_array_start[i]) __init_array_start[i](argc, argv, envp);
+    }
+}
+
+extern int __real___libc_start_main(
+    int (*main_fn)(int, char **, char **),
+    int argc,
+    char **ubp_av,
+    void (*init_fn)(int, char **, char **),
+    void (*fini_fn)(void),
+    void (*rtld_fini_fn)(void),
+    void *stack_end);
+
+__attribute__((visibility("hidden"))) int __wrap___libc_start_main(
+    int (*main_fn)(int, char **, char **),
+    int argc,
+    char **ubp_av,
+    void (*init_fn)(int, char **, char **),
+    void (*fini_fn)(void),
+    void (*rtld_fini_fn)(void),
+    void *stack_end) {
+    if (!init_fn) {
+        init_fn = &__of_glibc229_csu_init;
+    }
+    return __real___libc_start_main(main_fn, argc, ubp_av, init_fn, fini_fn, rtld_fini_fn, stack_end);
+}
+#endif // OF_GLIBC_COMPAT_229 && OF_GLIBC_COMPAT_229_WRAP_START_MAIN
 
 } // extern "C"
 
