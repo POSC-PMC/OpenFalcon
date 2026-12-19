@@ -138,5 +138,6 @@ int dispatchBroadcastToJs(JSContext *ctx,
 int dispatchIntentToJs(JSContext *ctx, const std::string &intentJson);
 void resolveIntentPromiseTicket(int64_t ticket, const std::string &resultJson);
 void cleanupPendingIntentPromisesForContext(JSContext *ctx);
+void closeWebSocketsForApp(const std::string &appId);
 
 } // namespace openfalcon

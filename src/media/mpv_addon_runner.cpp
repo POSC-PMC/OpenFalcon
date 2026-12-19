@@ -247,7 +247,10 @@ MpvWorkerSession::~MpvWorkerSession() {
     stop();
 }
 
-bool MpvWorkerSession::start(const std::string &appId, int videoW, int videoH) {
+bool MpvWorkerSession::start(const std::string &appId,
+                             int videoW,
+                             int videoH,
+                             const std::vector<std::pair<std::string, std::string>> &headers) {
     stop();
     const MpvLaunchEnv env = resolveMpvLaunchEnv();
     if (!env.valid) return false;
@@ -314,6 +317,15 @@ bool MpvWorkerSession::start(const std::string &appId, int videoW, int videoH) {
     const std::string ctrlFdStr = std::to_string(sv[1]);
     const std::string audioFdStr = (mAudioShmFd >= 0) ? std::to_string(mAudioShmFd) : std::string();
     const std::string videoFdStr = (mVideoShmFd >= 0) ? std::to_string(mVideoShmFd) : std::string();
+    std::string headersEnv;
+    for (const auto &kv : headers) {
+        if (kv.first.empty()) continue;
+        // Strip CR/LF to prevent header injection
+        std::string k = kv.first, v = kv.second;
+        k.erase(std::remove_if(k.begin(), k.end(), [](char c) { return c == '\r' || c == '\n' || c == ':'; }), k.end());
+        v.erase(std::remove_if(v.begin(), v.end(), [](char c) { return c == '\r' || c == '\n'; }), v.end());
+        if (!k.empty()) headersEnv += k + ": " + v + "\n";
+    }
 
     pid_t pid = ::fork();
     if (pid < 0) {
@@ -381,6 +393,11 @@ bool MpvWorkerSession::start(const std::string &appId, int videoW, int videoH) {
         if (::access("/etc/ssl/certs/ca-certificates.crt", R_OK) == 0) {
             ::setenv("CURL_CA_BUNDLE", "/etc/ssl/certs/ca-certificates.crt", 1);
             ::setenv("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt", 1);
+        }
+        if (!headersEnv.empty()) {
+            ::setenv("OF_VIDEO_HEADERS", headersEnv.c_str(), 1);
+        } else {
+            ::unsetenv("OF_VIDEO_HEADERS");
         }
 
         std::vector<const char *> argv;

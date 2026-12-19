@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -315,6 +316,7 @@ int curlXferCb(void *userdata, int64_t, int64_t, int64_t, int64_t) {
 }
 
 bool downloadUrlToMemory(const std::string &url,
+                         const std::vector<std::pair<std::string, std::string>> &headers,
                          std::atomic<bool> &stopFlag,
                          std::vector<uint8_t> &outData,
                          std::string &outErr) {
@@ -332,12 +334,16 @@ bool downloadUrlToMemory(const std::string &url,
     using curl_easy_perform_t = int (*)(void *);
     using curl_easy_getinfo_t = int (*)(void *, int, ...);
     using curl_easy_cleanup_t = void (*)(void *);
+    using curl_slist_append_t = void *(*)(void *, const char *);
+    using curl_slist_free_all_t = void (*)(void *);
 
     auto pInit = reinterpret_cast<curl_easy_init_t>(dlsym(h, "curl_easy_init"));
     auto pSetopt = reinterpret_cast<curl_easy_setopt_t>(dlsym(h, "curl_easy_setopt"));
     auto pPerform = reinterpret_cast<curl_easy_perform_t>(dlsym(h, "curl_easy_perform"));
     auto pGetinfo = reinterpret_cast<curl_easy_getinfo_t>(dlsym(h, "curl_easy_getinfo"));
     auto pCleanup = reinterpret_cast<curl_easy_cleanup_t>(dlsym(h, "curl_easy_cleanup"));
+    auto pSlistAppend = reinterpret_cast<curl_slist_append_t>(dlsym(h, "curl_slist_append"));
+    auto pSlistFreeAll = reinterpret_cast<curl_slist_free_all_t>(dlsym(h, "curl_slist_free_all"));
     if (!pInit || !pSetopt || !pPerform || !pGetinfo || !pCleanup) {
         dlclose(h);
         outErr = "libcurl symbols missing";
@@ -359,6 +365,7 @@ bool downloadUrlToMemory(const std::string &url,
     constexpr int kCURLOPT_WRITEFUNCTION = 20011;
     constexpr int kCURLOPT_WRITEDATA = 10001;
     constexpr int kCURLOPT_USERAGENT = 10018;
+    constexpr int kCURLOPT_HTTPHEADER = 10023;
     constexpr int kCURLOPT_FOLLOWLOCATION = 52;
     constexpr int kCURLOPT_CONNECTTIMEOUT = 78;
     constexpr int kCURLOPT_TIMEOUT = 13;
@@ -367,8 +374,25 @@ bool downloadUrlToMemory(const std::string &url,
     constexpr int kCURLOPT_XFERINFODATA = 10057;
     constexpr int kCURLINFO_RESPONSE_CODE = 0x200002;
 
+    std::string customUa;
+    void *slist = nullptr;
+    if (pSlistAppend && pSlistFreeAll) {
+        for (const auto &kv : headers) {
+            if (kv.first.empty()) continue;
+            if (strcasecmp(kv.first.c_str(), "user-agent") == 0) {
+                customUa = kv.second;
+            }
+            std::string line = kv.first + ": " + kv.second;
+            slist = pSlistAppend(slist, line.c_str());
+        }
+    }
+
     pSetopt(curl, kCURLOPT_URL, url.c_str());
-    pSetopt(curl, kCURLOPT_USERAGENT, "Mozilla/5.0 (Linux; OpenFalcon)");
+    pSetopt(curl, kCURLOPT_USERAGENT,
+            customUa.empty() ? "Mozilla/5.0 (Linux; OpenFalcon)" : customUa.c_str());
+    if (slist) {
+        pSetopt(curl, kCURLOPT_HTTPHEADER, slist);
+    }
     pSetopt(curl, kCURLOPT_FOLLOWLOCATION, 1L);
     pSetopt(curl, kCURLOPT_CONNECTTIMEOUT, 8L);
     pSetopt(curl, kCURLOPT_TIMEOUT, 30L);
@@ -381,6 +405,9 @@ bool downloadUrlToMemory(const std::string &url,
     int rc = pPerform(curl);
     long httpCode = 0;
     pGetinfo(curl, kCURLINFO_RESPONSE_CODE, &httpCode);
+    if (slist && pSlistFreeAll) {
+        pSlistFreeAll(slist);
+    }
     pCleanup(curl);
     dlclose(h);
 
@@ -500,6 +527,7 @@ pid_t spawnFfmpegDecoder(const std::string &ffmpegBin,
                          const std::string &source,
                          int64_t startMs,
                          double rate,
+                         const std::vector<std::pair<std::string, std::string>> &headers,
                          int &outReadFd) {
     if (ffmpegBin.empty()) return -1;
     int pipeFds[2] = {-1, -1};
@@ -554,6 +582,18 @@ pid_t spawnFfmpegDecoder(const std::string &ffmpegBin,
         argv.push_back("-hide_banner");
         argv.push_back("-loglevel");
         argv.push_back("error");
+        std::string customUa;
+        std::string headerBlock;
+        if (remote && !headers.empty()) {
+            for (const auto &kv : headers) {
+                if (kv.first.empty()) continue;
+                if (strcasecmp(kv.first.c_str(), "user-agent") == 0) {
+                    customUa = kv.second;
+                } else {
+                    headerBlock += kv.first + ": " + kv.second + "\r\n";
+                }
+            }
+        }
         if (remote) {
             argv.push_back("-reconnect");
             argv.push_back("1");
@@ -564,7 +604,11 @@ pid_t spawnFfmpegDecoder(const std::string &ffmpegBin,
             argv.push_back("-rw_timeout");
             argv.push_back("10000000");
             argv.push_back("-user_agent");
-            argv.push_back("Mozilla/5.0 (Linux; aarch64) OpenFalcon/1.0");
+            argv.push_back(customUa.empty() ? "Mozilla/5.0 (Linux; aarch64) OpenFalcon/1.0" : customUa.c_str());
+            if (!headerBlock.empty()) {
+                argv.push_back("-headers");
+                argv.push_back(headerBlock.c_str());
+            }
         }
         if (!ssStr.empty()) {
             argv.push_back("-ss");
@@ -606,6 +650,7 @@ struct AudioPlayerEngine::ActiveStream {
     std::string appId;
     std::string source;
     std::string titleHint;
+    std::vector<std::pair<std::string, std::string>> headers;
     int64_t startMs = 0;
     std::atomic<int64_t> currentPosMs{0};
     std::atomic<int64_t> durationMs{0};
@@ -677,7 +722,8 @@ bool AudioPlayerEngine::play(const std::string &appId,
                              bool loop,
                              std::string &outUuid,
                              std::string &outError,
-                             AudioEventCallback onEvent) {
+                             AudioEventCallback onEvent,
+                             const std::vector<std::pair<std::string, std::string>> &headers) {
     if (source.empty()) {
         outError = "empty audio source";
         return false;
@@ -714,6 +760,7 @@ bool AudioPlayerEngine::play(const std::string &appId,
     stream->appId = appId;
     stream->source = normSrc;
     stream->titleHint = extractSourceTitleHint(normSrc);
+    stream->headers = headers;
     stream->startMs = clampedStartMs;
     stream->currentPosMs.store(clampedStartMs, std::memory_order_relaxed);
     stream->streamRate.store(clampedRate, std::memory_order_relaxed);
@@ -777,7 +824,7 @@ bool AudioPlayerEngine::play(const std::string &appId,
         if (!maActive && !inlineData && !hadError && !stream->stopRequested.load(std::memory_order_acquire) &&
             isMpvWorkerAvailable()) {
             MpvWorkerSession mpvSess;
-            if (mpvSess.start(stream->appId, 0, 0)) {
+            if (mpvSess.start(stream->appId, 0, 0, stream->headers)) {
                 if (mixerStream) {
                     mixerStream->close();
                     mixerStream.reset();
@@ -951,7 +998,7 @@ bool AudioPlayerEngine::play(const std::string &appId,
         // Tier 4 (before error): if remote URL and ffmpeg/mpv unavailable, download via libcurl & decode with ma_decoder
         if (!maActive && !handledByMpv && remote && ffmpegBin.empty()) {
             std::string fetchErr;
-            if (downloadUrlToMemory(stream->source, stream->stopRequested, memAudioBuf, fetchErr)) {
+            if (downloadUrlToMemory(stream->source, stream->headers, stream->stopRequested, memAudioBuf, fetchErr)) {
                 if (ma_decoder_init_memory(memAudioBuf.data(), memAudioBuf.size(), &decCfg, &maDec) == MA_SUCCESS) {
                     maActive = true;
                 } else {
@@ -1097,7 +1144,7 @@ bool AudioPlayerEngine::play(const std::string &appId,
 
                     int readFd = -1;
                     double curRate = stream->streamRate.load(std::memory_order_relaxed);
-                    pid_t pid = spawnFfmpegDecoder(ffmpegBin, stream->source, passStartMs, curRate, readFd);
+                    pid_t pid = spawnFfmpegDecoder(ffmpegBin, stream->source, passStartMs, curRate, stream->headers, readFd);
                     if (pid < 0 || readFd < 0) {
                         hadError = true;
                         errMsg = "failed to spawn audio decoder";

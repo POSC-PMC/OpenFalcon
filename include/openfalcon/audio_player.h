@@ -7,6 +7,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace openfalcon {
 
@@ -42,7 +44,8 @@ public:
               bool loop,
               std::string &outUuid,
               std::string &outError,
-              AudioEventCallback onEvent = nullptr);
+              AudioEventCallback onEvent = nullptr,
+              const std::vector<std::pair<std::string, std::string>> &headers = {});
 
     bool pause(const std::string &uuid = "");
     bool resume(const std::string &uuid = "");

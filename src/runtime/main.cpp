@@ -6445,6 +6445,7 @@ private:
         hooks.stopAudioForApp = [this](const std::string &targetAppId) {
             if (mBackend) mBackend->stopAudioForApp(targetAppId);
             openfalcon::AudioPlayerEngine::instance().stopForApp(targetAppId);
+            openfalcon::closeWebSocketsForApp(targetAppId);
             openfalcon::MediaSessionManager::instance().clearSession(targetAppId);
         };
         hooks.queryAudioStatus = [this]() {
@@ -9386,6 +9387,7 @@ private:
             updateKeepScreenOnState();
             if (mBackend) mBackend->stopAudioForApp(s->appId);
             openfalcon::AudioPlayerEngine::instance().stopForApp(s->appId);
+            openfalcon::closeWebSocketsForApp(s->appId);
             openfalcon::MediaSessionManager::instance().clearSession(s->appId);
             openfalcon::vhalCleanupForSessionClosing(s->appId);
             cancelPendingIntentResultsForExitedApp(s->appId);
@@ -11518,7 +11520,13 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
             ws + "/" + rel + ".bin",
             ws + "/" + rel,
             ws + "/" + rel + ".js.bin",
-            ws + "/" + rel + ".js"
+            ws + "/" + rel + ".js",
+            ws + "/of_app/chunks/" + rel + ".bin",
+            ws + "/of_app/chunks/" + rel,
+            ws + "/of_app/chunks/" + rel + ".js.bin",
+            ws + "/of_app/chunks/" + rel + ".js",
+            ws + "/of_app/" + rel + ".bin",
+            ws + "/of_app/" + rel,
         });
 
         if (foundPath.empty()) {

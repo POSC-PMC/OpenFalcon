@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <time.h>
@@ -517,7 +518,54 @@ int main(void) {
     ws.api.set_option_string(ws.mpv, "cache", "yes");
     ws.api.set_option_string(ws.mpv, "demuxer-max-bytes", "8MiB");
     ws.api.set_option_string(ws.mpv, "demuxer-max-back-bytes", "2MiB");
-    ws.api.set_option_string(ws.mpv, "user-agent", "Mozilla/5.0 (Linux; aarch64) OpenFalcon/1.0");
+    {
+        const char *ua = "Mozilla/5.0 (Linux; aarch64) OpenFalcon/1.0";
+        const char *env_hdrs = getenv("OF_VIDEO_HEADERS");
+        char custom_ua[1024];
+        char custom_ref[1024];
+        char header_fields[4096];
+        custom_ua[0] = '\0';
+        custom_ref[0] = '\0';
+        header_fields[0] = '\0';
+        size_t hf_len = 0;
+        if (env_hdrs && *env_hdrs) {
+            const char *line = env_hdrs;
+            while (*line) {
+                const char *nl = strchr(line, '\n');
+                size_t len = nl ? (size_t)(nl - line) : strlen(line);
+                const char *colon = (const char *)memchr(line, ':', len);
+                if (colon && colon > line) {
+                    size_t klen = (size_t)(colon - line);
+                    const char *val = colon + 1;
+                    size_t vlen = len - klen - 1;
+                    while (vlen > 0 && (*val == ' ' || *val == '\t')) { ++val; --vlen; }
+                    if (klen == 10 && strncasecmp(line, "User-Agent", 10) == 0 && vlen > 0) {
+                        if (vlen >= sizeof(custom_ua)) vlen = sizeof(custom_ua) - 1;
+                        memcpy(custom_ua, val, vlen);
+                        custom_ua[vlen] = '\0';
+                        ua = custom_ua;
+                    } else if (klen == 7 && strncasecmp(line, "Referer", 7) == 0 && vlen > 0) {
+                        if (vlen >= sizeof(custom_ref)) vlen = sizeof(custom_ref) - 1;
+                        memcpy(custom_ref, val, vlen);
+                        custom_ref[vlen] = '\0';
+                    } else if (vlen > 0 && hf_len + len + 4 < sizeof(header_fields)) {
+                        if (hf_len > 0) header_fields[hf_len++] = ',';
+                        memcpy(header_fields + hf_len, line, len);
+                        hf_len += len;
+                        header_fields[hf_len] = '\0';
+                    }
+                }
+                line = nl ? (nl + 1) : (line + len);
+            }
+        }
+        ws.api.set_option_string(ws.mpv, "user-agent", ua);
+        if (custom_ref[0] != '\0') {
+            ws.api.set_option_string(ws.mpv, "referrer", custom_ref);
+        }
+        if (hf_len > 0) {
+            ws.api.set_option_string(ws.mpv, "http-header-fields", header_fields);
+        }
+    }
 
     if (ws.has_video) {
         ws.api.set_option_string(ws.mpv, "vo", "libmpv");

@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -1219,6 +1220,7 @@ JSValue js_sound_playFile(JSContext *ctx, JSValueConst, int argc, JSValueConst *
     double vol = AudioPlayerEngine::instance().volume();
     bool loop = false;
     bool hasOptsObject = false;
+    std::vector<std::pair<std::string, std::string>> headers;
 
     if (argc >= 1 && JS_IsString(argv[0])) {
         const char *s = JS_ToCString(ctx, argv[0]);
@@ -1292,6 +1294,28 @@ JSValue js_sound_playFile(JSContext *ctx, JSValueConst, int argc, JSValueConst *
         JSValue lv = JS_GetPropertyStr(ctx, argv[0], "loop");
         if (JS_IsBool(lv)) loop = JS_ToBool(ctx, lv) > 0;
         JS_FreeValue(ctx, lv);
+
+        JSValue hv = JS_GetPropertyStr(ctx, argv[0], "headers");
+        if (JS_IsObject(hv)) {
+            JSPropertyEnum *props = nullptr;
+            uint32_t propLen = 0;
+            if (JS_GetOwnPropertyNames(ctx, &props, &propLen, hv, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0 && props) {
+                for (uint32_t pi = 0; pi < propLen; ++pi) {
+                    const char *pk = JS_AtomToCString(ctx, props[pi].atom);
+                    if (pk) {
+                        JSValue pv = JS_GetProperty(ctx, hv, props[pi].atom);
+                        const char *pvs = JS_ToCString(ctx, pv);
+                        if (pvs && pvs[0]) headers.emplace_back(pk, pvs);
+                        if (pvs) JS_FreeCString(ctx, pvs);
+                        JS_FreeValue(ctx, pv);
+                        JS_FreeCString(ctx, pk);
+                    }
+                    JS_FreeAtom(ctx, props[pi].atom);
+                }
+                js_free(ctx, props);
+            }
+        }
+        JS_FreeValue(ctx, hv);
     }
 
     std::string resolvedSrc = resolveAppLocalPath(ctx, rawSrc);
@@ -1362,7 +1386,7 @@ JSValue js_sound_playFile(JSContext *ctx, JSValueConst, int argc, JSValueConst *
             };
             looper->enqueueAt(new SoundEventTask(ctx, ev, streamUuid, posMs, errMsg),
                               jquick_get_current_time(), 0);
-        });
+        }, headers);
 
     if (!ok) {
         std::string msg = err.empty() ? "audio playback failed" : err;
@@ -2074,6 +2098,27 @@ public:
     }
 
     bool ready() const { return mReady; }
+    bool supportsWebSocket() const { return mReady && mEasySend && mEasyRecv; }
+
+    void *easyInit() const { return mEasyInit ? mEasyInit() : nullptr; }
+    int easySetoptRaw(void *curl, int opt, long v) const { return mEasySetopt ? mEasySetopt(curl, opt, v) : -1; }
+    int easySetoptPtr(void *curl, int opt, const void *p) const { return mEasySetopt ? mEasySetopt(curl, opt, p) : -1; }
+    int easyPerform(void *curl) const { return mEasyPerform ? mEasyPerform(curl) : -1; }
+    int easyGetinfoLong(void *curl, int info, long *out) const { return mEasyGetinfo ? mEasyGetinfo(curl, info, out) : -1; }
+    int easyGetinfoSocket(void *curl, int info, int *out) const {
+        if (!mEasyGetinfo || !out) return -1;
+        return mEasyGetinfo(curl, info, out);
+    }
+    int easySend(void *curl, const void *buf, size_t len, size_t *sent) const {
+        return mEasySend ? mEasySend(curl, buf, len, sent) : -1;
+    }
+    int easyRecv(void *curl, void *buf, size_t len, size_t *recvd) const {
+        return mEasyRecv ? mEasyRecv(curl, buf, len, recvd) : -1;
+    }
+    void easyCleanup(void *curl) const { if (mEasyCleanup && curl) mEasyCleanup(curl); }
+    const char *easyStrerror(int rc) const { return mEasyStrerror ? mEasyStrerror(rc) : "curl error"; }
+    void *slistAppend(void *l, const char *s) const { return mSlistAppend ? mSlistAppend(l, s) : nullptr; }
+    void slistFreeAll(void *l) const { if (mSlistFreeAll && l) mSlistFreeAll(l); }
 
     HttpResponseData perform(const HttpRequestSpec &req) {
         if (!mReady) return performCliFallback(req);
@@ -2335,6 +2380,8 @@ private:
     using EasyGetinfoFn = int (*)(void *, int, ...);
     using EasyCleanupFn = void (*)(void *);
     using EasyStrerrorFn = const char *(*)(int);
+    using EasySendFn = int (*)(void *, const void *, size_t, size_t *);
+    using EasyRecvFn = int (*)(void *, void *, size_t, size_t *);
     using SlistAppendFn = void *(*)(void *, const char *);
     using SlistFreeAllFn = void (*)(void *);
 
@@ -2344,6 +2391,8 @@ private:
     EasyGetinfoFn mEasyGetinfo = nullptr;
     EasyCleanupFn mEasyCleanup = nullptr;
     EasyStrerrorFn mEasyStrerror = nullptr;
+    EasySendFn mEasySend = nullptr;
+    EasyRecvFn mEasyRecv = nullptr;
     SlistAppendFn mSlistAppend = nullptr;
     SlistFreeAllFn mSlistFreeAll = nullptr;
     bool mReady = false;
@@ -2360,6 +2409,8 @@ private:
         mEasyGetinfo = reinterpret_cast<EasyGetinfoFn>(dlsym(h, "curl_easy_getinfo"));
         mEasyCleanup = reinterpret_cast<EasyCleanupFn>(dlsym(h, "curl_easy_cleanup"));
         mEasyStrerror = reinterpret_cast<EasyStrerrorFn>(dlsym(h, "curl_easy_strerror"));
+        mEasySend = reinterpret_cast<EasySendFn>(dlsym(h, "curl_easy_send"));
+        mEasyRecv = reinterpret_cast<EasyRecvFn>(dlsym(h, "curl_easy_recv"));
         mSlistAppend = reinterpret_cast<SlistAppendFn>(dlsym(h, "curl_slist_append"));
         mSlistFreeAll = reinterpret_cast<SlistFreeAllFn>(dlsym(h, "curl_slist_free_all"));
         mReady = mEasyInit && mEasySetopt && mEasyPerform && mEasyGetinfo &&
@@ -6729,6 +6780,774 @@ JSModuleDef *loadBrightnessModule(JSContext *ctx, const char *name) {
 }
 #endif // OF_WITH_BUILTIN_HW_JSAPIS
 
+// ======================= Clean-room RFC 6455 WebSocket client =======================
+
+static std::string wsBase64Encode(const uint8_t *data, size_t len) {
+    static const char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = (static_cast<uint32_t>(data[i]) << 16);
+        if (i + 1 < len) v |= (static_cast<uint32_t>(data[i + 1]) << 8);
+        if (i + 2 < len) v |= static_cast<uint32_t>(data[i + 2]);
+        out.push_back(kTbl[(v >> 18) & 0x3F]);
+        out.push_back(kTbl[(v >> 12) & 0x3F]);
+        out.push_back((i + 1 < len) ? kTbl[(v >> 6) & 0x3F] : '=');
+        out.push_back((i + 2 < len) ? kTbl[v & 0x3F] : '=');
+    }
+    return out;
+}
+
+static void wsFillRandomBytes(uint8_t *buf, size_t len) {
+    int fd = ::open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        size_t got = 0;
+        while (got < len) {
+            ssize_t n = ::read(fd, buf + got, len - got);
+            if (n <= 0) break;
+            got += static_cast<size_t>(n);
+        }
+        ::close(fd);
+        if (got == len) return;
+    }
+    uint64_t seed = static_cast<uint64_t>(jquick_get_current_time()) ^
+                    reinterpret_cast<uintptr_t>(buf);
+    for (size_t i = 0; i < len; ++i) {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        buf[i] = static_cast<uint8_t>((seed >> 33) & 0xFF);
+    }
+}
+
+struct WsParsedUrl {
+    bool secure = false;
+    std::string host;
+    std::string hostHeader;
+    std::string path = "/";
+    int port = 80;
+    std::string curlUrl;
+};
+
+static bool wsParseUrl(const std::string &raw, WsParsedUrl &out) {
+    size_t schemeEnd = raw.find("://");
+    if (schemeEnd == std::string::npos) return false;
+    std::string scheme = raw.substr(0, schemeEnd);
+    std::transform(scheme.begin(), scheme.end(), scheme.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (scheme == "wss" || scheme == "https") {
+        out.secure = true;
+        out.port = 443;
+    } else if (scheme == "ws" || scheme == "http") {
+        out.secure = false;
+        out.port = 80;
+    } else {
+        return false;
+    }
+
+    size_t authStart = schemeEnd + 3;
+    size_t pathStart = raw.find_first_of("/?#", authStart);
+    std::string authority = (pathStart == std::string::npos)
+                                ? raw.substr(authStart)
+                                : raw.substr(authStart, pathStart - authStart);
+    if (authority.empty()) return false;
+    if (pathStart != std::string::npos) {
+        out.path = raw.substr(pathStart);
+        if (out.path.empty() || out.path[0] != '/') {
+            out.path = "/" + out.path;
+        }
+        size_t hashPos = out.path.find('#');
+        if (hashPos != std::string::npos) out.path.resize(hashPos);
+    } else {
+        out.path = "/";
+    }
+
+    out.hostHeader = authority;
+    if (authority[0] == '[') {
+        size_t br = authority.find(']');
+        if (br == std::string::npos) return false;
+        out.host = authority.substr(1, br - 1);
+        if (br + 1 < authority.size() && authority[br + 1] == ':') {
+            out.port = std::atoi(authority.substr(br + 2).c_str());
+        }
+    } else {
+        size_t colon = authority.rfind(':');
+        if (colon != std::string::npos) {
+            out.host = authority.substr(0, colon);
+            out.port = std::atoi(authority.substr(colon + 1).c_str());
+        } else {
+            out.host = authority;
+        }
+    }
+    if (out.host.empty() || out.port <= 0 || out.port > 65535) return false;
+    out.curlUrl = (out.secure ? "https://" : "http://") + authority + out.path;
+    return true;
+}
+
+struct WsOutboundFrame {
+    uint8_t opcode = 1;
+    std::string payload;
+    bool isClose = false;
+};
+
+struct WsSessionState {
+    std::string id;
+    std::string appId;
+    std::string url;
+    std::vector<std::string> protocols;
+    std::vector<std::pair<std::string, std::string>> headers;
+    bool verifySSL = true;
+    int timeoutMs = 15000;
+
+    std::atomic<int> readyState{0}; // 0=CONNECTING, 1=OPEN, 2=CLOSING, 3=CLOSED
+    std::atomic<bool> stopRequested{false};
+    std::atomic<int> closeCode{1000};
+    std::string closeReason;
+
+    std::mutex sendMtx;
+    std::deque<WsOutboundFrame> sendQueue;
+
+    std::mutex cbMtx;
+    JSContext *ctx = nullptr;
+    uint64_t ctxGen = 0;
+    JQuick::sp<JQuick::Looper> looper;
+    std::string cbMapKey;
+
+    std::thread worker;
+};
+
+static std::mutex g_wsRegistryMtx;
+static std::unordered_map<std::string, std::shared_ptr<WsSessionState>> g_wsRegistry;
+static std::atomic<uint64_t> g_wsSeq{1};
+
+static void dispatchWsEvent(const std::shared_ptr<WsSessionState> &st,
+                            const std::string &type,
+                            const std::string &textData = "",
+                            const std::vector<uint8_t> &binData = {},
+                            bool isBinary = false,
+                            int code = 0,
+                            const std::string &reason = "") {
+    JSContext *ctx = nullptr;
+    uint64_t ctxGen = 0;
+    JQuick::sp<JQuick::Looper> looper;
+    std::string key;
+    {
+        std::lock_guard<std::mutex> lk(st->cbMtx);
+        ctx = st->ctx;
+        ctxGen = st->ctxGen;
+        looper = st->looper;
+        key = st->cbMapKey;
+    }
+    if (!ctx || !looper.get() || key.empty()) return;
+
+    class WsEventTask : public JQuick::Task {
+    public:
+        JSContext *mCtx;
+        uint64_t mCtxGen;
+        std::string mKey;
+        std::string mType;
+        std::string mText;
+        std::vector<uint8_t> mBin;
+        bool mIsBin;
+        int mCode;
+        std::string mReason;
+        bool mRemoveCb;
+
+        WsEventTask(JSContext *c, uint64_t cg, std::string k, std::string t,
+                    std::string txt, std::vector<uint8_t> b, bool ib, int cd,
+                    std::string rs, bool rm)
+            : mCtx(c), mCtxGen(cg), mKey(std::move(k)), mType(std::move(t)),
+              mText(std::move(txt)), mBin(std::move(b)), mIsBin(ib),
+              mCode(cd), mReason(std::move(rs)), mRemoveCb(rm) {}
+
+        void run() override {
+            DomBridge *dom = DomBridge::fromContext(mCtx);
+            if (!dom || dom->contextGeneration() != mCtxGen) return;
+
+            JSValue global = JS_GetGlobalObject(mCtx);
+            JSValue map = JS_GetPropertyStr(mCtx, global, "__of_ws_cbs");
+            if (JS_IsObject(map)) {
+                JSValue fn = JS_GetPropertyStr(mCtx, map, mKey.c_str());
+                if (JS_IsFunction(mCtx, fn)) {
+                    JSValue ev = JS_NewObject(mCtx);
+                    JS_SetPropertyStr(mCtx, ev, "type", JS_NewString(mCtx, mType.c_str()));
+                    if (mType == "message") {
+                        if (mIsBin) {
+                            JS_SetPropertyStr(mCtx, ev, "data",
+                                              JS_NewArrayBufferCopy(mCtx, mBin.data(), mBin.size()));
+                            JS_SetPropertyStr(mCtx, ev, "isBinary", JS_TRUE);
+                        } else {
+                            JS_SetPropertyStr(mCtx, ev, "data",
+                                              JS_NewStringLen(mCtx, mText.data(), mText.size()));
+                            JS_SetPropertyStr(mCtx, ev, "isBinary", JS_FALSE);
+                        }
+                    } else if (mType == "close") {
+                        JS_SetPropertyStr(mCtx, ev, "code", JS_NewInt32(mCtx, mCode));
+                        JS_SetPropertyStr(mCtx, ev, "reason", JS_NewString(mCtx, mReason.c_str()));
+                    } else if (mType == "error") {
+                        JS_SetPropertyStr(mCtx, ev, "message", JS_NewString(mCtx, mReason.c_str()));
+                    }
+                    JSValue ret = JS_Call(mCtx, fn, JS_UNDEFINED, 1, &ev);
+                    if (JS_IsException(ret)) {
+                        JSValue ex = JS_GetException(mCtx);
+                        JS_FreeValue(mCtx, ex);
+                    }
+                    JS_FreeValue(mCtx, ret);
+                    JS_FreeValue(mCtx, ev);
+                }
+                JS_FreeValue(mCtx, fn);
+                if (mRemoveCb) {
+                    JSAtom atom = JS_NewAtom(mCtx, mKey.c_str());
+                    JS_DeleteProperty(mCtx, map, atom, 0);
+                    JS_FreeAtom(mCtx, atom);
+                }
+            }
+            JS_FreeValue(mCtx, map);
+            JS_FreeValue(mCtx, global);
+
+            JSContext *c1 = nullptr;
+            while (JS_ExecutePendingJob(JS_GetRuntime(mCtx), &c1) > 0) {}
+            dom->markWindowDirty();
+        }
+    };
+
+    looper->enqueueAt(
+        new WsEventTask(ctx, ctxGen, key, type, textData, binData, isBinary, code, reason, type == "close"),
+        jquick_get_current_time(), 0);
+}
+
+static bool wsSendAll(const HttpCurlApi &api, void *curl, int sockfd,
+                      const uint8_t *data, size_t len,
+                      std::atomic<bool> &stopFlag, int timeoutMs = 10000) {
+    size_t sentTotal = 0;
+    const int64_t deadline = jquick_get_current_time() + timeoutMs;
+    while (sentTotal < len && !stopFlag.load(std::memory_order_acquire)) {
+        size_t sent = 0;
+        int rc = api.easySend(curl, data + sentTotal, len - sentTotal, &sent);
+        if (rc == 0) {
+            sentTotal += sent;
+            continue;
+        }
+        if (rc == 81 /*CURLE_AGAIN*/) {
+            if (jquick_get_current_time() >= deadline) return false;
+            struct pollfd pfd{sockfd, POLLOUT, 0};
+            ::poll(&pfd, 1, 50);
+            continue;
+        }
+        return false;
+    }
+    return sentTotal == len;
+}
+
+static bool wsSendFrame(const HttpCurlApi &api, void *curl, int sockfd,
+                        uint8_t opcode, const uint8_t *payload, size_t len,
+                        std::atomic<bool> &stopFlag) {
+    std::vector<uint8_t> frame;
+    frame.reserve(14 + len);
+    frame.push_back(static_cast<uint8_t>(0x80 | (opcode & 0x0F))); // FIN=1
+    if (len < 126) {
+        frame.push_back(static_cast<uint8_t>(0x80 | len)); // MASK=1
+    } else if (len <= 0xFFFF) {
+        frame.push_back(0x80 | 126);
+        frame.push_back(static_cast<uint8_t>((len >> 8) & 0xFF));
+        frame.push_back(static_cast<uint8_t>(len & 0xFF));
+    } else {
+        frame.push_back(0x80 | 127);
+        for (int i = 7; i >= 0; --i) {
+            frame.push_back(static_cast<uint8_t>((static_cast<uint64_t>(len) >> (i * 8)) & 0xFF));
+        }
+    }
+    uint8_t mask[4] = {};
+    wsFillRandomBytes(mask, 4);
+    frame.insert(frame.end(), mask, mask + 4);
+    for (size_t i = 0; i < len; ++i) {
+        frame.push_back(static_cast<uint8_t>(payload[i] ^ mask[i & 3]));
+    }
+    return wsSendAll(api, curl, sockfd, frame.data(), frame.size(), stopFlag);
+}
+
+static void runWsSessionThread(std::shared_ptr<WsSessionState> st) {
+    const auto &api = HttpCurlApi::instance();
+    WsParsedUrl parsed;
+    if (!wsParseUrl(st->url, parsed)) {
+        st->readyState.store(3, std::memory_order_release);
+        dispatchWsEvent(st, "error", "", {}, false, 0, "Invalid WebSocket URL");
+        dispatchWsEvent(st, "close", "", {}, false, 1002, "Invalid URL");
+        std::lock_guard<std::mutex> lk(g_wsRegistryMtx);
+        g_wsRegistry.erase(st->id);
+        return;
+    }
+
+    if (!api.supportsWebSocket()) {
+        st->readyState.store(3, std::memory_order_release);
+        dispatchWsEvent(st, "error", "", {}, false, 0, "libcurl send/recv unavailable");
+        dispatchWsEvent(st, "close", "", {}, false, 1006, "WebSocket transport unavailable");
+        std::lock_guard<std::mutex> lk(g_wsRegistryMtx);
+        g_wsRegistry.erase(st->id);
+        return;
+    }
+
+    void *curl = api.easyInit();
+    if (!curl) {
+        st->readyState.store(3, std::memory_order_release);
+        dispatchWsEvent(st, "error", "", {}, false, 0, "curl_easy_init failed");
+        dispatchWsEvent(st, "close", "", {}, false, 1006, "init failed");
+        std::lock_guard<std::mutex> lk(g_wsRegistryMtx);
+        g_wsRegistry.erase(st->id);
+        return;
+    }
+
+    api.easySetoptPtr(curl, 10002 /*CURLOPT_URL*/, parsed.curlUrl.c_str());
+    api.easySetoptRaw(curl, 141 /*CURLOPT_CONNECT_ONLY*/, 1L);
+    api.easySetoptRaw(curl, 99 /*CURLOPT_NOSIGNAL*/, 1L);
+    api.easySetoptRaw(curl, 156 /*CURLOPT_CONNECTTIMEOUT_MS*/, static_cast<long>(std::max(1000, st->timeoutMs)));
+    api.easySetoptRaw(curl, 64 /*CURLOPT_SSL_VERIFYPEER*/, st->verifySSL ? 1L : 0L);
+    api.easySetoptRaw(curl, 81 /*CURLOPT_SSL_VERIFYHOST*/, st->verifySSL ? 2L : 0L);
+    // Force HTTP/1.1 for RFC 6455 Upgrade handshake
+    api.easySetoptRaw(curl, 84 /*CURLOPT_HTTP_VERSION*/, 2L /*CURL_HTTP_VERSION_1_1*/);
+
+    int rc = api.easyPerform(curl);
+    if (rc != 0 || st->stopRequested.load(std::memory_order_acquire)) {
+        std::string errMsg = st->stopRequested.load(std::memory_order_acquire) ? "closed" : api.easyStrerror(rc);
+        api.easyCleanup(curl);
+        st->readyState.store(3, std::memory_order_release);
+        if (!st->stopRequested.load(std::memory_order_acquire)) {
+            dispatchWsEvent(st, "error", "", {}, false, 0, errMsg);
+        }
+        dispatchWsEvent(st, "close", "", {}, false, 1006, errMsg);
+        std::lock_guard<std::mutex> lk(g_wsRegistryMtx);
+        g_wsRegistry.erase(st->id);
+        return;
+    }
+
+    int sockfd = -1;
+    if (api.easyGetinfoSocket(curl, 0x500000 + 44 /*CURLINFO_ACTIVESOCKET*/, &sockfd) != 0 || sockfd < 0) {
+        long lastSock = -1;
+        if (api.easyGetinfoLong(curl, 0x200000 + 29 /*CURLINFO_LASTSOCKET*/, &lastSock) == 0 && lastSock >= 0) {
+            sockfd = static_cast<int>(lastSock);
+        }
+    }
+    if (sockfd < 0) {
+        api.easyCleanup(curl);
+        st->readyState.store(3, std::memory_order_release);
+        dispatchWsEvent(st, "error", "", {}, false, 0, "Failed to obtain active socket");
+        dispatchWsEvent(st, "close", "", {}, false, 1006, "no socket");
+        std::lock_guard<std::mutex> lk(g_wsRegistryMtx);
+        g_wsRegistry.erase(st->id);
+        return;
+    }
+
+    uint8_t keyRaw[16] = {};
+    wsFillRandomBytes(keyRaw, sizeof(keyRaw));
+    std::string wsKey = wsBase64Encode(keyRaw, sizeof(keyRaw));
+
+    std::string req = "GET " + parsed.path + " HTTP/1.1\r\n";
+    req += "Host: " + parsed.hostHeader + "\r\n";
+    req += "Upgrade: websocket\r\n";
+    req += "Connection: Upgrade\r\n";
+    req += "Sec-WebSocket-Key: " + wsKey + "\r\n";
+    req += "Sec-WebSocket-Version: 13\r\n";
+    if (!st->protocols.empty()) {
+        req += "Sec-WebSocket-Protocol: ";
+        for (size_t i = 0; i < st->protocols.size(); ++i) {
+            if (i > 0) req += ", ";
+            req += st->protocols[i];
+        }
+        req += "\r\n";
+    }
+    for (const auto &kv : st->headers) {
+        if (kv.first.empty()) continue;
+        req += kv.first + ": " + kv.second + "\r\n";
+    }
+    req += "\r\n";
+
+    if (!wsSendAll(api, curl, sockfd,
+                   reinterpret_cast<const uint8_t *>(req.data()), req.size(),
+                   st->stopRequested, std::max(5000, st->timeoutMs))) {
+        api.easyCleanup(curl);
+        st->readyState.store(3, std::memory_order_release);
+        dispatchWsEvent(st, "error", "", {}, false, 0, "WebSocket handshake send failed");
+        dispatchWsEvent(st, "close", "", {}, false, 1006, "handshake send failed");
+        std::lock_guard<std::mutex> lk(g_wsRegistryMtx);
+        g_wsRegistry.erase(st->id);
+        return;
+    }
+
+    std::string rxBuf;
+    const int64_t hsDeadline = jquick_get_current_time() + std::max(5000, st->timeoutMs);
+    size_t hdrEnd = std::string::npos;
+    while (hdrEnd == std::string::npos && !st->stopRequested.load(std::memory_order_acquire)) {
+        uint8_t tmp[4096];
+        size_t recvd = 0;
+        int rrc = api.easyRecv(curl, tmp, sizeof(tmp), &recvd);
+        if (rrc == 0) {
+            if (recvd == 0) break;
+            rxBuf.append(reinterpret_cast<const char *>(tmp), recvd);
+            hdrEnd = rxBuf.find("\r\n\r\n");
+            if (rxBuf.size() > 65536) break;
+        } else if (rrc == 81 /*CURLE_AGAIN*/) {
+            if (jquick_get_current_time() >= hsDeadline) break;
+            struct pollfd pfd{sockfd, POLLIN, 0};
+            ::poll(&pfd, 1, 50);
+        } else {
+            break;
+        }
+    }
+
+    if (hdrEnd == std::string::npos || rxBuf.find(" 101") == std::string::npos ||
+        rxBuf.find(" 101") > rxBuf.find("\r\n")) {
+        api.easyCleanup(curl);
+        st->readyState.store(3, std::memory_order_release);
+        if (!st->stopRequested.load(std::memory_order_acquire)) {
+            dispatchWsEvent(st, "error", "", {}, false, 0, "WebSocket upgrade rejected");
+        }
+        dispatchWsEvent(st, "close", "", {}, false, 1006, "upgrade rejected");
+        std::lock_guard<std::mutex> lk(g_wsRegistryMtx);
+        g_wsRegistry.erase(st->id);
+        return;
+    }
+
+    std::vector<uint8_t> inBuf(rxBuf.begin() + static_cast<ptrdiff_t>(hdrEnd + 4), rxBuf.end());
+    st->readyState.store(1, std::memory_order_release);
+    dispatchWsEvent(st, "open");
+
+    int finalCode = 1006;
+    std::string finalReason;
+    bool fragActive = false;
+    uint8_t fragOpcode = 0;
+    std::vector<uint8_t> fragBuf;
+    bool sentCloseFrame = false;
+
+    while (!st->stopRequested.load(std::memory_order_acquire)) {
+        // Drain outbound queue
+        std::deque<WsOutboundFrame> batch;
+        {
+            std::lock_guard<std::mutex> lk(st->sendMtx);
+            batch.swap(st->sendQueue);
+        }
+        bool sendFailed = false;
+        for (const auto &fr : batch) {
+            if (!wsSendFrame(api, curl, sockfd, fr.opcode,
+                             reinterpret_cast<const uint8_t *>(fr.payload.data()),
+                             fr.payload.size(), st->stopRequested)) {
+                sendFailed = true;
+                break;
+            }
+            if (fr.isClose) {
+                sentCloseFrame = true;
+                st->stopRequested.store(true, std::memory_order_release);
+                finalCode = st->closeCode.load(std::memory_order_acquire);
+                finalReason = st->closeReason;
+                break;
+            }
+        }
+        if (sendFailed || sentCloseFrame) break;
+
+        // Read available bytes
+        uint8_t tmp[4096];
+        size_t recvd = 0;
+        int rrc = api.easyRecv(curl, tmp, sizeof(tmp), &recvd);
+        if (rrc == 0) {
+            if (recvd == 0) {
+                finalCode = 1006;
+                break;
+            }
+            inBuf.insert(inBuf.end(), tmp, tmp + recvd);
+        } else if (rrc == 81 /*CURLE_AGAIN*/) {
+            struct pollfd pfd{sockfd, POLLIN, 0};
+            ::poll(&pfd, 1, 25);
+        } else {
+            finalCode = 1006;
+            finalReason = api.easyStrerror(rrc);
+            break;
+        }
+
+        // Parse RFC 6455 frames from inBuf
+        while (inBuf.size() >= 2) {
+            uint8_t b0 = inBuf[0];
+            uint8_t b1 = inBuf[1];
+            bool fin = (b0 & 0x80) != 0;
+            uint8_t opcode = b0 & 0x0F;
+            bool masked = (b1 & 0x80) != 0;
+            uint64_t payloadLen = b1 & 0x7F;
+            size_t off = 2;
+            if (payloadLen == 126) {
+                if (inBuf.size() < 4) break;
+                payloadLen = (static_cast<uint64_t>(inBuf[2]) << 8) | inBuf[3];
+                off = 4;
+            } else if (payloadLen == 127) {
+                if (inBuf.size() < 10) break;
+                payloadLen = 0;
+                for (int i = 0; i < 8; ++i) {
+                    payloadLen = (payloadLen << 8) | inBuf[2 + i];
+                }
+                off = 10;
+            }
+            if (payloadLen > 16ULL * 1024ULL * 1024ULL) {
+                st->stopRequested.store(true, std::memory_order_release);
+                finalCode = 1009;
+                finalReason = "Frame too large";
+                break;
+            }
+            uint8_t maskKey[4] = {};
+            if (masked) {
+                if (inBuf.size() < off + 4) break;
+                std::memcpy(maskKey, inBuf.data() + off, 4);
+                off += 4;
+            }
+            if (inBuf.size() < off + payloadLen) break;
+
+            std::vector<uint8_t> payload(inBuf.begin() + static_cast<ptrdiff_t>(off),
+                                         inBuf.begin() + static_cast<ptrdiff_t>(off + payloadLen));
+            if (masked) {
+                for (size_t i = 0; i < payload.size(); ++i) {
+                    payload[i] ^= maskKey[i & 3];
+                }
+            }
+            inBuf.erase(inBuf.begin(), inBuf.begin() + static_cast<ptrdiff_t>(off + payloadLen));
+
+            if (opcode == 0x09 /*PING*/) {
+                wsSendFrame(api, curl, sockfd, 0x0A /*PONG*/, payload.data(), payload.size(), st->stopRequested);
+            } else if (opcode == 0x0A /*PONG*/) {
+                // Ignore unsolicited pong
+            } else if (opcode == 0x08 /*CLOSE*/) {
+                finalCode = 1000;
+                finalReason.clear();
+                if (payload.size() >= 2) {
+                    finalCode = (static_cast<int>(payload[0]) << 8) | payload[1];
+                    if (payload.size() > 2) {
+                        finalReason.assign(reinterpret_cast<const char *>(payload.data() + 2), payload.size() - 2);
+                    }
+                }
+                if (!sentCloseFrame) {
+                    wsSendFrame(api, curl, sockfd, 0x08, payload.data(), payload.size(), st->stopRequested);
+                    sentCloseFrame = true;
+                }
+                st->stopRequested.store(true, std::memory_order_release);
+                break;
+            } else if (opcode == 0x01 || opcode == 0x02) {
+                if (fin) {
+                    if (opcode == 0x01) {
+                        dispatchWsEvent(st, "message",
+                                        std::string(reinterpret_cast<const char *>(payload.data()), payload.size()),
+                                        {}, false);
+                    } else {
+                        dispatchWsEvent(st, "message", "", payload, true);
+                    }
+                } else {
+                    fragActive = true;
+                    fragOpcode = opcode;
+                    fragBuf = std::move(payload);
+                }
+            } else if (opcode == 0x00 && fragActive) {
+                fragBuf.insert(fragBuf.end(), payload.begin(), payload.end());
+                if (fin) {
+                    if (fragOpcode == 0x01) {
+                        dispatchWsEvent(st, "message",
+                                        std::string(reinterpret_cast<const char *>(fragBuf.data()), fragBuf.size()),
+                                        {}, false);
+                    } else {
+                        dispatchWsEvent(st, "message", "", fragBuf, true);
+                    }
+                    fragActive = false;
+                    fragBuf.clear();
+                }
+            }
+        }
+    }
+
+    api.easyCleanup(curl);
+    st->readyState.store(3, std::memory_order_release);
+    dispatchWsEvent(st, "close", "", {}, false, finalCode, finalReason);
+    std::lock_guard<std::mutex> lk(g_wsRegistryMtx);
+    g_wsRegistry.erase(st->id);
+}
+
+JSValue js_http_wsConnect(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_NewString(ctx, "");
+    auto st = std::make_shared<WsSessionState>();
+    st->appId = JQuick::getAppid(ctx);
+    uint64_t seq = g_wsSeq.fetch_add(1, std::memory_order_relaxed);
+    st->id = "ws-" + std::to_string(seq);
+
+    if (JS_IsString(argv[0])) {
+        const char *u = JS_ToCString(ctx, argv[0]);
+        if (u) { st->url = u; JS_FreeCString(ctx, u); }
+    } else if (JS_IsObject(argv[0])) {
+        st->url = extractOptStrProp(ctx, argv[0], "url", "");
+        JSValue protV = JS_GetPropertyStr(ctx, argv[0], "protocols");
+        if (JS_IsArray(ctx, protV)) {
+            JSValue lenV = JS_GetPropertyStr(ctx, protV, "length");
+            uint32_t len = 0;
+            JS_ToUint32(ctx, &len, lenV);
+            JS_FreeValue(ctx, lenV);
+            for (uint32_t i = 0; i < len; ++i) {
+                JSValue iv = JS_GetPropertyUint32(ctx, protV, i);
+                const char *ps = JS_ToCString(ctx, iv);
+                if (ps && ps[0]) st->protocols.emplace_back(ps);
+                if (ps) JS_FreeCString(ctx, ps);
+                JS_FreeValue(ctx, iv);
+            }
+        } else if (JS_IsString(protV)) {
+            const char *ps = JS_ToCString(ctx, protV);
+            if (ps && ps[0]) st->protocols.emplace_back(ps);
+            if (ps) JS_FreeCString(ctx, ps);
+        }
+        JS_FreeValue(ctx, protV);
+
+        JSValue hv = JS_GetPropertyStr(ctx, argv[0], "headers");
+        if (JS_IsObject(hv)) {
+            JSPropertyEnum *props = nullptr;
+            uint32_t propLen = 0;
+            if (JS_GetOwnPropertyNames(ctx, &props, &propLen, hv, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0 && props) {
+                for (uint32_t pi = 0; pi < propLen; ++pi) {
+                    const char *pk = JS_AtomToCString(ctx, props[pi].atom);
+                    if (pk) {
+                        JSValue pv = JS_GetProperty(ctx, hv, props[pi].atom);
+                        const char *pvs = JS_ToCString(ctx, pv);
+                        if (pvs && pvs[0]) st->headers.emplace_back(pk, pvs);
+                        if (pvs) JS_FreeCString(ctx, pvs);
+                        JS_FreeValue(ctx, pv);
+                        JS_FreeCString(ctx, pk);
+                    }
+                    JS_FreeAtom(ctx, props[pi].atom);
+                }
+                js_free(ctx, props);
+            }
+        }
+        JS_FreeValue(ctx, hv);
+
+        JSValue vsV = JS_GetPropertyStr(ctx, argv[0], "verifySSL");
+        if (JS_IsBool(vsV)) st->verifySSL = JS_ToBool(ctx, vsV) > 0;
+        JS_FreeValue(ctx, vsV);
+
+        JSValue tmV = JS_GetPropertyStr(ctx, argv[0], "timeout");
+        if (JS_IsNumber(tmV)) {
+            int32_t t = 15000;
+            if (JS_ToInt32(ctx, &t, tmV) == 0 && t > 0) st->timeoutMs = t;
+        }
+        JS_FreeValue(ctx, tmV);
+    }
+
+    if (st->url.empty()) return JS_NewString(ctx, "");
+
+    if (argc >= 2 && JS_IsFunction(ctx, argv[1])) {
+        JSValue global = JS_GetGlobalObject(ctx);
+        JSValue map = JS_GetPropertyStr(ctx, global, "__of_ws_cbs");
+        if (!JS_IsObject(map)) {
+            JS_FreeValue(ctx, map);
+            map = JS_NewObject(ctx);
+            JS_SetPropertyStr(ctx, global, "__of_ws_cbs", JS_DupValue(ctx, map));
+        }
+        JS_SetPropertyStr(ctx, map, st->id.c_str(), JS_DupValue(ctx, argv[1]));
+        JS_FreeValue(ctx, map);
+        JS_FreeValue(ctx, global);
+
+        DomBridge *dom = DomBridge::fromContext(ctx);
+        std::lock_guard<std::mutex> clk(st->cbMtx);
+        st->ctx = ctx;
+        st->ctxGen = dom ? dom->contextGeneration() : 0;
+        st->looper = JQuick::getJSLooper(JS_GetRuntime(ctx));
+        st->cbMapKey = st->id;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_wsRegistryMtx);
+        g_wsRegistry[st->id] = st;
+    }
+    st->worker = std::thread(runWsSessionThread, st);
+    st->worker.detach();
+    return JS_NewString(ctx, st->id.c_str());
+}
+
+JSValue js_http_wsSend(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 2 || !JS_IsString(argv[0])) return JS_FALSE;
+    const char *idStr = JS_ToCString(ctx, argv[0]);
+    if (!idStr) return JS_FALSE;
+    std::string id(idStr);
+    JS_FreeCString(ctx, idStr);
+
+    std::shared_ptr<WsSessionState> st;
+    {
+        std::lock_guard<std::mutex> lk(g_wsRegistryMtx);
+        auto it = g_wsRegistry.find(id);
+        if (it != g_wsRegistry.end()) st = it->second;
+    }
+    if (!st || st->readyState.load(std::memory_order_acquire) != 1) return JS_FALSE;
+
+    bool isBinary = (argc >= 3 && JS_IsBool(argv[2]) && JS_ToBool(ctx, argv[2]) > 0);
+    const uint8_t *ptr = nullptr;
+    size_t len = 0;
+    std::string tmpStr;
+    const char *cstrToFree = nullptr;
+    if (!extractBinaryData(ctx, argv[1], &ptr, &len, tmpStr, cstrToFree)) {
+        return JS_FALSE;
+    }
+
+    WsOutboundFrame fr;
+    fr.opcode = isBinary ? 0x02 : 0x01;
+    if (ptr && len > 0) fr.payload.assign(reinterpret_cast<const char *>(ptr), len);
+    if (cstrToFree) JS_FreeCString(ctx, cstrToFree);
+
+    std::lock_guard<std::mutex> lk(st->sendMtx);
+    if (st->sendQueue.size() > 512) return JS_FALSE;
+    st->sendQueue.push_back(std::move(fr));
+    return JS_TRUE;
+}
+
+JSValue js_http_wsClose(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1 || !JS_IsString(argv[0])) return JS_FALSE;
+    const char *idStr = JS_ToCString(ctx, argv[0]);
+    if (!idStr) return JS_FALSE;
+    std::string id(idStr);
+    JS_FreeCString(ctx, idStr);
+
+    std::shared_ptr<WsSessionState> st;
+    {
+        std::lock_guard<std::mutex> lk(g_wsRegistryMtx);
+        auto it = g_wsRegistry.find(id);
+        if (it != g_wsRegistry.end()) st = it->second;
+    }
+    if (!st) return JS_FALSE;
+
+    int32_t code = 1000;
+    if (argc >= 2 && JS_IsNumber(argv[1])) JS_ToInt32(ctx, &code, argv[1]);
+    std::string reason;
+    if (argc >= 3 && JS_IsString(argv[2])) {
+        const char *rs = JS_ToCString(ctx, argv[2]);
+        if (rs) { reason = rs; JS_FreeCString(ctx, rs); }
+    }
+
+    int cur = st->readyState.load(std::memory_order_acquire);
+    if (cur == 3) return JS_TRUE;
+    st->readyState.store(2, std::memory_order_release);
+    st->closeCode.store(code, std::memory_order_release);
+    st->closeReason = reason;
+
+    WsOutboundFrame fr;
+    fr.opcode = 0x08;
+    fr.isClose = true;
+    fr.payload.push_back(static_cast<char>((code >> 8) & 0xFF));
+    fr.payload.push_back(static_cast<char>(code & 0xFF));
+    fr.payload.append(reason);
+    {
+        std::lock_guard<std::mutex> lk(st->sendMtx);
+        st->sendQueue.push_back(std::move(fr));
+    }
+    return JS_TRUE;
+}
+
+JSValue js_http_wsGetReadyState(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1 || !JS_IsString(argv[0])) return JS_NewInt32(ctx, 3);
+    const char *idStr = JS_ToCString(ctx, argv[0]);
+    if (!idStr) return JS_NewInt32(ctx, 3);
+    std::string id(idStr);
+    JS_FreeCString(ctx, idStr);
+
+    std::lock_guard<std::mutex> lk(g_wsRegistryMtx);
+    auto it = g_wsRegistry.find(id);
+    if (it == g_wsRegistry.end() || !it->second) return JS_NewInt32(ctx, 3);
+    return JS_NewInt32(ctx, it->second->readyState.load(std::memory_order_acquire));
+}
+
 JSModuleDef *loadHttpModule(JSContext *ctx, const char *name) {
     static const ExportEntry kEntries[] = {
         {"request", js_http_request, 2},
@@ -6738,6 +7557,10 @@ JSModuleDef *loadHttpModule(JSContext *ctx, const char *name) {
         {"requestStream", js_http_requestStream, 2},
         {"downloadToFile", js_http_downloadToFile, 1},
         {"abort", js_http_abort, 1},
+        {"wsConnect", js_http_wsConnect, 2},
+        {"wsSend", js_http_wsSend, 3},
+        {"wsClose", js_http_wsClose, 3},
+        {"wsGetReadyState", js_http_wsGetReadyState, 1},
         {"on", js_noop_stub, 2},
         {"off", js_noop_stub, 2},
     };
@@ -8180,7 +9003,7 @@ JSValue js_openfalcon_dismissNotification(JSContext *ctx, JSValueConst, int argc
             }
         }
         if (!ownedByCaller &&
-            !checkCallerShellPermission(ctx, "shell.sysui|shell.settings", "openfalcon.dismissNotification")) {
+            !checkCallerShellPermission(ctx, "shell.launcher|shell.sysui|shell.settings", "openfalcon.dismissNotification")) {
             return JS_FALSE;
         }
     }
@@ -8188,7 +9011,7 @@ JSValue js_openfalcon_dismissNotification(JSContext *ctx, JSValueConst, int argc
 }
 
 JSValue js_openfalcon_clearNotifications(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    if (!checkCallerShellPermission(ctx, "shell.sysui|shell.settings", "openfalcon.clearNotifications")) {
+    if (!checkCallerShellPermission(ctx, "shell.launcher|shell.sysui|shell.settings", "openfalcon.clearNotifications")) {
         return JS_FALSE;
     }
     bool incOngoing = false;
@@ -8198,7 +9021,7 @@ JSValue js_openfalcon_clearNotifications(JSContext *ctx, JSValueConst, int argc,
 }
 
 JSValue js_openfalcon_markNotificationsRead(JSContext *ctx, JSValueConst, int, JSValueConst *) {
-    if (!checkCallerShellPermission(ctx, "shell.sysui|shell.settings", "openfalcon.markNotificationsRead")) {
+    if (!checkCallerShellPermission(ctx, "shell.launcher|shell.sysui|shell.settings", "openfalcon.markNotificationsRead")) {
         return JS_FALSE;
     }
     NotificationCenter::instance().markAllRead();
@@ -11096,6 +11919,26 @@ void cleanupPendingIntentPromisesForContext(JSContext *ctx) {
     }
     for (JSValue fn : toFree) {
         JS_FreeValue(ctx, fn);
+    }
+}
+
+void closeWebSocketsForApp(const std::string &appId) {
+    if (appId.empty()) return;
+    std::vector<std::shared_ptr<WsSessionState>> matched;
+    {
+        std::lock_guard<std::mutex> lk(g_wsRegistryMtx);
+        for (auto &kv : g_wsRegistry) {
+            if (kv.second && kv.second->appId == appId) {
+                kv.second->stopRequested.store(true, std::memory_order_release);
+                kv.second->readyState.store(2, std::memory_order_release);
+                matched.push_back(kv.second);
+            }
+        }
+    }
+    for (auto &st : matched) {
+        std::lock_guard<std::mutex> clk(st->cbMtx);
+        st->ctx = nullptr;
+        st->looper = nullptr;
     }
 }
 

@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <sys/types.h>
+#include <utility>
 #include <vector>
 
 namespace openfalcon {
@@ -22,7 +23,10 @@ public:
     MpvWorkerSession(const MpvWorkerSession &) = delete;
     MpvWorkerSession &operator=(const MpvWorkerSession &) = delete;
 
-    bool start(const std::string &appId, int videoW = 0, int videoH = 0);
+    bool start(const std::string &appId,
+               int videoW = 0,
+               int videoH = 0,
+               const std::vector<std::pair<std::string, std::string>> &headers = {});
     void stop();
 
     bool load(const std::string &url,

@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -569,22 +570,87 @@ static void on_playbin_source_setup(gpointer playbin, gpointer source, gpointer 
         ws->api.g_object_set(source, "ssl-strict", (gboolean)0, NULL);
     }
     if (source_has_prop(ws, klass, "user-agent")) {
-        ws->api.g_object_set(
-            source,
-            "user-agent",
-            "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            NULL);
+        const char *ua = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+        const char *envHdrs = getenv("OF_VIDEO_HEADERS");
+        char customUa[1024];
+        customUa[0] = '\0';
+        if (envHdrs && *envHdrs) {
+            const char *line = envHdrs;
+            while (*line) {
+                const char *nl = strchr(line, '\n');
+                size_t len = nl ? (size_t)(nl - line) : strlen(line);
+                if (len > 11 && strncasecmp(line, "User-Agent:", 11) == 0) {
+                    const char *v = line + 11;
+                    size_t vlen = len - 11;
+                    while (vlen > 0 && (*v == ' ' || *v == '\t')) { ++v; --vlen; }
+                    if (vlen >= sizeof(customUa)) vlen = sizeof(customUa) - 1;
+                    memcpy(customUa, v, vlen);
+                    customUa[vlen] = '\0';
+                    ua = customUa;
+                    break;
+                }
+                line = nl ? (nl + 1) : (line + len);
+            }
+        }
+        ws->api.g_object_set(source, "user-agent", ua, NULL);
     }
     if (source_has_prop(ws, klass, "extra-headers") &&
         ws->api.gst_structure_from_string && ws->api.gst_structure_free) {
-        char uri_copy[4096];
-        pthread_mutex_lock(&ws->state_mu);
-        snprintf(uri_copy, sizeof(uri_copy), "%s", ws->active_uri);
-        pthread_mutex_unlock(&ws->state_mu);
-        if (strstr(uri_copy, "bilivideo.") || strstr(uri_copy, "bilibili.") ||
-            strstr(uri_copy, "hdslb.") || strstr(uri_copy, "akamaized.")) {
-            gpointer hdrs = ws->api.gst_structure_from_string(
-                "extra-headers, Referer=(string)\"https://www.bilibili.com/\"", NULL);
+        const char *envHdrs = getenv("OF_VIDEO_HEADERS");
+        int hasExplicitReferer = 0;
+        char structBuf[4096];
+        size_t pos = (size_t)snprintf(structBuf, sizeof(structBuf), "extra-headers");
+        int extraCount = 0;
+        if (envHdrs && *envHdrs) {
+            const char *line = envHdrs;
+            while (*line && pos + 64 < sizeof(structBuf)) {
+                const char *nl = strchr(line, '\n');
+                size_t len = nl ? (size_t)(nl - line) : strlen(line);
+                const char *colon = (const char *)memchr(line, ':', len);
+                if (colon && colon > line) {
+                    size_t klen = (size_t)(colon - line);
+                    const char *val = colon + 1;
+                    size_t vlen = len - klen - 1;
+                    while (vlen > 0 && (*val == ' ' || *val == '\t')) { ++val; --vlen; }
+                    if (klen == 10 && strncasecmp(line, "User-Agent", 10) == 0) {
+                        /* Already applied via user-agent property */
+                    } else if (vlen > 0 && pos + klen + vlen + 16 < sizeof(structBuf)) {
+                        if (klen == 7 && strncasecmp(line, "Referer", 7) == 0) {
+                            hasExplicitReferer = 1;
+                        }
+                        pos += (size_t)snprintf(structBuf + pos, sizeof(structBuf) - pos, ", ");
+                        memcpy(structBuf + pos, line, klen);
+                        pos += klen;
+                        pos += (size_t)snprintf(structBuf + pos, sizeof(structBuf) - pos, "=(string)\"");
+                        for (size_t i = 0; i < vlen && pos + 4 < sizeof(structBuf); ++i) {
+                            char c = val[i];
+                            if (c == '"' || c == '\\') structBuf[pos++] = '\\';
+                            structBuf[pos++] = c;
+                        }
+                        structBuf[pos++] = '"';
+                        structBuf[pos] = '\0';
+                        ++extraCount;
+                    }
+                }
+                line = nl ? (nl + 1) : (line + len);
+            }
+        }
+        if (!hasExplicitReferer) {
+            char uri_copy[4096];
+            pthread_mutex_lock(&ws->state_mu);
+            snprintf(uri_copy, sizeof(uri_copy), "%s", ws->active_uri);
+            pthread_mutex_unlock(&ws->state_mu);
+            if (strstr(uri_copy, "bilivideo.") || strstr(uri_copy, "bilibili.") ||
+                strstr(uri_copy, "hdslb.") || strstr(uri_copy, "akamaized.")) {
+                if (pos + 64 < sizeof(structBuf)) {
+                    snprintf(structBuf + pos, sizeof(structBuf) - pos,
+                             ", Referer=(string)\"https://www.bilibili.com/\"");
+                    ++extraCount;
+                }
+            }
+        }
+        if (extraCount > 0) {
+            gpointer hdrs = ws->api.gst_structure_from_string(structBuf, NULL);
             if (hdrs) {
                 ws->api.g_object_set(source, "extra-headers", hdrs, NULL);
                 ws->api.gst_structure_free(hdrs);

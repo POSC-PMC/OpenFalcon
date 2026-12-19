@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fstream>
 #include <mutex>
 #include <sys/stat.h>
@@ -1301,6 +1302,20 @@ bool hasRuntimeCapability(const std::string &cap, bool isGpuAccel, const Runtime
         cap == "audio.sfx" || cap == "game.immersive") {
         return true;
     }
+    if (cap == "http.websocket") {
+        void *h = RTLD_DEFAULT;
+        if (dlsym(h, "curl_easy_send") && dlsym(h, "curl_easy_recv")) return true;
+        for (const char *lib : {"libcurl.so.4", "libcurl-gnutls.so.4", "libcurl.so"}) {
+            void *lh = dlopen(lib, RTLD_LAZY | RTLD_LOCAL);
+            if (lh) {
+                bool ok = (dlsym(lh, "curl_easy_send") != nullptr) &&
+                          (dlsym(lh, "curl_easy_recv") != nullptr);
+                dlclose(lh);
+                if (ok) return true;
+            }
+        }
+        return false;
+    }
     if (cap == "hand.left" || cap == "grip.flip180") {
         return prof.supportsLeftHandMode;
     }
@@ -1339,7 +1354,7 @@ bool hasRuntimeCapability(const std::string &cap, bool isGpuAccel, const Runtime
 std::vector<std::string> listRuntimeCapabilities(bool isGpuAccel, const RuntimePlatformProfile &prof) {
     static const char *const kKnownCaps[] = {
         "openfalcon", "spx", "virtual_fs", "fs", "sqlite", "zip",
-        "crypto", "http", "kv", "canvas.2d", "http.stream", "http.download",
+        "crypto", "http", "kv", "canvas.2d", "http.stream", "http.download", "http.websocket",
         "zip.pack", "crypto.sha256", "crypto.hmac", "clipboard",
         "wakelock", "dev.inspector", "dev.shell", "broadcast", "ime.prompt",
         "intent", "storage.public",

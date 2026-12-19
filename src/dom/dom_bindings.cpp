@@ -637,15 +637,32 @@ JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
     int32_t id = 0;
     JS_ToInt32(ctx, &id, argv[0]);
     const char *k = JS_ToCString(ctx, argv[1]);
-    const char *v = JS_ToCString(ctx, argv[2]);
-    if (!k) {
-        if (v) JS_FreeCString(ctx, v);
+    std::string ks(k ? k : "");
+    if (k) JS_FreeCString(ctx, k);
+    if (ks.empty()) {
         return JS_UNDEFINED;
     }
-    std::string ks(k);
-    std::string vs(v ? v : "");
-    JS_FreeCString(ctx, k);
-    if (v) JS_FreeCString(ctx, v);
+    const char *v = nullptr;
+    std::string vs;
+    if (ks == "headers" && JS_IsObject(argv[2])) {
+        JSValue jsonVal = JS_JSONStringify(ctx, argv[2], JS_UNDEFINED, JS_UNDEFINED);
+        if (!JS_IsException(jsonVal) && JS_IsString(jsonVal)) {
+            const char *js = JS_ToCString(ctx, jsonVal);
+            if (js) {
+                vs = js;
+                v = vs.c_str();
+                JS_FreeCString(ctx, js);
+            }
+        }
+        JS_FreeValue(ctx, jsonVal);
+    } else {
+        const char *cv = JS_ToCString(ctx, argv[2]);
+        if (cv) {
+            vs = cv;
+            v = vs.c_str();
+            JS_FreeCString(ctx, cv);
+        }
+    }
 
     DomNode *n = bridge->getNode(id);
     if (!n) return JS_UNDEFINED;
@@ -5226,6 +5243,7 @@ struct VideoPlayerState : public std::enable_shared_from_this<VideoPlayerState> 
     std::string lastStartedSrc;
     std::string appId;
     std::string titleHint;
+    std::vector<std::pair<std::string, std::string>> headers;
 
     std::shared_ptr<HostAudioMixer::InternalStream> mixerStream;
     std::shared_ptr<MpvWorkerSession> mpvSession;
@@ -5612,15 +5630,17 @@ bool runMpvVideoWorker(const std::shared_ptr<VideoPlayerState> &st,
     bool initLoop = false;
     bool initMuted = false;
     double initVol = 1.0;
+    std::vector<std::pair<std::string, std::string>> initHeaders;
     {
         std::lock_guard<std::mutex> lk(st->mtx);
         initLoop = st->loop;
         initMuted = st->muted;
         initVol = st->volume;
+        initHeaders = st->headers;
     }
 
     auto mpv = std::make_shared<MpvWorkerSession>();
-    if (!mpv->start(st->appId, targetW, targetH)) {
+    if (!mpv->start(st->appId, targetW, targetH, initHeaders)) {
         return false;
     }
     if (aborted()) {
@@ -6455,6 +6475,32 @@ bool DomBridge::handleVideoCommand(int nodeId, const std::string &cmd, double nu
 
         bool loopAttr = readBoolAttr("loop");
         bool mutedAttr = readBoolAttr("muted");
+        std::vector<std::pair<std::string, std::string>> parsedHeaders;
+        if (auto hit = n->attrs.find("headers"); hit != n->attrs.end() && !hit->second.empty()) {
+            JSValue hObj = JS_ParseJSON(mCtx, hit->second.c_str(), hit->second.size(), "<video-headers>");
+            if (!JS_IsException(hObj) && JS_IsObject(hObj)) {
+                JSPropertyEnum *props = nullptr;
+                uint32_t propLen = 0;
+                if (JS_GetOwnPropertyNames(mCtx, &props, &propLen, hObj, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0 && props) {
+                    for (uint32_t pi = 0; pi < propLen; ++pi) {
+                        const char *pk = JS_AtomToCString(mCtx, props[pi].atom);
+                        if (pk) {
+                            JSValue pv = JS_GetProperty(mCtx, hObj, props[pi].atom);
+                            const char *pvs = JS_ToCString(mCtx, pv);
+                            if (pvs && pvs[0]) {
+                                parsedHeaders.emplace_back(pk, pvs);
+                            }
+                            if (pvs) JS_FreeCString(mCtx, pvs);
+                            JS_FreeValue(mCtx, pv);
+                            JS_FreeCString(mCtx, pk);
+                        }
+                        JS_FreeAtom(mCtx, props[pi].atom);
+                    }
+                    js_free(mCtx, props);
+                }
+            }
+            JS_FreeValue(mCtx, hObj);
+        }
 
         MediaSessionManager::instance().requestAudioFocus(mAppId, AudioFocusType::Gain);
 
@@ -6477,6 +6523,7 @@ bool DomBridge::handleVideoCommand(int nodeId, const std::string &cmd, double nu
             sp->lastStartedSrc = resolvedSrc;
             sp->appId = mAppId;
             sp->titleHint = extractVideoTitleHint(resolvedSrc);
+            sp->headers = std::move(parsedHeaders);
             sp->looper = lp;
             sp->ctx = mCtx;
             sp->ctxGen = mContextGen;
