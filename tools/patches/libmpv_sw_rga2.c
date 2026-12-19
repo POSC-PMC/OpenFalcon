@@ -146,9 +146,18 @@ static void rga_try_open(struct priv *p)
 {
     if (access("/dev/rga", R_OK | W_OK) != 0)
         return;
-    void *dl = dlopen("/usr/lib/librga.so.2", RTLD_NOW | RTLD_LOCAL);
-    if (!dl)
-        dl = dlopen("/usr/lib/librga.so", RTLD_NOW | RTLD_LOCAL);
+    static const char *const kRga2Paths[] = {
+        "/usr/lib/librga.so.2",
+        "/lib/librga.so.2",
+        "/usr/lib/aarch64-linux-gnu/librga.so.2",
+        "librga.so.2",
+    };
+    void *dl = NULL;
+    for (size_t i = 0; i < sizeof(kRga2Paths) / sizeof(kRga2Paths[0]); ++i) {
+        dl = dlopen(kRga2Paths[i], RTLD_NOW | RTLD_LOCAL);
+        if (dl)
+            break;
+    }
     if (!dl)
         return;
 

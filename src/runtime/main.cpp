@@ -1176,6 +1176,21 @@ long readMemAvailableKB() {
     return -1;
 }
 
+long readMemTotalKB() {
+    static const long kTotalKb = []() -> long {
+        std::ifstream ifs("/proc/meminfo");
+        if (!ifs.is_open()) return -1;
+        std::string line;
+        while (std::getline(ifs, line)) {
+            if (line.rfind("MemTotal:", 0) == 0) {
+                return std::atol(line.c_str() + 9);
+            }
+        }
+        return -1;
+    }();
+    return kTotalKb;
+}
+
 #if !defined(OF_DISPLAY_SHM_PROXY)
 enum class SubEngineKind : uint8_t {
     None = 0,
@@ -6435,7 +6450,7 @@ private:
     int maxPinnedKeepAliveApps() const {
         if (mProfile.memory.maxIdleBackgroundApps >= 2) return 4;
         if (mProfile.memory.maxIdleBackgroundApps == 1) return 2;
-        return 0;
+        return 1;
     }
 
     bool isUserKeepAlivePinned(const std::string &appId) const {
@@ -9428,9 +9443,13 @@ private:
         }
 
         for (;;) {
+            const long totalRamKb = readMemTotalKB();
+            const bool ultraLowRamDevice = (totalRamKb > 0 && totalRamKb < 256 * 1024);
+            const long lowMemThreshKb = ultraLowRamDevice ? (32 * 1024) : (180 * 1024);
+            const long critMemThreshKb = ultraLowRamDevice ? (18 * 1024) : (130 * 1024);
             const long nowAvailKb = readMemAvailableKB();
-            const bool lowMem = (nowAvailKb > 0 && nowAvailKb < 180 * 1024);
-            const bool criticalLowMem = (nowAvailKb > 0 && nowAvailKb < 130 * 1024);
+            const bool lowMem = (nowAvailKb > 0 && nowAvailKb < lowMemThreshKb);
+            const bool criticalLowMem = (nowAvailKb > 0 && nowAvailKb < critMemThreshKb);
             const size_t pinnedCount = listUserKeepAlivePinned().size();
             const bool tooManyBg = (mBackgroundSessions.size() > kMaxIdleMiniApps + 3 + pinnedCount);
             if (!lowMem && !tooManyBg) break;
@@ -9482,11 +9501,15 @@ private:
             }
             auto victim = std::move(mBackgroundSessions[victimIdx]);
             mBackgroundSessions.erase(mBackgroundSessions.begin() + static_cast<std::ptrdiff_t>(victimIdx));
-            fprintf(stderr,
-                    reclaimedPinned
-                        ? "[OpenFalcon] Critical low-memory (<130MB) reclaiming pinned session '%s' (MemAvailable=%ld KB)\n"
-                        : "[OpenFalcon] Evicting deep back-stack session '%s' (MemAvailable=%ld KB, preserving back-stack)\n",
-                    victim->appId.c_str(), nowAvailKb);
+            if (reclaimedPinned) {
+                fprintf(stderr,
+                        "[OpenFalcon] Critical low-memory (<%ldMB) reclaiming pinned session '%s' (MemAvailable=%ld KB)\n",
+                        critMemThreshKb / 1024, victim->appId.c_str(), nowAvailKb);
+            } else {
+                fprintf(stderr,
+                        "[OpenFalcon] Evicting deep back-stack session '%s' (MemAvailable=%ld KB, preserving back-stack)\n",
+                        victim->appId.c_str(), nowAvailKb);
+            }
             destroySession(std::move(victim));
         }
     }

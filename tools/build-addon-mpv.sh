@@ -415,12 +415,21 @@ patch_mpv_rga() {
 }
 
 build_mpv() {
-    if [[ -f "${ADDON_SYSROOT}/usr/lib/aarch64-linux-gnu/libmpv.so.2" ]]; then
+    if [[ "${OF_FORCE_REBUILD_MPV:-0}" != "1" && \
+          -f "${ADDON_SYSROOT}/usr/lib/aarch64-linux-gnu/libmpv.so.2" && \
+          ! "${OF_DIR}/tools/patches/libmpv_sw_rga2.c" -nt "${ADDON_SYSROOT}/usr/lib/aarch64-linux-gnu/libmpv.so.2" ]]; then
         echo "[addon-mpv-v1] Reusing libmpv.so.2 in sysroot"
         return 0
     fi
-    dl_file "${MPV_URL}" "${MPV_DL}/mpv-0.35.1.tar.gz"
     local work="${SDK_ROOT}/.build-addon-mpv/mpv"
+    if [[ "${OF_FORCE_REBUILD_MPV:-0}" != "clean" && -f "${work}/build/build.ninja" && -d "${work}/mpv-0.35.1" ]]; then
+        echo "[addon-mpv-v1] Rebuilding libmpv.so.2 with updated libmpv_sw_rga2.c..."
+        patch_mpv_rga "${work}/mpv-0.35.1"
+        ninja -C "${work}/build" -j"$(nproc)"
+        DESTDIR="${ADDON_SYSROOT}" ninja -C "${work}/build" install >/dev/null
+        return 0
+    fi
+    dl_file "${MPV_URL}" "${MPV_DL}/mpv-0.35.1.tar.gz"
     rm -rf "${work}"
     mkdir -p "${work}"
     tar -xf "${MPV_DL}/mpv-0.35.1.tar.gz" -C "${work}"

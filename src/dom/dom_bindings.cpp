@@ -6018,6 +6018,15 @@ void runVideoWorker(std::shared_ptr<VideoPlayerState> st,
                st->runGen.load(std::memory_order_acquire) != myGen;
     };
 
+    if (isLowRamVideoConstrainedDevice()) {
+        PendingVideoEvent errEv;
+        errEv.type = "error";
+        errEv.code = -2;
+        errEv.msg = "video playback disabled on <256MB low-RAM device";
+        pushVideoEvent(st, std::move(errEv));
+        return;
+    }
+
     if (isMpvWorkerAvailable() &&
         runMpvVideoWorker(st, myGen, src, startPosSec, rate, targetW, targetH)) {
         return;

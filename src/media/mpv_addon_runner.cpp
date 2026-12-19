@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -239,6 +240,33 @@ void reapChildPid(pid_t pid) {
 
 } // namespace
 
+bool isLowRamVideoConstrainedDevice() {
+    if (const char *force = std::getenv("OPENFALCON_FORCE_ENABLE_VIDEO")) {
+        if (force[0] == '1') return false;
+    }
+    static const long kTotalRamKb = []() -> long {
+        if (FILE *fp = std::fopen("/proc/meminfo", "r")) {
+            char line[128];
+            while (std::fgets(line, sizeof(line), fp)) {
+                if (std::strncmp(line, "MemTotal:", 9) == 0) {
+                    long kb = std::strtol(line + 9, nullptr, 10);
+                    std::fclose(fp);
+                    if (kb > 0) return kb;
+                    break;
+                }
+            }
+            std::fclose(fp);
+        }
+        struct ::sysinfo si{};
+        if (::sysinfo(&si) == 0) {
+            const uint64_t unit = si.mem_unit ? static_cast<uint64_t>(si.mem_unit) : 1ULL;
+            return static_cast<long>((static_cast<uint64_t>(si.totalram) * unit) / 1024ULL);
+        }
+        return -1;
+    }();
+    return kTotalRamKb > 0 && kTotalRamKb < (256L * 1024L);
+}
+
 bool isMpvWorkerAvailable() {
     return resolveMpvLaunchEnv().valid;
 }
@@ -252,6 +280,12 @@ bool MpvWorkerSession::start(const std::string &appId,
                              int videoH,
                              const std::vector<std::pair<std::string, std::string>> &headers) {
     stop();
+    if (videoW > 0 && videoH > 0 && isLowRamVideoConstrainedDevice()) {
+        std::fprintf(stderr,
+                     "[OpenFalcon] Refusing <video> worker (%dx%d) on low-RAM (<256MB) device\n",
+                     videoW, videoH);
+        return false;
+    }
     const MpvLaunchEnv env = resolveMpvLaunchEnv();
     if (!env.valid) return false;
 

@@ -85,7 +85,10 @@ export default {
       rtInfo: ofMod.getRuntimeInfo ? ofMod.getRuntimeInfo() : {},
       items: [],
       pinnedCount: 0,
-      maxPinned: (ofMod.getMaxPinnedApps && ofMod.getMaxPinnedApps()) || 4,
+      maxPinned: (function () {
+        const n = ofMod.getMaxPinnedApps ? Number(ofMod.getMaxPinnedApps()) : NaN;
+        return (Number.isFinite(n) && n >= 0) ? n : 4;
+      })(),
       pollTimer: 0
     };
   },

@@ -593,7 +593,8 @@ int main(void) {
         const int has_mpp = (access("/dev/mpp_service", R_OK | W_OK) == 0);
         const int has_rga = (access("/dev/rga", R_OK | W_OK) == 0) &&
                             (access("/usr/lib/librga.so.2", R_OK) == 0 ||
-                             access("/usr/lib/librga.so", R_OK) == 0);
+                             access("/lib/librga.so.2", R_OK) == 0 ||
+                             access("/usr/lib/aarch64-linux-gnu/librga.so.2", R_OK) == 0);
         /* mpv 0.35.1 vd_lavc.c matches --hwdec literally (no comma-separated lists). */
         const char *hwdec_mode = has_mpp ? (has_rga ? "rkmpp" : "rkmpp-copy") : "auto-copy";
         ws.api.set_option_string(ws.mpv, "vo", "libmpv");

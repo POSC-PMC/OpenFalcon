@@ -13,6 +13,7 @@
 
 namespace openfalcon {
 
+bool isLowRamVideoConstrainedDevice();
 bool isMpvWorkerAvailable();
 
 class MpvWorkerSession {
