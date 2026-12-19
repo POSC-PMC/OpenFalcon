@@ -513,27 +513,43 @@ uint32_t Gles2Renderer::uploadCairoSurface(cairo_surface_t *surf, uint32_t exist
     const unsigned char *data = cairo_image_surface_get_data(surf);
     if (w <= 0 || h <= 0 || !data) return 0;
 
+    const bool canSubUpdate = (existingTex != 0 && outW && outH && *outW == w && *outH == h);
     GLuint tex = existingTex;
     if (!tex) {
         glGenTextures(1, &tex);
     }
     glBindTexture(GL_TEXTURE_2D, tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 
-    if (stride == w * 4) {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
-    } else {
-        std::vector<uint8_t> tight(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
-        for (int y = 0; y < h; ++y) {
-            memcpy(tight.data() + static_cast<size_t>(y) * w * 4,
-                   data + static_cast<size_t>(y) * stride,
-                   static_cast<size_t>(w) * 4);
+    if (canSubUpdate) {
+        if (stride == w * 4) {
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, data);
+        } else {
+            std::vector<uint8_t> tight(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+            for (int y = 0; y < h; ++y) {
+                memcpy(tight.data() + static_cast<size_t>(y) * w * 4,
+                       data + static_cast<size_t>(y) * stride,
+                       static_cast<size_t>(w) * 4);
+            }
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, tight.data());
         }
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, tight.data());
+    } else {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+        if (stride == w * 4) {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+        } else {
+            std::vector<uint8_t> tight(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+            for (int y = 0; y < h; ++y) {
+                memcpy(tight.data() + static_cast<size_t>(y) * w * 4,
+                       data + static_cast<size_t>(y) * stride,
+                       static_cast<size_t>(w) * 4);
+            }
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, tight.data());
+        }
     }
 
     if (mBoundTex) {
@@ -1847,7 +1863,8 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
         const CanvasTexEntry *ct = resolveCanvasTex(node);
         if (ct) {
             emitTexturedQuad(ct->tex, nx, ny, box.w, box.h,
-                             nx, ny, box.w, box.h, radii4, effOpacity);
+                             nx, ny, box.w, box.h, radii4, effOpacity,
+                             st.rotateDeg, nx + originPivX, ny + originPivY);
         }
     } else if (node->tag == "video") {
         emitSolidRoundedRect(nx, ny, box.w, box.h, radii4, 0.0f, 0.0f, 0.0f, effOpacity);

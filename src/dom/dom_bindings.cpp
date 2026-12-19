@@ -768,6 +768,18 @@ JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
                     if (n->attrs.count("src") && !n->attrs["src"].empty()) {
                         bridge->handleVideoCommand(id, "play", 0.0);
                     }
+                } else if (ks == "headers" && !eraseAttr) {
+                    if (n->attrs.count("src") && !n->attrs["src"].empty()) {
+                        auto hasAuto = [&](const char *ak) -> bool {
+                            auto ait = n->attrs.find(ak);
+                            return ait != n->attrs.end() && !ait->second.empty() &&
+                                   ait->second != "false" && ait->second != "0";
+                        };
+                        if (bridge->isVideoNodePlaying(id) ||
+                            hasAuto("autoplay") || hasAuto("autoPlay") || hasAuto("auto-play")) {
+                            bridge->handleVideoCommand(id, "play", 0.0);
+                        }
+                    }
                 }
             }
             if (n->tag == "image-frame") {
@@ -877,6 +889,81 @@ JSValue js_of_apply_cached_style(JSContext *ctx, JSValueConst, int argc, JSValue
     return JS_NewBool(ctx, hit);
 }
 
+static inline bool sameCssLen(const CssLength &a, const CssLength &b) {
+    return a.unit == b.unit && (a.isAuto() || std::fabs(a.value - b.value) < 1e-4f);
+}
+
+static inline bool sameFloat(float a, float b) {
+    return std::fabs(a - b) < 1e-4f;
+}
+
+static bool sameLayoutStyle(const ComputedStyle &a, const ComputedStyle &b) {
+    return a.displayNone == b.displayNone &&
+           a.position == b.position &&
+           a.flexDirection == b.flexDirection &&
+           a.flexWrap == b.flexWrap &&
+           sameFloat(a.flexGrow, b.flexGrow) &&
+           sameFloat(a.flexShrink, b.flexShrink) &&
+           a.flexShrinkExplicit == b.flexShrinkExplicit &&
+           a.flexBasisFromFlexShorthand == b.flexBasisFromFlexShorthand &&
+           sameCssLen(a.flexBasis, b.flexBasis) &&
+           a.justifyContent == b.justifyContent &&
+           a.alignItems == b.alignItems &&
+           a.alignSelf == b.alignSelf &&
+           sameCssLen(a.width, b.width) &&
+           sameCssLen(a.height, b.height) &&
+           sameCssLen(a.minWidth, b.minWidth) &&
+           sameCssLen(a.minHeight, b.minHeight) &&
+           sameCssLen(a.maxWidth, b.maxWidth) &&
+           sameCssLen(a.maxHeight, b.maxHeight) &&
+           sameCssLen(a.left, b.left) &&
+           sameCssLen(a.top, b.top) &&
+           sameCssLen(a.right, b.right) &&
+           sameCssLen(a.bottom, b.bottom) &&
+           sameCssLen(a.paddingTop, b.paddingTop) &&
+           sameCssLen(a.paddingRight, b.paddingRight) &&
+           sameCssLen(a.paddingBottom, b.paddingBottom) &&
+           sameCssLen(a.paddingLeft, b.paddingLeft) &&
+           sameCssLen(a.marginTop, b.marginTop) &&
+           sameCssLen(a.marginRight, b.marginRight) &&
+           sameCssLen(a.marginBottom, b.marginBottom) &&
+           sameCssLen(a.marginLeft, b.marginLeft) &&
+           sameCssLen(a.rowGap, b.rowGap) &&
+           sameCssLen(a.columnGap, b.columnGap) &&
+           sameFloat(a.borderTopWidth, b.borderTopWidth) &&
+           sameFloat(a.borderRightWidth, b.borderRightWidth) &&
+           sameFloat(a.borderBottomWidth, b.borderBottomWidth) &&
+           sameFloat(a.borderLeftWidth, b.borderLeftWidth) &&
+           a.zIndex == b.zIndex &&
+           a.overflowHidden == b.overflowHidden &&
+           a.overflowExplicit == b.overflowExplicit &&
+           a.objectFit == b.objectFit &&
+           sameFloat(a.fontSize, b.fontSize) &&
+           a.fontWeight == b.fontWeight &&
+           a.fontItalic == b.fontItalic &&
+           a.textAlign == b.textAlign &&
+           a.textDecoration == b.textDecoration &&
+           a.hasExplicitFontSize == b.hasExplicitFontSize &&
+           a.hasExplicitFontWeight == b.hasExplicitFontWeight &&
+           a.hasExplicitFontItalic == b.hasExplicitFontItalic &&
+           a.hasExplicitTextDecoration == b.hasExplicitTextDecoration &&
+           a.textOverflowEllipsis == b.textOverflowEllipsis &&
+           a.maxLines == b.maxLines &&
+           sameFloat(a.lineHeight, b.lineHeight) &&
+           sameFloat(a.letterSpacing, b.letterSpacing) &&
+           sameFloat(a.scaleX, b.scaleX) &&
+           sameFloat(a.scaleY, b.scaleY) &&
+           sameFloat(a.rotateDeg, b.rotateDeg) &&
+           sameCssLen(a.transformOriginX, b.transformOriginX) &&
+           sameCssLen(a.transformOriginY, b.transformOriginY);
+}
+
+static inline float resolveTranslateOrZero(const CssLength &len, float refPx, float vw, float vh) {
+    if (len.isAuto()) return 0.0f;
+    float v = len.resolve(refPx, vw, vh);
+    return std::isfinite(v) ? v : 0.0f;
+}
+
 JSValue js_of_apply_style_batch(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     DomBridge *bridge = DomBridge::fromContext(ctx);
     if (!bridge || argc < 2 || !JS_IsObject(argv[1])) return JS_UNDEFINED;
@@ -926,6 +1013,28 @@ JSValue js_of_apply_style_batch(JSContext *ctx, JSValueConst, int argc, JSValueC
     }
     if (n->tag == "modal") {
         enforceModalStyle(n, fresh, vw, vh);
+    }
+    if (n->layoutValid && !n->intrinsicDirty && !n->subtreeLayoutDirty &&
+        sameLayoutStyle(n->style, fresh)) {
+        const float oldTx = resolveTranslateOrZero(n->style.translateX, n->layout.w, vw, vh);
+        const float newTx = resolveTranslateOrZero(fresh.translateX, n->layout.w, vw, vh);
+        const float oldTy = resolveTranslateOrZero(n->style.translateY, n->layout.h, vw, vh);
+        const float newTy = resolveTranslateOrZero(fresh.translateY, n->layout.h, vw, vh);
+        const float dx = newTx - oldTx;
+        const float dy = newTy - oldTy;
+        const bool noTranslateDelta = (std::fabs(dx) < 1e-4f && std::fabs(dy) < 1e-4f);
+        const bool parentClipsChildren =
+            (n->parent && n->parent->layoutValid && n->style.position != PositionType::Fixed &&
+             (n->parent->isScrollable() ||
+              (n->parent->style.overflowHidden && n->parent->style.overflowExplicit &&
+               n->parent->layout.w > 0.1f && n->parent->layout.h > 0.1f)));
+        if (noTranslateDelta || parentClipsChildren) {
+            n->style = fresh;
+            n->layout.x += dx;
+            n->layout.y += dy;
+            bridge->markWindowDirty();
+            return JS_UNDEFINED;
+        }
     }
     n->style = fresh;
     n->markLayoutDirty();
@@ -5420,7 +5529,7 @@ public:
             evs.swap(mState->events);
             if (mState->pendingFrameSeq != mState->appliedFrameSeq &&
                 !mState->frontBgra.empty() && mState->frontW > 0 && mState->frontH > 0) {
-                frameCopy = mState->frontBgra;
+                frameCopy.swap(mState->frontBgra);
                 fw = mState->frontW;
                 fh = mState->frontH;
                 mState->appliedFrameSeq = mState->pendingFrameSeq;
@@ -6414,6 +6523,13 @@ bool DomBridge::isPlayingVideo() const {
         if (kv.second->playing && !kv.second->paused) return true;
     }
     return false;
+}
+
+bool DomBridge::isVideoNodePlaying(int nodeId) const {
+    auto it = mVideoPlayers.find(nodeId);
+    if (it == mVideoPlayers.end() || !it->second) return false;
+    std::lock_guard<std::mutex> lk(it->second->mtx);
+    return it->second->playing;
 }
 
 bool DomBridge::dispatchVideoMediaControl(MediaControlAction action, int64_t seekMs) {

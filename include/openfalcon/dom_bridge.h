@@ -161,6 +161,7 @@ public:
     void stopVideoPlayer(int nodeId);
     bool hasActiveVideoPlayer() const;
     bool isPlayingVideo() const;
+    bool isVideoNodePlaying(int nodeId) const;
     bool dispatchVideoMediaControl(MediaControlAction action, int64_t seekMs = 0);
     void emitDomEvent(int nodeId, const char *type, float x, float y, bool bubble, JSValue extraObj = JS_UNDEFINED);
     void emitTouchSlotEvent(uint32_t slot, int nodeId, const char *type, float x, float y, bool bubble);

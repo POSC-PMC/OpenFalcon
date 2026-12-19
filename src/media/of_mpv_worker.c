@@ -387,10 +387,12 @@ static void drain_mpv_events(WorkerState *ws) {
     }
 }
 
+#define OF_MPV_MIN_FRAME_INTERVAL_MS 25
+
 static void render_video_frame_if_ready(WorkerState *ws) {
     if (!ws->has_video || !ws->rctx || !ws->vshm) return;
     int64_t now = now_monotonic_ms();
-    if ((now - ws->last_render_ms) < 40) return;
+    if ((now - ws->last_render_ms) < OF_MPV_MIN_FRAME_INTERVAL_MS) return;
 
     uint64_t flags = ws->api.render_context_update(ws->rctx);
     ws->render_dirty = 0;
@@ -650,10 +652,10 @@ int main(void) {
         int timeout_ms = 200;
         if (ws.render_dirty) {
             int64_t elapsed = now_monotonic_ms() - ws.last_render_ms;
-            if (elapsed >= 40) {
+            if (elapsed >= OF_MPV_MIN_FRAME_INTERVAL_MS) {
                 timeout_ms = 0;
             } else {
-                timeout_ms = (int)(40 - elapsed);
+                timeout_ms = (int)(OF_MPV_MIN_FRAME_INTERVAL_MS - elapsed);
             }
         }
 
