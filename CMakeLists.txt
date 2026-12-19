@@ -432,6 +432,9 @@ set(OF_RUNTIME_SRCS
     src/dom/dom_video.cpp
     src/ipc/pkg_manager.cpp
     src/jsapi/system_jsapis.cpp
+    src/jsapi/jsapi_fs_storage.cpp
+    src/jsapi/jsapi_crypto_zip_sqlite.cpp
+    src/jsapi/jsapi_http_ws.cpp
     ${OF_PLATFORM_CORE_SRCS}
     src/hal/device_hal.cpp
     src/hal/host_audio_mixer.cpp
@@ -452,6 +455,9 @@ set(OF_RUNTIME_SRCS
     src/runtime/power_manager.cpp
     src/runtime/aid_client.cpp
     src/runtime/vhal.cpp
+    src/runtime/crash_diagnostics.cpp
+    src/runtime/elf_abi_probe.cpp
+    src/runtime/subengine_host.cpp
     src/runtime/main.cpp
     ${OF_COMPAT_SRCS}
 )
@@ -590,6 +596,7 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
     if(OF_PLATFORM STREQUAL "youdao_stock")
         set(OF_SIDECAR_SRCS
             src/stock_sidecar/stock_sidecar_preload.cpp
+            src/stock_sidecar/sidecar_qjs_polyfills.cpp
             src/platform/stock_ocr_voice.cpp
             ${OF_COMPAT_SRCS}
         )
