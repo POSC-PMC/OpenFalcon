@@ -23,7 +23,7 @@ set(OF_DEPS_DIR "" CACHE PATH "Optional staging prefix for cross-compiled static
 set(OF_DYNAMIC_LINKER "" CACHE STRING "Optional ELF PT_INTERP dynamic linker override (e.g. compat32 uClibc)")
 set(OF_CUSTOM_RPATH "" CACHE STRING "Optional custom RPATH for standalone sub-engine binary")
 
-set(OF_VERSION_STR "0.4.3-beta.31" CACHE STRING "OpenFalcon release version string")
+set(OF_VERSION_STR "0.4.3-beta.32" CACHE STRING "OpenFalcon release version string")
 add_compile_definitions(OF_VERSION_STRING="${OF_VERSION_STR}")
 
 set(CMAKE_C_STANDARD 11)

@@ -11,7 +11,7 @@ namespace openfalcon {
 
 constexpr int kOpenFalconApiLevel = 3;
 #ifndef OF_VERSION_STRING
-#define OF_VERSION_STRING "0.4.3-beta.31"
+#define OF_VERSION_STRING "0.4.3-beta.32"
 #endif
 constexpr const char *kOpenFalconVersion = OF_VERSION_STRING;
 
