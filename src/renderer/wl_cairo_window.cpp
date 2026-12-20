@@ -5426,6 +5426,42 @@ bool WlCairoWindow::captureRawFramebufferPng(const std::string &outPath, DomNode
     return captureViewportPng(outPath, root);
 }
 
+bool WlCairoWindow::supportsExternalDmaBuf() const {
+#if defined(OF_DISPLAY_WAYLAND)
+    return mGlRenderer && mGlRenderer->supportsDmaBufImport();
+#else
+    return false;
+#endif
+}
+
+bool WlCairoWindow::importExternalDmaBufRing(int nodeId,
+                                             uint64_t ringId,
+                                             int w,
+                                             int h,
+                                             uint32_t drmFourcc,
+                                             const int fds[4],
+                                             const uint32_t pitches[4]) {
+#if defined(OF_DISPLAY_WAYLAND)
+    if (!mGlRenderer || !mGlRenderer->supportsDmaBufImport()) {
+        return false;
+    }
+    return mGlRenderer->importDmaBufRing(nodeId, ringId, w, h, drmFourcc, fds, pitches);
+#else
+    (void)nodeId; (void)ringId; (void)w; (void)h; (void)drmFourcc; (void)fds; (void)pitches;
+    return false;
+#endif
+}
+
+void WlCairoWindow::releaseExternalDmaBufRing(int nodeId) {
+#if defined(OF_DISPLAY_WAYLAND)
+    if (mGlRenderer) {
+        mGlRenderer->releaseDmaBufRing(nodeId);
+    }
+#else
+    (void)nodeId;
+#endif
+}
+
 std::string WlCairoWindow::exportDisplayDiagJson() const {
 #if defined(OF_DISPLAY_KMS)
     if (mKms) {
@@ -5434,18 +5470,20 @@ std::string WlCairoWindow::exportDisplayDiagJson() const {
 #endif
     uint32_t lastDrawCalls = 0;
     size_t atlasPages = 0;
+    size_t dmabufRings = 0;
 #if defined(OF_DISPLAY_WAYLAND)
     if (mGlRenderer && mGlRenderer->isReady()) {
         lastDrawCalls = mGlRenderer->lastFrameDrawCalls();
         atlasPages = mGlRenderer->textAtlasPageCount();
+        dmabufRings = mGlRenderer->activeDmaBufRingCount();
     }
 #endif
-    char buf[640];
+    char buf[704];
     snprintf(buf, sizeof(buf),
              "{\"backend\":\"%s\",\"logicalW\":%d,\"logicalH\":%d,"
              "\"surfaceW\":%d,\"surfaceH\":%d,\"rotate180\":%s,"
              "\"gpuAccelerated\":%s,\"glTextureCacheCount\":%zu,\"lastFrameUs\":%lld,"
-             "\"lastDrawCalls\":%u,\"atlasPages\":%zu,"
+             "\"lastDrawCalls\":%u,\"atlasPages\":%zu,\"dmabufRings\":%zu,"
              "\"lastDirtyRects\":%zu,\"lastDirtyAreaPct\":%d}",
              rendererName().c_str(),
              mLogicalW, mLogicalH, mBufW, mBufH,
@@ -5455,6 +5493,7 @@ std::string WlCairoWindow::exportDisplayDiagJson() const {
              static_cast<long long>(lastFrameUs()),
              lastDrawCalls,
              atlasPages,
+             dmabufRings,
              mLastDirtyRectCount,
              mLastDirtyAreaPct);
     return buf;

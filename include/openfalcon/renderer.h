@@ -272,6 +272,17 @@ public:
     bool configured() const { return mConfigured; }
     void setConfigured(bool c) { mConfigured = c; mDirty = true; }
 
+    // Zero-copy external DMA-BUF texture ring bridge (GLES2 Wayland only)
+    bool supportsExternalDmaBuf() const;
+    bool importExternalDmaBufRing(int nodeId,
+                                  uint64_t ringId,
+                                  int w,
+                                  int h,
+                                  uint32_t drmFourcc,
+                                  const int fds[4],
+                                  const uint32_t pitches[4]);
+    void releaseExternalDmaBufRing(int nodeId);
+
 private:
 #if defined(OF_DISPLAY_WAYLAND)
     bool connectWaylandClientAndRenderer(bool allowBootstrapWeston);

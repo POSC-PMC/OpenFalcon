@@ -553,6 +553,8 @@ private:
         if (n->tag == "canvas") {
             h.addVal(n->canvasGen);
             h.addVal(reinterpret_cast<uintptr_t>(n->canvasSurface));
+            h.addVal(n->externalGlRingId);
+            h.addVal(n->externalGlSlot);
         } else if (n->tag == "#text" || n->tag == "text") {
             h.addStr(n->collectText());
         } else if (n->tag == "input" || n->tag == "textarea") {

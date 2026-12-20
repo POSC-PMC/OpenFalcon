@@ -48,6 +48,17 @@ public:
     int64_t lastFrameUs() const { return mLastFrameUs; }
     uint32_t lastFrameDrawCalls() const { return mLastFrameDrawCalls; }
     size_t textAtlasPageCount() const { return mTextAtlasPages.size(); }
+    bool supportsDmaBufImport() const { return mReady && mSupportsDmaBufImport; }
+    size_t activeDmaBufRingCount() const { return mDmaBufRingCache.size(); }
+
+    bool importDmaBufRing(int nodeId,
+                          uint64_t ringId,
+                          int w,
+                          int h,
+                          uint32_t drmFourcc,
+                          const int fds[4],
+                          const uint32_t pitches[4]);
+    void releaseDmaBufRing(int nodeId);
 
     void clearCaches();
     void invalidateImageCache();
@@ -140,6 +151,15 @@ private:
         bool nearest = false;
     };
 
+    struct DmaBufRingEntry {
+        uint64_t ringId = 0;
+        int w = 0;
+        int h = 0;
+        void *images[4]{nullptr, nullptr, nullptr, nullptr};
+        uint32_t texs[4]{0, 0, 0, 0};
+        bool nearest[4]{false, false, false, false};
+    };
+
     void renderTargetPass(int targetW,
                           int targetH,
                           int offsetY,
@@ -189,12 +209,14 @@ private:
                           float clipBoxX, float clipBoxY, float clipBoxW, float clipBoxH,
                           const Radii4 &clipRadii, float opacity, float rotateDeg = 0.0f,
                           float rotPivotX = NAN, float rotPivotY = NAN,
-                          float u0 = 0.0f, float v0 = 0.0f, float u1 = 1.0f, float v1 = 1.0f);
+                          float u0 = 0.0f, float v0 = 0.0f, float u1 = 1.0f, float v1 = 1.0f,
+                          bool unswizzledRgba = false);
     void emitTexturedQuad(uint32_t tex, float x, float y, float w, float h,
                           float clipBoxX, float clipBoxY, float clipBoxW, float clipBoxH,
                           float clipRadius, float opacity, float rotateDeg = 0.0f,
                           float rotPivotX = NAN, float rotPivotY = NAN,
-                          float u0 = 0.0f, float v0 = 0.0f, float u1 = 1.0f, float v1 = 1.0f);
+                          float u0 = 0.0f, float v0 = 0.0f, float u1 = 1.0f, float v1 = 1.0f,
+                          bool unswizzledRgba = false);
 
     uint32_t uploadCairoSurface(cairo_surface_t *surf, uint32_t existingTex, int *outW, int *outH);
     const GlTexEntry *resolveImageTex(const std::string &src, DomNode *ownerNode, const ImageResolver &imgResolver);
@@ -278,6 +300,16 @@ private:
     std::vector<std::unique_ptr<TextAtlasPage>> mTextAtlasPages;
     std::vector<uint8_t> mAtlasUploadScratch;
     std::unordered_map<int, CanvasTexEntry> mCanvasTexCache;
+    std::unordered_map<int, DmaBufRingEntry> mDmaBufRingCache;
+
+    bool mSupportsDmaBufImport = false;
+    bool mSupportsNativeFenceWait = false;
+    void *(*mEglCreateImageKhr)(void *, void *, unsigned int, void *, const int32_t *) = nullptr;
+    unsigned int (*mEglDestroyImageKhr)(void *, void *) = nullptr;
+    void (*mGlEglImageTargetTexture2dOes)(unsigned int, void *) = nullptr;
+    void *(*mEglCreateSyncKhr)(void *, unsigned int, const int32_t *) = nullptr;
+    unsigned int (*mEglDestroySyncKhr)(void *, void *) = nullptr;
+    int32_t (*mEglWaitSyncKhr)(void *, void *, int32_t) = nullptr;
 
     uint32_t mModalOverlayTex = 0;
     int mModalOverlayW = 0;

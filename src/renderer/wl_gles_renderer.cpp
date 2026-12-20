@@ -27,6 +27,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <unistd.h>
+#include <utility>
 
 namespace openfalcon {
 
@@ -158,7 +160,8 @@ void main() {
         float cov = clamp(0.5 - dOut, 0.0, 1.0) * clamp(0.5 + dIn, 0.0, 1.0) * clipCov;
         outCol = vColor * cov;
     } else {
-        vec4 tex = texture2D(uTex, vScreenUV.zw).bgra;
+        vec4 rawTex = texture2D(uTex, vScreenUV.zw);
+        vec4 tex = (mode > 2.5) ? rawTex : rawTex.bgra;
         float boxCov = (maxR > 0.25)
             ? clamp(0.5 - sdRoundBox4(p, b, vRadii), 0.0, 1.0)
             : clamp(0.5 - max(abs(p.x) - b.x, abs(p.y) - b.y), 0.0, 1.0);
@@ -401,15 +404,168 @@ bool Gles2Renderer::init(struct wl_display *display, struct wl_surface *surface,
     const char *vend = reinterpret_cast<const char *>(glGetString(GL_VENDOR));
     const char *rend = reinterpret_cast<const char *>(glGetString(GL_RENDERER));
     const char *ver  = reinterpret_cast<const char *>(glGetString(GL_VERSION));
+    const char *glExts = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
+    const char *eglExts = eglQueryString(static_cast<EGLDisplay>(mEglDisplay), EGL_EXTENSIONS);
     mGlVendor   = vend ? vend : "Unknown";
     mGlRenderer = rend ? rend : "OpenGL ES 2.0";
     mGlVersion  = ver  ? ver  : "GLES2";
     mSummary    = "GLES2 (" + mGlRenderer + ")";
 
+    // Resolve optional zero-copy DMA-BUF EGLImage + native fence wait entrypoints.
+    mSupportsDmaBufImport = false;
+    mSupportsNativeFenceWait = false;
+    const bool dmabufAllowed = !isDisabledFlag(envCfg.subengineDmaBufOverride);
+    if (dmabufAllowed && eglExts && glExts &&
+        std::strstr(eglExts, "EGL_EXT_image_dma_buf_import") != nullptr &&
+        std::strstr(glExts, "GL_OES_EGL_image") != nullptr) {
+        mEglCreateImageKhr = reinterpret_cast<decltype(mEglCreateImageKhr)>(
+            eglGetProcAddress("eglCreateImageKHR"));
+        mEglDestroyImageKhr = reinterpret_cast<decltype(mEglDestroyImageKhr)>(
+            eglGetProcAddress("eglDestroyImageKHR"));
+        mGlEglImageTargetTexture2dOes = reinterpret_cast<decltype(mGlEglImageTargetTexture2dOes)>(
+            eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+        if (mEglCreateImageKhr && mEglDestroyImageKhr && mGlEglImageTargetTexture2dOes) {
+            mSupportsDmaBufImport = true;
+            if (std::strstr(eglExts, "EGL_KHR_wait_sync") != nullptr &&
+                std::strstr(eglExts, "EGL_ANDROID_native_fence_sync") != nullptr) {
+                mEglCreateSyncKhr = reinterpret_cast<decltype(mEglCreateSyncKhr)>(
+                    eglGetProcAddress("eglCreateSyncKHR"));
+                mEglDestroySyncKhr = reinterpret_cast<decltype(mEglDestroySyncKhr)>(
+                    eglGetProcAddress("eglDestroySyncKHR"));
+                mEglWaitSyncKhr = reinterpret_cast<decltype(mEglWaitSyncKhr)>(
+                    eglGetProcAddress("eglWaitSyncKHR"));
+                if (mEglCreateSyncKhr && mEglDestroySyncKhr && mEglWaitSyncKhr) {
+                    mSupportsNativeFenceWait = true;
+                }
+            }
+        }
+    }
+
     mReady = true;
-    fprintf(stderr, "[OpenFalcon] GPU acceleration enabled: %s | %s (%dx%d Wayland-EGL)\n",
-            mGlRenderer.c_str(), mGlVersion.c_str(), bufW, bufH);
+    fprintf(stderr, "[OpenFalcon] GPU acceleration enabled: %s | %s (%dx%d Wayland-EGL, dmabuf=%d, fence=%d)\n",
+            mGlRenderer.c_str(), mGlVersion.c_str(), bufW, bufH,
+            mSupportsDmaBufImport ? 1 : 0, mSupportsNativeFenceWait ? 1 : 0);
     return true;
+}
+
+bool Gles2Renderer::importDmaBufRing(int nodeId,
+                                     uint64_t ringId,
+                                     int w,
+                                     int h,
+                                     uint32_t drmFourcc,
+                                     const int fds[4],
+                                     const uint32_t pitches[4]) {
+    if (!mReady || !mSupportsDmaBufImport || !mEglDisplay || !mEglContext ||
+        nodeId <= 0 || ringId == 0 || w <= 0 || h <= 0 || !fds || !pitches) {
+        return false;
+    }
+    constexpr unsigned int kEglLinuxDmaBufExt = 0x3270u;
+    constexpr int32_t kEglWidth = 0x3057;
+    constexpr int32_t kEglHeight = 0x3056;
+    constexpr int32_t kEglLinuxDrmFourccExt = 0x3271;
+    constexpr int32_t kEglDmaBufPlane0FdExt = 0x3272;
+    constexpr int32_t kEglDmaBufPlane0OffsetExt = 0x3273;
+    constexpr int32_t kEglDmaBufPlane0PitchExt = 0x3274;
+    constexpr int32_t kEglNoneLocal = 0x3038;
+
+    EGLDisplay edpy = static_cast<EGLDisplay>(mEglDisplay);
+    EGLSurface esurf = static_cast<EGLSurface>(mEglSurface);
+    EGLContext ectx = static_cast<EGLContext>(mEglContext);
+    eglMakeCurrent(edpy, esurf, esurf, ectx);
+
+    releaseDmaBufRing(nodeId);
+    while (glGetError() != GL_NO_ERROR) {}
+
+    DmaBufRingEntry entry{};
+    entry.ringId = ringId;
+    entry.w = w;
+    entry.h = h;
+    bool ok = true;
+
+    for (size_t i = 0; i < 4; ++i) {
+        if (fds[i] < 0 || pitches[i] == 0) {
+            ok = false;
+            break;
+        }
+        const int32_t attribs[] = {
+            kEglWidth, w,
+            kEglHeight, h,
+            kEglLinuxDrmFourccExt, static_cast<int32_t>(drmFourcc),
+            kEglDmaBufPlane0FdExt, fds[i],
+            kEglDmaBufPlane0OffsetExt, 0,
+            kEglDmaBufPlane0PitchExt, static_cast<int32_t>(pitches[i]),
+            kEglNoneLocal
+        };
+        void *img = mEglCreateImageKhr(edpy, EGL_NO_CONTEXT, kEglLinuxDmaBufExt, nullptr, attribs);
+        if (!img) {
+            ok = false;
+            break;
+        }
+        entry.images[i] = img;
+        GLuint tex = 0;
+        glGenTextures(1, &tex);
+        if (!tex) {
+            ok = false;
+            break;
+        }
+        entry.texs[i] = tex;
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        mGlEglImageTargetTexture2dOes(GL_TEXTURE_2D, img);
+        if (glGetError() != GL_NO_ERROR) {
+            ok = false;
+            break;
+        }
+    }
+
+    if (mBoundTex) {
+        glBindTexture(GL_TEXTURE_2D, mBoundTex);
+    }
+
+    if (!ok) {
+        for (size_t i = 0; i < 4; ++i) {
+            if (entry.texs[i]) {
+                GLuint t = entry.texs[i];
+                glDeleteTextures(1, &t);
+            }
+            if (entry.images[i]) {
+                mEglDestroyImageKhr(edpy, entry.images[i]);
+            }
+        }
+        fprintf(stderr, "[OpenFalcon/GLES2] DMA-BUF ring import failed for node=%d (%dx%d)\n", nodeId, w, h);
+        return false;
+    }
+
+    mDmaBufRingCache[nodeId] = entry;
+    fprintf(stderr, "[OpenFalcon/GLES2] Imported zero-copy DMA-BUF ring for node=%d ring=%llu (%dx%d fourcc=0x%08x)\n",
+            nodeId, static_cast<unsigned long long>(ringId), w, h, drmFourcc);
+    return true;
+}
+
+void Gles2Renderer::releaseDmaBufRing(int nodeId) {
+    auto it = mDmaBufRingCache.find(nodeId);
+    if (it == mDmaBufRingCache.end()) return;
+    if (mEglDisplay && mEglContext) {
+        EGLDisplay edpy = static_cast<EGLDisplay>(mEglDisplay);
+        eglMakeCurrent(edpy,
+                       static_cast<EGLSurface>(mEglSurface),
+                       static_cast<EGLSurface>(mEglSurface),
+                       static_cast<EGLContext>(mEglContext));
+        for (size_t i = 0; i < 4; ++i) {
+            if (it->second.texs[i]) {
+                GLuint t = it->second.texs[i];
+                if (mBoundTex == t) mBoundTex = mWhiteTex;
+                glDeleteTextures(1, &t);
+            }
+            if (it->second.images[i] && mEglDestroyImageKhr) {
+                mEglDestroyImageKhr(edpy, it->second.images[i]);
+            }
+        }
+    }
+    mDmaBufRingCache.erase(it);
 }
 
 void Gles2Renderer::clearCaches() {
@@ -426,6 +582,7 @@ void Gles2Renderer::clearCaches() {
         mTextTexBytes = 0;
         mTextAtlasPages.clear();
         mCanvasTexCache.clear();
+        mDmaBufRingCache.clear();
         mRotSubtreeTex = 0;
         mUnderlayTex = 0;
         mUnderlayTexW = 0;
@@ -471,6 +628,19 @@ void Gles2Renderer::clearCaches() {
         }
     }
     mCanvasTexCache.clear();
+
+    for (auto &kv : mDmaBufRingCache) {
+        for (size_t i = 0; i < 4; ++i) {
+            if (kv.second.texs[i]) {
+                GLuint t = kv.second.texs[i];
+                glDeleteTextures(1, &t);
+            }
+            if (kv.second.images[i] && mEglDestroyImageKhr) {
+                mEglDestroyImageKhr(static_cast<EGLDisplay>(mEglDisplay), kv.second.images[i]);
+            }
+        }
+    }
+    mDmaBufRingCache.clear();
 
     if (mModalOverlayTex) {
         GLuint t = mModalOverlayTex;
@@ -1669,7 +1839,8 @@ void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, fl
                                      float clipBoxX, float clipBoxY, float clipBoxW, float clipBoxH,
                                      const Radii4 &clipRadii, float opacity, float rotateDeg,
                                      float rotPivotX, float rotPivotY,
-                                     float u0, float v0, float u1, float v1) {
+                                     float u0, float v0, float u1, float v1,
+                                     bool unswizzledRgba) {
     Radii4 rr = clipRadii;
     if (mScaleXf.active) {
         x = mScaleXf.ox + (x - mScaleXf.ox) * mScaleXf.sx;
@@ -1752,10 +1923,11 @@ void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, fl
         }
     }
 
-    GlVertex vt0{p0x, p0y, u0, v0, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, 2.0f};
-    GlVertex vt1{p1x, p1y, u1, v0, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, 2.0f};
-    GlVertex vt2{p2x, p2y, u1, v1, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, 2.0f};
-    GlVertex vt3{p3x, p3y, u0, v1, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, 2.0f};
+    const float texMode = unswizzledRgba ? 3.0f : 2.0f;
+    GlVertex vt0{p0x, p0y, u0, v0, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, texMode};
+    GlVertex vt1{p1x, p1y, u1, v0, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, texMode};
+    GlVertex vt2{p2x, p2y, u1, v1, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, texMode};
+    GlVertex vt3{p3x, p3y, u0, v1, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, texMode};
 
     mBatch.push_back(vt0); mBatch.push_back(vt1); mBatch.push_back(vt2);
     mBatch.push_back(vt0); mBatch.push_back(vt2); mBatch.push_back(vt3);
@@ -1765,10 +1937,11 @@ void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, fl
                                      float clipBoxX, float clipBoxY, float clipBoxW, float clipBoxH,
                                      float clipRadius, float opacity, float rotateDeg,
                                      float rotPivotX, float rotPivotY,
-                                     float u0, float v0, float u1, float v1) {
+                                     float u0, float v0, float u1, float v1,
+                                     bool unswizzledRgba) {
     emitTexturedQuad(tex, x, y, w, h, clipBoxX, clipBoxY, clipBoxW, clipBoxH,
                      Radii4{clipRadius, clipRadius, clipRadius, clipRadius}, opacity, rotateDeg,
-                     rotPivotX, rotPivotY, u0, v0, u1, v1);
+                     rotPivotX, rotPivotY, u0, v0, u1, v1, unswizzledRgba);
 }
 
 void Gles2Renderer::prefetchSubtreeImages(DomNode *node,
@@ -2169,6 +2342,56 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
             glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
             glClear(GL_COLOR_BUFFER_BIT);
             popClip();
+        }
+    } else if ((node->tag == "canvas" || node->tag == "video") && node->externalGlRingId != 0) {
+        if (node->externalGlFenceFd >= 0) {
+            int ffd = std::exchange(node->externalGlFenceFd, -1);
+            if (mSupportsNativeFenceWait && mEglDisplay && mEglCreateSyncKhr && mEglWaitSyncKhr && mEglDestroySyncKhr) {
+                constexpr unsigned int kEglSyncNativeFenceAndroid = 0x3144u;
+                constexpr int32_t kEglSyncNativeFenceFdAndroid = 0x3145;
+                constexpr int32_t kEglNoneLocal = 0x3038;
+                const int32_t syncAttribs[] = {kEglSyncNativeFenceFdAndroid, ffd, kEglNoneLocal};
+                void *sync = mEglCreateSyncKhr(static_cast<EGLDisplay>(mEglDisplay),
+                                               kEglSyncNativeFenceAndroid,
+                                               syncAttribs);
+                if (sync) {
+                    (void)mEglWaitSyncKhr(static_cast<EGLDisplay>(mEglDisplay), sync, 0);
+                    (void)mEglDestroySyncKhr(static_cast<EGLDisplay>(mEglDisplay), sync);
+                } else {
+                    ::close(ffd);
+                }
+            } else {
+                ::close(ffd);
+            }
+        }
+        auto it = mDmaBufRingCache.find(node->id);
+        if (it != mDmaBufRingCache.end() && it->second.ringId == node->externalGlRingId) {
+            const uint32_t slot = node->externalGlSlot % 4u;
+            const uint32_t slotTex = it->second.texs[slot];
+            if (slotTex) {
+                bool wantNearest = false;
+                if (auto itR = node->attrs.find("imageRendering");
+                    itR != node->attrs.end() && itR->second == "pixelated") {
+                    wantNearest = true;
+                } else if (auto itR2 = node->attrs.find("image-rendering");
+                           itR2 != node->attrs.end() && itR2->second == "pixelated") {
+                    wantNearest = true;
+                }
+                if (it->second.nearest[slot] != wantNearest) {
+                    GLenum filter = wantNearest ? GL_NEAREST : GL_LINEAR;
+                    glBindTexture(GL_TEXTURE_2D, slotTex);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, static_cast<GLint>(filter));
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(filter));
+                    if (mBoundTex) glBindTexture(GL_TEXTURE_2D, mBoundTex);
+                    it->second.nearest[slot] = wantNearest;
+                }
+                const float vTop = node->externalGlYInverted ? 1.0f : 0.0f;
+                const float vBot = node->externalGlYInverted ? 0.0f : 1.0f;
+                emitTexturedQuad(slotTex, nx, ny, box.w, box.h,
+                                 nx, ny, box.w, box.h, radii4, effOpacity,
+                                 st.rotateDeg, nx + originPivX, ny + originPivY,
+                                 0.0f, vTop, 1.0f, vBot, /*unswizzledRgba=*/true);
+            }
         }
     } else if ((node->tag == "canvas" || node->tag == "video") && node->canvasSurface) {
         const CanvasTexEntry *ct = resolveCanvasTex(node);

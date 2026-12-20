@@ -168,6 +168,10 @@ private:
     std::vector<std::pair<std::string, std::string>> mPendingAidEvents;
     openfalcon::OfSubIpcChunkAssembler mIpcAssembler;
     bool mPeerSupportsChunkedIpc = false;
+    uint64_t mActiveDmaRingId = 0;
+    uint32_t mActiveDmaRingGen = 0;
+    uint32_t mLastBoundDmaSlot = 0;
+    bool mLastFrameWasDmaBuf = false;
 };
 
 } // namespace openfalcon::runtime_internal

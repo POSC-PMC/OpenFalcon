@@ -345,6 +345,9 @@ bool SubEngineHostController::start(const SubEngineCandidate &cand,
     std::string sharedDirEnv = openfalcon::resolveSharedStorageDirectory(profile);
     std::string designHeightStr = std::to_string(
         static_cast<int>(ofManifest.designHeight >= 60.0f ? ofManifest.designHeight : 240.0f));
+    const bool hostSupportsDmaBuf =
+        (mKind == SubEngineKind::FlutterV1 && mDom && mDom->window() &&
+         mDom->window()->supportsExternalDmaBuf());
 
     pid_t pid = ::fork();
     if (pid < 0) {
@@ -437,6 +440,11 @@ bool SubEngineHostController::start(const SubEngineCandidate &cand,
                 ::setenv("HOME", dataDir.c_str(), 1);
                 (void)::chdir(workspaceDir.c_str());
             } else {
+                if (hostSupportsDmaBuf) {
+                    ::setenv("OPENFALCON_SUB_HOST_CAPS", "dmabuf", 1);
+                } else {
+                    ::unsetenv("OPENFALCON_SUB_HOST_CAPS");
+                }
                 if (!mediaMpvDir.empty()) {
                     ::setenv("OPENFALCON_ADDON_MPV_DIR", mediaMpvDir.c_str(), 1);
                 }
@@ -936,6 +944,18 @@ bool SubEngineHostController::sendSetShellMode(bool allowStockHome) {
 }
 
 void SubEngineHostController::detachDomBeforeDestroy() {
+    if (mActiveDmaRingId != 0 && mDom && mCanvasNodeId > 0) {
+        if (mDom->window()) {
+            mDom->window()->releaseExternalDmaBufRing(mCanvasNodeId);
+        }
+        if (openfalcon::DomNode *n = mDom->getNode(mCanvasNodeId)) {
+            n->resetExternalGlFrame();
+        }
+    }
+    mActiveDmaRingId = 0;
+    mActiveDmaRingGen = 0;
+    mLastBoundDmaSlot = 0;
+    mLastFrameWasDmaBuf = false;
     mDom = nullptr;
     mCanvasNodeId = 0;
 }
@@ -970,13 +990,21 @@ void SubEngineHostController::shutdown() {
     mPid = -1;
 
     if (mDom && mCanvasNodeId > 0) {
+        if (mActiveDmaRingId != 0 && mDom->window()) {
+            mDom->window()->releaseExternalDmaBufRing(mCanvasNodeId);
+        }
         if (openfalcon::DomNode *n = mDom->getNode(mCanvasNodeId)) {
+            n->resetExternalGlFrame();
             if (n->canvasSurface) {
                 cairo_surface_destroy(n->canvasSurface);
                 n->canvasSurface = nullptr;
             }
         }
     }
+    mActiveDmaRingId = 0;
+    mActiveDmaRingGen = 0;
+    mLastBoundDmaSlot = 0;
+    mLastFrameWasDmaBuf = false;
     mDom = nullptr;
     mCanvasNodeId = 0;
 
@@ -1085,6 +1113,7 @@ void SubEngineHostController::sendFrameAckIfPending(int64_t nowMs) {
     openfalcon::OfSubEngineMsg msg{};
     msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::FrameAck);
     msg.param0 = mLastFrameSeq;
+    msg.param1 = mLastFrameWasDmaBuf ? (mLastBoundDmaSlot | openfalcon::kOfSubFrameFlagDmaBuf) : 0u;
     msg.timestampMs = nowMs;
     (void)::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL);
 }
@@ -1215,27 +1244,138 @@ void SubEngineHostController::pollEvents(bool &outDirty,
     if (mIpcFd < 0) return;
     for (;;) {
         openfalcon::OfSubEngineMsg msg{};
-        ssize_t n = ::recv(mIpcFd, &msg, sizeof(msg), MSG_DONTWAIT);
+        int recvFds[openfalcon::kOfSubMaxAncillaryFds] = {-1, -1, -1, -1};
+        size_t recvFdCount = 0;
+        ssize_t n = openfalcon::recvOfSubEnginePacketWithFds(
+            mIpcFd, msg, recvFds, openfalcon::kOfSubMaxAncillaryFds, recvFdCount);
         if (n <= 0) {
             if (n == 0) {
                 mExited = true;
             } else if (errno == EINTR) {
                 continue;
+            } else if (errno == EPROTO) {
+                continue;
             }
             break;
         }
-        if (static_cast<size_t>(n) < sizeof(openfalcon::OfSubEngineMsg)) continue;
+        auto closeRecvFds = [&]() {
+            for (size_t fi = 0; fi < recvFdCount; ++fi) {
+                if (recvFds[fi] >= 0) {
+                    ::close(recvFds[fi]);
+                    recvFds[fi] = -1;
+                }
+            }
+            recvFdCount = 0;
+        };
+        if (static_cast<size_t>(n) < sizeof(openfalcon::OfSubEngineMsg)) {
+            closeRecvFds();
+            continue;
+        }
         std::string fullText;
         if (!mIpcAssembler.consume(msg, fullText)) {
+            closeRecvFds();
             continue;
         }
         switch (static_cast<openfalcon::OfSubMsgType>(msg.type)) {
-            case openfalcon::OfSubMsgType::FramePresented:
+            case openfalcon::OfSubMsgType::DmaBufSetup: {
+                const int w = static_cast<int>((msg.param0 >> 16) & 0xFFFFu);
+                const int h = static_cast<int>(msg.param0 & 0xFFFFu);
+                const uint32_t fourcc = msg.param1;
+                const uint32_t ringGen = msg.reserved;
+                uint32_t pitches[4] = {0, 0, 0, 0};
+                const int parsed = std::sscanf(fullText.c_str(), "%u,%u,%u,%u",
+                                               &pitches[0], &pitches[1], &pitches[2], &pitches[3]);
+                bool ok = false;
+                if (parsed == 4 && recvFdCount == openfalcon::kOfSubDmaBufSlots &&
+                    w >= 16 && h >= 16 &&
+                    pitches[0] > 0 && pitches[1] > 0 && pitches[2] > 0 && pitches[3] > 0 &&
+                    mDom && mDom->window() && mCanvasNodeId > 0) {
+                    static std::atomic<uint64_t> sDmaRingSeq{1};
+                    const uint64_t ringId = sDmaRingSeq.fetch_add(1, std::memory_order_relaxed);
+                    ok = mDom->window()->importExternalDmaBufRing(
+                        mCanvasNodeId, ringId, w, h, fourcc, recvFds, pitches);
+                    if (ok) {
+                        mActiveDmaRingId = ringId;
+                        mActiveDmaRingGen = ringGen;
+                    } else if (mActiveDmaRingId != 0) {
+                        if (openfalcon::DomNode *node = mDom->getNode(mCanvasNodeId)) {
+                            node->resetExternalGlFrame();
+                        }
+                        mActiveDmaRingId = 0;
+                        mActiveDmaRingGen = 0;
+                    }
+                }
+                closeRecvFds();
+                openfalcon::OfSubEngineMsg ack{};
+                ack.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::DmaBufAck);
+                ack.param0 = ringGen;
+                ack.param1 = ok ? 1u : 0u;
+                (void)openfalcon::sendOfSubEnginePacketReliable(mIpcFd, ack, 100);
+                break;
+            }
+            case openfalcon::OfSubMsgType::FramePresented: {
+                if (mLastFrameSeq != 0 && msg.param0 < mLastFrameSeq) {
+                    closeRecvFds();
+                    break;
+                }
                 mLastFrameSeq = msg.param0;
                 mFrameAckPending = true;
-                bindFrameSlot(msg.param1, msg.reserved, msg.x >= 0.5f);
-                outDirty = true;
+                if ((msg.param1 & openfalcon::kOfSubFrameFlagDmaBuf) != 0) {
+                    const uint32_t slot = msg.param1 & 0xFFu;
+                    int fenceFd = (recvFdCount >= 1) ? recvFds[0] : -1;
+                    if (recvFdCount >= 1) recvFds[0] = -1;
+                    closeRecvFds();
+
+                    int rw = mLogicalW;
+                    int rh = mLogicalH;
+                    if (msg.reserved != 0) {
+                        const int cw = static_cast<int>((msg.reserved >> 16) & 0xFFFFu);
+                        const int ch = static_cast<int>(msg.reserved & 0xFFFFu);
+                        if (cw >= 16 && ch >= 16) {
+                            rw = cw;
+                            rh = ch;
+                        }
+                    }
+                    openfalcon::DomNode *node = (mDom && mCanvasNodeId > 0) ? mDom->getNode(mCanvasNodeId) : nullptr;
+                    if (node && mActiveDmaRingId != 0) {
+                        if (node->canvasSurface) {
+                            cairo_surface_destroy(node->canvasSurface);
+                            node->canvasSurface = nullptr;
+                        }
+                        if (node->externalGlFenceFd >= 0) {
+                            ::close(node->externalGlFenceFd);
+                        }
+                        const uint32_t clampedSlot = slot % static_cast<uint32_t>(openfalcon::kOfSubDmaBufSlots);
+                        node->externalGlRingId = mActiveDmaRingId;
+                        node->externalGlSlot = clampedSlot;
+                        node->externalGlW = rw;
+                        node->externalGlH = rh;
+                        node->externalGlYInverted = true;
+                        node->externalGlFenceFd = fenceFd;
+                        fenceFd = -1;
+                        mLastBoundDmaSlot = clampedSlot;
+                        mLastFrameWasDmaBuf = true;
+                        ++node->canvasGen;
+                        outDirty = true;
+                    }
+                    if (fenceFd >= 0) {
+                        ::close(fenceFd);
+                    }
+                } else {
+                    closeRecvFds();
+                    mLastFrameWasDmaBuf = false;
+                    if (mDom && mCanvasNodeId > 0) {
+                        if (openfalcon::DomNode *node = mDom->getNode(mCanvasNodeId)) {
+                            if (node->externalGlRingId != 0) {
+                                node->resetExternalGlFrame();
+                            }
+                        }
+                    }
+                    bindFrameSlot(msg.param1, msg.reserved, msg.x >= 0.5f);
+                    outDirty = true;
+                }
                 break;
+            }
             case openfalcon::OfSubMsgType::ToastRequest:
                 outToast = std::move(fullText);
                 break;
@@ -1315,6 +1455,7 @@ void SubEngineHostController::pollEvents(bool &outDirty,
             default:
                 break;
         }
+        closeRecvFds();
         if (outNavRequested) break;
     }
     if (mPid > 0 && !mExited) {

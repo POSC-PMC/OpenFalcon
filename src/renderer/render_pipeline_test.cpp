@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/dirty_region.h"
 #include "openfalcon/dom_style_fastpath.h"
+#include "openfalcon/subengine_ipc.h"
 
 #define STB_RECT_PACK_IMPLEMENTATION
 #include "../../third_party/stb/stb_rect_pack.h"
@@ -11,7 +12,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <memory>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <vector>
 
 using namespace openfalcon;
@@ -426,12 +431,122 @@ static void testDomAnimationFastPath() {
     printf("[PASS] DOM animation fast-path (abs left/translateX, overflow flag, fallback guards)\n");
 }
 
+static int countOpenFds() {
+    DIR *d = ::opendir("/proc/self/fd");
+    if (!d) return -1;
+    int count = 0;
+    while (struct dirent *ent = ::readdir(d)) {
+        if (ent->d_name[0] >= '0' && ent->d_name[0] <= '9') {
+            ++count;
+        }
+    }
+    ::closedir(d);
+    return count;
+}
+
+static int makeMemFdWithByte(const char *name, uint8_t b) {
+    int fd = ::memfd_create(name, MFD_CLOEXEC);
+    assert(fd >= 0);
+    ssize_t w = ::write(fd, &b, 1);
+    assert(w == 1);
+    (void)::lseek(fd, 0, SEEK_SET);
+    return fd;
+}
+
+static void testSubEngineIpcScmRightsAndFenceCleanup() {
+    const int baseFds = countOpenFds();
+    assert(baseFds > 0);
+
+    int sv[2] = {-1, -1};
+    assert(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+
+    // 1. Roundtrip 4 memfds via DmaBufSetup
+    int sendFds[4] = {
+        makeMemFdWithByte("of-test-0", 0xA1),
+        makeMemFdWithByte("of-test-1", 0xB2),
+        makeMemFdWithByte("of-test-2", 0xC3),
+        makeMemFdWithByte("of-test-3", 0xD4),
+    };
+    OfSubEngineMsg tx{};
+    tx.type = static_cast<uint32_t>(OfSubMsgType::DmaBufSetup);
+    tx.param0 = (960u << 16) | 266u;
+    tx.param1 = kOfDrmFormatArgb8888;
+    tx.reserved = 7u;
+    std::snprintf(tx.text, sizeof(tx.text), "3840,3840,3840,3840");
+    assert(sendOfSubEnginePacketWithFds(sv[0], tx, sendFds, 4));
+    for (int fd : sendFds) ::close(fd);
+
+    OfSubEngineMsg rx{};
+    int recvFds[kOfSubMaxAncillaryFds] = {-1, -1, -1, -1};
+    size_t recvCount = 0;
+    ssize_t rn = recvOfSubEnginePacketWithFds(sv[1], rx, recvFds, kOfSubMaxAncillaryFds, recvCount);
+    assert(rn == static_cast<ssize_t>(sizeof(OfSubEngineMsg)));
+    assert(rx.type == static_cast<uint32_t>(OfSubMsgType::DmaBufSetup));
+    assert(rx.param0 == ((960u << 16) | 266u));
+    assert(rx.reserved == 7u);
+    assert(recvCount == 4);
+    const uint8_t expected[4] = {0xA1, 0xB2, 0xC3, 0xD4};
+    for (size_t i = 0; i < 4; ++i) {
+        uint8_t val = 0;
+        assert(::lseek(recvFds[i], 0, SEEK_SET) == 0);
+        assert(::read(recvFds[i], &val, 1) == 1);
+        assert(val == expected[i]);
+        ::close(recvFds[i]);
+    }
+
+    // 2. Zero-fd coexistence
+    OfSubEngineMsg ping{};
+    ping.type = static_cast<uint32_t>(OfSubMsgType::DmaBufAck);
+    ping.param0 = 7u;
+    ping.param1 = 1u;
+    assert(sendOfSubEnginePacketWithFds(sv[1], ping, nullptr, 0));
+    OfSubEngineMsg pong{};
+    recvCount = 99;
+    rn = recvOfSubEnginePacketWithFds(sv[0], pong, recvFds, kOfSubMaxAncillaryFds, recvCount);
+    assert(rn == static_cast<ssize_t>(sizeof(OfSubEngineMsg)));
+    assert(pong.type == static_cast<uint32_t>(OfSubMsgType::DmaBufAck));
+    assert(recvCount == 0);
+
+    // 3. Excess fds beyond maxFds must be closed automatically (no leak)
+    int excessFds[3] = {
+        makeMemFdWithByte("of-ex-0", 1),
+        makeMemFdWithByte("of-ex-1", 2),
+        makeMemFdWithByte("of-ex-2", 3),
+    };
+    assert(sendOfSubEnginePacketWithFds(sv[0], tx, excessFds, 3));
+    for (int fd : excessFds) ::close(fd);
+    int onlyOne = -1;
+    rn = recvOfSubEnginePacketWithFds(sv[1], rx, &onlyOne, 1, recvCount);
+    assert(rn == static_cast<ssize_t>(sizeof(OfSubEngineMsg)));
+    assert(recvCount == 1 && onlyOne >= 0);
+    ::close(onlyOne);
+
+    ::close(sv[0]);
+    ::close(sv[1]);
+
+    // 4. DomNode fence fd ownership & cleanup on reset / destruction
+    {
+        auto n = std::make_unique<DomNode>();
+        n->externalGlRingId = 42;
+        n->externalGlFenceFd = makeMemFdWithByte("of-fence-1", 0x55);
+        n->resetExternalGlFrame();
+        assert(n->externalGlRingId == 0);
+        assert(n->externalGlFenceFd == -1);
+        n->externalGlFenceFd = makeMemFdWithByte("of-fence-2", 0x66);
+    }
+
+    const int finalFds = countOpenFds();
+    assert(finalFds == baseFds);
+    printf("[PASS] SubEngine SCM_RIGHTS FD transport, excess-FD close & DomNode fence cleanup (fds=%d)\n", finalFds);
+}
+
 int main() {
     testStbRectPackAtlas();
     testDirtyRectSetAndHistory();
     testKmsPartialRotationAllCombos();
     testSceneDirtyTracker();
     testDomAnimationFastPath();
+    testSubEngineIpcScmRightsAndFenceCleanup();
     printf("ALL render_pipeline_test PASSED\n");
     return 0;
 }

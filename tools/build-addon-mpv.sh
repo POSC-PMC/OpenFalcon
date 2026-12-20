@@ -534,100 +534,11 @@ void MediaKitEventLoopHandlerCallback(void *context) {
 }
 EOF
 
-    cat > "${work}/openfalcon_mpv_bridge.c" <<'EOF'
-/* SPDX-License-Identifier: MIT */
-#include <stdatomic.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-#include <mpv/client.h>
-#include <mpv/render.h>
-#include "dart_native_api.h"
-
-typedef bool (*OfDartPostCObjectFn)(Dart_Port, Dart_CObject*);
-static OfDartPostCObjectFn g_post_c_object = NULL;
-
-struct OfMpvSwBridge {
-    mpv_render_context *render_ctx;
-    Dart_Port send_port;
-    atomic_int notify_pending;
-};
-
-void of_mpv_bridge_init_dart(void *post_c_object_fn) {
-    g_post_c_object = (OfDartPostCObjectFn)post_c_object_fn;
-}
-
-static void on_mpv_update(void *userdata) {
-    struct OfMpvSwBridge *b = (struct OfMpvSwBridge *)userdata;
-    if (!b || !g_post_c_object || b->send_port == 0) return;
-    int expected = 0;
-    if (atomic_compare_exchange_strong(&b->notify_pending, &expected, 1)) {
-        Dart_CObject obj;
-        obj.type = Dart_CObject_kInt64;
-        obj.value.as_int64 = 1;
-        if (!g_post_c_object(b->send_port, &obj)) {
-            atomic_store(&b->notify_pending, 0);
-        }
-    }
-}
-
-void *of_mpv_sw_create(void *mpv_ctx, int64_t dart_send_port) {
-    if (!mpv_ctx) return NULL;
-    mpv_handle *mpv = (mpv_handle *)mpv_ctx;
-    mpv_render_param params[] = {
-        {MPV_RENDER_PARAM_API_TYPE, (void *)MPV_RENDER_API_TYPE_SW},
-        {MPV_RENDER_PARAM_INVALID, NULL},
-    };
-    mpv_render_context *rctx = NULL;
-    if (mpv_render_context_create(&rctx, mpv, params) < 0 || !rctx) {
-        return NULL;
-    }
-    struct OfMpvSwBridge *b = (struct OfMpvSwBridge *)calloc(1, sizeof(*b));
-    b->render_ctx = rctx;
-    b->send_port = (Dart_Port)dart_send_port;
-    atomic_init(&b->notify_pending, 0);
-    mpv_render_context_set_update_callback(rctx, on_mpv_update, b);
-    return b;
-}
-
-int of_mpv_sw_render_bgra(void *bridge_ctx, int width, int height, uint8_t *out_bgra) {
-    struct OfMpvSwBridge *b = (struct OfMpvSwBridge *)bridge_ctx;
-    if (!b || !b->render_ctx || width <= 0 || height <= 0 || !out_bgra) return -1;
-    atomic_store(&b->notify_pending, 0);
-    uint64_t flags = mpv_render_context_update(b->render_ctx);
-    if (!(flags & MPV_RENDER_UPDATE_FRAME)) {
-        return 1;
-    }
-    int size[2] = {width, height};
-    size_t stride = (size_t)width * 4u;
-    int block_for_target = 0;
-    mpv_render_param params[] = {
-        {MPV_RENDER_PARAM_SW_SIZE, size},
-        {MPV_RENDER_PARAM_SW_FORMAT, (void *)"bgra"},
-        {MPV_RENDER_PARAM_SW_STRIDE, &stride},
-        {MPV_RENDER_PARAM_SW_POINTER, out_bgra},
-        {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block_for_target},
-        {MPV_RENDER_PARAM_INVALID, NULL},
-    };
-    int rc = mpv_render_context_render(b->render_ctx, params);
-    if (rc == 0) {
-        mpv_render_context_report_swap(b->render_ctx);
-    }
-    return rc;
-}
-
-void of_mpv_sw_destroy(void *bridge_ctx) {
-    struct OfMpvSwBridge *b = (struct OfMpvSwBridge *)bridge_ctx;
-    if (!b) return;
-    if (b->render_ctx) {
-        mpv_render_context_set_update_callback(b->render_ctx, NULL, NULL);
-        mpv_render_context_free(b->render_ctx);
-        b->render_ctx = NULL;
-    }
-    free(b);
-}
-EOF
+    local mpv_bridge_src="${OF_DIR}/src/media/openfalcon_mpv_bridge.c"
+    if [[ ! -f "${mpv_bridge_src}" ]]; then
+        echo "[media-mpv-v1] ERROR: Missing ${mpv_bridge_src}" >&2
+        exit 1
+    fi
 
     local common_flags=(
         "--sysroot=${ADDON_SYSROOT}"
@@ -649,7 +560,7 @@ EOF
         -lmpv -o "${work}/libmedia_kit_native_event_loop.so"
 
     aarch64-linux-gnu-gcc "${common_flags[@]}" \
-        "${work}/openfalcon_mpv_bridge.c" \
+        "${mpv_bridge_src}" \
         -Wl,-soname,libopenfalcon_mpv_bridge.so \
         -lmpv -o "${work}/libopenfalcon_mpv_bridge.so"
 

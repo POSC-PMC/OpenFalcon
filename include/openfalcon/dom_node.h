@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -274,6 +275,26 @@ struct DomNode {
     cairo_surface_t *canvasSurface = nullptr;
     uint32_t canvasGen = 0;
 
+    // Optional zero-copy external GL/DMA-BUF frame reference (e.g. Flutter SubEngine)
+    uint64_t externalGlRingId = 0;
+    uint32_t externalGlSlot = 0;
+    int externalGlW = 0;
+    int externalGlH = 0;
+    bool externalGlYInverted = true;
+    int externalGlFenceFd = -1;
+
+    void resetExternalGlFrame() {
+        externalGlRingId = 0;
+        externalGlSlot = 0;
+        externalGlW = 0;
+        externalGlH = 0;
+        externalGlYInverted = true;
+        if (externalGlFenceFd >= 0) {
+            ::close(externalGlFenceFd);
+            externalGlFenceFd = -1;
+        }
+    }
+
     void clearInlineImage() {
         if (inlineImgSurface) {
             cairo_surface_destroy(inlineImgSurface);
@@ -286,6 +307,7 @@ struct DomNode {
 
     ~DomNode() {
         clearInlineImage();
+        resetExternalGlFrame();
         if (canvasSurface) {
             cairo_surface_destroy(canvasSurface);
             canvasSurface = nullptr;

@@ -22,6 +22,7 @@ struct RuntimeEnvConfig {
     std::string dirtyRectOverride;
     std::string textAtlasOverride;
     std::string subpixelTextOverride;
+    std::string subengineDmaBufOverride;
     std::string westonTransformOverride;
     std::string gripHandOverride;
     std::string socketPath;

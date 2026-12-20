@@ -30,11 +30,16 @@
 #include <set>
 #include <string>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace {
 
@@ -80,6 +85,46 @@ constexpr OfEglInt kEglNone = 0x3038;
 constexpr OfEglEnum kEglPlatformGbmKhr = 0x31D7u;
 constexpr OfEglEnum kEglPlatformWaylandKhr = 0x31D8u;
 constexpr OfEglEnum kEglPlatformSurfacelessMesa = 0x31DDu;
+constexpr OfEglEnum kEglLinuxDmaBufExt = 0x3270u;
+constexpr OfEglInt kEglLinuxDrmFourccExt = 0x3271;
+constexpr OfEglInt kEglDmaBufPlane0FdExt = 0x3272;
+constexpr OfEglInt kEglDmaBufPlane0OffsetExt = 0x3273;
+constexpr OfEglInt kEglDmaBufPlane0PitchExt = 0x3274;
+constexpr OfEglEnum kEglSyncFenceKhr = 0x30F9u;
+constexpr OfEglInt kEglSyncFlushCommandsBitKhr = 0x0001;
+constexpr OfEglEnum kEglSyncNativeFenceAndroid = 0x3144u;
+constexpr OfEglInt kEglSyncNativeFenceFdAndroid = 0x3145;
+constexpr OfEglInt kEglNoNativeFenceFdAndroid = -1;
+constexpr OfGlEnum kGlBgraExt = 0x80E1u;
+
+struct OfDrmModeCreateDumb {
+    uint32_t height;
+    uint32_t width;
+    uint32_t bpp;
+    uint32_t flags;
+    uint32_t handle;
+    uint32_t pitch;
+    uint64_t size;
+};
+static_assert(offsetof(OfDrmModeCreateDumb, height) == 0, "height must be at offset 0");
+static_assert(offsetof(OfDrmModeCreateDumb, width) == 4, "width must be at offset 4");
+static_assert(sizeof(OfDrmModeCreateDumb) == 32, "OfDrmModeCreateDumb size mismatch");
+
+struct OfDrmModeDestroyDumb {
+    uint32_t handle;
+};
+static_assert(sizeof(OfDrmModeDestroyDumb) == 4, "OfDrmModeDestroyDumb size mismatch");
+
+struct OfDrmPrimeHandle {
+    uint32_t handle;
+    uint32_t flags;
+    int32_t fd;
+};
+static_assert(sizeof(OfDrmPrimeHandle) == 12, "OfDrmPrimeHandle size mismatch");
+
+constexpr unsigned long kOfDrmIoctlModeCreateDumb = _IOWR('d', 0xB2, OfDrmModeCreateDumb);
+constexpr unsigned long kOfDrmIoctlModeDestroyDumb = _IOWR('d', 0xB4, OfDrmModeDestroyDumb);
+constexpr unsigned long kOfDrmIoctlPrimeHandleToFd = _IOWR('d', 0x2D, OfDrmPrimeHandle);
 
 constexpr OfGlEnum kGlFramebuffer = 0x8D40u;
 constexpr OfGlEnum kGlRenderbuffer = 0x8D41u;
@@ -122,6 +167,12 @@ struct EglProcs {
     OfEglBool (*makeCurrent)(OfEglDisplay, OfEglSurface, OfEglSurface, OfEglContext) = nullptr;
     OfEglInt (*getError)() = nullptr;
     void *(*getProcAddress)(const char *) = nullptr;
+    void *(*createImageKhr)(OfEglDisplay, OfEglContext, OfEglEnum, void *, const OfEglInt *) = nullptr;
+    OfEglBool (*destroyImageKhr)(OfEglDisplay, void *) = nullptr;
+    void *(*createSyncKhr)(OfEglDisplay, OfEglEnum, const OfEglInt *) = nullptr;
+    OfEglBool (*destroySyncKhr)(OfEglDisplay, void *) = nullptr;
+    OfEglInt (*clientWaitSyncKhr)(OfEglDisplay, void *, OfEglInt, uint64_t) = nullptr;
+    int (*dupNativeFenceFdAndroid)(OfEglDisplay, void *) = nullptr;
 };
 
 struct GlesProcs {
@@ -147,6 +198,7 @@ struct GlesProcs {
     const uint8_t *(*getString)(OfGlEnum) = nullptr;
     const uint8_t *(*getStringi)(OfGlEnum, OfGlUint) = nullptr;
     void (*getIntegerv)(OfGlEnum, OfGlInt *) = nullptr;
+    void (*eglImageTargetTexture2dOes)(OfGlEnum, void *) = nullptr;
 };
 
 struct MaliGlQuirkState {
@@ -1023,6 +1075,12 @@ private:
         (void)eglSym(mEgl.getPlatformDisplay, "eglGetPlatformDisplay");
         (void)eglSym(mEgl.getPlatformDisplayExt, "eglGetPlatformDisplayEXT");
         (void)eglSym(mEgl.queryString, "eglQueryString");
+        (void)eglSym(mEgl.createImageKhr, "eglCreateImageKHR");
+        (void)eglSym(mEgl.destroyImageKhr, "eglDestroyImageKHR");
+        (void)eglSym(mEgl.createSyncKhr, "eglCreateSyncKHR");
+        (void)eglSym(mEgl.destroySyncKhr, "eglDestroySyncKHR");
+        (void)eglSym(mEgl.clientWaitSyncKhr, "eglClientWaitSyncKHR");
+        (void)eglSym(mEgl.dupNativeFenceFdAndroid, "eglDupNativeFenceFDANDROID");
 
         auto glesSym = [&](auto &fn, const char *name) {
             return loadSym(mGlesHandle, name, fn, mEgl.getProcAddress);
@@ -1052,6 +1110,7 @@ private:
             return false;
         }
         (void)glesSym(mGl.getStringi, "glGetStringi");
+        (void)glesSym(mGl.eglImageTargetTexture2dOes, "glEGLImageTargetTexture2DOES");
 
         auto tryInitDisplay = [&](OfEglDisplay dpy) -> bool {
             if (dpy == kEglNoDisplay) return false;
@@ -1269,6 +1328,22 @@ private:
         std::fprintf(stderr, "[OpenFalcon/Flutter] GL vendor='%s' renderer='%s' version='%s'\n",
                      glVendor ? glVendor : "", glRenderer ? glRenderer : "", glVersion ? glVersion : "");
 
+        mHasReadFormatBgra = (glExts && std::strstr(glExts, "GL_EXT_read_format_bgra") != nullptr);
+        const std::string hostCaps = getEnvStr("OPENFALCON_SUB_HOST_CAPS");
+        const bool hostWantsDma = (hostCaps.find("dmabuf") != std::string::npos);
+        const bool envAllowsDma = (getEnvStr("OPENFALCON_SUBENGINE_DMABUF") != "0");
+        const bool eglHasDma = (exts && std::strstr(exts, "EGL_EXT_image_dma_buf_import") != nullptr);
+        const bool glHasEglImg = (glExts && std::strstr(glExts, "GL_OES_EGL_image") != nullptr);
+        mHasNativeFenceExport = (exts && std::strstr(exts, "EGL_ANDROID_native_fence_sync") != nullptr &&
+                                 mEgl.createSyncKhr && mEgl.destroySyncKhr && mEgl.dupNativeFenceFdAndroid);
+        mHasFenceSync = (exts && std::strstr(exts, "EGL_KHR_fence_sync") != nullptr &&
+                         mEgl.createSyncKhr && mEgl.destroySyncKhr && mEgl.clientWaitSyncKhr);
+        mCanAttemptDmaBuf = hostWantsDma && envAllowsDma && eglHasDma && glHasEglImg &&
+                            mEgl.createImageKhr && mEgl.destroyImageKhr && mGl.eglImageTargetTexture2dOes;
+        std::fprintf(stderr, "[OpenFalcon/Flutter] Zero-copy caps: hostDma=%d canDma=%d fence=%d khrSync=%d readBgra=%d\n",
+                     hostWantsDma ? 1 : 0, mCanAttemptDmaBuf ? 1 : 0,
+                     mHasNativeFenceExport ? 1 : 0, mHasFenceSync ? 1 : 0, mHasReadFormatBgra ? 1 : 0);
+
         gMaliQuirk.realGetString = mGl.getString;
         gMaliQuirk.realGetStringi = mGl.getStringi;
         gMaliQuirk.realGetIntegerv = mGl.getIntegerv;
@@ -1354,11 +1429,249 @@ private:
         return mEglHandle ? ::dlsym(mEglHandle, name) : nullptr;
     }
 
+    void destroyDmaFboRing() {
+        for (size_t i = 0; i < openfalcon::kOfSubDmaBufSlots; ++i) {
+            DmaFboSlot &s = mDmaSlots[i];
+            if (s.fboId != 0 && mGl.deleteFramebuffers) {
+                mGl.deleteFramebuffers(1, &s.fboId);
+                s.fboId = 0;
+            }
+            if (s.texId != 0 && mGl.deleteTextures) {
+                mGl.deleteTextures(1, &s.texId);
+                s.texId = 0;
+            }
+            if (s.eglImage && mEgl.destroyImageKhr && mEglDpy != kEglNoDisplay) {
+                (void)mEgl.destroyImageKhr(mEglDpy, s.eglImage);
+                s.eglImage = nullptr;
+            }
+            if (s.dumbHandle != 0 && mDrmDumbFd >= 0) {
+                OfDrmModeDestroyDumb dreq{};
+                dreq.handle = s.dumbHandle;
+                (void)::ioctl(mDrmDumbFd, kOfDrmIoctlModeDestroyDumb, &dreq);
+                s.dumbHandle = 0;
+            }
+            s.pitch = 0;
+        }
+        if (mDmaDepthStencilRbo != 0 && mGl.deleteRenderbuffers) {
+            mGl.deleteRenderbuffers(1, &mDmaDepthStencilRbo);
+            mDmaDepthStencilRbo = 0;
+        }
+        if (mDrmDumbFd >= 0) {
+            ::close(mDrmDumbFd);
+            mDrmDumbFd = -1;
+        }
+        mDmaRingActive = false;
+        mDmaRingW = 0;
+        mDmaRingH = 0;
+    }
+
+    bool ensureDmaFboRing(int w, int h) {
+        if (mDmaRingActive && mDmaRingW == w && mDmaRingH == h) {
+            return true;
+        }
+        destroyDmaFboRing();
+        if (!mCanAttemptDmaBuf || mDmaBufDisabled.load(std::memory_order_acquire) || mIpcFd < 0) {
+            return false;
+        }
+
+        auto isGpuCardNode = [](const char *baseName) -> bool {
+            std::string drvLink = std::string("/sys/class/drm/") + baseName + "/device/driver";
+            char buf[256] = {};
+            ssize_t len = ::readlink(drvLink.c_str(), buf, sizeof(buf) - 1);
+            if (len <= 0) return true;
+            buf[len] = '\0';
+            std::string drvPath(buf);
+            for (char &ch : drvPath) {
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            }
+            return drvPath.find("npu") == std::string::npos;
+        };
+
+        const char *cardBases[] = {"card0", "card1", "card2", "card3"};
+        int drmFd = -1;
+        for (const char *base : cardBases) {
+            if (!isGpuCardNode(base)) continue;
+            std::string path = std::string("/dev/dri/") + base;
+            int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+            if (fd < 0) continue;
+            OfDrmModeCreateDumb probe{};
+            probe.height = 16;
+            probe.width = 16;
+            probe.bpp = 32;
+            if (::ioctl(fd, kOfDrmIoctlModeCreateDumb, &probe) == 0) {
+                OfDrmModeDestroyDumb dreq{probe.handle};
+                (void)::ioctl(fd, kOfDrmIoctlModeDestroyDumb, &dreq);
+                drmFd = fd;
+                break;
+            }
+            ::close(fd);
+        }
+        if (drmFd < 0) {
+            std::fprintf(stderr, "[OpenFalcon/Flutter] DMA-BUF disabled: no DRM dumb-capable card node\n");
+            mDmaBufDisabled.store(true, std::memory_order_release);
+            return false;
+        }
+
+        mDrmDumbFd = drmFd;
+        int exportFds[openfalcon::kOfSubDmaBufSlots] = {-1, -1, -1, -1};
+        uint32_t pitches[openfalcon::kOfSubDmaBufSlots] = {0, 0, 0, 0};
+        auto closeExportFds = [&]() {
+            for (size_t i = 0; i < openfalcon::kOfSubDmaBufSlots; ++i) {
+                if (exportFds[i] >= 0) {
+                    ::close(exportFds[i]);
+                    exportFds[i] = -1;
+                }
+            }
+        };
+
+        mGl.genRenderbuffers(1, &mDmaDepthStencilRbo);
+        mGl.bindRenderbuffer(kGlRenderbuffer, mDmaDepthStencilRbo);
+        mGl.renderbufferStorage(kGlRenderbuffer, kGlDepth24Stencil8, w, h);
+        bool useCombinedDs = true;
+
+        bool ok = true;
+        for (size_t i = 0; i < openfalcon::kOfSubDmaBufSlots; ++i) {
+            OfDrmModeCreateDumb creq{};
+            creq.height = static_cast<uint32_t>(h);
+            creq.width = static_cast<uint32_t>(w);
+            creq.bpp = 32;
+            if (::ioctl(mDrmDumbFd, kOfDrmIoctlModeCreateDumb, &creq) != 0 || creq.handle == 0 || creq.pitch == 0) {
+                ok = false;
+                break;
+            }
+            mDmaSlots[i].dumbHandle = creq.handle;
+            mDmaSlots[i].pitch = creq.pitch;
+            pitches[i] = creq.pitch;
+
+            OfDrmPrimeHandle preq{};
+            preq.handle = creq.handle;
+            preq.flags = O_RDWR | O_CLOEXEC;
+            if (::ioctl(mDrmDumbFd, kOfDrmIoctlPrimeHandleToFd, &preq) != 0 || preq.fd < 0) {
+                ok = false;
+                break;
+            }
+            exportFds[i] = preq.fd;
+
+            const OfEglInt imgAttribs[] = {
+                kEglWidth, w,
+                kEglHeight, h,
+                kEglLinuxDrmFourccExt, static_cast<OfEglInt>(openfalcon::kOfDrmFormatArgb8888),
+                kEglDmaBufPlane0FdExt, exportFds[i],
+                kEglDmaBufPlane0OffsetExt, 0,
+                kEglDmaBufPlane0PitchExt, static_cast<OfEglInt>(creq.pitch),
+                kEglNone
+            };
+            void *img = mEgl.createImageKhr(mEglDpy, kEglNoContext, kEglLinuxDmaBufExt, nullptr, imgAttribs);
+            if (!img) {
+                ok = false;
+                break;
+            }
+            mDmaSlots[i].eglImage = img;
+
+            mGl.genTextures(1, &mDmaSlots[i].texId);
+            mGl.bindTexture(kGlTexture2d, mDmaSlots[i].texId);
+            mGl.texParameteri(kGlTexture2d, kGlTextureMinFilter, kGlLinear);
+            mGl.texParameteri(kGlTexture2d, kGlTextureMagFilter, kGlLinear);
+            mGl.texParameteri(kGlTexture2d, kGlTextureWrapS, kGlClampToEdge);
+            mGl.texParameteri(kGlTexture2d, kGlTextureWrapT, kGlClampToEdge);
+            mGl.eglImageTargetTexture2dOes(kGlTexture2d, img);
+
+            mGl.genFramebuffers(1, &mDmaSlots[i].fboId);
+            mGl.bindFramebuffer(kGlFramebuffer, mDmaSlots[i].fboId);
+            mGl.framebufferTexture2d(kGlFramebuffer, kGlColorAttachment0, kGlTexture2d, mDmaSlots[i].texId, 0);
+            if (useCombinedDs) {
+                mGl.framebufferRenderbuffer(kGlFramebuffer, kGlDepthAttachment, kGlRenderbuffer, mDmaDepthStencilRbo);
+                mGl.framebufferRenderbuffer(kGlFramebuffer, kGlStencilAttachment, kGlRenderbuffer, mDmaDepthStencilRbo);
+                if (mGl.checkFramebufferStatus(kGlFramebuffer) != kGlFramebufferComplete && i == 0) {
+                    useCombinedDs = false;
+                    mGl.framebufferRenderbuffer(kGlFramebuffer, kGlDepthAttachment, kGlRenderbuffer, 0);
+                    mGl.renderbufferStorage(kGlRenderbuffer, kGlStencilIndex8, w, h);
+                    mGl.framebufferRenderbuffer(kGlFramebuffer, kGlStencilAttachment, kGlRenderbuffer, mDmaDepthStencilRbo);
+                }
+            } else {
+                mGl.framebufferRenderbuffer(kGlFramebuffer, kGlStencilAttachment, kGlRenderbuffer, mDmaDepthStencilRbo);
+            }
+            if (mGl.checkFramebufferStatus(kGlFramebuffer) != kGlFramebufferComplete) {
+                ok = false;
+                break;
+            }
+        }
+        mGl.bindTexture(kGlTexture2d, 0);
+        mGl.bindRenderbuffer(kGlRenderbuffer, 0);
+
+        if (!ok) {
+            closeExportFds();
+            destroyDmaFboRing();
+            std::fprintf(stderr, "[OpenFalcon/Flutter] DMA-BUF ring setup failed (%dx%d), falling back to SHM\n", w, h);
+            mDmaBufDisabled.store(true, std::memory_order_release);
+            return false;
+        }
+
+        const uint32_t nextGen = mDmaRingGen.fetch_add(1, std::memory_order_relaxed) + 1u;
+        openfalcon::OfSubEngineMsg setup{};
+        setup.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::DmaBufSetup);
+        setup.param0 = (static_cast<uint32_t>(w) << 16) | static_cast<uint32_t>(h);
+        setup.param1 = openfalcon::kOfDrmFormatArgb8888;
+        setup.reserved = nextGen;
+        std::snprintf(setup.text, sizeof(setup.text), "%u,%u,%u,%u",
+                      pitches[0], pitches[1], pitches[2], pitches[3]);
+
+        bool sent = false;
+        {
+            std::lock_guard<std::mutex> lk(mIpcSendMutex);
+            sent = openfalcon::sendOfSubEnginePacketWithFds(
+                mIpcFd, setup, exportFds, openfalcon::kOfSubDmaBufSlots, 250);
+        }
+        closeExportFds();
+        if (!sent) {
+            destroyDmaFboRing();
+            std::fprintf(stderr, "[OpenFalcon/Flutter] DmaBufSetup IPC send failed, falling back to SHM\n");
+            mDmaBufDisabled.store(true, std::memory_order_release);
+            return false;
+        }
+
+        mDmaRingActive = true;
+        mDmaRingW = w;
+        mDmaRingH = h;
+        mActiveDmaSlot = 0;
+        mLastPresentedDmaSlot.store(-1, std::memory_order_release);
+        mHostHeldDmaSlot.store(-1, std::memory_order_release);
+        mPrevHostHeldDmaSlot.store(-1, std::memory_order_release);
+        std::fprintf(stderr, "[OpenFalcon/Flutter] Zero-copy DMA-BUF ring active (gen=%u, %dx%d, slots=%zu, pitches=%u,%u,%u,%u)\n",
+                     nextGen, w, h, openfalcon::kOfSubDmaBufSlots,
+                     pitches[0], pitches[1], pitches[2], pitches[3]);
+        return true;
+    }
+
     uint32_t onGlRequestFbo(const FlutterFrameInfo *info) {
         int w = (info && info->size.width > 0) ? static_cast<int>(info->size.width) : mWidth;
         int h = (info && info->size.height > 0) ? static_cast<int>(info->size.height) : mHeight;
         if (w <= 0) w = mWidth;
         if (h <= 0) h = mHeight;
+
+        if (mCanAttemptDmaBuf && !mDmaBufDisabled.load(std::memory_order_acquire)) {
+            if (ensureDmaFboRing(w, h)) {
+                const int held = mHostHeldDmaSlot.load(std::memory_order_acquire);
+                const int prevHeld = mPrevHostHeldDmaSlot.load(std::memory_order_acquire);
+                const int last = mLastPresentedDmaSlot.load(std::memory_order_acquire);
+                int pick = (mActiveDmaSlot + 1) % static_cast<int>(openfalcon::kOfSubDmaBufSlots);
+                for (size_t k = 0; k < openfalcon::kOfSubDmaBufSlots; ++k) {
+                    const int cand = (mActiveDmaSlot + 1 + static_cast<int>(k)) %
+                                     static_cast<int>(openfalcon::kOfSubDmaBufSlots);
+                    if (cand != last && cand != held && cand != prevHeld) {
+                        pick = cand;
+                        break;
+                    }
+                }
+                mActiveDmaSlot = pick;
+                mFboW = w;
+                mFboH = h;
+                mGl.bindFramebuffer(kGlFramebuffer, mDmaSlots[pick].fboId);
+                return mDmaSlots[pick].fboId;
+            }
+        } else if (mDmaRingActive) {
+            destroyDmaFboRing();
+        }
 
         if (mFboId != 0 && mFboW == w && mFboH == h) {
             mGl.bindFramebuffer(kGlFramebuffer, mFboId);
@@ -1422,15 +1735,77 @@ private:
     bool onGlPresent() {
         if (!mHdr || !mUiShmMap) return false;
         if (!mVisible.load(std::memory_order_acquire)) return true;
+
+        if (mDmaRingActive && !mDmaBufDisabled.load(std::memory_order_acquire)) {
+            int fenceFd = -1;
+            if (mHasNativeFenceExport && mEgl.createSyncKhr && mEgl.dupNativeFenceFdAndroid && mEgl.destroySyncKhr) {
+                const OfEglInt syncAttribs[] = {
+                    kEglSyncNativeFenceFdAndroid, kEglNoNativeFenceFdAndroid,
+                    kEglNone
+                };
+                void *sync = mEgl.createSyncKhr(mEglDpy, kEglSyncNativeFenceAndroid, syncAttribs);
+                if (sync) {
+                    mGl.flush();
+                    int dupFd = mEgl.dupNativeFenceFdAndroid(mEglDpy, sync);
+                    if (dupFd >= 0) {
+                        fenceFd = dupFd;
+                    }
+                    (void)mEgl.destroySyncKhr(mEglDpy, sync);
+                } else {
+                    mGl.flush();
+                }
+            } else {
+                // Without cross-process Android native fence fds, retire Flutter's render pass
+                // into this slot before notifying Host so Rockchip CMA/GEM reads never see stale N-3 frames.
+                bool waited = false;
+                if (mHasFenceSync) {
+                    void *sync = mEgl.createSyncKhr(mEglDpy, kEglSyncFenceKhr, nullptr);
+                    if (sync) {
+                        (void)mEgl.clientWaitSyncKhr(mEglDpy, sync, kEglSyncFlushCommandsBitKhr, 100000000ULL);
+                        (void)mEgl.destroySyncKhr(mEglDpy, sync);
+                        waited = true;
+                    }
+                }
+                if (!waited) {
+                    if (mGl.finish) mGl.finish();
+                    else mGl.flush();
+                }
+            }
+
+            const uint32_t slot = static_cast<uint32_t>(mActiveDmaSlot);
+            mLastPresentedDmaSlot.store(mActiveDmaSlot, std::memory_order_release);
+            __atomic_store_n(&mHdr->uiReadySlot, slot, __ATOMIC_RELEASE);
+            const uint32_t seq = __atomic_add_fetch(&mHdr->uiFrameSeq, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&mHdr->bootDone,
+                             1u | openfalcon::kOfSubBootCapChunkedIpc | openfalcon::kOfSubBootCapDmaBuf,
+                             __ATOMIC_RELEASE);
+
+            openfalcon::OfSubEngineMsg msg{};
+            msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::FramePresented);
+            msg.param0 = seq;
+            msg.param1 = slot | openfalcon::kOfSubFrameFlagDmaBuf;
+            msg.reserved = (static_cast<uint32_t>(mFboW) << 16) | static_cast<uint32_t>(mFboH);
+            bool sent = false;
+            {
+                std::lock_guard<std::mutex> lk(mIpcSendMutex);
+                sent = openfalcon::sendOfSubEnginePacketWithFds(
+                    mIpcFd, msg, fenceFd >= 0 ? &fenceFd : nullptr, fenceFd >= 0 ? 1u : 0u, 100);
+            }
+            if (fenceFd >= 0) {
+                ::close(fenceFd);
+            }
+            return sent;
+        }
+
         if (mFboId == 0 || mFboW <= 0 || mFboH <= 0) return false;
 
         mGl.bindFramebuffer(kGlFramebuffer, mFboId);
         mGl.pixelStorei(kGlPackAlignment, 4);
-        if (mGl.finish) mGl.finish(); else mGl.flush();
 
         const size_t rowBytes = static_cast<size_t>(mFboW) * 4u;
         mGlReadBuf.resize(rowBytes * static_cast<size_t>(mFboH));
-        mGl.readPixels(0, 0, mFboW, mFboH, kGlRgba, kGlUnsignedByte, mGlReadBuf.data());
+        const OfGlEnum readFmt = mHasReadFormatBgra ? kGlBgraExt : kGlRgba;
+        mGl.readPixels(0, 0, mFboW, mFboH, readFmt, kGlUnsignedByte, mGlReadBuf.data());
 
         std::lock_guard<std::mutex> lk(mFrameMutex);
         int nextSlot = 1 - (mCurSlot & 1);
@@ -1438,14 +1813,36 @@ private:
         const size_t copyRows = std::min<size_t>(static_cast<size_t>(mFboH), static_cast<size_t>(mHeight));
         const size_t copyPixels = std::min<size_t>(static_cast<size_t>(mFboW), static_cast<size_t>(mWidth));
 
-        // OpenGL FBO origin is bottom-left RGBA8; SHM Cairo ARGB32 (LE BGRA8) is top-down.
-        for (size_t y = 0; y < copyRows; ++y) {
-            const size_t srcY = static_cast<size_t>(mFboH) - 1u - y;
-            const uint32_t *src32 = reinterpret_cast<const uint32_t *>(mGlReadBuf.data() + srcY * rowBytes);
-            uint32_t *dst32 = reinterpret_cast<uint32_t *>(dstBase + y * static_cast<size_t>(mStride));
-            for (size_t x = 0; x < copyPixels; ++x) {
-                uint32_t px = src32[x];
-                dst32[x] = (px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) | ((px & 0x000000FFu) << 16);
+        // OpenGL FBO origin is bottom-left; SHM Cairo ARGB32 (LE BGRA8) is top-down.
+        if (mHasReadFormatBgra) {
+            const size_t copyBytes = copyPixels * 4u;
+            for (size_t y = 0; y < copyRows; ++y) {
+                const size_t srcY = static_cast<size_t>(mFboH) - 1u - y;
+                std::memcpy(dstBase + y * static_cast<size_t>(mStride),
+                            mGlReadBuf.data() + srcY * rowBytes,
+                            copyBytes);
+            }
+        } else {
+            for (size_t y = 0; y < copyRows; ++y) {
+                const size_t srcY = static_cast<size_t>(mFboH) - 1u - y;
+                const uint8_t *src8 = mGlReadBuf.data() + srcY * rowBytes;
+                uint8_t *dst8 = dstBase + y * static_cast<size_t>(mStride);
+                size_t x = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+                for (; x + 8u <= copyPixels; x += 8u) {
+                    uint8x8x4_t px = vld4_u8(src8 + x * 4u);
+                    uint8x8_t tmp = px.val[0];
+                    px.val[0] = px.val[2];
+                    px.val[2] = tmp;
+                    vst4_u8(dst8 + x * 4u, px);
+                }
+#endif
+                const uint32_t *src32 = reinterpret_cast<const uint32_t *>(src8);
+                uint32_t *dst32 = reinterpret_cast<uint32_t *>(dst8);
+                for (; x < copyPixels; ++x) {
+                    uint32_t px = src32[x];
+                    dst32[x] = (px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) | ((px & 0x000000FFu) << 16);
+                }
             }
         }
         if (copyRows < static_cast<size_t>(mHeight)) {
@@ -1841,6 +2238,25 @@ private:
                     mQuit = true;
                     return;
                 case openfalcon::OfSubMsgType::FrameAck:
+                    if (mDmaRingActive && (msg.param1 & openfalcon::kOfSubFrameFlagDmaBuf) != 0) {
+                        const int ackedSlot = static_cast<int>(msg.param1 & 0xFFu) %
+                                              static_cast<int>(openfalcon::kOfSubDmaBufSlots);
+                        const int prev = mHostHeldDmaSlot.exchange(ackedSlot, std::memory_order_acq_rel);
+                        if (prev >= 0 && prev != ackedSlot) {
+                            mPrevHostHeldDmaSlot.store(prev, std::memory_order_release);
+                        }
+                    }
+                    break;
+                case openfalcon::OfSubMsgType::DmaBufAck:
+                    if (msg.param1 == 0 && msg.param0 == mDmaRingGen.load(std::memory_order_acquire)) {
+                        std::fprintf(stderr,
+                                     "[OpenFalcon/Flutter] Host rejected DMA-BUF ring gen=%u; switching to SHM fallback\n",
+                                     msg.param0);
+                        mDmaBufDisabled.store(true, std::memory_order_release);
+                        if (mEngine && mProcs.ScheduleFrame) {
+                            mProcs.ScheduleFrame(mEngine);
+                        }
+                    }
                     break;
                 case openfalcon::OfSubMsgType::ImeResult: {
                     bool confirmed = (msg.param0 != 0);
@@ -1986,8 +2402,9 @@ private:
             mIpcFd = -1;
         }
         if (mEglDpy != kEglNoDisplay) {
-            if (mEgl.makeCurrent && mEglMainCtx != kEglNoContext && mFboId != 0) {
+            if (mEgl.makeCurrent && mEglMainCtx != kEglNoContext && (mFboId != 0 || mDmaRingActive)) {
                 if (mEgl.makeCurrent(mEglDpy, mEglMainSurf, mEglMainSurf, mEglMainCtx) == kEglTrue) {
+                    destroyDmaFboRing();
                     destroyGlFbo();
                 }
             }
@@ -2065,6 +2482,30 @@ private:
     int mFboW = 0;
     int mFboH = 0;
     std::vector<uint8_t> mGlReadBuf;
+
+    struct DmaFboSlot {
+        uint32_t dumbHandle = 0;
+        uint32_t pitch = 0;
+        void *eglImage = nullptr;
+        OfGlUint texId = 0;
+        OfGlUint fboId = 0;
+    };
+    bool mHasReadFormatBgra = false;
+    bool mHasNativeFenceExport = false;
+    bool mHasFenceSync = false;
+    bool mCanAttemptDmaBuf = false;
+    std::atomic<bool> mDmaBufDisabled{false};
+    std::atomic<uint32_t> mDmaRingGen{0};
+    bool mDmaRingActive = false;
+    int mDrmDumbFd = -1;
+    OfGlUint mDmaDepthStencilRbo = 0;
+    DmaFboSlot mDmaSlots[openfalcon::kOfSubDmaBufSlots]{};
+    int mDmaRingW = 0;
+    int mDmaRingH = 0;
+    int mActiveDmaSlot = 0;
+    std::atomic<int> mLastPresentedDmaSlot{-1};
+    std::atomic<int> mHostHeldDmaSlot{-1};
+    std::atomic<int> mPrevHostHeldDmaSlot{-1};
 
     void *mEngineHandle = nullptr;
     FlutterEngineProcTable mProcs{};
