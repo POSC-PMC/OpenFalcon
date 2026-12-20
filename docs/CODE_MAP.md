@@ -3,132 +3,145 @@
 > **本文件由 [scripts/gen-code-map.py](../../scripts/gen-code-map.py) 自动生成，请勿手工编辑。**  
 > 修改大文件后运行 `python3 scripts/gen-code-map.py` 刷新；使用 `--check` 可校验是否过期。
 
-## 1. `src/runtime/main.cpp`（10,215 LOC）
+## 1. `RuntimeHost`（`runtime_host.h` 598 LOC · `main.cpp` 2,159 LOC）
 
 ### 1.1 `RuntimeHost` 关键方法
-| 行号 | 方法 |
-| ---: | :--- |
-| `L94` | `class RuntimeHost` |
-| `L96` | `init` |
-| `L949` | `dispatchPackageBridgeEventToSessions` |
-| `L975` | `syncPackagesAndNotifyHome` |
-| `L1418` | `setShellModeOnMain` |
-| `L1870` | `launchApp` |
-| `L2788` | `runLoop` |
-| `L3575` | `makeSessionHooks` |
-| `L4573` | `startAppServiceByKey` |
-| `L5215` | `handleSubEngineRpc` |
-| `L6544` | `pruneBackgroundSessions` |
-| `L7162` | `handleControlCommand` |
-| `L9271` | `handlePanelPullMove` |
-| `L9425` | `tickPanelSlide` |
-| `L9443` | `renderOrCaptureScene` |
-| `L9779` | `hibernateStockSidecar` |
-| `L10212` | `main` |
+| 文件 | 行号 | 方法 |
+| :--- | ---: | :--- |
+| `src/runtime/main.cpp` | `L8` | `init` |
+| `src/runtime/main.cpp` | `L939` | `runLoop` |
+| `src/runtime/main.cpp` | `L1982` | `falcon_entry` |
+| `src/runtime/main.cpp` | `L2156` | `main` |
+| `src/runtime/session_manager.cpp` | `L11` | `dispatchPackageBridgeEventToSessions` |
+| `src/runtime/session_manager.cpp` | `L37` | `syncPackagesAndNotifyHome` |
+| `src/runtime/session_manager.cpp` | `L399` | `launchApp` |
+| `src/runtime/session_manager.cpp` | `L1501` | `makeSessionHooks` |
+| `src/runtime/session_manager.cpp` | `L2499` | `startAppServiceByKey` |
+| `src/runtime/session_manager.cpp` | `L3162` | `pruneBackgroundSessions` |
+| `src/runtime/session_manager.cpp` | `L4246` | `ensureStockSidecarAlive` |
+| `src/runtime/session_manager.cpp` | `L4338` | `hibernateStockSidecar` |
+| `src/runtime/panel_slide_controller.cpp` | `L296` | `setShellModeOnMain` |
+| `src/runtime/panel_slide_controller.cpp` | `L517` | `handlePanelPullMove` |
+| `src/runtime/panel_slide_controller.cpp` | `L671` | `tickPanelSlide` |
+| `src/runtime/panel_slide_controller.cpp` | `L689` | `renderOrCaptureScene` |
+| `src/runtime/subengine_rpc_router.cpp` | `L134` | `handleSubEngineRpc` |
+| `src/runtime/debug_http_server.cpp` | `L105` | `handleControlCommand` |
 
-### 1.2 调试 HTTP 端点（`handleControlCommand`，共 39 处匹配）
+### 1.2 调试 HTTP 端点（`src/runtime/debug_http_server.cpp`，共 39 处匹配）
 | 行号 | 端点 |
 | ---: | :--- |
-| `L7163` | `/ping` |
-| `L7193` | `/dumpDom` |
-| `L7194` | `/eval` |
-| `L7195` | `/trace` |
-| `L7196` | `/guardrail` |
-| `L7198` | `/mod-diag` |
-| `L7257` | `/profile-diag` |
-| `L7261` | `/stock-diag` |
-| `L7275` | `/sidecar-diag` |
-| `L7309` | `/touch` |
-| `L7365` | `/install` |
-| `L7384` | `/uninstall` |
-| `L7417` | `/start` |
-| `L7447` | `/stop` |
-| `L7464` | `/list` |
-| `L7478` | `/running` |
-| `L7539` | `/capture` |
-| `L7565` | `/memoryUsage` |
-| `L7656` | `/grip` |
-| `L7686` | `/touchMode` |
-| `L7704` | `/trimImageCache` |
-| `L7716` | `/dumpDom` |
-| `L7725` | `/compat` |
-| `L7759` | `/dumpVue` |
-| `L7798` | `/eval` |
-| `L7799` | `/disasm` |
-| `L7800` | `/decompile` |
-| `L7886` | `/trace` |
-| `L7925` | `/guardrail` |
-| `L7979` | `/displayDiag` |
-| `L7988` | `/touchDiag` |
-| `L8010` | `/services` |
-| `L8065` | `/logs` |
-| `L8090` | `/doctor` |
-| `L8186` | `/pkg-diag` |
-| `L8216` | `/pkg-reload` |
-| `L8242` | `/mod-diag` |
-| `L8309` | `/net-diag` |
-| `L8631` | `/ime-diag` |
+| `L106` | `/ping` |
+| `L136` | `/dumpDom` |
+| `L137` | `/eval` |
+| `L138` | `/trace` |
+| `L139` | `/guardrail` |
+| `L141` | `/mod-diag` |
+| `L200` | `/profile-diag` |
+| `L204` | `/stock-diag` |
+| `L218` | `/sidecar-diag` |
+| `L252` | `/touch` |
+| `L308` | `/install` |
+| `L327` | `/uninstall` |
+| `L360` | `/start` |
+| `L390` | `/stop` |
+| `L407` | `/list` |
+| `L421` | `/running` |
+| `L482` | `/capture` |
+| `L508` | `/memoryUsage` |
+| `L599` | `/grip` |
+| `L629` | `/touchMode` |
+| `L647` | `/trimImageCache` |
+| `L659` | `/dumpDom` |
+| `L668` | `/compat` |
+| `L702` | `/dumpVue` |
+| `L741` | `/eval` |
+| `L742` | `/disasm` |
+| `L743` | `/decompile` |
+| `L829` | `/trace` |
+| `L868` | `/guardrail` |
+| `L922` | `/displayDiag` |
+| `L931` | `/touchDiag` |
+| `L953` | `/services` |
+| `L1008` | `/logs` |
+| `L1033` | `/doctor` |
+| `L1129` | `/pkg-diag` |
+| `L1159` | `/pkg-reload` |
+| `L1185` | `/mod-diag` |
+| `L1252` | `/net-diag` |
+| `L1574` | `/ime-diag` |
 
-### 1.3 SubEngine RPC 方法（`handleSubEngineRpc`，共 43 项）
+### 1.3 SubEngine RPC 方法（`src/runtime/subengine_rpc_router.cpp`，共 43 项）
 | 行号 | RPC 方法 |
 | ---: | :--- |
-| `L5219` | `device.getInfo` |
-| `L5264` | `device.setBrightness` |
-| `L5273` | `device.setGripHand` |
-| `L5288` | `device.showToast` |
-| `L5295` | `audio.getVolume` |
-| `L5322` | `audio.getRoute` |
-| `L5336` | `audio.setManualSpeaker` |
-| `L5346` | `media.updateSession` |
-| `L5370` | `media.clearSession` |
-| `L5377` | `notification.post` |
-| `L5402` | `notification.dismiss` |
-| `L5426` | `app.finish` |
-| `L5432` | `app.launch` |
-| `L5444` | `system.getSnapshot` |
-| `L5448` | `shell.getConfig` |
-| `L5489` | `shell.switchDesktop` |
-| `L5500` | `shell.selectHome` |
-| `L5517` | `shell.selectSysUi` |
-| `L5528` | `shell.goHome` |
-| `L5538` | `shell.openControlShade` |
-| `L5547` | `shell.closeControlShade` |
-| `L5553` | `shell.openMultitasking` |
-| `L5560` | `shell.openSystemSettings` |
-| `L5577` | `shell.openStockSettings` |
-| `L5585` | `asr.start` |
-| `L5588` | `asr.stop` |
-| `L5589` | `asr.cancel` |
-| `L5601` | `ai.getStatus` |
-| `L5612` | `shell.switchToStockRuntime` |
-| `L5634` | `pm.listAppsWithVisibility` |
-| `L5675` | `pm.setAppVisibility` |
-| `L5697` | `pm.hideOpenFalconOnlyOnStock` |
-| `L5708` | `pm.getRunningApps` |
-| `L5730` | `pm.stopApp` |
-| `L5745` | `pm.uninstallApp` |
-| `L5781` | `device.setBrightnessPercent` |
-| `L5792` | `device.setWifiEnabled` |
-| `L5804` | `device.setBluetoothEnabled` |
-| `L5816` | `notification.list` |
-| `L5838` | `notification.clear` |
-| `L5852` | `notification.markRead` |
-| `L5861` | `media.getSession` |
-| `L5879` | `media.dispatchControl` |
+| `L138` | `device.getInfo` |
+| `L183` | `device.setBrightness` |
+| `L192` | `device.setGripHand` |
+| `L207` | `device.showToast` |
+| `L214` | `audio.getVolume` |
+| `L241` | `audio.getRoute` |
+| `L255` | `audio.setManualSpeaker` |
+| `L265` | `media.updateSession` |
+| `L289` | `media.clearSession` |
+| `L296` | `notification.post` |
+| `L321` | `notification.dismiss` |
+| `L345` | `app.finish` |
+| `L351` | `app.launch` |
+| `L363` | `system.getSnapshot` |
+| `L367` | `shell.getConfig` |
+| `L408` | `shell.switchDesktop` |
+| `L419` | `shell.selectHome` |
+| `L436` | `shell.selectSysUi` |
+| `L447` | `shell.goHome` |
+| `L457` | `shell.openControlShade` |
+| `L466` | `shell.closeControlShade` |
+| `L472` | `shell.openMultitasking` |
+| `L479` | `shell.openSystemSettings` |
+| `L496` | `shell.openStockSettings` |
+| `L504` | `asr.start` |
+| `L507` | `asr.stop` |
+| `L508` | `asr.cancel` |
+| `L520` | `ai.getStatus` |
+| `L531` | `shell.switchToStockRuntime` |
+| `L553` | `pm.listAppsWithVisibility` |
+| `L594` | `pm.setAppVisibility` |
+| `L616` | `pm.hideOpenFalconOnlyOnStock` |
+| `L627` | `pm.getRunningApps` |
+| `L649` | `pm.stopApp` |
+| `L664` | `pm.uninstallApp` |
+| `L700` | `device.setBrightnessPercent` |
+| `L711` | `device.setWifiEnabled` |
+| `L723` | `device.setBluetoothEnabled` |
+| `L735` | `notification.list` |
+| `L757` | `notification.clear` |
+| `L771` | `notification.markRead` |
+| `L780` | `media.getSession` |
+| `L798` | `media.dispatchControl` |
 
 ## 2. `src/jsapi/` 模块分段行号
 
-### `src/jsapi/system_jsapis.cpp`（7,398 LOC）
+### `src/jsapi/system_jsapis.cpp`（5,535 LOC）
 | 行号 | 分段 / 模块 |
 | ---: | :--- |
-| `L259` | "global" module (Text Input / System Controls) |
-| `L1001` | "systemInfo" module |
-| `L1091` | "batteryInfo" module |
-| `L1107` | "volume" & "soundPlayer" modules |
-| `L1589` | "wifi", "bluetooth" & "headSetInfo" modules |
-| `L1873` | "pm" & "$am" modules |
-| `L2946` | "ocr" / "scan" / "asr" / "voice" / "ai" modules (openpen-aid) |
-| `L5022` | Clipboard / WakeLock / IME / Memory / Broadcast / Dev Inspector |
+| `L282` | "global" module (Text Input / System Controls) |
+| `L1024` | "systemInfo" module |
+| `L1114` | "batteryInfo" module |
+| `L3221` | Clipboard / WakeLock / IME / Memory / Broadcast / Dev Inspector |
+
+### `src/jsapi/jsapi_audio_conn.cpp`（905 LOC）
+| 行号 | 分段 / 模块 |
+| ---: | :--- |
+| `L55` | "volume" & "soundPlayer" modules |
+| `L537` | "wifi", "bluetooth" & "headSetInfo" modules |
+
+### `src/jsapi/jsapi_pm_am.cpp`（629 LOC）
+| 行号 | 分段 / 模块 |
+| ---: | :--- |
+| `L54` | "pm" & "$am" modules |
+
+### `src/jsapi/jsapi_ai_ocr_asr.cpp`（542 LOC）
+| 行号 | 分段 / 模块 |
+| ---: | :--- |
+| `L55` | "ocr" / "scan" / "asr" / "voice" / "ai" modules (openpen-aid) |
 
 ### `src/jsapi/jsapi_fs_storage.cpp`（1,020 LOC）
 | 行号 | 分段 / 模块 |
@@ -152,26 +165,56 @@
 
 ## 3. 渲染 / 布局 / DOM / SubEngine / VHAL / PMS 关键锚点
 
-### `src/renderer/wl_cairo_window.cpp`（5,530 LOC）
+### `src/renderer/display_list.cpp`（1,019 LOC）
 | 行号 | 符号签名 |
 | ---: | :--- |
-| `L1542` | `void WlCairoWindow::initWaylandEvdevFallback()` |
-| `L1663` | `void WlCairoWindow::drainWaylandEvdevEvents()` |
-| `L1851` | `bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stripOffsetY, bool manageSysConfig)` |
-| `L2059` | `void WlCairoWindow::shutdown()` |
-| `L2515` | `void WlCairoWindow::initHostVfb()` |
-| `L3317` | `void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node)` |
-| `L4217` | `void WlCairoWindow::paintPowerMenuOverlay(cairo_t *cr)` |
-| `L4398` | `void WlCairoWindow::paintIntentChooserOverlay(cairo_t *cr)` |
-| `L4659` | `void WlCairoWindow::paintToastOverlay(cairo_t *cr)` |
-| `L4707` | `void WlCairoWindow::paintHeadsUpOverlay(cairo_t *cr)` |
-| `L4885` | `void WlCairoWindow::paintScene(cairo_t *cr, DomNode *root, bool flip180)` |
-| `L4986` | `void WlCairoWindow::renderAndPresent(DomNode *root)` |
-| `L5335` | `bool WlCairoWindow::captureViewportPng(const std::string &outPath, DomNode *root)` |
-| `L5465` | `std::string WlCairoWindow::exportDisplayDiagJson() const` |
-| `L5502` | `std::string WlCairoWindow::exportTouchDiagJson() const` |
+| `L11` | `DisplayRadii4 normalizeDisplayRadii4(DisplayRadii4 r, float w, float h)` |
+| `L35` | `DisplayRadii4 resolveNodeRadii4(const ComputedStyle &st, float w, float h)` |
+| `L887` | `bool roundedContainerNeedsChildClip(DomNode *node, const DisplayRadii4 &r)` |
+| `L944` | `ImageFitMode resolveNodeImageFitMode(const DomNode *node, std::string *outLegacyResizeKey)` |
+| `L973` | `void computeImageFitRect(ImageFitMode mode,` |
+| `L1008` | `void recordDomDisplayList(DomNode *root, const DisplayListRecordParams &params, DisplayList &outList)` |
 
-### `src/renderer/wl_gles_renderer.cpp`（2,917 LOC）
+### `src/renderer/wl_cairo_window.cpp`（2,897 LOC）
+| 行号 | 符号签名 |
+| ---: | :--- |
+| `L827` | `void WlCairoWindow::initWaylandEvdevFallback()` |
+| `L871` | `void WlCairoWindow::drainWaylandEvdevEvents()` |
+| `L887` | `bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stripOffsetY, bool manageSysConfig)` |
+| `L1095` | `void WlCairoWindow::shutdown()` |
+| `L1484` | `void WlCairoWindow::initHostVfb()` |
+| `L1648` | `void WlCairoWindow::replayDisplayList(cairo_t *cr, const DisplayList &dl)` |
+| `L2136` | `void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node)` |
+| `L2249` | `void WlCairoWindow::paintScene(cairo_t *cr, DomNode *root, bool flip180)` |
+| `L2353` | `void WlCairoWindow::renderAndPresent(DomNode *root)` |
+| `L2702` | `bool WlCairoWindow::captureViewportPng(const std::string &outPath, DomNode *root)` |
+| `L2832` | `std::string WlCairoWindow::exportDisplayDiagJson() const` |
+| `L2869` | `std::string WlCairoWindow::exportTouchDiagJson() const` |
+
+### `src/renderer/window_image_cache.cpp`（1,395 LOC）
+| 行号 | 符号签名 |
+| ---: | :--- |
+| `L755` | `void WlCairoWindow::clearScaledSprites()` |
+| `L778` | `void WlCairoWindow::invalidateCachedImage(const std::string &src)` |
+| `L831` | `void WlCairoWindow::trimImageCache()` |
+| `L879` | `void WlCairoWindow::insertImageCacheEntry(const std::string &src, cairo_surface_t *surf, int origW, int origH,` |
+| `L935` | `void WlCairoWindow::drainCompletedImageDecodes()` |
+| `L964` | `cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomNode *ownerNode)` |
+| `L1288` | `cairo_surface_t *WlCairoWindow::resolveScaledSprite(const std::string &src,` |
+
+### `src/renderer/window_overlays.cpp`（868 LOC）
+| 行号 | 符号签名 |
+| ---: | :--- |
+| `L19` | `void WlCairoWindow::showToast(const std::string &msg, int64_t durationMs)` |
+| `L37` | `void WlCairoWindow::showHeadsUpBanner(uint64_t id,` |
+| `L65` | `void WlCairoWindow::openIme(const std::string &uuid, const std::string &initialText,` |
+| `L278` | `void WlCairoWindow::paintPowerMenuOverlay(cairo_t *cr)` |
+| `L459` | `void WlCairoWindow::paintIntentChooserOverlay(cairo_t *cr)` |
+| `L720` | `void WlCairoWindow::paintToastOverlay(cairo_t *cr)` |
+| `L759` | `std::string WlCairoWindow::hudOverlaySignature() const` |
+| `L768` | `void WlCairoWindow::paintHeadsUpOverlay(cairo_t *cr)` |
+
+### `src/renderer/wl_gles_renderer.cpp`（2,493 LOC）
 | 行号 | 符号签名 |
 | ---: | :--- |
 | `L211` | `bool Gles2Renderer::init(struct wl_display *display, struct wl_surface *surface, int bufW, int bufH)` |
@@ -183,34 +226,35 @@
 | `L1393` | `const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveGradientTex(` |
 | `L1474` | `const Gles2Renderer::CanvasTexEntry *Gles2Renderer::resolveCanvasTex(DomNode *node)` |
 | `L1521` | `void Gles2Renderer::flushBatch()` |
-| `L1672` | `void Gles2Renderer::pushClip(float x, float y, float w, float h, const Radii4 &radii)` |
-| `L1732` | `void Gles2Renderer::pushClip(float x, float y, float w, float h, float radius)` |
-| `L1736` | `void Gles2Renderer::popClip()` |
-| `L1745` | `void Gles2Renderer::emitSolidRoundedRect(float x, float y, float w, float h, const Radii4 &radii,` |
-| `L1786` | `void Gles2Renderer::emitSolidRoundedRect(float x, float y, float w, float h, float radius,` |
-| `L1791` | `void Gles2Renderer::emitRoundedBorder(float x, float y, float w, float h, const Radii4 &radii, float borderW,` |
-| `L1833` | `void Gles2Renderer::emitRoundedBorder(float x, float y, float w, float h, float radius, float borderW,` |
-| `L1838` | `void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, float h,` |
-| `L2072` | `void Gles2Renderer::paintNodeGl(DomNode *node,` |
-| `L2673` | `void Gles2Renderer::renderTargetPass(int targetW,` |
-| `L2804` | `void Gles2Renderer::renderAndPresent(DomNode *root,` |
-| `L2841` | `bool Gles2Renderer::captureViewportPng(const std::string &outPath,` |
+| `L1560` | `void Gles2Renderer::pushClip(float x, float y, float w, float h, const Radii4 &radii)` |
+| `L1620` | `void Gles2Renderer::pushClip(float x, float y, float w, float h, float radius)` |
+| `L1624` | `void Gles2Renderer::popClip()` |
+| `L1633` | `void Gles2Renderer::emitSolidRoundedRect(float x, float y, float w, float h, const Radii4 &radii,` |
+| `L1674` | `void Gles2Renderer::emitSolidRoundedRect(float x, float y, float w, float h, float radius,` |
+| `L1679` | `void Gles2Renderer::emitRoundedBorder(float x, float y, float w, float h, const Radii4 &radii, float borderW,` |
+| `L1721` | `void Gles2Renderer::emitRoundedBorder(float x, float y, float w, float h, float radius, float borderW,` |
+| `L1726` | `void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, float h,` |
+| `L1877` | `void Gles2Renderer::replayDisplayList(const DisplayList &dl,` |
+| `L2212` | `void Gles2Renderer::paintNodeGl(DomNode *node,` |
+| `L2249` | `void Gles2Renderer::renderTargetPass(int targetW,` |
+| `L2380` | `void Gles2Renderer::renderAndPresent(DomNode *root,` |
+| `L2417` | `bool Gles2Renderer::captureViewportPng(const std::string &outPath,` |
 
-### `src/renderer/kms_display.cpp`（1,635 LOC）
+### `src/renderer/kms_display.cpp`（1,441 LOC）
 | 行号 | 符号签名 |
 | ---: | :--- |
 | `L213` | `bool KmsDisplayBackend::initDrm(const RuntimePlatformProfile &profile)` |
 | `L366` | `bool KmsDisplayBackend::initDrm(const RuntimePlatformProfile &) { return false; }` |
 | `L369` | `bool KmsDisplayBackend::initFbdev(const RuntimePlatformProfile &profile)` |
 | `L421` | `bool KmsDisplayBackend::initTouch(const RuntimePlatformProfile &profile)` |
-| `L506` | `bool KmsDisplayBackend::init(const RuntimePlatformProfile &profile, int logicalW, int logicalH)` |
-| `L608` | `void KmsDisplayBackend::setScreenPower(bool on)` |
-| `L665` | `void KmsDisplayBackend::blitCanvasToTarget(uint8_t *dst, uint32_t dstPitch, int dstW, int dstH, int dstBpp) const` |
-| `L897` | `void KmsDisplayBackend::renderAndPresent(const std::function<void(cairo_t *cr)> &paintFn)` |
-| `L903` | `void KmsDisplayBackend::renderAndPresent(` |
-| `L1148` | `void KmsDisplayBackend::drainTslibEvents()` |
-| `L1229` | `void KmsDisplayBackend::drainEvdevEvents()` |
-| `L1471` | `bool KmsDisplayBackend::captureRawFramebufferPng(const std::string &outPath) const` |
+| `L490` | `bool KmsDisplayBackend::init(const RuntimePlatformProfile &profile, int logicalW, int logicalH)` |
+| `L603` | `void KmsDisplayBackend::setScreenPower(bool on)` |
+| `L660` | `void KmsDisplayBackend::blitCanvasToTarget(uint8_t *dst, uint32_t dstPitch, int dstW, int dstH, int dstBpp) const` |
+| `L892` | `void KmsDisplayBackend::renderAndPresent(const std::function<void(cairo_t *cr)> &paintFn)` |
+| `L898` | `void KmsDisplayBackend::renderAndPresent(` |
+| `L1118` | `void KmsDisplayBackend::drainTslibEvents()` |
+| `L1199` | `void KmsDisplayBackend::drainEvdevEvents()` |
+| `L1277` | `bool KmsDisplayBackend::captureRawFramebufferPng(const std::string &outPath) const` |
 
 ### `src/layout/flexbox.cpp`（2,202 LOC）
 | 行号 | 符号签名 |
@@ -280,12 +324,12 @@
 | `src/ime` | `ime_localsend.cpp` (1787), `ime_controller.cpp` (1452), `ime_painter.cpp` (1371), `pinyin_engine.cpp` (1173), `ime_engine_test.cpp` (778) |
 | `src/ipc` | `pkg_manager.cpp` (2840), `pkg_security_test.cpp` (663) |
 | `src/jquick_base` | `jquick_base.cpp` (1223) |
-| `src/jsapi` | `system_jsapis.cpp` (7398), `jsapi_http_ws.cpp` (2356), `jsapi_crypto_zip_sqlite.cpp` (1330), `jsapi_fs_storage.cpp` (1020), `jsapi_internal.h` (81) |
+| `src/jsapi` | `system_jsapis.cpp` (5535), `jsapi_http_ws.cpp` (2356), `jsapi_crypto_zip_sqlite.cpp` (1330), `jsapi_fs_storage.cpp` (1020), `jsapi_audio_conn.cpp` (905), `jsapi_pm_am.cpp` (629), `jsapi_ai_ocr_asr.cpp` (542), `jsapi_internal.h` (125) |
 | `src/jsapi_proxy` | `jq_object_tpl.cpp` (1505), `jsapi_proxy.cpp` (1494), `jsapi_trace.cpp` (509) |
 | `src/layout` | `flexbox.cpp` (2202), `richtext.cpp` (1499) |
 | `src/media` | `of_gst_worker.c` (1164), `gst_pipeline_underlay.cpp` (997), `of_mpv_worker.c` (759), `mpv_addon_runner.cpp` (578), `openfalcon_mpv_bridge.c` (147) |
 | `src/platform` | `stock_ocr_voice.cpp` (1267), `device_profile.cpp` (1182), `stock_platform.cpp` (669), `sidecar_registry.cpp` (609), `self_weston_supervisor.cpp` (549), `mini_json.cpp` (423), `sys_config_store.cpp` (351), `stock_dal_symbols.cpp` (329), `stock_integration_test.cpp` (297), `vfs_storage.cpp` (292), `glibc_229_compat.cpp` (262), `openpenos_platform.cpp` (262), `profile_matrix_test.cpp` (262), `elf_got_patcher.cpp` (261), `shell_prefs.cpp` (207), `app_manifest.cpp` (201), `edge_gesture.cpp` (163), `runtime_capabilities.cpp` (160), `runtime_env.cpp` (137), `platform_fs_utils.h` (92) |
-| `src/renderer` | `wl_cairo_window.cpp` (5530), `wl_gles_renderer.cpp` (2917), `xdg-shell-client-protocol.h` (2392), `xdg-shell-server-protocol.h` (2392), `kms_display.cpp` (1635), `render_pipeline_test.cpp` (552), `font_manager.cpp` (469), `shm_proxy_display.cpp` (395), `wl_gles_renderer.h` (335), `xdg-shell-protocol.c` (184) |
-| `src/runtime` | `main.cpp` (10215), `vhal.cpp` (1959), `subengine_host.cpp` (1517), `audio_player.cpp` (1481), `intent_broker.cpp` (1076), `cmodule_inspector.cpp` (878), `guardrail_policy.cpp` (823), `app_plugin_inspector.cpp` (627), `elf_abi_probe.cpp` (593), `guardrail_rules.cpp` (521), `crash_diagnostics.cpp` (520), `sfx_mixer.cpp` (511), `power_manager.cpp` (397), `media_session.cpp` (345), `stock_sidecar_coordinator.cpp` (333), `compat_audit.cpp` (306), `sidecar_lifecycle_test.cpp` (272), `guardrail_rules_test.cpp` (255), `lifecycle_policy_test.cpp` (247), `notification_center.cpp` (208), `touch_filter_test.cpp` (207), `aid_client.cpp` (202), `vhal_elf_patcher.cpp` (189), `subengine_host.h` (179), `stock_sidecar_coordinator.h` (158), `app_plugin_inspector.h` (60), `elf_abi_probe.h` (57), `crash_diagnostics.h` (32), `vhal_internal.h` (23), `host_main.cpp` (8) |
+| `src/renderer` | `wl_cairo_window.cpp` (2897), `wl_gles_renderer.cpp` (2493), `xdg-shell-client-protocol.h` (2392), `xdg-shell-server-protocol.h` (2392), `kms_display.cpp` (1441), `window_image_cache.cpp` (1395), `display_list.cpp` (1019), `window_overlays.cpp` (868), `render_pipeline_test.cpp` (726), `font_manager.cpp` (469), `shm_proxy_display.cpp` (395), `wl_gles_renderer.h` (342), `xdg-shell-protocol.c` (184), `wl_window_internal.h` (23) |
+| `src/runtime` | `session_manager.cpp` (4344), `main.cpp` (2159), `vhal.cpp` (1959), `debug_http_server.cpp` (1752), `subengine_host.cpp` (1517), `audio_player.cpp` (1481), `intent_broker.cpp` (1076), `subengine_rpc_router.cpp` (889), `cmodule_inspector.cpp` (878), `panel_slide_controller.cpp` (862), `guardrail_policy.cpp` (823), `app_plugin_inspector.cpp` (627), `runtime_host.h` (598), `elf_abi_probe.cpp` (593), `guardrail_rules.cpp` (521), `crash_diagnostics.cpp` (520), `sfx_mixer.cpp` (511), `touch_filter_test.cpp` (405), `power_manager.cpp` (397), `media_session.cpp` (345), `stock_sidecar_coordinator.cpp` (333), `compat_audit.cpp` (306), `sidecar_lifecycle_test.cpp` (272), `guardrail_rules_test.cpp` (255), `lifecycle_policy_test.cpp` (247), `notification_center.cpp` (208), `aid_client.cpp` (202), `vhal_elf_patcher.cpp` (189), `subengine_host.h` (179), `stock_sidecar_coordinator.h` (158), `app_plugin_inspector.h` (60), `elf_abi_probe.h` (57), `crash_diagnostics.h` (32), `vhal_internal.h` (23), `host_main.cpp` (8) |
 | `src/stock_sidecar` | `sidecar_virtual_drm_fb.cpp` (1831), `sidecar_qjs_polyfills.cpp` (1626), `stock_sidecar_preload.cpp` (1583), `sidecar_wayland_server.cpp` (858), `sidecar_posix_hooks.cpp` (604), `sidecar_stock_hooks.cpp` (407), `sidecar_internal.h` (377), `sidecar_qjs_polyfills.h` (27) |
 

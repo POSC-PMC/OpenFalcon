@@ -42,48 +42,11 @@ dl_pkg() {
 verify_pack_closure() {
     local pack_dir="$1"
     local readelf_bin="$2"
-    python3 - "${pack_dir}" "${readelf_bin}" <<'PYEOF'
-import os
-import subprocess
-import sys
-
-pack_dir, readelf_bin = sys.argv[1:3]
-lib_dir = os.path.join(pack_dir, "lib")
-bin_path = os.path.join(pack_dir, "bin", "miniapp32")
-
-if not os.path.isfile(bin_path):
-    raise RuntimeError(f"Missing {bin_path}")
-
-avail = set(os.listdir(lib_dir))
-targets = [bin_path]
-for name in sorted(avail):
-    fp = os.path.join(lib_dir, name)
-    if os.path.islink(fp):
-        target = os.readlink(fp)
-        if os.path.isabs(target) or ".." in target.split("/"):
-            raise RuntimeError(f"Non-local symlink in compat32 pack: {name} -> {target}")
-        if not os.path.exists(fp):
-            raise RuntimeError(f"Broken symlink in compat32 pack: {name} -> {target}")
-        continue
-    if os.path.isfile(fp):
-        with open(fp, "rb") as rf:
-            if rf.read(4) == b"\x7fELF":
-                targets.append(fp)
-
-missing = []
-for fp in targets:
-    out = subprocess.check_output([readelf_bin, "-d", fp], text=True)
-    for line in out.splitlines():
-        if "(NEEDED)" in line and "[" in line and "]" in line:
-            dep = line.split("[", 1)[1].split("]", 1)[0]
-            if dep not in avail:
-                missing.append((os.path.relpath(fp, pack_dir), dep))
-
-if missing:
-    raise RuntimeError(f"Unresolved DT_NEEDED in compat32 pack: {missing}")
-
-print(f"[compat32] Verified ELF DT_NEEDED closure across {len(targets)} binaries ({len(avail)} lib entries).")
-PYEOF
+    python3 "${OF_DIR}/tools/lib/elf_closure_check.py" \
+        --pack-dir "${pack_dir}" \
+        --bin-name "miniapp32" \
+        --readelf "${readelf_bin}" \
+        --label "compat32"
 }
 
 build_uclibc_deps() {

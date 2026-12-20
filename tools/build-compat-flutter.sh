@@ -82,58 +82,13 @@ verify_pack_closure() {
     local pack_dir="$1"
     local readelf_bin="$2"
     local arch="$3"
-    python3 - "${pack_dir}" "${readelf_bin}" "${arch}" <<'PYEOF'
-import os
-import subprocess
-import sys
-
-pack_dir, readelf_bin, arch = sys.argv[1:4]
-lib_dir = os.path.join(pack_dir, "lib")
-bin_path = os.path.join(pack_dir, "bin", "flutter_subengine")
-
-if not os.path.isfile(bin_path):
-    raise RuntimeError(f"Missing {bin_path}")
-
-avail = set(os.listdir(lib_dir))
-targets = [bin_path]
-for name in sorted(avail):
-    fp = os.path.join(lib_dir, name)
-    if os.path.islink(fp):
-        target = os.readlink(fp)
-        if os.path.isabs(target) or ".." in target.split("/"):
-            raise RuntimeError(f"Non-local symlink in flutter pack: {name} -> {target}")
-        if not os.path.exists(fp):
-            raise RuntimeError(f"Broken symlink in flutter pack: {name} -> {target}")
-        continue
-    if os.path.isfile(fp):
-        with open(fp, "rb") as rf:
-            if rf.read(4) == b"\x7fELF":
-                targets.append(fp)
-
-# On host x86_64, system glibc/fontconfig are used natively rather than bundled.
-host_system_allowed = {
-    "linux-vdso.so.1", "ld-linux-x86-64.so.2", "libc.so.6", "libm.so.6",
-    "libdl.so.2", "libpthread.so.0", "librt.so.1", "libstdc++.so.6",
-    "libgcc_s.so.1", "libfontconfig.so.1",
-}
-
-missing = []
-for fp in targets:
-    out = subprocess.check_output([readelf_bin, "-d", fp], text=True)
-    for line in out.splitlines():
-        if "(NEEDED)" in line and "[" in line and "]" in line:
-            dep = line.split("[", 1)[1].split("]", 1)[0]
-            if dep in avail:
-                continue
-            if arch == "x86_64" and dep in host_system_allowed:
-                continue
-            missing.append((os.path.relpath(fp, pack_dir), dep))
-
-if missing:
-    raise RuntimeError(f"Unresolved DT_NEEDED in compat-flutter-v1 pack ({arch}): {missing}")
-
-print(f"[compat-flutter-v1] Verified ELF DT_NEEDED closure across {len(targets)} binaries ({len(avail)} lib entries, arch={arch}).")
-PYEOF
+    python3 "${OF_DIR}/tools/lib/elf_closure_check.py" \
+        --pack-dir "${pack_dir}" \
+        --bin-name "flutter_subengine" \
+        --readelf "${readelf_bin}" \
+        --label "compat-flutter-v1" \
+        --arch "${arch}" \
+        --allow-host-system
 }
 
 package_pack() {

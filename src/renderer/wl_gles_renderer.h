@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "openfalcon/display_list.h"
 #include "openfalcon/dom_node.h"
 
 #include <cairo/cairo.h>
@@ -189,6 +190,10 @@ private:
                      const ImageResolver &imgResolver,
                      bool isStackingRoot = true,
                      bool inMovingSubtree = false);
+    void replayDisplayList(const DisplayList &dl,
+                           int logicalW,
+                           int logicalH,
+                           const ImageResolver &imgResolver);
 
     void bindActiveVboAttribs();
     void applyClipState(const ClipState &cs);
@@ -232,6 +237,8 @@ private:
     const TextTexEntry *storeOrPackTextSurface(uint64_t key, cairo_surface_t *surf);
     void prefetchSubtreeImages(DomNode *node, float baseX, float baseY, int stripOffsetY,
                                const ImageResolver &imgResolver);
+
+    DisplayList mDisplayList;
 
     struct wl_egl_window *mWlEglWindow = nullptr;
     void *mEglDisplay = nullptr;

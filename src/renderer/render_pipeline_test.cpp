@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/dirty_region.h"
+#include "openfalcon/display_list.h"
 #include "openfalcon/dom_style_fastpath.h"
 #include "openfalcon/subengine_ipc.h"
 
@@ -540,6 +541,178 @@ static void testSubEngineIpcScmRightsAndFenceCleanup() {
     printf("[PASS] SubEngine SCM_RIGHTS FD transport, excess-FD close & DomNode fence cleanup (fds=%d)\n", finalFds);
 }
 
+void testDisplayListRecordingAndCtmParity() {
+    auto makeBox = [](int id, const char *tag, float x, float y, float w, float h) {
+        auto n = std::make_unique<DomNode>();
+        n->id = id;
+        n->tag = tag;
+        n->layout.x = x;
+        n->layout.y = y;
+        n->layout.w = w;
+        n->layout.h = h;
+        n->visualMinX = 0.0f;
+        n->visualMinY = 0.0f;
+        n->visualMaxX = w;
+        n->visualMaxY = h;
+        return n;
+    };
+
+    // 1. z-index lifted child inside an intermediate z-index:0 wrapper preserves exact Cairo CTM offset
+    {
+        auto root = makeBox(1, "div", 0, 0, 400, 200);
+        auto wrap = makeBox(2, "div", 50, 20, 200, 100);
+        wrap->style.zIndex = 0;
+        wrap->minSubtreeZ = -1;
+        wrap->maxSubtreeZ = 10;
+        root->minSubtreeZ = -1;
+        root->maxSubtreeZ = 10;
+
+        auto low = makeBox(3, "div", 10, 15, 20, 20);
+        low->style.zIndex = -1;
+        low->style.backgroundColor = ColorRGBA{1, 0, 0, 1};
+        auto normal = makeBox(4, "div", 5, 5, 30, 30);
+        normal->style.backgroundColor = ColorRGBA{0, 1, 0, 1};
+        auto high = makeBox(5, "div", 30, 40, 25, 25);
+        high->style.zIndex = 10;
+        high->style.backgroundColor = ColorRGBA{0, 0, 1, 1};
+
+        low->parent = wrap.get();
+        normal->parent = wrap.get();
+        high->parent = wrap.get();
+        wrap->children = {low.get(), normal.get(), high.get()};
+        wrap->parent = root.get();
+        root->children = {wrap.get()};
+
+        DisplayList dl;
+        DisplayListRecordParams rp{};
+        rp.logicalW = 400;
+        rp.logicalH = 200;
+        rp.rootClipX1 = 400;
+        rp.rootClipY1 = 200;
+        rp.hasRootClip = true;
+        recordDomDisplayList(root.get(), rp, dl);
+
+        // Verify paint order: low (-1) -> normal (0) -> high (10)
+        std::vector<int> rectOrder;
+        float curX = 0.0f, curY = 0.0f;
+        std::vector<std::pair<float, float>> ctmStack;
+        for (const auto &c : dl.commands) {
+            if (c.kind == DisplayCmdKind::PushTransform) {
+                ctmStack.emplace_back(curX, curY);
+                curX += c.lx;
+                curY += c.ly;
+            } else if (c.kind == DisplayCmdKind::PopTransform) {
+                curX = ctmStack.back().first;
+                curY = ctmStack.back().second;
+                ctmStack.pop_back();
+            } else if (c.kind == DisplayCmdKind::SolidRoundedRect && c.node) {
+                rectOrder.push_back(c.node->id);
+                // Cairo CTM + local origin MUST match world coordinate (c.x, c.y)!
+                assert(std::fabs((curX + c.lx) - c.x) < 0.01f);
+                assert(std::fabs((curY + c.ly) - c.y) < 0.01f);
+            }
+        }
+        assert(rectOrder.size() == 3);
+        assert(rectOrder[0] == 3 && rectOrder[1] == 4 && rectOrder[2] == 5);
+    }
+
+    // 2. position: fixed escapes overflow: hidden parent clip
+    {
+        auto root = makeBox(10, "div", 0, 0, 400, 200);
+        root->style.overflowHidden = true;
+        root->hasOverflowingChild = true;
+        root->hasFixedDescendant = true;
+        auto fixed = makeBox(11, "div", 300, 150, 40, 40);
+        fixed->style.position = PositionType::Fixed;
+        fixed->style.backgroundColor = ColorRGBA{1, 1, 0, 1};
+        fixed->parent = root.get();
+        root->children = {fixed.get()};
+
+        DisplayList dl;
+        DisplayListRecordParams rp{};
+        rp.logicalW = 400;
+        rp.logicalH = 200;
+        recordDomDisplayList(root.get(), rp, dl);
+        bool sawPushFixed = false, sawPopFixed = false, sawFixedRect = false;
+        for (const auto &c : dl.commands) {
+            if (c.kind == DisplayCmdKind::PushFixedViewport) sawPushFixed = true;
+            if (c.kind == DisplayCmdKind::PopFixedViewport) sawPopFixed = true;
+            if (c.kind == DisplayCmdKind::SolidRoundedRect && c.node == fixed.get()) sawFixedRect = true;
+        }
+        assert(sawPushFixed && sawPopFixed && sawFixedRect);
+    }
+
+    // 3. <seekbar> decomposes into 3 SolidRoundedRects (track, active fill, thumb)
+    {
+        auto sb = makeBox(20, "seekbar", 0, 0, 200, 20);
+        sb->attrs["min"] = "0";
+        sb->attrs["max"] = "100";
+        sb->attrs["value"] = "50";
+        DisplayList dl;
+        DisplayListRecordParams rp{};
+        rp.logicalW = 200;
+        rp.logicalH = 20;
+        recordDomDisplayList(sb.get(), rp, dl);
+        int rects = 0;
+        for (const auto &c : dl.commands) {
+            if (c.kind == DisplayCmdKind::SolidRoundedRect) ++rects;
+        }
+        assert(rects == 3);
+    }
+
+    // 4. <scroller> emits scrollbar thumb & rounded-corner clip elision skips clip when safe
+    {
+        auto sc = makeBox(30, "scroller", 0, 0, 100, 100);
+        sc->layout.contentH = 300;
+        sc->style.overflowHidden = true;
+        DisplayList dl;
+        DisplayListRecordParams rp{};
+        rp.logicalW = 100;
+        rp.logicalH = 100;
+        recordDomDisplayList(sc.get(), rp, dl);
+        bool sawBar = false, sawClip = false;
+        for (const auto &c : dl.commands) {
+            if (c.kind == DisplayCmdKind::PushClip) sawClip = true;
+            if (c.kind == DisplayCmdKind::SolidRoundedRect) sawBar = true;
+        }
+        assert(sawClip && sawBar);
+
+        auto card = makeBox(40, "div", 0, 0, 100, 60);
+        card->style.borderRadius = 12.0f;
+        auto inner = makeBox(41, "div", 20, 20, 60, 20);
+        inner->style.backgroundColor = ColorRGBA{1, 1, 1, 1};
+        inner->parent = card.get();
+        card->children = {inner.get()};
+        assert(!roundedContainerNeedsChildClip(card.get(), resolveNodeRadii4(card->style, 100, 60)));
+    }
+
+    // 5. visibility: hidden wrapper skips self background but still renders visible child
+    {
+        auto wrap = makeBox(50, "div", 0, 0, 100, 100);
+        wrap->style.visibilityHidden = true;
+        wrap->style.backgroundColor = ColorRGBA{1, 0, 0, 1};
+        auto child = makeBox(51, "div", 10, 10, 30, 30);
+        child->style.backgroundColor = ColorRGBA{0, 1, 0, 1};
+        child->parent = wrap.get();
+        wrap->children = {child.get()};
+        DisplayList dl;
+        DisplayListRecordParams rp{};
+        rp.logicalW = 100;
+        rp.logicalH = 100;
+        recordDomDisplayList(wrap.get(), rp, dl);
+        bool sawWrap = false, sawChild = false;
+        for (const auto &c : dl.commands) {
+            if (c.kind == DisplayCmdKind::SolidRoundedRect) {
+                if (c.node == wrap.get()) sawWrap = true;
+                if (c.node == child.get()) sawChild = true;
+            }
+        }
+        assert(!sawWrap && sawChild);
+    }
+
+    printf("[PASS] DisplayList stacking/CTM parity, fixed viewport, seekbar, scroller & visibility\n");
+}
+
 int main() {
     testStbRectPackAtlas();
     testDirtyRectSetAndHistory();
@@ -547,6 +720,7 @@ int main() {
     testSceneDirtyTracker();
     testDomAnimationFastPath();
     testSubEngineIpcScmRightsAndFenceCleanup();
+    testDisplayListRecordingAndCtmParity();
     printf("ALL render_pipeline_test PASSED\n");
     return 0;
 }

@@ -436,6 +436,9 @@ set(OF_RUNTIME_SRCS
     src/dom/dom_video.cpp
     src/ipc/pkg_manager.cpp
     src/jsapi/system_jsapis.cpp
+    src/jsapi/jsapi_audio_conn.cpp
+    src/jsapi/jsapi_pm_am.cpp
+    src/jsapi/jsapi_ai_ocr_asr.cpp
     src/jsapi/jsapi_fs_storage.cpp
     src/jsapi/jsapi_crypto_zip_sqlite.cpp
     src/jsapi/jsapi_http_ws.cpp
@@ -446,6 +449,9 @@ set(OF_RUNTIME_SRCS
     src/hal/hal_connectivity.cpp
     src/hal/hal_input_keys.cpp
     src/hal/host_audio_mixer.cpp
+    src/renderer/display_list.cpp
+    src/renderer/window_image_cache.cpp
+    src/renderer/window_overlays.cpp
     src/renderer/font_manager.cpp
     src/ime/pinyin_dict_blob.S
     src/ime/pinyin_engine.cpp
@@ -472,6 +478,10 @@ set(OF_RUNTIME_SRCS
     src/runtime/app_plugin_inspector.cpp
     src/runtime/subengine_host.cpp
     src/runtime/stock_sidecar_coordinator.cpp
+    src/runtime/debug_http_server.cpp
+    src/runtime/subengine_rpc_router.cpp
+    src/runtime/panel_slide_controller.cpp
+    src/runtime/session_manager.cpp
     src/runtime/main.cpp
     ${OF_COMPAT_SRCS}
 )
@@ -748,6 +758,35 @@ if(NOT CMAKE_CROSSCOMPILING)
     )
     target_link_libraries(amr_compat_scan PRIVATE quickjs z dl pthread m)
 
+    # Shared host-only static archives so unit test suites avoid 8x duplicate compilation
+    # (kept out of libfalcon.so to preserve -Wl,--exclude-libs,ALL ABI symbol exports).
+    add_library(of_test_platform_core STATIC
+        ${OF_PLATFORM_CORE_SRCS}
+        src/abi/jquick_json.cpp
+        src/runtime/intent_broker.cpp
+    )
+    target_compile_options(of_test_platform_core PRIVATE -ffunction-sections -fdata-sections)
+    target_link_libraries(of_test_platform_core PUBLIC JQuickBase quickjs dl pthread m)
+
+    add_library(of_test_guardrail_core STATIC
+        src/runtime/guardrail_rules.cpp
+        src/runtime/guardrail_policy.cpp
+    )
+    target_compile_options(of_test_guardrail_core PRIVATE -ffunction-sections -fdata-sections)
+    target_link_libraries(of_test_guardrail_core PUBLIC of_test_platform_core)
+
+    add_library(of_test_hal_core STATIC
+        src/hal/device_hal.cpp
+        src/hal/hal_display_power.cpp
+        src/hal/hal_audio_route.cpp
+        src/hal/hal_connectivity.cpp
+        src/hal/hal_input_keys.cpp
+        src/hal/host_audio_mixer.cpp
+    )
+    target_include_directories(of_test_hal_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/hal")
+    target_compile_options(of_test_hal_core PRIVATE -ffunction-sections -fdata-sections)
+    target_link_libraries(of_test_hal_core PUBLIC of_test_platform_core)
+
     # 7. IME engine & controller unit test
     add_executable(ime_engine_test
         src/ime/ime_engine_test.cpp
@@ -771,30 +810,22 @@ if(NOT CMAKE_CROSSCOMPILING)
         src/ipc/pkg_security_test.cpp
         src/ipc/pkg_manager.cpp
         src/abi/jquick_pkg_bridge.cpp
-        src/abi/jquick_json.cpp
-        ${OF_PLATFORM_CORE_SRCS}
-        src/runtime/intent_broker.cpp
-        src/runtime/guardrail_rules.cpp
-        src/runtime/guardrail_policy.cpp
         src/media/gst_pipeline_underlay.cpp
     )
     target_compile_options(pkg_security_test PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(pkg_security_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
-    target_link_libraries(pkg_security_test PRIVATE JQuickBase quickjs z dl pthread m)
+    target_link_libraries(pkg_security_test PRIVATE of_test_guardrail_core z)
 
     # 10. 12-device profile resolution & sibling-preservation golden matrix test
     add_executable(profile_matrix_test
         src/platform/profile_matrix_test.cpp
-        ${OF_PLATFORM_CORE_SRCS}
-        src/abi/jquick_json.cpp
-        src/runtime/intent_broker.cpp
     )
     target_compile_definitions(profile_matrix_test PRIVATE
         OF_PROFILES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/profiles"
     )
     target_compile_options(profile_matrix_test PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(profile_matrix_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
-    target_link_libraries(profile_matrix_test PRIVATE JQuickBase quickjs dl pthread m)
+    target_link_libraries(profile_matrix_test PRIVATE of_test_platform_core)
 
     # 11. Standalone JS bootstrap compilation & runtime smoke test
     add_executable(jsfm_bootstrap_test
@@ -807,18 +838,13 @@ if(NOT CMAKE_CROSSCOMPILING)
     # 12. Lifecycle memory tier, shell preferences & guardrail engine-routing unit test
     add_executable(lifecycle_policy_test
         src/runtime/lifecycle_policy_test.cpp
-        ${OF_PLATFORM_CORE_SRCS}
-        src/runtime/guardrail_rules.cpp
-        src/runtime/guardrail_policy.cpp
-        src/abi/jquick_json.cpp
-        src/runtime/intent_broker.cpp
     )
     target_compile_definitions(lifecycle_policy_test PRIVATE
         OF_PROFILES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/profiles"
     )
     target_compile_options(lifecycle_policy_test PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(lifecycle_policy_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
-    target_link_libraries(lifecycle_policy_test PRIVATE JQuickBase quickjs dl pthread m)
+    target_link_libraries(lifecycle_policy_test PRIVATE of_test_guardrail_core)
 
     # 13. Display power, DRM DPMS commit gate, wake transition & Sitronix touch-resume policy unit test
     add_executable(display_power_test
@@ -829,57 +855,32 @@ if(NOT CMAKE_CROSSCOMPILING)
     # 14. Shared guardrail rules (Host/Sidecar/VHAL parity), multi-session isolation & VHAL caller attribution test
     add_executable(guardrail_rules_test
         src/runtime/guardrail_rules_test.cpp
-        ${OF_PLATFORM_CORE_SRCS}
-        src/runtime/guardrail_rules.cpp
-        src/runtime/guardrail_policy.cpp
         src/runtime/vhal_elf_patcher.cpp
-        src/abi/jquick_json.cpp
-        src/runtime/intent_broker.cpp
     )
     target_compile_options(guardrail_rules_test PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(guardrail_rules_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
-    target_link_libraries(guardrail_rules_test PRIVATE JQuickBase quickjs dl pthread m)
+    target_link_libraries(guardrail_rules_test PRIVATE of_test_guardrail_core)
 
     # 15. Headless HAL key state machine, audio curve/headset parsing & HalWindowBridge decoupling test
     add_executable(hal_input_audio_test
         src/hal/hal_input_audio_test.cpp
-        src/hal/device_hal.cpp
-        src/hal/hal_display_power.cpp
-        src/hal/hal_audio_route.cpp
-        src/hal/hal_connectivity.cpp
-        src/hal/hal_input_keys.cpp
-        src/hal/host_audio_mixer.cpp
-        ${OF_PLATFORM_CORE_SRCS}
-        src/abi/jquick_json.cpp
-        src/runtime/intent_broker.cpp
     )
-    target_include_directories(hal_input_audio_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/hal")
     target_compile_options(hal_input_audio_test PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(hal_input_audio_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
-    target_link_libraries(hal_input_audio_test PRIVATE JQuickBase quickjs dl pthread m)
+    target_link_libraries(hal_input_audio_test PRIVATE of_test_hal_core)
 
     # 16. Stock integration: chunked SubEngine IPC, mini_json/OCR/Voice, Wi-Fi parsing, DAL registry & quirk isolation
     add_executable(stock_integration_test
         src/platform/stock_integration_test.cpp
         src/platform/stock_dal_symbols.cpp
         src/platform/stock_ocr_voice.cpp
-        src/hal/device_hal.cpp
-        src/hal/hal_display_power.cpp
-        src/hal/hal_audio_route.cpp
-        src/hal/hal_connectivity.cpp
-        src/hal/hal_input_keys.cpp
-        src/hal/host_audio_mixer.cpp
-        ${OF_PLATFORM_CORE_SRCS}
-        src/abi/jquick_json.cpp
-        src/runtime/intent_broker.cpp
     )
     target_compile_definitions(stock_integration_test PRIVATE
         OF_PROFILES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/profiles"
     )
-    target_include_directories(stock_integration_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/hal")
     target_compile_options(stock_integration_test PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(stock_integration_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
-    target_link_libraries(stock_integration_test PRIVATE JQuickBase quickjs dl pthread m)
+    target_link_libraries(stock_integration_test PRIVATE of_test_hal_core)
 
     # 17. Sidecar lifecycle, tiered memory retention, SidecarRegistry & AppPluginInspector
     add_executable(sidecar_lifecycle_test
@@ -887,9 +888,6 @@ if(NOT CMAKE_CROSSCOMPILING)
         src/runtime/app_plugin_inspector.cpp
         src/runtime/elf_abi_probe.cpp
         src/runtime/crash_diagnostics.cpp
-        ${OF_PLATFORM_CORE_SRCS}
-        src/abi/jquick_json.cpp
-        src/runtime/intent_broker.cpp
     )
     target_compile_definitions(sidecar_lifecycle_test PRIVATE
         OF_PROFILES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/profiles"
@@ -897,20 +895,18 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_include_directories(sidecar_lifecycle_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime")
     target_compile_options(sidecar_lifecycle_test PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(sidecar_lifecycle_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
-    target_link_libraries(sidecar_lifecycle_test PRIVATE JQuickBase quickjs dl pthread m)
+    target_link_libraries(sidecar_lifecycle_test PRIVATE of_test_platform_core)
 
-    # 18. Phase 7 render pipeline: stb_rect_pack atlas, DirtyRectSet/DamageHistoryRing, KMS partial rotation, SceneDirtyTracker & DOM animation fast-path
+    # 18. Phase 7/8/9 render pipeline: atlas, DirtyRectSet, KMS rotation, SceneDirtyTracker, DOM fast-path & DisplayList
     add_executable(render_pipeline_test
         src/renderer/render_pipeline_test.cpp
+        src/renderer/display_list.cpp
         src/layout/flexbox.cpp
         src/layout/richtext.cpp
         src/renderer/font_manager.cpp
         src/runtime/compat_audit.cpp
-        ${OF_PLATFORM_CORE_SRCS}
-        src/abi/jquick_json.cpp
-        src/runtime/intent_broker.cpp
     )
     target_compile_options(render_pipeline_test PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(render_pipeline_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
-    target_link_libraries(render_pipeline_test PRIVATE JQuickBase quickjs cairo freetype fontconfig dl pthread m)
+    target_link_libraries(render_pipeline_test PRIVATE of_test_platform_core cairo freetype fontconfig)
 endif()

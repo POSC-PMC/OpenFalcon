@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/touch_filter.h"
+#include "openfalcon/evdev_touch_tracker.h"
 
 #include <cassert>
 #include <cmath>
@@ -194,6 +195,199 @@ void testLiveProfileSwitchAndCancelAll() {
     std::printf("[PASS] testLiveProfileSwitchAndCancelAll\n");
 }
 
+struct RawEvRec {
+    TouchPhase phase;
+    int x;
+    int y;
+    int64_t tMs;
+    uint32_t slot;
+};
+
+struct input_event makeEv(uint16_t type, uint16_t code, int32_t value) {
+    struct input_event ev{};
+    ev.type = type;
+    ev.code = code;
+    ev.value = value;
+    return ev;
+}
+
+void testEvdevMtAndMoveCoalescing() {
+    EvdevTouchTracker tracker;
+    EvdevTouchConfig cfg{};
+    cfg.targetWidth = 960;
+    cfg.targetHeight = 266;
+    cfg.contentWidth = 960;
+    cfg.contentHeight = 266;
+    cfg.spanWidth = 960;
+    cfg.spanHeight = 266;
+    tracker.configure(cfg);
+    tracker.setAbsRangesForTest(0, 959, 0, 265, true);
+
+    std::vector<RawEvRec> out;
+    auto emit = [&](TouchPhase ph, int x, int y, int64_t t, uint32_t slot) {
+        out.push_back(RawEvRec{ph, x, y, t, slot});
+    };
+
+    const struct input_event seq[] = {
+        makeEv(EV_ABS, ABS_MT_SLOT, 0),
+        makeEv(EV_ABS, ABS_MT_TRACKING_ID, 1),
+        makeEv(EV_ABS, ABS_MT_POSITION_X, 100),
+        makeEv(EV_ABS, ABS_MT_POSITION_Y, 120),
+        makeEv(EV_ABS, ABS_MT_SLOT, 1),
+        makeEv(EV_ABS, ABS_MT_TRACKING_ID, 2),
+        makeEv(EV_ABS, ABS_MT_POSITION_X, 700),
+        makeEv(EV_ABS, ABS_MT_POSITION_Y, 150),
+        makeEv(EV_SYN, SYN_REPORT, 0),
+        // Two moves on slot 0 coalesced into one Move per drain
+        makeEv(EV_ABS, ABS_MT_SLOT, 0),
+        makeEv(EV_ABS, ABS_MT_POSITION_X, 120),
+        makeEv(EV_SYN, SYN_REPORT, 0),
+        makeEv(EV_ABS, ABS_MT_POSITION_X, 140),
+        makeEv(EV_SYN, SYN_REPORT, 0),
+        // Up on slot 1
+        makeEv(EV_ABS, ABS_MT_SLOT, 1),
+        makeEv(EV_ABS, ABS_MT_TRACKING_ID, -1),
+        makeEv(EV_SYN, SYN_REPORT, 0),
+    };
+    tracker.feedEvents(seq, sizeof(seq) / sizeof(seq[0]), 1000, emit);
+    assert(out.size() == 4);
+    assert(out[0].phase == TouchPhase::Down && out[0].slot == 0 && out[0].x == 100 && out[0].y == 120);
+    assert(out[1].phase == TouchPhase::Down && out[1].slot == 1 && out[1].x == 700 && out[1].y == 150);
+    assert(out[2].phase == TouchPhase::Up && out[2].slot == 1);
+    assert(out[3].phase == TouchPhase::Move && out[3].slot == 0 && out[3].x == 140 && out[3].y == 120);
+    assert(tracker.anyDown());
+
+    tracker.cancelAll(1050, emit);
+    assert(out.size() == 5 && out[4].phase == TouchPhase::Cancel && out[4].slot == 0);
+    assert(!tracker.anyDown());
+    std::printf("[PASS] testEvdevMtAndMoveCoalescing\n");
+}
+
+void testEvdevSingleTouchBtnTouchFallback() {
+    EvdevTouchTracker tracker;
+    EvdevTouchConfig cfg{};
+    cfg.targetWidth = 640;
+    cfg.targetHeight = 172;
+    cfg.spanWidth = 640;
+    cfg.spanHeight = 172;
+    tracker.configure(cfg);
+    tracker.setAbsRangesForTest(0, 639, 0, 171, false);
+
+    std::vector<RawEvRec> out;
+    auto emit = [&](TouchPhase ph, int x, int y, int64_t t, uint32_t slot) {
+        out.push_back(RawEvRec{ph, x, y, t, slot});
+    };
+
+    const struct input_event seq[] = {
+        makeEv(EV_ABS, ABS_X, 200),
+        makeEv(EV_ABS, ABS_Y, 80),
+        makeEv(EV_KEY, BTN_TOUCH, 1),
+        makeEv(EV_SYN, SYN_REPORT, 0),
+        makeEv(EV_ABS, ABS_X, 250),
+        makeEv(EV_SYN, SYN_REPORT, 0),
+        makeEv(EV_KEY, BTN_TOUCH, 0),
+        makeEv(EV_SYN, SYN_REPORT, 0),
+    };
+    tracker.feedEvents(seq, sizeof(seq) / sizeof(seq[0]), 2000, emit);
+    assert(out.size() == 3);
+    assert(out[0].phase == TouchPhase::Down && out[0].x == 200 && out[0].y == 80);
+    assert(out[1].phase == TouchPhase::Move && out[1].x == 250 && out[1].y == 80);
+    assert(out[2].phase == TouchPhase::Up && out[2].x == 250 && out[2].y == 80);
+    assert(!tracker.anyDown());
+    std::printf("[PASS] testEvdevSingleTouchBtnTouchFallback\n");
+}
+
+void testEvdevSyntheticKeepAwakeDedupAndHold() {
+    EvdevTouchTracker tracker;
+    EvdevTouchConfig cfg{};
+    cfg.targetWidth = 960;
+    cfg.targetHeight = 266;
+    cfg.spanWidth = 960;
+    cfg.spanHeight = 266;
+    cfg.filterSyntheticTap = true;
+    tracker.configure(cfg);
+    tracker.setAbsRangesForTest(0, 959, 0, 265, true);
+
+    std::vector<RawEvRec> out;
+    int synthDrops = 0;
+    auto emit = [&](TouchPhase ph, int x, int y, int64_t t, uint32_t slot) {
+        out.push_back(RawEvRec{ph, x, y, t, slot});
+    };
+    auto onDrop = [&](TouchPhase, int, int, int64_t, uint32_t) { ++synthDrops; };
+
+    // Real finger down at (300, 100)
+    const struct input_event realDown[] = {
+        makeEv(EV_ABS, ABS_MT_SLOT, 0),
+        makeEv(EV_ABS, ABS_MT_TRACKING_ID, 10),
+        makeEv(EV_ABS, ABS_MT_POSITION_X, 300),
+        makeEv(EV_ABS, ABS_MT_POSITION_Y, 100),
+        makeEv(EV_SYN, SYN_REPORT, 0),
+    };
+    tracker.feedEvents(realDown, 5, 1000, emit, onDrop);
+    assert(out.size() == 1 && out[0].phase == TouchPhase::Down);
+
+    // Stock yd_hal_tap() synthetic out-of-bounds tap
+    const struct input_event synth1[] = {
+        makeEv(EV_ABS, ABS_MT_TRACKING_ID, 11),
+        makeEv(EV_ABS, ABS_MT_POSITION_X, 1500),
+        makeEv(EV_ABS, ABS_MT_POSITION_Y, 1500),
+        makeEv(EV_SYN, SYN_REPORT, 0),
+    };
+    tracker.feedEvents(synth1, 4, 1020, emit, onDrop);
+    assert(synthDrops == 1);
+    assert(tracker.anyDown()); // active real finger preserved
+
+    // Deduplicated repeat synthetic frame without coords stays dropped (sticky flags)
+    const struct input_event synth2[] = {
+        makeEv(EV_ABS, ABS_MT_TRACKING_ID, 12),
+        makeEv(EV_SYN, SYN_REPORT, 0),
+    };
+    tracker.feedEvents(synth2, 2, 1040, emit, onDrop);
+    assert(synthDrops == 2);
+    assert(out.size() == 1);
+
+    // Timer expires after 180ms hold -> synthetic Up releases stuck finger
+    assert(tracker.checkTimers(1100, emit) > 0);
+    assert(tracker.checkTimers(1250, emit) < 0);
+    assert(out.size() == 2 && out[1].phase == TouchPhase::Up && out[1].x == 300 && out[1].y == 100);
+    assert(!tracker.anyDown());
+    std::printf("[PASS] testEvdevSyntheticKeepAwakeDedupAndHold\n");
+}
+
+void testEvdevStripScaleAndRotationMapping() {
+    // Uncropped 480px sensor over 266px strip with tpXOffset=113 (X7 orange_platform)
+    assert(EvdevTouchTracker::scaleAxis(200, 0, 479, 266, 113) == 200);
+    // Normal scaled sensor
+    assert(EvdevTouchTracker::scaleAxis(1000, 0, 2000, 800, 0) == 400);
+
+    EvdevTouchConfig cfg{};
+    cfg.targetWidth = 960;
+    cfg.targetHeight = 480;
+    cfg.contentWidth = 960;
+    cfg.contentHeight = 266;
+    cfg.stripOffsetY = 107;
+    cfg.tpXOffset = 113;
+    cfg.tpYOffset = 0;
+
+    double sx = 0.0, sy = 0.0;
+    cfg.tpDirection = 0;
+    EvdevTouchTracker::mapRawToTarget(cfg, 213, 50, sx, sy);
+    assert(sx == 100.0 && sy == 157.0);
+
+    cfg.tpDirection = 90;
+    EvdevTouchTracker::mapRawToTarget(cfg, 213, 50, sx, sy);
+    assert(sx == 50.0 && sy == 107.0 + (266 - 1 - 100));
+
+    cfg.tpDirection = 180;
+    EvdevTouchTracker::mapRawToTarget(cfg, 213, 50, sx, sy);
+    assert(sx == (960 - 1 - 100) && sy == 107.0 + (266 - 1 - 50));
+
+    cfg.tpDirection = 270;
+    EvdevTouchTracker::mapRawToTarget(cfg, 213, 50, sx, sy);
+    assert(sx == (960 - 1 - 50) && sy == 107.0 + 100);
+    std::printf("[PASS] testEvdevStripScaleAndRotationMapping\n");
+}
+
 } // namespace
 
 int main() {
@@ -202,6 +396,10 @@ int main() {
     testSliderDragDropoutBridgeAndThumbRollInGameUi();
     testPalmRejectionAndDualThumbCrossTalkSpike();
     testLiveProfileSwitchAndCancelAll();
-    std::printf("All MultiSlotTouchPipeline tests passed.\n");
+    testEvdevMtAndMoveCoalescing();
+    testEvdevSingleTouchBtnTouchFallback();
+    testEvdevSyntheticKeepAwakeDedupAndHold();
+    testEvdevStripScaleAndRotationMapping();
+    std::printf("All MultiSlotTouchPipeline & EvdevTouchTracker tests passed.\n");
     return 0;
 }

@@ -451,37 +451,23 @@ bool KmsDisplayBackend::initTouch(const RuntimePlatformProfile &profile) {
     }
 
     mTouchDevPath = dev;
-    auto isInitSynthetic = [&](int rawVal, int maxV, int span) -> bool {
-        if (!profile.quirks.filterSyntheticKeepAwakeTap) return false;
-        int limit = (maxV > 0) ? maxV : span;
-        return limit > 0 && (rawVal > limit + 16 || (limit < 1000 && rawVal >= 1000));
-    };
-    const int xInitSpan = (mTpDirection == 90 || mTpDirection == 270) ? mLogicalH : mLogicalW;
-    const int yInitSpan = (mTpDirection == 90 || mTpDirection == 270) ? mLogicalW : mLogicalH;
-    struct input_absinfo absX{}, absY{};
-    if (ioctl(mTouchFd, EVIOCGABS(ABS_MT_POSITION_X), &absX) == 0 &&
-        ioctl(mTouchFd, EVIOCGABS(ABS_MT_POSITION_Y), &absY) == 0 &&
-        absX.maximum > absX.minimum && absY.maximum > absY.minimum) {
-        mEvdevMtActive = true;
-        mEvdevMinX = absX.minimum;
-        mEvdevMaxX = absX.maximum;
-        mEvdevMinY = absY.minimum;
-        mEvdevMaxY = absY.maximum;
-        mEvdevSlots[0].rawXIsSynthetic = isInitSynthetic(absX.value, mEvdevMaxX, xInitSpan);
-        mEvdevSlots[0].rawYIsSynthetic = isInitSynthetic(absY.value, mEvdevMaxY, yInitSpan);
-    } else if (ioctl(mTouchFd, EVIOCGABS(ABS_X), &absX) == 0 &&
-               ioctl(mTouchFd, EVIOCGABS(ABS_Y), &absY) == 0 &&
-               absX.maximum > absX.minimum && absY.maximum > absY.minimum) {
-        mEvdevMtActive = false;
-        mEvdevMinX = absX.minimum;
-        mEvdevMaxX = absX.maximum;
-        mEvdevMinY = absY.minimum;
-        mEvdevMaxY = absY.maximum;
-        mEvdevSlots[0].rawXIsSynthetic = isInitSynthetic(absX.value, mEvdevMaxX, xInitSpan);
-        mEvdevSlots[0].rawYIsSynthetic = isInitSynthetic(absY.value, mEvdevMaxY, yInitSpan);
-    }
+    EvdevTouchConfig tcfg{};
+    tcfg.targetWidth = mLogicalW;
+    tcfg.targetHeight = mLogicalH;
+    tcfg.contentWidth = mContentW;
+    tcfg.contentHeight = mContentH;
+    tcfg.stripOffsetY = mStripOffsetY;
+    tcfg.spanWidth = mLogicalW;
+    tcfg.spanHeight = mLogicalH;
+    tcfg.tpDirection = mTpDirection;
+    tcfg.tpXOffset = mTpXOffset;
+    tcfg.tpYOffset = mTpYOffset;
+    tcfg.filterSyntheticTap = profile.quirks.filterSyntheticKeepAwakeTap;
+    mEvdevTracker.configure(tcfg);
+    mEvdevTracker.initFromFd(mTouchFd);
     fprintf(stderr, "[OpenFalcon/KMS] Touch via raw evdev: %s (fd=%d, mt=%d, range=[%d..%d]x[%d..%d])\n",
-            dev.c_str(), mTouchFd, mEvdevMtActive ? 1 : 0, mEvdevMinX, mEvdevMaxX, mEvdevMinY, mEvdevMaxY);
+            dev.c_str(), mTouchFd, mEvdevTracker.hasMtAxes() ? 1 : 0,
+            mEvdevTracker.minX(), mEvdevTracker.maxX(), mEvdevTracker.minY(), mEvdevTracker.maxY());
     return true;
 }
 
@@ -497,9 +483,7 @@ void KmsDisplayBackend::shutdownTouch() {
         close(mTouchFd);
         mTouchFd = -1;
     }
-    for (int s = 0; s < 5; ++s) {
-        mEvdevSlots[s] = EvdevSlotState{};
-    }
+    mEvdevTracker.reset();
     mTouchDown = false;
 }
 
@@ -518,8 +502,19 @@ bool KmsDisplayBackend::init(const RuntimePlatformProfile &profile, int logicalW
     mTpDirection = ((profile.display.tpDirection % 360) + 360) % 360;
     mTpXOffset = profile.display.tpXOffset;
     mTpYOffset = profile.display.tpYOffset;
-    mFilterSyntheticTap = profile.quirks.filterSyntheticKeepAwakeTap;
-    mEvdevSyntheticFrame = false;
+    EvdevTouchConfig tcfg{};
+    tcfg.targetWidth = mLogicalW;
+    tcfg.targetHeight = mLogicalH;
+    tcfg.contentWidth = mContentW;
+    tcfg.contentHeight = mContentH;
+    tcfg.stripOffsetY = mStripOffsetY;
+    tcfg.spanWidth = mLogicalW;
+    tcfg.spanHeight = mLogicalH;
+    tcfg.tpDirection = mTpDirection;
+    tcfg.tpXOffset = mTpXOffset;
+    tcfg.tpYOffset = mTpYOffset;
+    tcfg.filterSyntheticTap = profile.quirks.filterSyntheticKeepAwakeTap;
+    mEvdevTracker.configure(tcfg);
 
     if (!initDrm(profile) && !initFbdev(profile)) {
         return false;
@@ -1098,34 +1093,9 @@ void KmsDisplayBackend::renderAndPresent(
 }
 
 void KmsDisplayBackend::emitMappedTouch(TouchPhase phase, int rawX, int rawY, int64_t eventTimeMs, uint32_t pointerSlot) {
-    int x = rawX - mTpXOffset;
-    int y = rawY - mTpYOffset;
-    const int contentW = (mContentW > 0) ? mContentW : mLogicalW;
-    const int contentH = (mContentH > 0) ? mContentH : mLogicalH;
     double sx = 0.0;
     double sy = 0.0;
-
-    switch (mTpDirection) {
-        case 90:
-            sx = static_cast<double>(y);
-            sy = static_cast<double>(mStripOffsetY + (contentH - 1 - x));
-            break;
-        case 180:
-            sx = static_cast<double>(contentW - 1 - x);
-            sy = static_cast<double>(mStripOffsetY + (contentH - 1 - y));
-            break;
-        case 270:
-            sx = static_cast<double>(mLogicalW - 1 - y);
-            sy = static_cast<double>(mStripOffsetY + x);
-            break;
-        default: // 0
-            sx = static_cast<double>(x);
-            sy = static_cast<double>(mStripOffsetY + y);
-            break;
-    }
-
-    sx = std::clamp(sx, 0.0, static_cast<double>(mLogicalW - 1));
-    sy = std::clamp(sy, 0.0, static_cast<double>(mLogicalH - 1));
+    EvdevTouchTracker::mapRawToTarget(mEvdevTracker.config(), rawX, rawY, sx, sy);
 
     if (pointerSlot == 0) {
         TouchDiagSample sample;
@@ -1228,178 +1198,30 @@ void KmsDisplayBackend::drainTslibEvents() {
 
 void KmsDisplayBackend::drainEvdevEvents() {
     if (mTouchFd < 0) return;
-
-    auto scaleAxis = [](int val, int minV, int maxV, int span, int tpOffset) -> int {
-        if (maxV <= minV || span <= 1) return val;
-        if (minV == 0 && (maxV == span || maxV + 1 == span)) return val;
-        // Uncropped 1:1 touch sensor over an offset strip viewport (e.g. X5 480px sensor over 254px strip, tpXOffset=113)
-        if (minV == 0 && tpOffset > 0 && (maxV + 1 >= span + tpOffset) &&
-            (maxV + 1 <= span + tpOffset * 2 + 32)) {
-            return val;
-        }
-        double norm = static_cast<double>(val - minV) / static_cast<double>(maxV - minV);
-        return static_cast<int>(norm * static_cast<double>(span - 1) + 0.5);
-    };
-
-    const int xTargetSpan = (mTpDirection == 90 || mTpDirection == 270) ? mLogicalH : mLogicalW;
-    const int yTargetSpan = (mTpDirection == 90 || mTpDirection == 270) ? mLogicalW : mLogicalH;
-
-    auto isSyntheticTapCoord = [&](int rawVal, int maxV, int span) -> bool {
-        if (!mFilterSyntheticTap) return false;
-        int limit = (maxV > 0) ? maxV : span;
-        return limit > 0 && (rawVal > limit + 16 || (limit < 1000 && rawVal >= 1000));
-    };
-
-    bool syncPendingDown[5]{};
-    bool syncPendingUp[5]{};
-    bool frameHasSyntheticCoord[5]{};
-    bool havePendingMove[5]{};
-    int pendingMoveX[5]{};
-    int pendingMoveY[5]{};
-    int64_t pendingMoveMs[5]{};
-    for (int s = 0; s < 5; ++s) {
-        pendingMoveX[s] = mEvdevSlots[s].lastRawX;
-        pendingMoveY[s] = mEvdevSlots[s].lastRawY;
-    }
-
-    struct input_event ev[64];
-    for (;;) {
-        ssize_t n = read(mTouchFd, ev, sizeof(ev));
-        if (n <= 0) break;
-        size_t count = static_cast<size_t>(n) / sizeof(struct input_event);
-        for (size_t i = 0; i < count; ++i) {
-            const auto &e = ev[i];
-            if (e.type == EV_ABS) {
-                if (e.code == ABS_MT_SLOT) {
-                    mEvdevSlot = e.value;
-                } else if (mEvdevSlot >= 0 && mEvdevSlot < 5) {
-                    int s = mEvdevSlot;
-                    auto &st = mEvdevSlots[s];
-                    if (e.code == ABS_MT_POSITION_X || (s == 0 && e.code == ABS_X)) {
-                        if (isSyntheticTapCoord(e.value, mEvdevMaxX, xTargetSpan)) {
-                            frameHasSyntheticCoord[s] = true;
-                            st.syntheticFrame = true;
-                            st.rawXIsSynthetic = true;
-                        } else {
-                            st.rawXIsSynthetic = false;
-                            st.lastRawX = scaleAxis(e.value, mEvdevMinX, mEvdevMaxX, xTargetSpan, mTpXOffset);
-                            st.hasCoords = true;
-                            if (s == 0) mLastRawX = st.lastRawX;
-                        }
-                    } else if (e.code == ABS_MT_POSITION_Y || (s == 0 && e.code == ABS_Y)) {
-                        if (isSyntheticTapCoord(e.value, mEvdevMaxY, yTargetSpan)) {
-                            frameHasSyntheticCoord[s] = true;
-                            st.syntheticFrame = true;
-                            st.rawYIsSynthetic = true;
-                        } else {
-                            st.rawYIsSynthetic = false;
-                            st.lastRawY = scaleAxis(e.value, mEvdevMinY, mEvdevMaxY, yTargetSpan, mTpYOffset);
-                            st.hasCoords = true;
-                            if (s == 0) mLastRawY = st.lastRawY;
-                        }
-                    } else if (e.code == ABS_MT_TRACKING_ID) {
-                        mEvdevMtActive = true;
-                        if (e.value >= 0) syncPendingDown[s] = true;
-                        else syncPendingUp[s] = true;
-                    }
-                }
-            } else if (e.type == EV_KEY && e.code == BTN_TOUCH) {
-                if (e.value != 0) {
-                    if (!mEvdevMtActive) syncPendingDown[0] = true;
-                } else {
-                    for (int s = 0; s < 5; ++s) {
-                        if (mEvdevSlots[s].down) syncPendingUp[s] = true;
-                    }
-                }
-            } else if (e.type == EV_SYN && e.code == SYN_REPORT) {
-                int64_t evMs = kmsMonotonicMs();
-                for (int s = 0; s < 5; ++s) {
-                    auto &st = mEvdevSlots[s];
-                    if (!frameHasSyntheticCoord[s] && st.hasCoords && !st.rawXIsSynthetic && !st.rawYIsSynthetic) {
-                        st.syntheticFrame = false;
-                    }
-                    const bool isSynthSlot = st.syntheticFrame || st.rawXIsSynthetic || st.rawYIsSynthetic;
-                    if (isSynthSlot) {
-                        if (s == 0) {
-                            ++mSyntheticDropCount;
-                            TouchDiagSample dropSample;
-                            dropSample.tsMs = evMs;
-                            dropSample.phase = static_cast<uint8_t>(syncPendingDown[s] ? TouchPhase::Down : (syncPendingUp[s] ? TouchPhase::Up : TouchPhase::Move));
-                            dropSample.rawX = st.lastRawX;
-                            dropSample.rawY = st.lastRawY;
-                            dropSample.droppedSynthetic = true;
-                            mTouchRing[mTouchRingHead] = dropSample;
-                            mTouchRingHead = (mTouchRingHead + 1) % kTouchRingCap;
-                            if (mTouchRingCount < kTouchRingCap) ++mTouchRingCount;
-                        }
-                        if (st.down) {
-                            // Keep active real finger alive across stock keep-awake synthetic taps
-                            st.synthHoldUntilMs = evMs + 180;
-                            havePendingMove[s] = false;
-                        }
-                        if (syncPendingUp[s] && !st.down) {
-                            st.syntheticFrame = false;
-                        } else if (!syncPendingDown[s]) {
-                            st.syntheticFrame = false;
-                        }
-                        frameHasSyntheticCoord[s] = false;
-                        st.hasCoords = false;
-                        syncPendingDown[s] = false;
-                        syncPendingUp[s] = false;
-                        continue;
-                    }
-                    if (st.down && st.synthHoldUntilMs > 0) {
-                        st.synthHoldUntilMs = 0;
-                        if (syncPendingDown[s]) {
-                            syncPendingDown[s] = false;
-                            if (st.hasCoords && !syncPendingUp[s]) {
-                                havePendingMove[s] = true;
-                                pendingMoveX[s] = st.lastRawX;
-                                pendingMoveY[s] = st.lastRawY;
-                                pendingMoveMs[s] = evMs;
-                            }
-                        }
-                    }
-                    if (syncPendingDown[s] && !st.down) {
-                        st.down = true;
-                        st.synthHoldUntilMs = 0;
-                        syncPendingDown[s] = false;
-                        havePendingMove[s] = false;
-                        emitMappedTouch(TouchPhase::Down, st.lastRawX, st.lastRawY, evMs, static_cast<uint32_t>(s));
-                    } else if (syncPendingUp[s] && st.down) {
-                        if (havePendingMove[s]) {
-                            emitMappedTouch(TouchPhase::Move, pendingMoveX[s], pendingMoveY[s], pendingMoveMs[s], static_cast<uint32_t>(s));
-                            havePendingMove[s] = false;
-                        }
-                        st.down = false;
-                        st.synthHoldUntilMs = 0;
-                        syncPendingUp[s] = false;
-                        emitMappedTouch(TouchPhase::Up, st.lastRawX, st.lastRawY, evMs, static_cast<uint32_t>(s));
-                    } else if (st.down && st.hasCoords) {
-                        havePendingMove[s] = true;
-                        pendingMoveX[s] = st.lastRawX;
-                        pendingMoveY[s] = st.lastRawY;
-                        pendingMoveMs[s] = evMs;
-                    }
-                    frameHasSyntheticCoord[s] = false;
-                    st.hasCoords = false;
-                    syncPendingDown[s] = false;
-                    syncPendingUp[s] = false;
-                }
-                bool anyDown = false;
-                for (int s = 0; s < 5; ++s) {
-                    if (mEvdevSlots[s].down) { anyDown = true; break; }
-                }
-                mTouchDown = anyDown;
+    mEvdevTracker.drainFd(
+        mTouchFd, kmsMonotonicMs(),
+        [this](TouchPhase phase, int rawX, int rawY, int64_t evMs, uint32_t slot) {
+            if (slot == 0) {
+                mLastRawX = rawX;
+                mLastRawY = rawY;
             }
-        }
-    }
-
-    for (int s = 0; s < 5; ++s) {
-        if (havePendingMove[s] && mEvdevSlots[s].down) {
-            emitMappedTouch(TouchPhase::Move, pendingMoveX[s], pendingMoveY[s], pendingMoveMs[s], static_cast<uint32_t>(s));
-        }
-    }
+            emitMappedTouch(phase, rawX, rawY, evMs, slot);
+        },
+        [this](TouchPhase inferred, int rawX, int rawY, int64_t evMs, uint32_t slot) {
+            if (slot == 0) {
+                ++mSyntheticDropCount;
+                TouchDiagSample dropSample;
+                dropSample.tsMs = evMs;
+                dropSample.phase = static_cast<uint8_t>(inferred);
+                dropSample.rawX = rawX;
+                dropSample.rawY = rawY;
+                dropSample.droppedSynthetic = true;
+                mTouchRing[mTouchRingHead] = dropSample;
+                mTouchRingHead = (mTouchRingHead + 1) % kTouchRingCap;
+                if (mTouchRingCount < kTouchRingCap) ++mTouchRingCount;
+            }
+        });
+    mTouchDown = mEvdevTracker.anyDown();
 }
 
 void KmsDisplayBackend::appendPollFds(std::vector<struct pollfd> &pfds) const {
@@ -1433,27 +1255,11 @@ void KmsDisplayBackend::processPollEvents(const std::vector<struct pollfd> &pfds
 }
 
 int64_t KmsDisplayBackend::checkTouchTimers(int64_t nowMs) {
-    int64_t best = -1;
-    for (int s = 0; s < 5; ++s) {
-        auto &st = mEvdevSlots[s];
-        if (st.down && st.synthHoldUntilMs > 0) {
-            if (nowMs >= st.synthHoldUntilMs) {
-                st.down = false;
-                st.synthHoldUntilMs = 0;
-                st.hasCoords = false;
-                st.syntheticFrame = false;
-                emitMappedTouch(TouchPhase::Up, st.lastRawX, st.lastRawY, nowMs, static_cast<uint32_t>(s));
-            } else {
-                int64_t rem = st.synthHoldUntilMs - nowMs;
-                if (best < 0 || rem < best) best = rem;
-            }
-        }
-    }
-    bool anyDown = false;
-    for (int s = 0; s < 5; ++s) {
-        if (mEvdevSlots[s].down) { anyDown = true; break; }
-    }
-    mTouchDown = anyDown;
+    int64_t best = mEvdevTracker.checkTimers(
+        nowMs, [this](TouchPhase phase, int rawX, int rawY, int64_t evMs, uint32_t slot) {
+            emitMappedTouch(phase, rawX, rawY, evMs, slot);
+        });
+    mTouchDown = mEvdevTracker.anyDown();
     return best;
 }
 
@@ -1607,10 +1413,10 @@ std::string KmsDisplayBackend::exportTouchDiagJson() const {
              "\"filterSyntheticTap\":%s,\"syntheticDropCount\":%llu,\"samples\":[",
              mTs ? "tslib" : ((mTouchFd >= 0) ? "evdev" : "none"),
              mTouchDevPath.c_str(),
-             mEvdevMtActive ? "true" : "false",
-             mEvdevMinX, mEvdevMaxX, mEvdevMinY, mEvdevMaxY,
+             mEvdevTracker.hasMtAxes() ? "true" : "false",
+             mEvdevTracker.minX(), mEvdevTracker.maxX(), mEvdevTracker.minY(), mEvdevTracker.maxY(),
              mTpDirection, mTpXOffset, mTpYOffset,
-             mFilterSyntheticTap ? "true" : "false",
+             mEvdevTracker.config().filterSyntheticTap ? "true" : "false",
              static_cast<unsigned long long>(mSyntheticDropCount));
     out = hdr;
     const size_t startIdx = (mTouchRingHead + kTouchRingCap - mTouchRingCount) % kTouchRingCap;

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "openfalcon/dirty_region.h"
+#include "openfalcon/evdev_touch_tracker.h"
 #include "openfalcon/platform_config.h"
 
 #include <cairo/cairo.h>
@@ -150,33 +151,14 @@ private:
     size_t mLastDirtyRectCount = 0;
     int mLastDirtyAreaPct = 100;
 
-    // Touch state (tslib + raw evdev fallback)
+    // Touch state (tslib + shared raw evdev tracker)
     struct tsdev *mTs = nullptr;
     int mTouchFd = -1;
     std::string mTouchDevPath;
     bool mTouchDown = false;
-    bool mFilterSyntheticTap = false;
-    bool mEvdevSyntheticFrame = false;
     int mLastRawX = 0;
     int mLastRawY = 0;
-    bool mEvdevMtActive = false;
-    bool mEvdevHasCoords = false;
-    int mEvdevSlot = 0;
-    struct EvdevSlotState {
-        bool down = false;
-        bool hasCoords = false;
-        bool syntheticFrame = false;
-        bool rawXIsSynthetic = false;
-        bool rawYIsSynthetic = false;
-        int lastRawX = 0;
-        int lastRawY = 0;
-        int64_t synthHoldUntilMs = 0;
-    };
-    EvdevSlotState mEvdevSlots[5]{};
-    int mEvdevMinX = 0;
-    int mEvdevMaxX = 0;
-    int mEvdevMinY = 0;
-    int mEvdevMaxY = 0;
+    EvdevTouchTracker mEvdevTracker;
 
     static constexpr size_t kTouchRingCap = 32;
     TouchDiagSample mTouchRing[kTouchRingCap]{};

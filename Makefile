@@ -87,12 +87,9 @@ all:
 	@cmake --build $(BUILD_DIR) --parallel
 
 p5-stock:
+	@if [ -f $(P5_BUILD_DIR)/CMakeCache.txt ] && ! grep -q "CMAKE_TOOLCHAIN_FILE" $(P5_BUILD_DIR)/CMakeCache.txt; then rm -f $(P5_BUILD_DIR)/CMakeCache.txt; fi
 	@cmake -S . -B $(P5_BUILD_DIR) $(CMAKE_GEN) \
-		-DCMAKE_SYSTEM_NAME=Linux \
-		-DCMAKE_SYSTEM_PROCESSOR=aarch64 \
-		-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
-		-DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
-		-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
+		-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/p5-aarch64-glibc229.cmake \
 		-DOF_SYSROOT=$(P5_SYSROOT) \
 		-DOF_PLATFORM=youdao_stock \
 		-DOF_BUILD_TARGET=libfalcon_so \
@@ -100,12 +97,9 @@ p5-stock:
 		-DOF_GLIBC_COMPAT_229=ON
 	@cmake --build $(P5_BUILD_DIR) --parallel
 	@cp -f third_party/vue2/vue.runtime.common.prod.js $(P5_BUILD_DIR)/vue.runtime.common.prod.js
+	@if [ -f $(P5_COMPAT64_BUILD_DIR)/CMakeCache.txt ] && ! grep -q "CMAKE_TOOLCHAIN_FILE" $(P5_COMPAT64_BUILD_DIR)/CMakeCache.txt; then rm -f $(P5_COMPAT64_BUILD_DIR)/CMakeCache.txt; fi
 	@cmake -S . -B $(P5_COMPAT64_BUILD_DIR) $(CMAKE_GEN) \
-		-DCMAKE_SYSTEM_NAME=Linux \
-		-DCMAKE_SYSTEM_PROCESSOR=aarch64 \
-		-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
-		-DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
-		-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
+		-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/p5-aarch64-glibc229.cmake \
 		-DOF_SYSROOT=$(P5_SYSROOT) \
 		-DOF_PLATFORM=openpenos \
 		-DOF_BUILD_TARGET=miniapp_bin \
@@ -133,14 +127,10 @@ x3s-stock: p5-stock
 x3-stock: p5-stock
 
 r3-stock:
+	@if [ -f $(R3_BUILD_DIR)/CMakeCache.txt ] && ! grep -q "CMAKE_TOOLCHAIN_FILE" $(R3_BUILD_DIR)/CMakeCache.txt; then rm -f $(R3_BUILD_DIR)/CMakeCache.txt; fi
 	@cmake -S . -B $(R3_BUILD_DIR) $(CMAKE_GEN) \
-		-DCMAKE_SYSTEM_NAME=Linux \
-		-DCMAKE_SYSTEM_PROCESSOR=arm \
-		-DCMAKE_C_COMPILER=$(R3_TOOLCHAIN_BIN)/arm-linux-gcc \
-		-DCMAKE_CXX_COMPILER=$(R3_TOOLCHAIN_BIN)/arm-linux-g++ \
-		-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
-		-DCMAKE_C_FLAGS="-mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard" \
-		-DCMAKE_CXX_FLAGS="-mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard" \
+		-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/r3-armv7-uclibc.cmake \
+		-DR3_TOOLCHAIN_BIN=$(R3_TOOLCHAIN_BIN) \
 		-DOF_SYSROOT=$(R3_SYSROOT) \
 		-DOF_DEPS_DIR=$(R3_DEPS_DIR) \
 		-DOF_PLATFORM=youdao_stock \
@@ -155,14 +145,10 @@ compat32-uclibc-deps:
 	@R3_SYSROOT=$(R3_SYSROOT) R3_DEPS_DIR=$(R3_DEPS_DIR) ./tools/build-compat32.sh deps
 
 compat32-uclibc: compat32-uclibc-deps
+	@if [ -f $(COMPAT32_UCLIBC_BUILD_DIR)/CMakeCache.txt ] && ! grep -q "CMAKE_TOOLCHAIN_FILE" $(COMPAT32_UCLIBC_BUILD_DIR)/CMakeCache.txt; then rm -f $(COMPAT32_UCLIBC_BUILD_DIR)/CMakeCache.txt; fi
 	@cmake -S . -B $(COMPAT32_UCLIBC_BUILD_DIR) $(CMAKE_GEN) \
-		-DCMAKE_SYSTEM_NAME=Linux \
-		-DCMAKE_SYSTEM_PROCESSOR=arm \
-		-DCMAKE_C_COMPILER=$(R3_TOOLCHAIN_BIN)/arm-linux-gcc \
-		-DCMAKE_CXX_COMPILER=$(R3_TOOLCHAIN_BIN)/arm-linux-g++ \
-		-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
-		-DCMAKE_C_FLAGS="-mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard" \
-		-DCMAKE_CXX_FLAGS="-mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard" \
+		-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/r3-armv7-uclibc.cmake \
+		-DR3_TOOLCHAIN_BIN=$(R3_TOOLCHAIN_BIN) \
 		-DOF_SYSROOT=$(R3_SYSROOT) \
 		-DOF_DEPS_DIR=$(R3_DEPS_DIR) \
 		-DOF_PLATFORM=openpenos \
@@ -186,12 +172,9 @@ compat-flutter-v1-deps:
 	@BOOKWORM_SYSROOT=$(BOOKWORM_SYSROOT) ./tools/build-compat-flutter.sh deps --arch aarch64
 
 compat-flutter-v1: compat-flutter-v1-deps
+	@if [ -f $(FLUTTER_V1_BUILD_DIR)/CMakeCache.txt ] && ! grep -q "CMAKE_TOOLCHAIN_FILE" $(FLUTTER_V1_BUILD_DIR)/CMakeCache.txt; then rm -f $(FLUTTER_V1_BUILD_DIR)/CMakeCache.txt; fi
 	@cmake -S . -B $(FLUTTER_V1_BUILD_DIR) $(CMAKE_GEN) \
-		-DCMAKE_SYSTEM_NAME=Linux \
-		-DCMAKE_SYSTEM_PROCESSOR=aarch64 \
-		-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
-		-DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
-		-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
+		-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/bookworm-aarch64.cmake \
 		-DOF_SYSROOT=$(BOOKWORM_SYSROOT) \
 		-DOF_BUILD_FLUTTER_SUBENGINE=ON \
 		-DOF_CUSTOM_RPATH=/userdisk/openfalcon/compat-flutter-v1/lib
@@ -221,14 +204,9 @@ addon-mpv-v1-pack: compat-flutter-v1-pack
 addons-all: compat32-uclibc-pack compat-flutter-v1-pack addon-mpv-v1-pack
 
 x7p-stock:
+	@if [ -f $(X7P_BUILD_DIR)/CMakeCache.txt ] && ! grep -q "CMAKE_TOOLCHAIN_FILE" $(X7P_BUILD_DIR)/CMakeCache.txt; then rm -f $(X7P_BUILD_DIR)/CMakeCache.txt; fi
 	@cmake -S . -B $(X7P_BUILD_DIR) $(CMAKE_GEN) \
-		-DCMAKE_SYSTEM_NAME=Linux \
-		-DCMAKE_SYSTEM_PROCESSOR=aarch64 \
-		-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
-		-DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
-		-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
-		-DCMAKE_C_FLAGS="-mcpu=cortex-a53" \
-		-DCMAKE_CXX_FLAGS="-mcpu=cortex-a53" \
+		-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/x7p-aarch64-glibc236.cmake \
 		-DOF_SYSROOT=$(X7P_SYSROOT) \
 		-DOF_DEPS_DIR=$(X7P_DEPS_DIR) \
 		-DOF_PLATFORM=youdao_stock \
@@ -240,14 +218,10 @@ x7p-stock:
 	@cp -f third_party/vue2/vue.runtime.common.prod.js $(X7P_BUILD_DIR)/vue.runtime.common.prod.js
 
 x5-stock:
+	@if [ -f $(X5_BUILD_DIR)/CMakeCache.txt ] && ! grep -q "CMAKE_TOOLCHAIN_FILE" $(X5_BUILD_DIR)/CMakeCache.txt; then rm -f $(X5_BUILD_DIR)/CMakeCache.txt; fi
 	@cmake -S . -B $(X5_BUILD_DIR) $(CMAKE_GEN) \
-		-DCMAKE_SYSTEM_NAME=Linux \
-		-DCMAKE_SYSTEM_PROCESSOR=arm \
-		-DCMAKE_C_COMPILER=$(X5_TOOLCHAIN_BIN)/arm-linux-gcc \
-		-DCMAKE_CXX_COMPILER=$(X5_TOOLCHAIN_BIN)/arm-linux-g++ \
-		-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
-		-DCMAKE_C_FLAGS="-mcpu=cortex-a53 -mfpu=neon-fp-armv8 -mfloat-abi=hard" \
-		-DCMAKE_CXX_FLAGS="-mcpu=cortex-a53 -mfpu=neon-fp-armv8 -mfloat-abi=hard -Wno-psabi" \
+		-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/x5-armv7-glibc223.cmake \
+		-DX5_TOOLCHAIN_BIN=$(X5_TOOLCHAIN_BIN) \
 		-DOF_SYSROOT=$(X5_SYSROOT) \
 		-DOF_DEPS_DIR=$(X5_DEPS_DIR) \
 		-DOF_PLATFORM=youdao_stock \

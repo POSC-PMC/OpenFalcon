@@ -1551,120 +1551,8 @@ void Gles2Renderer::applyClipState(const ClipState &cs) {
 namespace {
 
 Gles2Renderer::Radii4 normalizeCornerRadii(const Gles2Renderer::Radii4 &in, float w, float h) {
-    Gles2Renderer::Radii4 r{
-        std::max(0.0f, in.tl),
-        std::max(0.0f, in.tr),
-        std::max(0.0f, in.br),
-        std::max(0.0f, in.bl),
-    };
-    float scale = 1.0f;
-    if (r.tl + r.tr > w && r.tl + r.tr > 0.0f) scale = std::min(scale, w / (r.tl + r.tr));
-    if (r.bl + r.br > w && r.bl + r.br > 0.0f) scale = std::min(scale, w / (r.bl + r.br));
-    if (r.tl + r.bl > h && r.tl + r.bl > 0.0f) scale = std::min(scale, h / (r.tl + r.bl));
-    if (r.tr + r.br > h && r.tr + r.br > 0.0f) scale = std::min(scale, h / (r.tr + r.br));
-    r.tl *= scale;
-    r.tr *= scale;
-    r.br *= scale;
-    r.bl *= scale;
-    return r;
-}
-
-Gles2Renderer::Radii4 resolveNodeRadii4(const ComputedStyle &st, float w, float h) {
-    if (st.hasPerCornerRadius) {
-        return normalizeCornerRadii({st.borderRadiusTL, st.borderRadiusTR, st.borderRadiusBR, st.borderRadiusBL}, w, h);
-    }
-    float rr = std::max(0.0f, st.borderRadius);
-    return normalizeCornerRadii({rr, rr, rr, rr}, w, h);
-}
-
-bool cornerClipsPoint(float dxInward, float dyInward, float rad) {
-    if (rad <= 0.5f || dxInward >= rad || dyInward >= rad) {
-        return false;
-    }
-    const float safeR = rad - 1.5f;
-    if (safeR <= 0.0f) {
-        return true;
-    }
-    const float ox = rad - dxInward;
-    const float oy = rad - dyInward;
-    return (ox * ox + oy * oy) > (safeR * safeR);
-}
-
-bool isPaintlessFlexWrapper(const DomNode *n) {
-    if (!n) return false;
-    const ComputedStyle &st = n->style;
-    if (st.backgroundColor.isVisible() || st.hasActiveBgColor) return false;
-    if (st.bgGradient.active && st.bgGradient.stops.size() >= 2) return false;
-    if (!st.backgroundImage.empty() || !st.activeBgImage.empty()) return false;
-    if (st.borderColor.isVisible()) {
-        const float maxBw = std::max({st.borderTopWidth, st.borderRightWidth,
-                                      st.borderBottomWidth, st.borderLeftWidth});
-        if (maxBw > 0.1f) return false;
-    }
-    if (n->isScrollable() || styleHas2DTransform(st)) return false;
-    const std::string &t = n->tag;
-    if (isImageTag(t) || t == "hole" || t == "canvas" || t == "video" ||
-        t == "seekbar" || t == "richtext" || t == "text" || t == "#text" ||
-        t == "input" || t == "textarea") {
-        return false;
-    }
-    return true;
-}
-
-bool roundedContainerNeedsChildClip(DomNode *node, const Gles2Renderer::Radii4 &r) {
-    const float maxR = std::max({r.tl, r.tr, r.br, r.bl});
-    if (node->hasOverflowingChild) {
-        return node->style.overflowHidden || maxR > 0.5f;
-    }
-    if (maxR <= 0.5f) {
-        return false;
-    }
-
-    const float W = node->layout.w;
-    const float H = node->layout.h;
-    int budget = 24;
-
-    auto checkChildren = [&](auto &self, DomNode *parent, float offX, float offY, int depth) -> bool {
-        for (DomNode *cur : parent->children) {
-            if (!cur || cur->style.displayNone || cur->tag == "#comment" || cur->style.opacity <= 0.002f) {
-                continue;
-            }
-            if (isViewportFixedNode(cur)) {
-                continue;
-            }
-            if (cur->tag == "#text" && cur->isWhitespaceOnlyText()) {
-                continue;
-            }
-            if (--budget < 0 || styleHas2DTransform(cur->style)) {
-                return true;
-            }
-            if (depth < 3 && isPaintlessFlexWrapper(cur) && !cur->hasOverflowingChild) {
-                if (self(self, cur, offX + cur->layout.x, offY + cur->layout.y, depth + 1)) {
-                    return true;
-                }
-                continue;
-            }
-            if (cur->layout.w <= 0.05f && cur->layout.h <= 0.05f && cur->children.empty()) {
-                continue;
-            }
-            const float x0 = offX + cur->layout.x + std::min(0.0f, cur->visualMinX + 2.0f);
-            const float y0 = offY + cur->layout.y + std::min(0.0f, cur->visualMinY + 2.0f);
-            const float x1 = offX + cur->layout.x + std::max(cur->layout.w, cur->visualMaxX - 2.0f);
-            const float y1 = offY + cur->layout.y + std::max(cur->layout.h, cur->visualMaxY - 2.0f);
-            if (x0 < -0.05f || y0 < -0.05f || x1 > W + 0.05f || y1 > H + 0.05f) {
-                return true;
-            }
-            if (cornerClipsPoint(x0, y0, r.tl) ||
-                cornerClipsPoint(W - x1, y0, r.tr) ||
-                cornerClipsPoint(W - x1, H - y1, r.br) ||
-                cornerClipsPoint(x0, H - y1, r.bl)) {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    return checkChildren(checkChildren, node, 0.0f, 0.0f, 0);
+    DisplayRadii4 nr = normalizeDisplayRadii4(DisplayRadii4{in.tl, in.tr, in.br, in.bl}, w, h);
+    return Gles2Renderer::Radii4{nr.tl, nr.tr, nr.br, nr.bl};
 }
 
 } // namespace
@@ -1986,88 +1874,340 @@ void Gles2Renderer::prefetchSubtreeImages(DomNode *node,
     }
 }
 
-namespace {
+void Gles2Renderer::replayDisplayList(const DisplayList &dl,
+                                      int logicalW,
+                                      int logicalH,
+                                      const ImageResolver &imgResolver) {
+    auto toRadii4 = [](const DisplayRadii4 &r) -> Radii4 {
+        return Radii4{r.tl, r.tr, r.br, r.bl};
+    };
 
-struct GlStackingLayer {
-    DomNode *node;
-    float parentX;
-    float parentY;
-    float parentOpacity;
-    float clipX0, clipY0, clipX1, clipY1;
-    bool hasAncestorClip;
-    bool inMovingSubtree;
-    int order;
-};
+    std::vector<std::vector<ClipState>> savedClipFrames;
+    std::vector<ScaleXfState> scaleStack;
 
-void collectGlStackingLayers(DomNode *container,
-                             float childX,
-                             float childY,
-                             float effOpacity,
-                             int stripOffsetY,
-                             float clipX0, float clipY0, float clipX1, float clipY1,
-                             bool hasAncestorClip,
-                             bool inMovingSubtree,
-                             int &orderCounter,
-                             std::vector<GlStackingLayer> &negLayers,
-                             std::vector<GlStackingLayer> &posLayers) {
-    for (DomNode *ch : container->children) {
-        if (!ch || ch->style.displayNone || ch->tag == "#comment" || ch->style.opacity <= 0.002f) {
-            continue;
-        }
-        const bool chMoving = inMovingSubtree || ch->hasAnimatedPosition ||
-                              (!ch->style.translateX.isAuto() && std::fabs(ch->style.translateX.value) > 0.01f) ||
-                              (!ch->style.translateY.isAuto() && std::fabs(ch->style.translateY.value) > 0.01f);
-        if (ch->style.zIndex != 0) {
-            GlStackingLayer item{
-                ch, childX, childY, effOpacity,
-                clipX0, clipY0, clipX1, clipY1, hasAncestorClip, chMoving,
-                orderCounter++
-            };
-            if (ch->style.zIndex < 0) negLayers.push_back(item);
-            else posLayers.push_back(item);
-            continue;
-        }
-        if (ch->minSubtreeZ == 0 && ch->maxSubtreeZ == 0) {
-            continue;
-        }
-        const bool chFixed = (ch->style.position == PositionType::Fixed);
-        float cnx = chFixed ? ch->layout.x : (childX + ch->layout.x);
-        float cny = chFixed ? (static_cast<float>(stripOffsetY) + ch->layout.y) : (childY + ch->layout.y);
-        float nextCx0 = chFixed ? 0.0f : clipX0;
-        float nextCy0 = chFixed ? 0.0f : clipY0;
-        float nextCx1 = chFixed ? 0.0f : clipX1;
-        float nextCy1 = chFixed ? 0.0f : clipY1;
-        bool nextHasClip = chFixed ? false : hasAncestorClip;
-        const bool chZero = (ch->layout.w <= 0.1f || ch->layout.h <= 0.1f);
-        bool chClips = ch->isScrollable() ||
-                       (!chZero && !ch->children.empty() &&
-                        roundedContainerNeedsChildClip(ch, resolveNodeRadii4(ch->style, ch->layout.w, ch->layout.h)));
-        if (chClips) {
-            if (nextHasClip) {
-                nextCx0 = std::max(nextCx0, cnx);
-                nextCy0 = std::max(nextCy0, cny);
-                nextCx1 = std::min(nextCx1, cnx + ch->layout.w);
-                nextCy1 = std::min(nextCy1, cny + ch->layout.h);
-            } else {
-                nextCx0 = cnx;
-                nextCy0 = cny;
-                nextCx1 = cnx + ch->layout.w;
-                nextCy1 = cny + ch->layout.h;
-                nextHasClip = true;
+    for (const DisplayCommand &cmd : dl.commands) {
+        switch (cmd.kind) {
+            case DisplayCmdKind::PushFixedViewport: {
+                std::vector<ClipState> saved;
+                if (mClipStack.size() > 1) {
+                    saved.assign(mClipStack.begin() + 1, mClipStack.end());
+                    mClipStack.resize(1);
+                    applyClipState(mClipStack.back());
+                }
+                savedClipFrames.push_back(std::move(saved));
+                break;
             }
-            if ((nextCx1 <= nextCx0 || nextCy1 <= nextCy0) && !ch->hasFixedDescendant) {
-                continue;
+            case DisplayCmdKind::PopFixedViewport: {
+                if (!savedClipFrames.empty()) {
+                    auto saved = std::move(savedClipFrames.back());
+                    savedClipFrames.pop_back();
+                    if (!saved.empty()) {
+                        mClipStack.insert(mClipStack.end(), saved.begin(), saved.end());
+                        applyClipState(mClipStack.back());
+                    }
+                }
+                break;
+            }
+            case DisplayCmdKind::PushTransform: {
+                scaleStack.push_back(mScaleXf);
+                if (cmd.flags & kDisplayFlagHasScale) {
+                    const float pivX = cmd.x + cmd.pivX;
+                    const float pivY = cmd.y + cmd.pivY;
+                    if (mScaleXf.active) {
+                        const float tx = mScaleXf.ox + (pivX - mScaleXf.ox) * mScaleXf.sx;
+                        const float ty = mScaleXf.oy + (pivY - mScaleXf.oy) * mScaleXf.sy;
+                        const float nsx = mScaleXf.sx * cmd.scaleX;
+                        const float nsy = mScaleXf.sy * cmd.scaleY;
+                        mScaleXf.active = true;
+                        mScaleXf.sx = nsx;
+                        mScaleXf.sy = nsy;
+                        mScaleXf.ox = (std::fabs(1.0f - nsx) > 1e-4f) ? ((tx - pivX * nsx) / (1.0f - nsx)) : pivX;
+                        mScaleXf.oy = (std::fabs(1.0f - nsy) > 1e-4f) ? ((ty - pivY * nsy) / (1.0f - nsy)) : pivY;
+                    } else {
+                        mScaleXf.active = true;
+                        mScaleXf.ox = pivX;
+                        mScaleXf.oy = pivY;
+                        mScaleXf.sx = cmd.scaleX;
+                        mScaleXf.sy = cmd.scaleY;
+                    }
+                }
+                break;
+            }
+            case DisplayCmdKind::PopTransform: {
+                if (!scaleStack.empty()) {
+                    mScaleXf = scaleStack.back();
+                    scaleStack.pop_back();
+                }
+                break;
+            }
+            case DisplayCmdKind::PushGroupOpacity:
+            case DisplayCmdKind::PopGroupOpacity:
+                // GLES2 multiplies effOpacity directly in vertex colors without FBO group switches.
+                break;
+            case DisplayCmdKind::PushClip: {
+                pushClip(cmd.x, cmd.y, cmd.w, cmd.h, toRadii4(cmd.radii));
+                break;
+            }
+            case DisplayCmdKind::PopClip: {
+                popClip();
+                break;
+            }
+            case DisplayCmdKind::RotatedSubtreeFallback: {
+                if (!mSubtreePainter || !cmd.node) break;
+                const int tw = std::max(1, static_cast<int>(std::ceil(cmd.w)));
+                const int th = std::max(1, static_cast<int>(std::ceil(cmd.h)));
+                if (!mRotSubtreeSurf || mRotSubtreeW != tw || mRotSubtreeH != th) {
+                    if (mRotSubtreeSurf) cairo_surface_destroy(mRotSubtreeSurf);
+                    mRotSubtreeSurf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, tw, th);
+                    mRotSubtreeW = tw;
+                    mRotSubtreeH = th;
+                }
+                if (mRotSubtreeSurf) {
+                    cairo_t *rcr = cairo_create(mRotSubtreeSurf);
+                    cairo_set_operator(rcr, CAIRO_OPERATOR_CLEAR);
+                    cairo_paint(rcr);
+                    cairo_set_operator(rcr, CAIRO_OPERATOR_OVER);
+                    mSubtreePainter(rcr, cmd.node);
+                    cairo_destroy(rcr);
+                    flushBatch();
+                    mRotSubtreeTex = uploadCairoSurface(mRotSubtreeSurf, mRotSubtreeTex, nullptr, nullptr);
+                    mBoundTex = mRotSubtreeTex;
+                    if (mRotSubtreeTex) {
+                        const float qx = cmd.x + cmd.pivX - cmd.pivX * cmd.scaleX;
+                        const float qy = cmd.y + cmd.pivY - cmd.pivY * cmd.scaleY;
+                        const float qw = static_cast<float>(tw) * cmd.scaleX;
+                        const float qh = static_cast<float>(th) * cmd.scaleY;
+                        emitTexturedQuad(mRotSubtreeTex, qx, qy, qw, qh,
+                                         qx, qy, qw, qh,
+                                         Radii4{}, cmd.effOpacity, cmd.rotateDeg,
+                                         cmd.x + cmd.pivX, cmd.y + cmd.pivY);
+                    }
+                }
+                break;
+            }
+            case DisplayCmdKind::PrefetchImage: {
+                if (imgResolver && cmd.strIdx != 0) {
+                    (void)imgResolver(dl.getString(cmd.strIdx), cmd.node);
+                }
+                break;
+            }
+            case DisplayCmdKind::SolidRoundedRect: {
+                const float a = cmd.color.a * cmd.effOpacity;
+                if (a > 0.002f) {
+                    emitSolidRoundedRect(cmd.x, cmd.y, cmd.w, cmd.h, toRadii4(cmd.radii),
+                                         cmd.color.r, cmd.color.g, cmd.color.b, a);
+                }
+                break;
+            }
+            case DisplayCmdKind::LinearGradientRect: {
+                if (!cmd.node) break;
+                if (const TextTexEntry *gt = resolveGradientTex(cmd.node->style, cmd.w, cmd.h)) {
+                    emitTexturedQuad(gt->tex,
+                                     cmd.x, cmd.y, cmd.w, cmd.h,
+                                     cmd.x, cmd.y, cmd.w, cmd.h,
+                                     toRadii4(cmd.radii), cmd.effOpacity, 0.0f, NAN, NAN,
+                                     gt->u0, gt->v0, gt->u1, gt->v1);
+                }
+                break;
+            }
+            case DisplayCmdKind::ImageQuad: {
+                if (!imgResolver || cmd.strIdx == 0) break;
+                const bool isBg = (cmd.flags & kDisplayFlagBgImage) != 0;
+                const GlTexEntry *img = resolveImageTex(dl.getString(cmd.strIdx), isBg ? nullptr : cmd.node, imgResolver);
+                if (!img || img->w <= 0 || img->h <= 0) break;
+                if (isBg) {
+                    emitTexturedQuad(img->tex,
+                                     cmd.x, cmd.y, cmd.w, cmd.h,
+                                     cmd.x, cmd.y, cmd.w, cmd.h,
+                                     toRadii4(cmd.radii), cmd.effOpacity);
+                } else {
+                    float dx = 0.0f, dy = 0.0f, dw = cmd.w, dh = cmd.h;
+                    computeImageFitRect(static_cast<ImageFitMode>(cmd.fitMode),
+                                        cmd.w, cmd.h, img->w, img->h, dx, dy, dw, dh);
+                    emitTexturedQuad(img->tex,
+                                     cmd.x + dx, cmd.y + dy, dw, dh,
+                                     cmd.x, cmd.y, cmd.w, cmd.h,
+                                     toRadii4(cmd.radii), cmd.effOpacity, cmd.rotateDeg,
+                                     cmd.pivX, cmd.pivY);
+                }
+                break;
+            }
+            case DisplayCmdKind::HoleUnderlay: {
+                const Radii4 rr = toRadii4(cmd.radii);
+                const uint32_t *vidPx = nullptr;
+                int vw = 0, vh = 0, vstride = 0;
+                uint64_t vseq = 0;
+                if (openfalcon::lockExternalVideoUnderlayFrame(&vidPx, &vw, &vh, &vstride, &vseq)) {
+                    if (vseq != mUnderlayTexSeq || !mUnderlayTex) {
+                        cairo_surface_t *vsuf = cairo_image_surface_create_for_data(
+                            reinterpret_cast<unsigned char *>(const_cast<uint32_t *>(vidPx)),
+                            CAIRO_FORMAT_ARGB32, vw, vh, vstride);
+                        if (vsuf && cairo_surface_status(vsuf) == CAIRO_STATUS_SUCCESS) {
+                            mUnderlayTex = uploadCairoSurface(vsuf, mUnderlayTex, &mUnderlayTexW, &mUnderlayTexH);
+                            mUnderlayTexSeq = vseq;
+                        }
+                        if (vsuf) cairo_surface_destroy(vsuf);
+                    }
+                    openfalcon::unlockExternalVideoUnderlayFrame();
+                    emitSolidRoundedRect(cmd.x, cmd.y, cmd.w, cmd.h, rr, 0.0f, 0.0f, 0.0f, cmd.effOpacity);
+                    if (mUnderlayTex && mUnderlayTexW > 0 && mUnderlayTexH > 0) {
+                        float dx = 0.0f, dy = 0.0f, dw = cmd.w, dh = cmd.h;
+                        computeImageFitRect(ImageFitMode::Contain, cmd.w, cmd.h, mUnderlayTexW, mUnderlayTexH,
+                                            dx, dy, dw, dh);
+                        emitTexturedQuad(mUnderlayTex,
+                                         cmd.x + dx, cmd.y + dy, dw, dh,
+                                         cmd.x, cmd.y, cmd.w, cmd.h,
+                                         rr, cmd.effOpacity);
+                    }
+                } else {
+                    pushClip(cmd.x, cmd.y, cmd.w, cmd.h, 0.0f);
+                    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                    popClip();
+                }
+                break;
+            }
+            case DisplayCmdKind::CanvasOrVideo: {
+                DomNode *node = cmd.node;
+                if (!node) break;
+                const Radii4 rr = toRadii4(cmd.radii);
+                if (node->externalGlRingId != 0) {
+                    if (node->externalGlFenceFd >= 0) {
+                        int ffd = std::exchange(node->externalGlFenceFd, -1);
+                        if (mSupportsNativeFenceWait && mEglDisplay && mEglCreateSyncKhr && mEglWaitSyncKhr && mEglDestroySyncKhr) {
+                            constexpr unsigned int kEglSyncNativeFenceAndroid = 0x3144u;
+                            constexpr int32_t kEglSyncNativeFenceFdAndroid = 0x3145;
+                            constexpr int32_t kEglNoneLocal = 0x3038;
+                            const int32_t syncAttribs[] = {kEglSyncNativeFenceFdAndroid, ffd, kEglNoneLocal};
+                            void *sync = mEglCreateSyncKhr(static_cast<EGLDisplay>(mEglDisplay),
+                                                           kEglSyncNativeFenceAndroid,
+                                                           syncAttribs);
+                            if (sync) {
+                                (void)mEglWaitSyncKhr(static_cast<EGLDisplay>(mEglDisplay), sync, 0);
+                                (void)mEglDestroySyncKhr(static_cast<EGLDisplay>(mEglDisplay), sync);
+                            } else {
+                                ::close(ffd);
+                            }
+                        } else {
+                            ::close(ffd);
+                        }
+                    }
+                    auto it = mDmaBufRingCache.find(node->id);
+                    if (it != mDmaBufRingCache.end() && it->second.ringId == node->externalGlRingId) {
+                        const uint32_t slot = node->externalGlSlot % 4u;
+                        const uint32_t slotTex = it->second.texs[slot];
+                        if (slotTex) {
+                            bool wantNearest = false;
+                            if (auto itR = node->attrs.find("imageRendering");
+                                itR != node->attrs.end() && itR->second == "pixelated") {
+                                wantNearest = true;
+                            } else if (auto itR2 = node->attrs.find("image-rendering");
+                                       itR2 != node->attrs.end() && itR2->second == "pixelated") {
+                                wantNearest = true;
+                            }
+                            if (it->second.nearest[slot] != wantNearest) {
+                                GLenum filter = wantNearest ? GL_NEAREST : GL_LINEAR;
+                                glBindTexture(GL_TEXTURE_2D, slotTex);
+                                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, static_cast<GLint>(filter));
+                                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(filter));
+                                if (mBoundTex) glBindTexture(GL_TEXTURE_2D, mBoundTex);
+                                it->second.nearest[slot] = wantNearest;
+                            }
+                            const float vTop = node->externalGlYInverted ? 1.0f : 0.0f;
+                            const float vBot = node->externalGlYInverted ? 0.0f : 1.0f;
+                            emitTexturedQuad(slotTex, cmd.x, cmd.y, cmd.w, cmd.h,
+                                             cmd.x, cmd.y, cmd.w, cmd.h, rr, cmd.effOpacity,
+                                             cmd.rotateDeg, cmd.pivX, cmd.pivY,
+                                             0.0f, vTop, 1.0f, vBot, /*unswizzledRgba=*/true);
+                        }
+                    }
+                } else if (node->canvasSurface) {
+                    const CanvasTexEntry *ct = resolveCanvasTex(node);
+                    if (ct) {
+                        emitTexturedQuad(ct->tex, cmd.x, cmd.y, cmd.w, cmd.h,
+                                         cmd.x, cmd.y, cmd.w, cmd.h, rr, cmd.effOpacity,
+                                         cmd.rotateDeg, cmd.pivX, cmd.pivY);
+                    }
+                } else if (node->tag == "video") {
+                    emitSolidRoundedRect(cmd.x, cmd.y, cmd.w, cmd.h, rr, 0.0f, 0.0f, 0.0f, cmd.effOpacity);
+                    if (cmd.strIdx != 0 && imgResolver) {
+                        const GlTexEntry *posterImg = resolveImageTex(dl.getString(cmd.strIdx), node, imgResolver);
+                        if (posterImg && posterImg->w > 0 && posterImg->h > 0) {
+                            float dx = 0.0f, dy = 0.0f, dw = cmd.w, dh = cmd.h;
+                            computeImageFitRect(ImageFitMode::Contain, cmd.w, cmd.h,
+                                                posterImg->w, posterImg->h, dx, dy, dw, dh);
+                            emitTexturedQuad(posterImg->tex,
+                                             cmd.x + dx, cmd.y + dy, dw, dh,
+                                             cmd.x, cmd.y, cmd.w, cmd.h,
+                                             rr, cmd.effOpacity, cmd.rotateDeg, cmd.pivX, cmd.pivY);
+                        }
+                    }
+                }
+                break;
+            }
+            case DisplayCmdKind::RichText: {
+                if (!cmd.node) break;
+                const TextTexEntry *tt = resolveRichTextTex(cmd.node, logicalW, logicalH, mActiveMeasureCr, imgResolver);
+                if (tt) {
+                    const bool subpx = (cmd.flags & kDisplayFlagSubpixelText) != 0;
+                    const float sx = subpx ? cmd.x : std::round(cmd.x);
+                    const float sy = subpx ? cmd.y : std::round(cmd.y);
+                    const float fw = static_cast<float>(tt->w);
+                    const float fh = static_cast<float>(tt->h);
+                    emitTexturedQuad(tt->tex, sx, sy, fw, fh, sx, sy, fw, fh, 0.0f, cmd.effOpacity,
+                                     0.0f, NAN, NAN, tt->u0, tt->v0, tt->u1, tt->v1);
+                }
+                break;
+            }
+            case DisplayCmdKind::Text: {
+                if (!cmd.node || !cmd.textPtr || cmd.textPtr->empty()) break;
+                const TextTexEntry *tt = resolveTextTex(cmd.node, *cmd.textPtr, cmd.color, logicalW, logicalH);
+                if (tt) {
+                    const bool subpx = (cmd.flags & kDisplayFlagSubpixelText) != 0;
+                    const float sx = subpx ? cmd.x : std::round(cmd.x);
+                    const float sy = subpx ? cmd.y : std::round(cmd.y);
+                    const float fw = static_cast<float>(tt->w);
+                    const float fh = static_cast<float>(tt->h);
+                    emitTexturedQuad(tt->tex, sx, sy, fw, fh, sx, sy, fw, fh, 0.0f, cmd.effOpacity,
+                                     0.0f, NAN, NAN, tt->u0, tt->v0, tt->u1, tt->v1);
+                }
+                break;
+            }
+            case DisplayCmdKind::BorderBox: {
+                if (!cmd.node) break;
+                const ComputedStyle &st = cmd.node->style;
+                const float bw = std::max({st.borderTopWidth, st.borderRightWidth,
+                                           st.borderBottomWidth, st.borderLeftWidth});
+                const float ba = cmd.color.a * cmd.effOpacity;
+                if (bw > 0.1f && ba > 0.002f) {
+                    if (st.borderTopWidth > 0 && st.borderRightWidth > 0 &&
+                        st.borderBottomWidth > 0 && st.borderLeftWidth > 0) {
+                        emitRoundedBorder(cmd.x, cmd.y, cmd.w, cmd.h, toRadii4(cmd.radii), bw,
+                                          cmd.color.r, cmd.color.g, cmd.color.b, ba);
+                    } else {
+                        if (st.borderTopWidth > 0) {
+                            emitSolidRoundedRect(cmd.x, cmd.y, cmd.w, st.borderTopWidth, 0.0f,
+                                                 cmd.color.r, cmd.color.g, cmd.color.b, ba);
+                        }
+                        if (st.borderBottomWidth > 0) {
+                            emitSolidRoundedRect(cmd.x, cmd.y + cmd.h - st.borderBottomWidth, cmd.w, st.borderBottomWidth, 0.0f,
+                                                 cmd.color.r, cmd.color.g, cmd.color.b, ba);
+                        }
+                        if (st.borderLeftWidth > 0) {
+                            emitSolidRoundedRect(cmd.x, cmd.y, st.borderLeftWidth, cmd.h, 0.0f,
+                                                 cmd.color.r, cmd.color.g, cmd.color.b, ba);
+                        }
+                        if (st.borderRightWidth > 0) {
+                            emitSolidRoundedRect(cmd.x + cmd.w - st.borderRightWidth, cmd.y, st.borderRightWidth, cmd.h, 0.0f,
+                                                 cmd.color.r, cmd.color.g, cmd.color.b, ba);
+                        }
+                    }
+                }
+                break;
             }
         }
-        float subX = ch->isScrollable() ? (cnx - ch->scrollX) : cnx;
-        float subY = ch->isScrollable() ? (cny - ch->scrollY) : cny;
-        collectGlStackingLayers(ch, subX, subY, effOpacity * ch->style.opacity, stripOffsetY,
-                                nextCx0, nextCy0, nextCx1, nextCy1, nextHasClip, chMoving,
-                                orderCounter, negLayers, posLayers);
     }
 }
-
-} // namespace
 
 void Gles2Renderer::paintNodeGl(DomNode *node,
                                 float baseX,
@@ -2077,597 +2217,33 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
                                 int logicalW,
                                 int logicalH,
                                 const ImageResolver &imgResolver,
-                                bool isStackingRoot,
-                                bool inMovingSubtree) {
-    if (!node || node->style.displayNone || node->tag == "#comment") return;
-    const LayoutBox &box = node->layout;
-    const ComputedStyle &st = node->style;
-    const bool selfMoving = inMovingSubtree || node->hasAnimatedPosition ||
-                            (!st.translateX.isAuto() && std::fabs(st.translateX.value) > 0.01f) ||
-                            (!st.translateY.isAuto() && std::fabs(st.translateY.value) > 0.01f);
-    const bool useSubpixelText = (mSubpixelTextMode == SubpixelTextMode::Always) ||
-                                 (mSubpixelTextMode == SubpixelTextMode::Auto && selfMoving);
-
-    const float actT = (st.hasActiveStyle && node->activeBlend > 0.005f) ? node->activeBlend : 0.0f;
-    const float nodeOpacity = (actT > 0.0f && st.hasActiveOpacity)
-                                  ? (st.opacity + (st.activeOpacity - st.opacity) * actT)
-                                  : st.opacity;
-    if (nodeOpacity <= 0.002f) {
-        return;
+                                bool /*isStackingRoot*/,
+                                bool /*inMovingSubtree*/) {
+    if (!node) return;
+    DisplayListRecordParams rp{};
+    rp.originX = baseX;
+    rp.originY = baseY;
+    rp.fixedOriginY = static_cast<float>(stripOffsetY);
+    rp.logicalW = logicalW;
+    rp.logicalH = logicalH;
+    if (!mClipStack.empty()) {
+        rp.hasRootClip = true;
+        rp.rootClipX0 = mClipStack.back().x0;
+        rp.rootClipY0 = mClipStack.back().y0;
+        rp.rootClipX1 = mClipStack.back().x1;
+        rp.rootClipY1 = mClipStack.back().y1;
     }
-
-    const bool selfIsFixed = isViewportFixedNode(node);
-    float nx = selfIsFixed ? box.x : (baseX + box.x);
-    float ny = selfIsFixed ? (static_cast<float>(stripOffsetY) + box.y) : (baseY + box.y);
-
-    std::vector<ClipState> savedClips;
-    if (selfIsFixed && mClipStack.size() > 1) {
-        savedClips.assign(mClipStack.begin() + 1, mClipStack.end());
-        mClipStack.resize(1);
-        applyClipState(mClipStack.back());
-    }
-    struct FixedClipRestore {
-        Gles2Renderer *self;
-        std::vector<ClipState> &saved;
-        ~FixedClipRestore() {
-            if (!saved.empty()) {
-                self->mClipStack.insert(self->mClipStack.end(), saved.begin(), saved.end());
-                self->applyClipState(self->mClipStack.back());
-            }
-        }
-    } restoreFixedClips{this, savedClips};
-
-    // O(1) subtree viewport/clip culling using precomputed visual bounds
-    if (!node->hasFixedDescendant && !mClipStack.empty()) {
-        const ClipState &cs = mClipStack.back();
-        if (nx + node->visualMaxX < cs.x0 || nx + node->visualMinX > cs.x1 ||
-            ny + node->visualMaxY < cs.y0 || ny + node->visualMinY > cs.y1) {
-            if (node->hasImageDescendant) {
-                const float kPrefetchMargin = 140.0f;
-                if (nx + node->visualMaxX >= cs.x0 - kPrefetchMargin &&
-                    nx + node->visualMinX <= cs.x1 + kPrefetchMargin &&
-                    ny + node->visualMaxY >= cs.y0 - kPrefetchMargin &&
-                    ny + node->visualMinY <= cs.y1 + kPrefetchMargin) {
-                    prefetchSubtreeImages(node, baseX, baseY, stripOffsetY, imgResolver);
-                }
-            }
-            return;
+    rp.delegateRotatedContainerSubtree = (mSubtreePainter != nullptr);
+    rp.emitImagePrefetch = true;
+    rp.forceSubpixelText = (mSubpixelTextMode == SubpixelTextMode::Always);
+    rp.disableSubpixelText = (mSubpixelTextMode == SubpixelTextMode::Never);
+    recordDomDisplayList(node, rp, mDisplayList);
+    if (std::fabs(baseOpacity - 1.0f) > 1e-4f) {
+        for (auto &c : mDisplayList.commands) {
+            c.effOpacity *= baseOpacity;
         }
     }
-
-    const bool zeroBox = (box.w <= 0.1f || box.h <= 0.1f);
-    if (zeroBox) {
-        if (isImageTag(node->tag) && imgResolver) {
-            const bool explicitZeroSize =
-                (st.width.unit != UnitType::Auto && st.width.value <= 0.1f) ||
-                (st.height.unit != UnitType::Auto && st.height.value <= 0.1f);
-            const bool parentCollapsed =
-                node->parent && node->parent->layout.w <= 0.1f && node->parent->layout.h <= 0.1f;
-            if (!explicitZeroSize && !parentCollapsed) {
-                std::string src = resolveNodeImageSrc(node);
-                if (!src.empty()) {
-                    (void)imgResolver(src, node);
-                }
-            }
-        }
-        if (node->children.empty() || node->tag == "text" || node->tag == "richtext" ||
-            (((st.overflowHidden && st.overflowExplicit) || node->isScrollable()) && !node->hasFixedDescendant)) {
-            return;
-        }
-    }
-
-    float effOpacity = baseOpacity * nodeOpacity;
-    const float effScaleX = st.scaleX * ((actT > 0.0f && st.hasActiveScale)
-                                             ? (1.0f + (st.activeScaleX - 1.0f) * actT)
-                                             : 1.0f);
-    const float effScaleY = st.scaleY * ((actT > 0.0f && st.hasActiveScale)
-                                             ? (1.0f + (st.activeScaleY - 1.0f) * actT)
-                                             : 1.0f);
-    float originPivX = 0.0f, originPivY = 0.0f;
-    resolveTransformOrigin(st, box.w, box.h, static_cast<float>(logicalW), static_cast<float>(logicalH),
-                           originPivX, originPivY);
-    if (!zeroBox && std::fabs(st.rotateDeg) > 0.1f && !node->children.empty() && mSubtreePainter) {
-        const int tw = std::max(1, static_cast<int>(std::ceil(box.w)));
-        const int th = std::max(1, static_cast<int>(std::ceil(box.h)));
-        if (!mRotSubtreeSurf || mRotSubtreeW != tw || mRotSubtreeH != th) {
-            if (mRotSubtreeSurf) cairo_surface_destroy(mRotSubtreeSurf);
-            mRotSubtreeSurf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, tw, th);
-            mRotSubtreeW = tw;
-            mRotSubtreeH = th;
-        }
-        if (mRotSubtreeSurf) {
-            cairo_t *rcr = cairo_create(mRotSubtreeSurf);
-            cairo_set_operator(rcr, CAIRO_OPERATOR_CLEAR);
-            cairo_paint(rcr);
-            cairo_set_operator(rcr, CAIRO_OPERATOR_OVER);
-            mSubtreePainter(rcr, node);
-            cairo_destroy(rcr);
-            flushBatch();
-            mRotSubtreeTex = uploadCairoSurface(mRotSubtreeSurf, mRotSubtreeTex, nullptr, nullptr);
-            mBoundTex = mRotSubtreeTex;
-            if (mRotSubtreeTex) {
-                const float qx = nx + originPivX - originPivX * effScaleX;
-                const float qy = ny + originPivY - originPivY * effScaleY;
-                const float qw = static_cast<float>(tw) * effScaleX;
-                const float qh = static_cast<float>(th) * effScaleY;
-                emitTexturedQuad(mRotSubtreeTex, qx, qy, qw, qh,
-                                 qx, qy, qw, qh,
-                                 Radii4{}, baseOpacity, st.rotateDeg,
-                                 nx + originPivX, ny + originPivY);
-                return;
-            }
-        }
-    }
-    const ScaleXfState prevScaleXf = mScaleXf;
-    struct ScaleXfRestore {
-        ScaleXfState &dst;
-        ScaleXfState saved;
-        ~ScaleXfRestore() { dst = saved; }
-    } restoreScaleXf{mScaleXf, prevScaleXf};
-    if (!zeroBox && (std::fabs(effScaleX - 1.0f) > 0.001f || std::fabs(effScaleY - 1.0f) > 0.001f)) {
-        float pivX = nx + originPivX;
-        float pivY = ny + originPivY;
-        if (prevScaleXf.active) {
-            float tx = prevScaleXf.ox + (pivX - prevScaleXf.ox) * prevScaleXf.sx;
-            float ty = prevScaleXf.oy + (pivY - prevScaleXf.oy) * prevScaleXf.sy;
-            float nsx = prevScaleXf.sx * effScaleX;
-            float nsy = prevScaleXf.sy * effScaleY;
-            mScaleXf.active = true;
-            mScaleXf.sx = nsx;
-            mScaleXf.sy = nsy;
-            mScaleXf.ox = (std::fabs(1.0f - nsx) > 1e-4f) ? ((tx - pivX * nsx) / (1.0f - nsx)) : pivX;
-            mScaleXf.oy = (std::fabs(1.0f - nsy) > 1e-4f) ? ((ty - pivY * nsy) / (1.0f - nsy)) : pivY;
-        } else {
-            mScaleXf.active = true;
-            mScaleXf.ox = pivX;
-            mScaleXf.oy = pivY;
-            mScaleXf.sx = effScaleX;
-            mScaleXf.sy = effScaleY;
-        }
-    }
-    const bool hideSelf = st.visibilityHidden;
-    ColorRGBA bgCol = st.backgroundColor;
-    if (actT > 0.0f && st.hasActiveBgColor) {
-        bgCol.r += (st.activeBgColor.r - bgCol.r) * actT;
-        bgCol.g += (st.activeBgColor.g - bgCol.g) * actT;
-        bgCol.b += (st.activeBgColor.b - bgCol.b) * actT;
-        bgCol.a += (st.activeBgColor.a - bgCol.a) * actT;
-    }
-    const std::string &bgImgSrc = (actT >= 0.5f && !st.activeBgImage.empty()) ? st.activeBgImage : st.backgroundImage;
-
-    const Radii4 radii4 = resolveNodeRadii4(st, box.w, box.h);
-
-    if (!zeroBox && !hideSelf) {
-        if (bgCol.isVisible()) {
-            emitSolidRoundedRect(nx, ny, box.w, box.h, radii4,
-                                 bgCol.r, bgCol.g,
-                                 bgCol.b, bgCol.a * effOpacity);
-        }
-        if (st.bgGradient.active && st.bgGradient.stops.size() >= 2) {
-            if (const TextTexEntry *gt = resolveGradientTex(st, box.w, box.h)) {
-                emitTexturedQuad(gt->tex,
-                                 nx, ny, box.w, box.h,
-                                 nx, ny, box.w, box.h,
-                                 radii4, effOpacity, 0.0f, NAN, NAN,
-                                 gt->u0, gt->v0, gt->u1, gt->v1);
-            }
-        }
-        if (!bgImgSrc.empty()) {
-            const GlTexEntry *bgImg = resolveImageTex(bgImgSrc, nullptr, imgResolver);
-            if (bgImg && bgImg->w > 0 && bgImg->h > 0) {
-                emitTexturedQuad(bgImg->tex,
-                                 nx, ny, box.w, box.h,
-                                 nx, ny, box.w, box.h,
-                                 radii4, effOpacity);
-            }
-        }
-    }
-
-    // Only emit glScissor + VBO flush when scrollable, overflowing, or a child actually intersects a rounded corner.
-    bool doClip = node->isScrollable() ||
-                  (!zeroBox && !node->children.empty() &&
-                   roundedContainerNeedsChildClip(node, radii4));
-    if (doClip) {
-        pushClip(nx, ny, std::max(0.0f, box.w), std::max(0.0f, box.h),
-                 zeroBox ? Radii4{} : radii4);
-    }
-
-    if (zeroBox || hideSelf) {
-        // Skip self content rendering for 0-area or visibility:hidden containers while traversing children below
-    } else if (isImageTag(node->tag)) {
-        std::string src = resolveNodeImageSrc(node);
-        const GlTexEntry *img = resolveImageTex(src, node, imgResolver);
-        if (img && img->w > 0 && img->h > 0) {
-            auto itRes = node->attrs.find("resize");
-            auto itMode = (itRes == node->attrs.end()) ? node->attrs.find("mode") : node->attrs.end();
-            const std::string *resizePtr = (itRes != node->attrs.end()) ? &itRes->second
-                                         : (itMode != node->attrs.end() ? &itMode->second : nullptr);
-            float sx = box.w / static_cast<float>(img->w);
-            float sy = box.h / static_cast<float>(img->h);
-            float dx = 0.0f, dy = 0.0f;
-            const bool isCover = resizePtr ? (*resizePtr == "cover" || *resizePtr == "aspectFill")
-                                           : (st.objectFit == ObjectFit::Cover);
-            const bool isFill = resizePtr ? (*resizePtr == "stretch" || *resizePtr == "scaleToFill")
-                                          : (st.objectFit == ObjectFit::Fill);
-            if (isCover) {
-                float sc = std::max(sx, sy);
-                dx = (box.w - img->w * sc) * 0.5f;
-                dy = (box.h - img->h * sc) * 0.5f;
-                sx = sy = sc;
-            } else if (!isFill) {
-                float sc = std::min(sx, sy);
-                dx = (box.w - img->w * sc) * 0.5f;
-                dy = (box.h - img->h * sc) * 0.5f;
-                sx = sy = sc;
-            }
-            emitTexturedQuad(img->tex,
-                             nx + dx, ny + dy,
-                             img->w * sx, img->h * sy,
-                             nx, ny, box.w, box.h,
-                             radii4, effOpacity, st.rotateDeg,
-                             nx + originPivX, ny + originPivY);
-        }
-    } else if (node->tag == "hole") {
-        const uint32_t *vidPx = nullptr;
-        int vw = 0, vh = 0, vstride = 0;
-        uint64_t vseq = 0;
-        if (openfalcon::lockExternalVideoUnderlayFrame(&vidPx, &vw, &vh, &vstride, &vseq)) {
-            if (vseq != mUnderlayTexSeq || !mUnderlayTex) {
-                cairo_surface_t *vsuf = cairo_image_surface_create_for_data(
-                    reinterpret_cast<unsigned char *>(const_cast<uint32_t *>(vidPx)),
-                    CAIRO_FORMAT_ARGB32, vw, vh, vstride);
-                if (vsuf && cairo_surface_status(vsuf) == CAIRO_STATUS_SUCCESS) {
-                    mUnderlayTex = uploadCairoSurface(vsuf, mUnderlayTex, &mUnderlayTexW, &mUnderlayTexH);
-                    mUnderlayTexSeq = vseq;
-                }
-                if (vsuf) cairo_surface_destroy(vsuf);
-            }
-            openfalcon::unlockExternalVideoUnderlayFrame();
-            emitSolidRoundedRect(nx, ny, box.w, box.h, radii4, 0.0f, 0.0f, 0.0f, effOpacity);
-            if (mUnderlayTex && mUnderlayTexW > 0 && mUnderlayTexH > 0) {
-                float sc = std::min(box.w / static_cast<float>(mUnderlayTexW),
-                                    box.h / static_cast<float>(mUnderlayTexH));
-                float dw = static_cast<float>(mUnderlayTexW) * sc;
-                float dh = static_cast<float>(mUnderlayTexH) * sc;
-                float dx = (box.w - dw) * 0.5f;
-                float dy = (box.h - dh) * 0.5f;
-                emitTexturedQuad(mUnderlayTex,
-                                 nx + dx, ny + dy, dw, dh,
-                                 nx, ny, box.w, box.h,
-                                 radii4, effOpacity);
-            }
-        } else {
-            // Transparent overlay punch-through for external hardware planes (camera/video)
-            pushClip(nx, ny, box.w, box.h, 0.0f);
-            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-            glClear(GL_COLOR_BUFFER_BIT);
-            popClip();
-        }
-    } else if ((node->tag == "canvas" || node->tag == "video") && node->externalGlRingId != 0) {
-        if (node->externalGlFenceFd >= 0) {
-            int ffd = std::exchange(node->externalGlFenceFd, -1);
-            if (mSupportsNativeFenceWait && mEglDisplay && mEglCreateSyncKhr && mEglWaitSyncKhr && mEglDestroySyncKhr) {
-                constexpr unsigned int kEglSyncNativeFenceAndroid = 0x3144u;
-                constexpr int32_t kEglSyncNativeFenceFdAndroid = 0x3145;
-                constexpr int32_t kEglNoneLocal = 0x3038;
-                const int32_t syncAttribs[] = {kEglSyncNativeFenceFdAndroid, ffd, kEglNoneLocal};
-                void *sync = mEglCreateSyncKhr(static_cast<EGLDisplay>(mEglDisplay),
-                                               kEglSyncNativeFenceAndroid,
-                                               syncAttribs);
-                if (sync) {
-                    (void)mEglWaitSyncKhr(static_cast<EGLDisplay>(mEglDisplay), sync, 0);
-                    (void)mEglDestroySyncKhr(static_cast<EGLDisplay>(mEglDisplay), sync);
-                } else {
-                    ::close(ffd);
-                }
-            } else {
-                ::close(ffd);
-            }
-        }
-        auto it = mDmaBufRingCache.find(node->id);
-        if (it != mDmaBufRingCache.end() && it->second.ringId == node->externalGlRingId) {
-            const uint32_t slot = node->externalGlSlot % 4u;
-            const uint32_t slotTex = it->second.texs[slot];
-            if (slotTex) {
-                bool wantNearest = false;
-                if (auto itR = node->attrs.find("imageRendering");
-                    itR != node->attrs.end() && itR->second == "pixelated") {
-                    wantNearest = true;
-                } else if (auto itR2 = node->attrs.find("image-rendering");
-                           itR2 != node->attrs.end() && itR2->second == "pixelated") {
-                    wantNearest = true;
-                }
-                if (it->second.nearest[slot] != wantNearest) {
-                    GLenum filter = wantNearest ? GL_NEAREST : GL_LINEAR;
-                    glBindTexture(GL_TEXTURE_2D, slotTex);
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, static_cast<GLint>(filter));
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(filter));
-                    if (mBoundTex) glBindTexture(GL_TEXTURE_2D, mBoundTex);
-                    it->second.nearest[slot] = wantNearest;
-                }
-                const float vTop = node->externalGlYInverted ? 1.0f : 0.0f;
-                const float vBot = node->externalGlYInverted ? 0.0f : 1.0f;
-                emitTexturedQuad(slotTex, nx, ny, box.w, box.h,
-                                 nx, ny, box.w, box.h, radii4, effOpacity,
-                                 st.rotateDeg, nx + originPivX, ny + originPivY,
-                                 0.0f, vTop, 1.0f, vBot, /*unswizzledRgba=*/true);
-            }
-        }
-    } else if ((node->tag == "canvas" || node->tag == "video") && node->canvasSurface) {
-        const CanvasTexEntry *ct = resolveCanvasTex(node);
-        if (ct) {
-            emitTexturedQuad(ct->tex, nx, ny, box.w, box.h,
-                             nx, ny, box.w, box.h, radii4, effOpacity,
-                             st.rotateDeg, nx + originPivX, ny + originPivY);
-        }
-    } else if (node->tag == "video") {
-        emitSolidRoundedRect(nx, ny, box.w, box.h, radii4, 0.0f, 0.0f, 0.0f, effOpacity);
-        if (auto it = node->attrs.find("poster"); it != node->attrs.end() && !it->second.empty()) {
-            const GlTexEntry *posterImg = resolveImageTex(it->second, node, imgResolver);
-            if (posterImg && posterImg->w > 0 && posterImg->h > 0) {
-                float sc = std::min(box.w / static_cast<float>(posterImg->w),
-                                    box.h / static_cast<float>(posterImg->h));
-                float dx = (box.w - posterImg->w * sc) * 0.5f;
-                float dy = (box.h - posterImg->h * sc) * 0.5f;
-                emitTexturedQuad(posterImg->tex,
-                                 nx + dx, ny + dy,
-                                 posterImg->w * sc, posterImg->h * sc,
-                                 nx, ny, box.w, box.h,
-                                 radii4, effOpacity, st.rotateDeg,
-                                 nx + originPivX, ny + originPivY);
-            }
-        }
-    } else if (node->tag == "seekbar") {
-        double minV = 0.0, maxV = 100.0, curV = 0.0;
-        if (auto it = node->attrs.find("min"); it != node->attrs.end() && !it->second.empty()) minV = std::strtod(it->second.c_str(), nullptr);
-        if (auto it = node->attrs.find("max"); it != node->attrs.end() && !it->second.empty()) maxV = std::strtod(it->second.c_str(), nullptr);
-        if (maxV <= minV) maxV = minV + 100.0;
-        if (auto it = node->attrs.find("value"); it != node->attrs.end() && !it->second.empty()) curV = std::strtod(it->second.c_str(), nullptr);
-        double ratio = std::clamp((curV - minV) / (maxV - minV), 0.0, 1.0);
-
-        float vw = static_cast<float>(logicalW);
-        float vh = static_cast<float>(logicalH);
-        float padL = st.paddingLeft.resolve(box.w, vw, vh);
-        float padR = st.paddingRight.resolve(box.w, vw, vh);
-        if (std::isnan(padL)) padL = 0.0f;
-        if (std::isnan(padR)) padR = 0.0f;
-
-        auto findAttr = [&](std::initializer_list<const char *> keys) -> const std::string * {
-            for (const char *k : keys) {
-                if (auto it = node->attrs.find(k); it != node->attrs.end() && !it->second.empty()) {
-                    return &it->second;
-                }
-            }
-            return nullptr;
-        };
-        auto pickAttrColor = [&](std::initializer_list<const char *> keys, ColorRGBA defCol) {
-            if (const std::string *v = findAttr(keys)) return parseCssColor(*v);
-            return defCol;
-        };
-
-        float thumbR = std::clamp(box.h * 0.34f, 5.0f, 9.0f);
-        if (const std::string *hs = findAttr({"handleSize", "handle-size"})) {
-            float v = std::strtof(hs->c_str(), nullptr);
-            thumbR = (v <= 0.0f) ? 0.0f : std::clamp(v * 0.5f, 2.0f, box.h * 0.5f);
-        }
-        float trackH = std::clamp(box.h * 0.22f, 4.0f, 8.0f);
-        if (const std::string *ts = findAttr({"trackSize", "track-size"})) {
-            float v = std::strtof(ts->c_str(), nullptr);
-            if (v > 0.0f) trackH = std::clamp(v, 2.0f, box.h);
-        }
-
-        float tx = nx + padL + thumbR;
-        float tw = std::max(4.0f, box.w - padL - padR - thumbR * 2.0f);
-        float ty = ny + (box.h - trackH) * 0.5f;
-        float knobX = tx + static_cast<float>(ratio) * tw;
-
-        ColorRGBA trackCol = pickAttrColor({"backgroundColor", "background-color", "track-color", "trackColor"},
-                                           ColorRGBA{1.0f, 1.0f, 1.0f, 0.25f});
-        ColorRGBA activeCol = pickAttrColor({"activeColor", "active-color", "progress-color"},
-                                            st.color.isVisible() ? st.color : ColorRGBA{0.93f, 0.22f, 0.24f, 1.0f});
-        if (const std::string *dis = findAttr({"disabled"}); dis && (*dis == "true" || *dis == "1")) {
-            activeCol = pickAttrColor({"disabledColor", "disabled-color"}, activeCol);
-        }
-        ColorRGBA thumbCol = pickAttrColor({"handleColor", "handle-color", "block-color", "thumb-color"},
-                                           ColorRGBA{1.0f, 1.0f, 1.0f, 1.0f});
-
-        float trackRad = std::min(trackH * 0.5f, st.borderRadius > 0.0f ? st.borderRadius : trackH * 0.5f);
-        if (trackCol.a * effOpacity > 0.002f) {
-            emitSolidRoundedRect(tx, ty, tw, trackH, trackRad,
-                                 trackCol.r, trackCol.g, trackCol.b, trackCol.a * effOpacity);
-        }
-        float fillW = std::max(0.0f, knobX - tx);
-        if (fillW > 0.5f && activeCol.a * effOpacity > 0.002f) {
-            emitSolidRoundedRect(tx, ty, fillW, trackH, trackRad,
-                                 activeCol.r, activeCol.g, activeCol.b, activeCol.a * effOpacity);
-        }
-        if (thumbR > 0.5f && thumbCol.a * effOpacity > 0.002f) {
-            emitSolidRoundedRect(knobX - thumbR, ny + box.h * 0.5f - thumbR, thumbR * 2.0f, thumbR * 2.0f, thumbR,
-                                 thumbCol.r, thumbCol.g, thumbCol.b, thumbCol.a * effOpacity);
-        }
-    } else if (node->tag == "richtext") {
-        bool visible = true;
-        if (!mClipStack.empty()) {
-            const ClipState &cs = mClipStack.back();
-            if (nx + box.w < cs.x0 || nx > cs.x1 || ny + box.h < cs.y0 || ny > cs.y1) {
-                visible = false;
-            }
-        }
-        if (visible) {
-            const TextTexEntry *tt = resolveRichTextTex(node, logicalW, logicalH, mActiveMeasureCr, imgResolver);
-            if (tt) {
-                float sx = useSubpixelText ? nx : std::round(nx);
-                float sy = useSubpixelText ? ny : std::round(ny);
-                auto fw = static_cast<float>(tt->w);
-                auto fh = static_cast<float>(tt->h);
-                emitTexturedQuad(tt->tex, sx, sy, fw, fh, sx, sy, fw, fh, 0.0f, effOpacity,
-                                 0.0f, NAN, NAN, tt->u0, tt->v0, tt->u1, tt->v1);
-            }
-        }
-    } else if (node->tag == "#text" || node->tag == "text" ||
-               node->tag == "input" || node->tag == "textarea") {
-        const std::string *txtPtr = nullptr;
-        ColorRGBA col = node->resolvedColor();
-        if (node->tag == "input" || node->tag == "textarea") {
-            auto itVal = node->attrs.find("value");
-            if (itVal != node->attrs.end() && !itVal->second.empty()) {
-                txtPtr = &itVal->second;
-            } else {
-                auto itPh = node->attrs.find("placeholder");
-                if (itPh != node->attrs.end() && !itPh->second.empty()) {
-                    txtPtr = &itPh->second;
-                    col = ColorRGBA{0.52f, 0.53f, 0.56f, 1.0f};
-                }
-            }
-        } else {
-            const std::string &rt = node->resolvedText();
-            if (!rt.empty()) txtPtr = &rt;
-        }
-        if (txtPtr && !txtPtr->empty()) {
-            bool visible = true;
-            if (!mClipStack.empty()) {
-                const ClipState &cs = mClipStack.back();
-                if (nx + box.w < cs.x0 || nx > cs.x1 || ny + box.h < cs.y0 || ny > cs.y1) {
-                    visible = false;
-                }
-            }
-            if (visible) {
-                const TextTexEntry *tt = resolveTextTex(node, *txtPtr, col, logicalW, logicalH);
-                if (tt) {
-                    float sx = useSubpixelText ? nx : std::round(nx);
-                    float sy = useSubpixelText ? ny : std::round(ny);
-                    auto fw = static_cast<float>(tt->w);
-                    auto fh = static_cast<float>(tt->h);
-                    emitTexturedQuad(tt->tex, sx, sy, fw, fh, sx, sy, fw, fh, 0.0f, effOpacity,
-                                     0.0f, NAN, NAN, tt->u0, tt->v0, tt->u1, tt->v1);
-                }
-            }
-        }
-    }
-
-    if (node->tag != "text" && node->tag != "richtext") {
-        float childX = node->isScrollable() ? (nx - node->scrollX) : nx;
-        float childY = node->isScrollable() ? (ny - node->scrollY) : ny;
-
-        if (isStackingRoot && (node->minSubtreeZ < 0 || node->maxSubtreeZ > 0)) {
-            std::vector<GlStackingLayer> negLayers;
-            std::vector<GlStackingLayer> posLayers;
-            int orderCounter = 0;
-            collectGlStackingLayers(node, childX, childY, effOpacity, stripOffsetY,
-                                    0.0f, 0.0f, 0.0f, 0.0f, false, selfMoving,
-                                    orderCounter, negLayers, posLayers);
-
-            auto cmpLayer = [](const GlStackingLayer &a, const GlStackingLayer &b) {
-                if (a.node->style.zIndex != b.node->style.zIndex) {
-                    return a.node->style.zIndex < b.node->style.zIndex;
-                }
-                return a.order < b.order;
-            };
-
-            auto paintLayers = [&](std::vector<GlStackingLayer> &layers) {
-                if (layers.empty()) return;
-                std::sort(layers.begin(), layers.end(), cmpLayer);
-                for (const auto &ly : layers) {
-                    bool pushedExtraClip = false;
-                    if (ly.hasAncestorClip && ly.node->style.position != PositionType::Fixed) {
-                        pushClip(ly.clipX0, ly.clipY0,
-                                 std::max(0.0f, ly.clipX1 - ly.clipX0),
-                                 std::max(0.0f, ly.clipY1 - ly.clipY0), 0.0f);
-                        pushedExtraClip = true;
-                    }
-                    paintNodeGl(ly.node, ly.parentX, ly.parentY, ly.parentOpacity,
-                                stripOffsetY, logicalW, logicalH, imgResolver,
-                                /*isStackingRoot=*/true, ly.inMovingSubtree);
-                    if (pushedExtraClip) {
-                        popClip();
-                    }
-                }
-            };
-
-            paintLayers(negLayers);
-            for (DomNode *ch : node->children) {
-                if (!ch || ch->style.zIndex != 0) continue;
-                if (ch->tag == "#text" && node->children.size() > 1 && ch->isWhitespaceOnlyText()) {
-                    continue;
-                }
-                paintNodeGl(ch, childX, childY, effOpacity, stripOffsetY, logicalW, logicalH,
-                            imgResolver, /*isStackingRoot=*/false, selfMoving);
-            }
-            paintLayers(posLayers);
-        } else {
-            for (DomNode *ch : node->children) {
-                if (!ch || (!isStackingRoot && ch->style.zIndex != 0)) continue;
-                if (ch->tag == "#text" && node->children.size() > 1 && ch->isWhitespaceOnlyText()) {
-                    continue;
-                }
-                paintNodeGl(ch, childX, childY, effOpacity, stripOffsetY, logicalW, logicalH,
-                            imgResolver, /*isStackingRoot=*/false, selfMoving);
-            }
-        }
-
-        if (!zeroBox && node->isScrollable() && !node->isSliderCarousel()) {
-            auto itSb = node->attrs.find("show-scrollbar");
-            if (itSb == node->attrs.end()) itSb = node->attrs.find("showScrollbar");
-            bool showBar = (itSb == node->attrs.end() || itSb->second != "false");
-            if (showBar && node->isHorizontalScroller() && node->layout.contentW > box.w + 4.0f) {
-                float ratio = box.w / node->layout.contentW;
-                float thumbW = std::max(28.0f, box.w * ratio);
-                float maxScroll = node->layout.contentW - box.w;
-                float thumbX = (maxScroll > 0.0f) ? (node->scrollX / maxScroll) * (box.w - thumbW) : 0.0f;
-                emitSolidRoundedRect(nx + thumbX + 6.0f, ny + box.h - 5.0f,
-                                     std::max(12.0f, thumbW - 12.0f), 3.0f, 1.5f,
-                                     0.58f, 0.60f, 0.65f, 0.50f * effOpacity);
-            } else if (showBar && !node->isHorizontalScroller() && node->layout.contentH > box.h + 4.0f) {
-                float ratio = box.h / node->layout.contentH;
-                float thumbH = std::max(18.0f, box.h * ratio);
-                float maxScroll = node->layout.contentH - box.h;
-                float thumbY = (maxScroll > 0.0f) ? (node->scrollY / maxScroll) * (box.h - thumbH) : 0.0f;
-                emitSolidRoundedRect(nx + box.w - 4.0f, ny + thumbY + 2.0f,
-                                     2.5f, std::max(8.0f, thumbH - 4.0f), 1.25f,
-                                     0.55f, 0.56f, 0.60f, 0.45f * effOpacity);
-            }
-        }
-    }
-
-    if (doClip) {
-        popClip();
-    }
-
-    ColorRGBA borderCol = st.borderColor;
-    if (actT > 0.0f && st.hasActiveBorderColor) {
-        borderCol.r += (st.activeBorderColor.r - borderCol.r) * actT;
-        borderCol.g += (st.activeBorderColor.g - borderCol.g) * actT;
-        borderCol.b += (st.activeBorderColor.b - borderCol.b) * actT;
-        borderCol.a += (st.activeBorderColor.a - borderCol.a) * actT;
-    }
-    if (!zeroBox && !hideSelf && borderCol.isVisible()) {
-        float bw = std::max({st.borderTopWidth, st.borderRightWidth, st.borderBottomWidth, st.borderLeftWidth});
-        if (bw > 0.1f) {
-            float ba = borderCol.a * effOpacity;
-            if (st.borderTopWidth > 0 && st.borderRightWidth > 0 &&
-                st.borderBottomWidth > 0 && st.borderLeftWidth > 0) {
-                emitRoundedBorder(nx, ny, box.w, box.h, radii4, bw,
-                                  borderCol.r, borderCol.g, borderCol.b, ba);
-            } else {
-                if (st.borderTopWidth > 0) {
-                    emitSolidRoundedRect(nx, ny, box.w, st.borderTopWidth, 0.0f,
-                                         borderCol.r, borderCol.g, borderCol.b, ba);
-                }
-                if (st.borderBottomWidth > 0) {
-                    emitSolidRoundedRect(nx, ny + box.h - st.borderBottomWidth, box.w, st.borderBottomWidth, 0.0f,
-                                         borderCol.r, borderCol.g, borderCol.b, ba);
-                }
-                if (st.borderLeftWidth > 0) {
-                    emitSolidRoundedRect(nx, ny, st.borderLeftWidth, box.h, 0.0f,
-                                         borderCol.r, borderCol.g, borderCol.b, ba);
-                }
-                if (st.borderRightWidth > 0) {
-                    emitSolidRoundedRect(nx + box.w - st.borderRightWidth, ny, st.borderRightWidth, box.h, 0.0f,
-                                         borderCol.r, borderCol.g, borderCol.b, ba);
-                }
-            }
-        }
-    }
+    replayDisplayList(mDisplayList, logicalW, logicalH, imgResolver);
 }
 
 void Gles2Renderer::renderTargetPass(int targetW,

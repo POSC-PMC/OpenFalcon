@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT
+# CMake toolchain for X7P / X7 / X6P-RK3562 / P6 stock firmware (AArch64 glibc <= 2.36).
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR aarch64)
+set(CMAKE_C_COMPILER aarch64-linux-gnu-gcc)
+set(CMAKE_CXX_COMPILER aarch64-linux-gnu-g++)
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_C_FLAGS_INIT "-mcpu=cortex-a53")
+set(CMAKE_CXX_FLAGS_INIT "-mcpu=cortex-a53")
+
+if(NOT DEFINED OF_SYSROOT OR OF_SYSROOT STREQUAL "")
+    if(DEFINED ENV{X7P_SYSROOT} AND NOT "$ENV{X7P_SYSROOT}" STREQUAL "")
+        set(OF_SYSROOT "$ENV{X7P_SYSROOT}" CACHE PATH "RK3562 stock sysroot")
+    else()
+        get_filename_component(_of_x7p_sysroot "${CMAKE_CURRENT_LIST_DIR}/../../../build/x7p-sysroot" ABSOLUTE)
+        set(OF_SYSROOT "${_of_x7p_sysroot}" CACHE PATH "RK3562 stock sysroot")
+    endif()
+endif()
+
+if(NOT DEFINED OF_DEPS_DIR OR OF_DEPS_DIR STREQUAL "")
+    if(DEFINED ENV{X7P_DEPS_DIR} AND NOT "$ENV{X7P_DEPS_DIR}" STREQUAL "")
+        set(OF_DEPS_DIR "$ENV{X7P_DEPS_DIR}" CACHE PATH "RK3562 static deps dir")
+    else()
+        get_filename_component(_of_x7p_deps "${CMAKE_CURRENT_LIST_DIR}/../../../build/x7p-deps" ABSOLUTE)
+        set(OF_DEPS_DIR "${_of_x7p_deps}" CACHE PATH "RK3562 static deps dir")
+    endif()
+endif()

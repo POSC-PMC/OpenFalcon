@@ -3,7 +3,11 @@
 
 #include "openfalcon/device_identity.h"
 #include "openfalcon/dirty_region.h"
+#include "openfalcon/display_list.h"
 #include "openfalcon/dom_node.h"
+#if defined(OF_DISPLAY_WAYLAND)
+#include "openfalcon/evdev_touch_tracker.h"
+#endif
 
 #include <atomic>
 #include <cairo/cairo.h>
@@ -309,6 +313,7 @@ private:
     void paintHostVfbLayer(cairo_t *cr, DomNode *root);
 #endif
     void paintNode(cairo_t *cr, DomNode *node);
+    void replayDisplayList(cairo_t *cr, const DisplayList &dl);
     void paintImeOverlay(cairo_t *cr);
     void paintPowerMenuOverlay(cairo_t *cr);
     void paintIntentChooserOverlay(cairo_t *cr);
@@ -430,32 +435,7 @@ private:
     bool mWakeFrameProbeArmed = false;
     int64_t mWakeFrameProbeDeadlineMs = 0;
     int mWlEvdevFd = -1;
-    int mWlEvdevMinX = 0;
-    int mWlEvdevMaxX = 0;
-    int mWlEvdevMinY = 0;
-    int mWlEvdevMaxY = 0;
-    int mWlEvdevSlot = 0;
-    int mWlLastRawX = 0;
-    int mWlLastRawY = 0;
-    int mWlTpDirection = 0;
-    int mWlTpXOffset = 0;
-    int mWlTpYOffset = 0;
-    struct WlEvdevSlotState {
-        bool down = false;
-        bool hasCoords = false;
-        bool syntheticFrame = false;
-        bool rawXIsSynthetic = false;
-        bool rawYIsSynthetic = false;
-        bool hasExplicitMt = false;
-        int lastRawX = 0;
-        int lastRawY = 0;
-        int64_t synthHoldUntilMs = 0;
-    };
-    WlEvdevSlotState mWlEvdevSlots[kOfMaxTouchSlots]{};
-    bool mWlTouchDown = false;
-    bool mWlEvdevHasCoords = false;
-    bool mWlEvdevSyntheticFrame = false;
-    bool mWlFilterSyntheticTap = false;
+    EvdevTouchTracker mWlEvdevTracker;
     bool mWlScreenPowerOff = false;
     std::string mOpaqueRegionSig = "full";
 #endif
@@ -559,6 +539,9 @@ private:
     bool mDirtyRectEnabled = true;
     size_t mLastDirtyRectCount = 0;
     int mLastDirtyAreaPct = 100;
+    DisplayList mCairoDisplayList;
+    int mCairoReplayDepth = 0;
+    cairo_t *mActiveSceneCr = nullptr;
 };
 
 } // namespace openfalcon

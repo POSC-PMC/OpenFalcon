@@ -1,0 +1,114 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "host",
+      "displayName": "Host (x86_64) + Unit Tests",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/host",
+      "cacheVariables": {
+        "OF_PLATFORM": "host",
+        "OF_BUILD_TARGET": "miniapp_bin",
+        "OF_DISPLAY": "wayland"
+      }
+    },
+    {
+      "name": "p5-stock",
+      "displayName": "P5 / X3S / X3 Stock (AArch64 glibc <= 2.29)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/p5-stock",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/p5-aarch64-glibc229.cmake",
+      "cacheVariables": {
+        "OF_PLATFORM": "youdao_stock",
+        "OF_BUILD_TARGET": "libfalcon_so",
+        "OF_DISPLAY": "wayland",
+        "OF_GLIBC_COMPAT_229": "ON"
+      }
+    },
+    {
+      "name": "x7p-stock",
+      "displayName": "X7P / X7 / X6P-RK3562 / P6 Stock (AArch64 glibc <= 2.36)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/x7p-stock",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/x7p-aarch64-glibc236.cmake",
+      "cacheVariables": {
+        "OF_PLATFORM": "youdao_stock",
+        "OF_BUILD_TARGET": "libfalcon_so",
+        "OF_DISPLAY": "wayland",
+        "OF_STATIC_CAIRO": "ON",
+        "OF_GLIBC_COMPAT_236": "ON"
+      }
+    },
+    {
+      "name": "x5-stock",
+      "displayName": "X5 / X6P-CV1826 Stock (ARMv7 glibc 2.23 fbdev)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/x5-stock",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/x5-armv7-glibc223.cmake",
+      "cacheVariables": {
+        "OF_PLATFORM": "youdao_stock",
+        "OF_BUILD_TARGET": "libfalcon_so",
+        "OF_DISPLAY": "kms",
+        "OF_USE_DRM": "OFF",
+        "OF_USE_TSLIB": "OFF",
+        "OF_STATIC_CAIRO": "ON",
+        "OF_GLIBC_COMPAT_229": "OFF"
+      }
+    },
+    {
+      "name": "r3-stock",
+      "displayName": "R3 Stock (ARMv7 Cortex-A7 uClibc-ng DRM)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/r3-stock",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/r3-armv7-uclibc.cmake",
+      "cacheVariables": {
+        "OF_PLATFORM": "youdao_stock",
+        "OF_BUILD_TARGET": "libfalcon_so",
+        "OF_DISPLAY": "kms",
+        "OF_STATIC_CAIRO": "ON",
+        "OF_GLIBC_COMPAT_229": "OFF"
+      }
+    },
+    {
+      "name": "compat32-uclibc",
+      "displayName": "Compat32 uClibc SHM Proxy",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/compat32-uclibc",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/r3-armv7-uclibc.cmake",
+      "cacheVariables": {
+        "OF_PLATFORM": "openpenos",
+        "OF_BUILD_TARGET": "miniapp_bin",
+        "OF_DISPLAY": "shm_proxy",
+        "OF_STATIC_CAIRO": "ON",
+        "OF_USE_ASOUND": "OFF",
+        "OF_GLIBC_COMPAT_229": "OFF",
+        "OF_DYNAMIC_LINKER": "/userdisk/openfalcon/compat32-uclibc/lib/ld-uClibc.so.1",
+        "OF_CUSTOM_RPATH": "/userdisk/openfalcon/compat32-uclibc/lib"
+      }
+    },
+    {
+      "name": "compat-flutter-v1",
+      "displayName": "Compat Flutter v1 SubEngine (Bookworm ARM64)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/compat-flutter-v1",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/bookworm-aarch64.cmake",
+      "cacheVariables": {
+        "OF_BUILD_FLUTTER_SUBENGINE": "ON",
+        "OF_CUSTOM_RPATH": "/userdisk/openfalcon/compat-flutter-v1/lib"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "host", "configurePreset": "host" },
+    { "name": "p5-stock", "configurePreset": "p5-stock" },
+    { "name": "x7p-stock", "configurePreset": "x7p-stock" },
+    { "name": "x5-stock", "configurePreset": "x5-stock" },
+    { "name": "r3-stock", "configurePreset": "r3-stock" },
+    { "name": "compat32-uclibc", "configurePreset": "compat32-uclibc" },
+    {
+      "name": "compat-flutter-v1",
+      "configurePreset": "compat-flutter-v1",
+      "targets": ["flutter_subengine"]
+    }
+  ]
+}
