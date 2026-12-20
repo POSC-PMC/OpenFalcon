@@ -2,7 +2,6 @@
 #include "openfalcon/device_hal.h"
 #include "device_hal_internal.h"
 #include "openfalcon/display_power_policy.h"
-#include "openfalcon/renderer.h"
 
 #include <algorithm>
 #include <chrono>
@@ -253,6 +252,10 @@ bool DeviceHalHub::setBacklightRaw(int raw) {
     return setBacklightRawInternal(raw, /*syncStockStore=*/true);
 }
 
+bool DeviceHalHub::setBacklightRawTransient(int raw) {
+    return setBacklightRawInternal(raw, /*syncStockStore=*/false);
+}
+
 int DeviceHalHub::getBrightnessPercent() const {
     int maxBl = 255;
     {
@@ -379,7 +382,7 @@ void DeviceHalHub::healStrandedWifiIfNeeded(const std::string &iface) const {
 
 int64_t DeviceHalHub::pollScreenAndTouchHealth(int64_t nowMs) {
     const bool hasHalScreen = (::access("/usr/bin/hal-screen", X_OK) == 0);
-    WlCairoWindow *win = nullptr;
+    HalWindowBridge winBridge;
     std::string blPath;
     std::string dpmsPath;
     std::string wifiIface = "wlan0";
@@ -388,7 +391,7 @@ int64_t DeviceHalHub::pollScreenAndTouchHealth(int64_t nowMs) {
     {
         std::lock_guard<std::mutex> lk(mMutex);
         initialized = mInitialized;
-        win = mWindow;
+        winBridge = mWindowBridge;
         blPath = mProfile.hal.backlightPath;
         dpmsPath = mDrmDpmsPath;
         if (!mProfile.hal.wifiIface.empty()) wifiIface = mProfile.hal.wifiIface;
@@ -399,7 +402,8 @@ int64_t DeviceHalHub::pollScreenAndTouchHealth(int64_t nowMs) {
     }
 
     const bool hasWritableTouchSuspend = !writableTouchSuspendNodes().empty();
-    const bool needsPeriodicPoll = hasWritableTouchSuspend || (win && win->isSelfManagedWestonActive());
+    const bool selfCompActive = winBridge.isSelfManagedCompositorActive && winBridge.isSelfManagedCompositorActive();
+    const bool needsPeriodicPoll = hasWritableTouchSuspend || selfCompActive;
     constexpr int64_t kHealthIntervalMs = 1500;
     const int64_t nextRet = needsPeriodicPoll ? kHealthIntervalMs : -1;
 
@@ -436,7 +440,7 @@ int64_t DeviceHalHub::pollScreenAndTouchHealth(int64_t nowMs) {
     mLastObservedPhysicalOff.store(tr.nextObservedPhysOff, std::memory_order_release);
 
     if (tr.transitionedToOff) {
-        if (win) win->setScreenPower(false);
+        if (winBridge.setScreenPower) winBridge.setScreenPower(false);
         return nextRet;
     }
     if (tr.nextLogicalOff) {
@@ -446,8 +450,8 @@ int64_t DeviceHalHub::pollScreenAndTouchHealth(int64_t nowMs) {
     if (tr.externalWoke) {
         // Panel is already awake (or waking via input-event-daemon / charger);
         // do NOT call /usr/bin/hal-screen on (which re-touches /tmp/.screen_state).
-        if (win) {
-            win->onDisplayHardwareWoke();
+        if (winBridge.onDisplayHardwareWoke) {
+            winBridge.onDisplayHardwareWoke();
         }
         if (wakeCb) {
             wakeCb();
@@ -482,10 +486,10 @@ bool DeviceHalHub::setScreenOff(bool off) {
     mLastScreenTransitionMs.store(now, std::memory_order_release);
     mLastScreenProbeMs.store(now, std::memory_order_release);
 
-    WlCairoWindow *win = nullptr;
+    HalWindowBridge winBridge;
     {
         std::lock_guard<std::mutex> lk(mMutex);
-        win = mWindow;
+        winBridge = mWindowBridge;
     }
 
     const bool hasHalScreen = (::access("/usr/bin/hal-screen", X_OK) == 0);
@@ -493,7 +497,7 @@ bool DeviceHalHub::setScreenOff(bool off) {
     const bool hasWestonConf = (::access("/tmp/.weston_drm.conf", F_OK) == 0);
 
     if (off) {
-        if (win) win->setScreenPower(false);
+        if (winBridge.setScreenPower) winBridge.setScreenPower(false);
         mLastObservedPhysicalOff.store(true, std::memory_order_release);
         const std::string curBlTxt = readSmallText(resolveBacklightBrightnessPath());
         const int curBlRaw = !curBlTxt.empty() ? std::atoi(curBlTxt.c_str()) : 0;
@@ -538,10 +542,8 @@ bool DeviceHalHub::setScreenOff(bool off) {
         if (!blPath.empty() && curBlRaw < restoreRaw && isScreenDimmed()) {
             writeSmallText(blPath, (std::to_string(restoreRaw) + "\n").c_str());
         }
-        if (win) {
-            win->setScreenPower(true);
-            win->markDirty();
-        }
+        if (winBridge.setScreenPower) winBridge.setScreenPower(true);
+        if (winBridge.markDirty) winBridge.markDirty();
         return true;
     }
 
@@ -578,8 +580,8 @@ bool DeviceHalHub::setScreenOff(bool off) {
         spawnDetachedShell(cmd.c_str());
     }
 
-    if (win) {
-        win->onDisplayHardwareWoke();
+    if (winBridge.onDisplayHardwareWoke) {
+        winBridge.onDisplayHardwareWoke();
     }
 
     std::string wakeWifiIface = "wlan0";

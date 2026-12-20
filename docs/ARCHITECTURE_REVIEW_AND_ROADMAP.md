@@ -252,7 +252,18 @@
 | `src/dom/jsfm_bootstrap.h` | 4,572 | **已移除** | `jsfm_pre_vue.js` (2,115) + `jsfm_post_vue.js` (2,443) + 构建期生成 |
 | `src/platform/device_profile.cpp` | 1,985 | **1,164** | `vfs_storage` (292)、`app_manifest` (201)、`runtime_capabilities` (250)、`shell_prefs` (194)、`edge_gesture` (163)、`runtime_env` (131) |
 
-### 后续演进建议（Phase 4，按需渐进）
+### Phase 4（HAL、VHAL 与护栏专项重构）—— 已落地完成
+
+| 主题 | 核心交付 | 新增/拆分模块与单测 |
+| :--- | :--- | :--- |
+| **三端护栏规则合一** | 消除 Host Guardrail / `libof_stock_sidecar.so` / VHAL 5 处真实漂移（守护进程防杀名单、`packages.json.{tmp,bak}`、`/root` 与 `/tmp/openfalcon-dbg.socket` + `/var/run/miniapp-dbg.socket` + `/run/miniapp-dbg.socket`、块设备/内核模块/作用域挂载、`evtest --grab` 静默中和），区分 `FsGuardSurface::JsOrPluginFs` 与 `SidecarPreload`（放行字符设备与 `/proc`/`/sys`） | `include/openfalcon/guardrail_rules.h` (72)、`src/runtime/guardrail_rules.cpp` (521)（零 QuickJS/JQuick 符号，同时链入 `libof_stock_sidecar.so`） |
+| **`guardrail.cpp` (2,922 LOC) 职责拆分** | 删除巨石 `guardrail.cpp`，将占比 1/3 的 GStreamer 管线改写与 `<hole>` BGRx 帧桥迁回 `src/media/`，切断 `wl_cairo_window.cpp` / `wl_gles_renderer.cpp` 对 `guardrail.h` 的反向依赖 | `src/media/gst_pipeline_underlay.{h,cpp}` (51/997)、`src/runtime/guardrail_policy.cpp` (814)、`src/runtime/cmodule_inspector.cpp` (878) |
+| **多会话并发归属与 RELRO 加固** | QuickJS/FS/VHAL 改用 `effectiveGuardrailModeForApp(appId)` 消除 `g_guardrailMode` 跨会话串扰；VHAL 通过 `PT_LOAD` 地址区间登记与 `vhalResolveCallerAppId(__builtin_return_address(0))` 识别原生插件线程归属，并按页恢复 `PT_GNU_RELRO` 内部 `PROT_READ` 权限 | `src/runtime/vhal_internal.h` (23)、`src/runtime/vhal_elf_patcher.cpp` (308)、`src/runtime/vhal.cpp` (1,959)、`src/runtime/guardrail_rules_test.cpp` (255) |
+| **HAL 零阻塞与去反向依赖** | `DeviceHalHub` 以 `HalWindowBridge` 替换 `WlCairoWindow*`；`device_identity.h` (390→94 LOC) 下沉文件/ioctl I/O 至 `sys_config_store.cpp`；OpenPenOS `PowerManager` 背光读写统一走 `DeviceHalHub`；消除 `vhal.cpp` 5× `amixer` shell fork，Wi-Fi/蓝牙改用 `AF_BLUETOOTH` ioctl、`SIOCGIFADDR`、`wpa_supplicant` UNIX socket 与后台异步队列 | `src/hal/device_hal.cpp` (450)、`hal_display_power.cpp` (599)、`hal_audio_route.cpp` (785)、`hal_connectivity.cpp` (486)、`hal_input_keys.cpp` (301)、`include/openfalcon/hal_key_policy.h` (181)、`src/platform/sys_config_store.cpp` (351)、`src/hal/hal_input_audio_test.cpp` (225) |
+
+> Host C++ 单测已由 7 套扩充至 **9 套**（新增 `guardrail_rules_test` 与 `hal_input_audio_test`），均由 `make check` 统一门禁驱动。
+
+### 后续演进建议（按需渐进）
 当后续业务需要改动对应子系统时，再顺势继续拆分：
 - `main.cpp` 中的 `RuntimeHost`（`debug_http_server`、`panel_slide_controller`、`stock_sidecar_manager`、`session_manager`）；
 - `wl_cairo_window.cpp` 按 `OF_DISPLAY` 后端解耦（Wayland / KMS / SHM proxy）。

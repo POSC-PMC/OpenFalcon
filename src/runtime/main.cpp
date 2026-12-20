@@ -582,7 +582,15 @@ public:
 #else
             constexpr bool enableHalKeyMonitor = false;
 #endif
-            hal.init(mProfile, &mWindow, enableHalKeyMonitor);
+            openfalcon::HalWindowBridge winBridge;
+            winBridge.getGripHand = [this]() { return mWindow.gripHand(); };
+            winBridge.setGripHand = [this](openfalcon::PenGripHand h) { mWindow.setGripHand(h); };
+            winBridge.isRotated180 = [this]() { return mWindow.isRotated180(); };
+            winBridge.markDirty = [this]() { mWindow.markDirty(); };
+            winBridge.setScreenPower = [this](bool on) { mWindow.setScreenPower(on); };
+            winBridge.onDisplayHardwareWoke = [this]() { mWindow.onDisplayHardwareWoke(); };
+            winBridge.isSelfManagedCompositorActive = [this]() { return mWindow.isSelfManagedWestonActive(); };
+            hal.init(mProfile, std::move(winBridge), enableHalKeyMonitor);
             if (enableHalKeyMonitor) {
                 hal.setHomeLongPressHandler([this]() {
                     postMainCallback([this]() {

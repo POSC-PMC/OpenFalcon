@@ -2,6 +2,7 @@
 #pragma once
 
 #include "openfalcon/device_identity.h"
+#include "openfalcon/hal_key_policy.h"
 #include "openfalcon/platform_config.h"
 
 #include <atomic>
@@ -16,7 +17,24 @@
 
 namespace openfalcon {
 
-class WlCairoWindow;
+struct HalWindowBridge {
+    std::function<PenGripHand()> getGripHand;
+    std::function<void(PenGripHand)> setGripHand;
+    std::function<bool()> isRotated180;
+    std::function<void()> markDirty;
+    std::function<void(bool)> setScreenPower;
+    std::function<void()> onDisplayHardwareWoke;
+    std::function<bool()> isSelfManagedCompositorActive;
+
+    explicit operator bool() const {
+        return static_cast<bool>(getGripHand) ||
+               static_cast<bool>(setGripHand) ||
+               static_cast<bool>(markDirty) ||
+               static_cast<bool>(setScreenPower) ||
+               static_cast<bool>(onDisplayHardwareWoke) ||
+               static_cast<bool>(isSelfManagedCompositorActive);
+    }
+};
 
 enum class AudioOutputKind : uint8_t {
     Speaker = 0,
@@ -26,6 +44,9 @@ enum class AudioOutputKind : uint8_t {
 };
 
 const char *audioOutputKindToString(AudioOutputKind kind);
+
+// Pure in-process ALSA mixer probe helper (zero `amixer` shell forks).
+std::string probeFirstAvailableAlsaPlaybackControl(int card, const std::vector<std::string> &candidates);
 
 struct AudioRouteState {
     AudioOutputKind kind = AudioOutputKind::Speaker;
@@ -70,8 +91,9 @@ public:
 
     static DeviceHalHub &instance();
 
-    void init(const RuntimePlatformProfile &profile, WlCairoWindow *window, bool enableKeyMonitor = false);
+    void init(const RuntimePlatformProfile &profile, HalWindowBridge windowBridge = {}, bool enableKeyMonitor = false);
     void shutdown();
+    bool isInitialized() const;
 
     // Event-loop integration for inotify (/tmp/headSetStatus, /dev/input) + evdev hardware keys
     void appendPollFds(std::vector<struct pollfd> &pfds) const;
@@ -91,6 +113,8 @@ public:
     bool setBrightnessPercent(int pct);
     int getBacklightRaw() const;
     bool setBacklightRaw(int raw);
+    // Transient backlight write (used by idle dim/off so saved user brightness is preserved)
+    bool setBacklightRawTransient(int raw);
 
     // Left/Right-hand grip
     PenGripHand getGripHand() const;
@@ -145,12 +169,17 @@ private:
     void persistStockBrightnessConfig(int pct) const;
     void scheduleHalScreenBrightnessSync(int pct);
     void stopHalScreenSyncWorker();
+    void enqueueConnectivityWifiRefresh(const std::string &iface) const;
+    void enqueueConnectivityWifiToggle(const std::string &iface, bool enable);
+    void enqueueConnectivityBtToggle(bool enable);
+    void ensureConnectivityWorkerLocked() const;
+    void stopConnectivityWorker();
     int64_t pollScreenAndTouchHealth(int64_t nowMs);
     void healStrandedWifiIfNeeded(const std::string &iface) const;
 
     mutable std::mutex mMutex;
     RuntimePlatformProfile mProfile;
-    WlCairoWindow *mWindow = nullptr;
+    HalWindowBridge mWindowBridge;
     bool mInitialized = false;
     bool mEnableKeyMonitor = false;
     int mInotifyFd = -1;
@@ -158,14 +187,7 @@ private:
     int mInputInotifyWd = -1;
     std::vector<KeyEvdevDev> mKeyEvdevDevs;
 
-    int mHeldHomeCode = 0;
-    int64_t mHomeDownMs = 0;
-    bool mHomeHoldConsumed = false;
-    bool mHomeWakeConsumed = false;
-    bool mPowerKeyHeld = false;
-    int64_t mPowerDownMs = 0;
-    bool mPowerHoldConsumed = false;
-    bool mPowerWakeConsumed = false;
+    hal_key::HalKeyStateMachine mKeyState;
     mutable std::atomic<bool> mLogicalScreenOff{false};
     mutable std::atomic<int64_t> mLastScreenTransitionMs{0};
     mutable std::atomic<int64_t> mLastScreenProbeMs{0};
@@ -195,6 +217,17 @@ private:
     bool mHalScreenSyncThreadStarted = false;
     bool mHalScreenSyncStopping = false;
     std::thread mHalScreenSyncThread;
+
+    mutable std::mutex mConnMtx;
+    mutable std::condition_variable mConnCv;
+    mutable bool mConnStopping = false;
+    mutable bool mConnThreadStarted = false;
+    mutable bool mConnWifiRefreshPending = false;
+    mutable std::string mConnWifiRefreshIface;
+    mutable int mConnWifiToggleTarget = -1; // -1=none, 0=off, 1=on
+    mutable std::string mConnWifiToggleIface;
+    mutable int mConnBtToggleTarget = -1;   // -1=none, 0=off, 1=on
+    mutable std::thread mConnThread;
 
     mutable int64_t mLastWifiProbeMs = 0;
     mutable HalWifiSummary mCachedWifi;

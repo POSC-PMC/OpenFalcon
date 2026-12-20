@@ -3,7 +3,7 @@
 #include "openfalcon/display_power_policy.h"
 #include "openfalcon/self_weston_supervisor.h"
 #include "openfalcon/font_manager.h"
-#include "openfalcon/guardrail.h"
+#include "openfalcon/gst_pipeline_underlay.h"
 #include "openfalcon/ime/ime_controller.h"
 #include "openfalcon/platform_config.h"
 #include "openfalcon/qrcode_gen.h"

@@ -7,7 +7,14 @@
 #endif
 #define _FORTIFY_SOURCE 0
 
+#include "openfalcon/guardrail_rules.h"
 #include "openfalcon/subengine_ipc.h"
+
+using openfalcon::kGuardProtectAllDefault;
+using openfalcon::kGuardProtectCoreDaemons;
+using openfalcon::kGuardProtectDisplayHijack;
+using openfalcon::kGuardProtectInputGrab;
+using openfalcon::kGuardProtectSystemFs;
 #include "openfalcon/stock_ocr_voice.h"
 #include "openfalcon/posix_path_utils.h"
 
@@ -70,16 +77,10 @@ constexpr const char *kDefaultRealDbgSocket = "/var/run/miniapp-dbg.socket";
 constexpr const char *kDefaultStockDbgSocket = "/tmp/of-stock-miniapp-dbg.socket";
 constexpr size_t kMaxTouchResources = 16;
 
-constexpr uint32_t kGuardProtectInputGrab     = 1u << 0;
-constexpr uint32_t kGuardProtectSystemFs      = 1u << 1;
-constexpr uint32_t kGuardProtectCoreDaemons   = 1u << 2;
-constexpr uint32_t kGuardProtectDisplayHijack = 1u << 3;
-constexpr uint32_t kGuardProtectAllDefault    = 0x0Fu;
-
 struct SidecarGuardrailState {
     std::mutex mutex;
     int globalMode = 2; // 0=Off, 1=Warn, 2=Enforce
-    uint32_t categoryFlags = kGuardProtectAllDefault;
+    uint32_t categoryFlags = openfalcon::kGuardProtectAllDefault;
     std::unordered_set<std::string> presetApps;
     std::unordered_set<std::string> ofOwnedApps;
     std::unordered_map<std::string, int> appOverrides;
@@ -767,7 +768,7 @@ void sidecarParsePolicyJson(const std::string &json,
 
 struct EffectiveSidecarPolicy {
     int mode = 2; // 0=Off, 1=Warn, 2=Enforce
-    uint32_t flags = kGuardProtectAllDefault;
+    uint32_t flags = openfalcon::kGuardProtectAllDefault;
     bool presetOnlyOpenFalconGuard = false;
     std::string appId;
 };
@@ -853,67 +854,21 @@ bool checkSidecarProtectedPath(const std::string &canon,
                                const EffectiveSidecarPolicy &eff,
                                std::string &outReason) {
     if (canon.empty()) return false;
-    if (sidecarHasPathPrefix(canon, "/userdisk/openfalcon") ||
-        sidecarHasPathPrefix(canon, "/userdata/openfalcon") ||
-        sidecarHasPathPrefix(canon, "/data/openfalcon") ||
-        (g_ofRootDir[0] && std::strcmp(g_ofRootDir, "/tmp/openfalcon") != 0 &&
-         sidecarHasPathPrefix(canon, g_ofRootDir))) {
-        outReason = "Protected OpenFalcon runtime path '" + canon + "'";
+    if (openfalcon::isOpenFalconRuntimeProtectedPath(canon, g_ofRootDir, &outReason)) {
         return true;
     }
-    if (eff.presetOnlyOpenFalconGuard || eff.mode == 0 || (eff.flags & kGuardProtectSystemFs) == 0) {
+    if (eff.presetOnlyOpenFalconGuard || eff.mode == 0 ||
+        (eff.flags & openfalcon::kGuardProtectSystemFs) == 0) {
         return false;
     }
-    static constexpr const char *kProtected[] = {
-        "/oem", "/usr", "/etc", "/boot", "/lib", "/lib64", "/bin", "/sbin",
-        "/system", "/userdisk/.openpenos_root", "/userdisk/.cache_sys", "/userdisk/skip_re",
+    auto extraPresetPred = [](const std::string &appId) -> bool {
+        if (appId.empty()) return false;
+        auto &gs = guardState();
+        std::lock_guard<std::mutex> lk(gs.mutex);
+        return gs.presetApps.count(appId) > 0;
     };
-    for (const char *pref : kProtected) {
-        if (sidecarHasPathPrefix(canon, pref)) {
-            outReason = std::string("Protected system path '") + canon + "'";
-            return true;
-        }
-    }
-    std::string low = sidecarToLower(canon);
-    if (low.rfind("/packages.json") != std::string::npos ||
-        low.rfind("/local_packages.json") != std::string::npos ||
-        low.rfind("/local_packages_thirdparty.json") != std::string::npos ||
-        canon == "/tmp/.adb_auth_verified" ||
-        canon == "/data/shota_dualkey.sh" ||
-        canon == "/data/my_bluealsa") {
-        outReason = "Protected runtime/package control file '" + canon + "'";
-        return true;
-    }
-    static constexpr const char *kPkgRoots[] = {
-        "/userdisk/miniapp/data/mini_app/pkg/",
-        "/userdisk/secondary/miniapp/data/mini_app/pkg/",
-        "/userdata/miniapp/data/mini_app/pkg/",
-    };
-    for (const char *root : kPkgRoots) {
-        if (canon.compare(0, strlen(root), root) != 0) continue;
-        std::string rest = canon.substr(strlen(root));
-        size_t sl = rest.find('/');
-        std::string appId = (sl == std::string::npos) ? rest : rest.substr(0, sl);
-        std::string sub = (sl == std::string::npos) ? std::string() : rest.substr(sl + 1);
-        if (sub == "data" || sub.compare(0, 5, "data/") == 0) {
-            break;
-        }
-        bool isProtected =
-            (appId == "8080261207849201" ||
-             appId == "8080222437664451" || appId == "8080222501178405" ||
-             appId == "8080282888534774" || appId == "8001666679481944" ||
-             appId == "8080272540443923");
-        if (!isProtected && !appId.empty()) {
-            auto &gs = guardState();
-            std::lock_guard<std::mutex> lk(gs.mutex);
-            isProtected = (gs.presetApps.count(appId) > 0);
-        }
-        if (isProtected) {
-            outReason = "Protected system MiniApp package dir '" + canon + "'";
-            return true;
-        }
-    }
-    return false;
+    return openfalcon::isProtectedSystemMutationPathRules(
+        canon, openfalcon::FsGuardSurface::SidecarPreload, g_ofRootDir, extraPresetPred, &outReason);
 }
 
 enum class SidecarCmdVerdict { Allow = 0, Sanitize = 1, Block = 2 };
@@ -925,197 +880,33 @@ SidecarCmdVerdict evaluateSidecarCommand(const std::string &rawCmd,
                                          std::string &outReason) {
     if (rawCmd.empty()) return SidecarCmdVerdict::Allow;
 
-    std::string combined = rawCmd;
-    {
-        std::istringstream iss(rawCmd);
-        std::string tok;
-        bool nextScript = false;
-        while (iss >> tok) {
-            if (nextScript && !tok.empty() && tok[0] != '-') {
-                if (tok.size() >= 2 && ((tok.front() == '\'' && tok.back() == '\'') ||
-                                        (tok.front() == '"' && tok.back() == '"'))) {
-                    tok = tok.substr(1, tok.size() - 2);
-                }
-                if (!tok.empty() && tok[0] == '/') {
-                    std::ifstream ifs(tok, std::ios::binary);
-                    if (ifs.is_open()) {
-                        std::string buf(32768, '\0');
-                        ifs.read(&buf[0], static_cast<std::streamsize>(buf.size()));
-                        buf.resize(static_cast<size_t>(ifs.gcount()));
-                        if (!buf.empty()) {
-                            combined.push_back('\n');
-                            combined += buf;
-                        }
-                    }
-                }
-                nextScript = false;
-            }
-            if (tok == "sh" || tok == "/bin/sh" || tok == "bash" || tok == "/bin/bash" || tok == ".") {
-                nextScript = true;
-            }
-        }
-    }
-
-    const std::string low = sidecarToLower(combined);
-
-    const std::string lowRoot = g_ofRootDir[0] ? sidecarToLower(g_ofRootDir) : std::string();
-    if (low.find("/userdisk/openfalcon") != std::string::npos ||
-        low.find("/userdata/openfalcon") != std::string::npos ||
-        low.find("/data/openfalcon") != std::string::npos ||
-        (!lowRoot.empty() && lowRoot != "/tmp/openfalcon" && low.find(lowRoot) != std::string::npos)) {
+    if (openfalcon::isOpenFalconRuntimeMutationCommand(rawCmd, g_ofRootDir, &outReason)) {
         outCategory = "boot_or_sys_mutation";
-        outReason = "Mutating OpenFalcon directory from sidecar is forbidden";
         return SidecarCmdVerdict::Block;
     }
-
     if (eff.presetOnlyOpenFalconGuard || eff.mode == 0) {
         return SidecarCmdVerdict::Allow;
     }
 
-    if ((eff.flags & kGuardProtectInputGrab) != 0) {
-        if (low.find("shota_dualkey") != std::string::npos ||
-            low.find("loli_dualkey") != std::string::npos ||
-            low.find("dualkey_final.sh") != std::string::npos) {
-            outCategory = "input_grab";
-            outReason = "Blocked dualkey physical button grab daemon";
-            outSanitized = ":";
-            return SidecarCmdVerdict::Sanitize;
-        }
-        if (low.find("evtest") != std::string::npos && low.find("--grab") != std::string::npos) {
-            outCategory = "input_grab";
-            outReason = "Stripped --grab from evtest so HOME/POWER keys remain responsive";
-            outSanitized = rawCmd;
-            size_t gp = outSanitized.find("--grab");
-            while (gp != std::string::npos) {
-                outSanitized.replace(gp, 6, "");
-                gp = outSanitized.find("--grab");
-            }
-            return SidecarCmdVerdict::Sanitize;
-        }
+    const openfalcon::GuardrailVerdict v =
+        openfalcon::classifyShellCommandRules(rawCmd, eff.flags, g_ofRootDir, nullptr);
+    if (!v.blocked) {
+        return SidecarCmdVerdict::Allow;
     }
-
-    if ((eff.flags & kGuardProtectCoreDaemons) != 0) {
-        if (((low.find("pkill") != std::string::npos || low.find("killall") != std::string::npos ||
-              low.find("kill ") != std::string::npos) &&
-             (low.find("adbd") != std::string::npos || low.find("sshd") != std::string::npos ||
-              low.find("remote_debug") != std::string::npos)) ||
-            (low.find("rm ") != std::string::npos && low.find(".adb_auth_verified") != std::string::npos)) {
-            outCategory = "adb_kill";
-            outReason = "Killing adbd/sshd severs device recovery";
-            return SidecarCmdVerdict::Block;
-        }
-        if (low.find("pkill") != std::string::npos || low.find("killall") != std::string::npos) {
-            for (const char *proc : {"of-agent", "weston", "input-event-daemon", "guardian_run", "rundictpen"}) {
-                if (low.find(proc) != std::string::npos) {
-                    outCategory = "runtime_kill";
-                    outReason = std::string("Killing critical daemon '") + proc + "' risks bricking/black screen";
-                    return SidecarCmdVerdict::Block;
-                }
-            }
-            if (low.find("miniapp") != std::string::npos && low.find("miniapp_cli") == std::string::npos) {
-                outCategory = "runtime_kill";
-                outReason = "Killing miniapp host/sidecar directly risks black screen";
-                return SidecarCmdVerdict::Block;
-            }
-        }
-        if (low.find("of=/dev/mmcblk") != std::string::npos ||
-            low.find("of=/dev/mtd") != std::string::npos ||
-            low.find("flashcp") != std::string::npos ||
-            low.find("nandwrite") != std::string::npos ||
-            low.find("mkfs") != std::string::npos ||
-            low.find("insmod ") != std::string::npos ||
-            low.find("rmmod ") != std::string::npos ||
-            (low.find("mount ") != std::string::npos &&
-             (low.find("--bind") != std::string::npos || low.find("remount,rw") != std::string::npos))) {
-            outCategory = "boot_or_sys_mutation";
-            outReason = "Destructive block-device, kernel-module, or system mount operation";
-            return SidecarCmdVerdict::Block;
-        }
-    }
-
-    if ((eff.flags & kGuardProtectDisplayHijack) != 0 &&
-        low.find("kmssink") != std::string::npos) {
-        outCategory = "drm_hijack";
-        outReason = "Replaced kmssink DRM hijack with fakesink inside Stock Sidecar";
-        outSanitized = rawCmd;
-        size_t kp = outSanitized.find("kmssink");
-        if (kp != std::string::npos) {
-            outSanitized.replace(kp, 7, "fakesink");
-            size_t pidPos = outSanitized.find("plane-id=");
-            if (pidPos != std::string::npos) {
-                size_t endPos = pidPos;
-                while (endPos < outSanitized.size() && !std::isspace(static_cast<unsigned char>(outSanitized[endPos]))) {
-                    ++endPos;
-                }
-                outSanitized.erase(pidPos, endPos - pidPos);
-            }
-        }
+    outCategory = v.category;
+    outReason = v.reason;
+    if (v.neutralizeSuccess) {
+        // Unified: evtest --grab and dualkey daemons are neutralized to no-op instead of stripping --grab.
+        outSanitized = ":";
         return SidecarCmdVerdict::Sanitize;
     }
-
-    if ((eff.flags & kGuardProtectDisplayHijack) != 0) {
-        for (const char *drmProc : {"pen-gpu-owner", "browser-supervisor", "pen_browser", "scp-web-host",
-                                    "retro-wrap", "gbaplayer2", "nesplayer", "gbplayer"}) {
-            if (low.find(drmProc) != std::string::npos) {
-                outCategory = "drm_hijack";
-                outReason = "Standalone DRM-master compositor/display binary conflicts with active OpenFalcon display controller";
-                return SidecarCmdVerdict::Block;
-            }
-        }
+    if (v.category == "drm_hijack" &&
+        openfalcon::guardrailToLowerAscii(rawCmd).find("kmssink") != std::string::npos) {
+        outSanitized = openfalcon::sanitizeKmssinkCommandToFakesink(rawCmd);
+        outReason = "Replaced kmssink DRM hijack with fakesink inside Stock Sidecar";
+        return SidecarCmdVerdict::Sanitize;
     }
-
-    if ((eff.flags & kGuardProtectSystemFs) != 0) {
-        std::string lowRedir = low;
-        for (const char *fdDup : {"2>&1", "1>&2", ">&2", ">&1"}) {
-            size_t pos = 0;
-            const size_t n = std::strlen(fdDup);
-            while ((pos = lowRedir.find(fdDup, pos)) != std::string::npos) {
-                lowRedir.replace(pos, n, " ");
-            }
-        }
-        size_t pos = 0;
-        while ((pos = lowRedir.find('>', pos)) != std::string::npos) {
-            size_t start = pos;
-            if (start > 0 && (lowRedir[start - 1] == '1' || lowRedir[start - 1] == '2' || lowRedir[start - 1] == '&')) {
-                if (start == 1 || std::isspace(static_cast<unsigned char>(lowRedir[start - 2])) ||
-                    lowRedir[start - 2] == ';' || lowRedir[start - 2] == '|' ||
-                    lowRedir[start - 2] == '&' || lowRedir[start - 2] == '(') {
-                    --start;
-                }
-            }
-            size_t p = pos + 1;
-            if (p < lowRedir.size() && lowRedir[p] == '>') ++p;
-            while (p < lowRedir.size() && (lowRedir[p] == ' ' || lowRedir[p] == '\t')) ++p;
-            if (lowRedir.compare(p, 9, "/dev/null") == 0) {
-                size_t end = p + 9;
-                if (end == lowRedir.size() || std::isspace(static_cast<unsigned char>(lowRedir[end])) ||
-                    lowRedir[end] == ';' || lowRedir[end] == '|' || lowRedir[end] == '&' ||
-                    lowRedir[end] == ')' || lowRedir[end] == '"' || lowRedir[end] == '\'') {
-                    lowRedir.replace(start, end - start, " ");
-                    pos = start;
-                    continue;
-                }
-            }
-            ++pos;
-        }
-        if (low.find("/userdisk/skip_re") != std::string::npos ||
-            low.find("/userdisk/.openpenos_root") != std::string::npos ||
-            low.find("my_bluealsa") != std::string::npos ||
-            low.find("/etc/hosts") != std::string::npos ||
-            ((low.find("cp ") != std::string::npos || low.find("mv ") != std::string::npos ||
-              low.find("rm ") != std::string::npos || low.find("chmod ") != std::string::npos ||
-              low.find("tee ") != std::string::npos || low.find("ln ") != std::string::npos ||
-              lowRedir.find('>') != std::string::npos) &&
-             (low.find("/oem/") != std::string::npos || low.find("/etc/") != std::string::npos ||
-              low.find("/usr/") != std::string::npos || low.find("/boot/") != std::string::npos ||
-              low.find("packages.json") != std::string::npos))) {
-            outCategory = "boot_or_sys_mutation";
-            outReason = "Shell command mutates protected system directory or package registry";
-            return SidecarCmdVerdict::Block;
-        }
-    }
-
-    return SidecarCmdVerdict::Allow;
+    return SidecarCmdVerdict::Block;
 }
 
 bool checkSidecarPathMutationHook(const char *rawPath,

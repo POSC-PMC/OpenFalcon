@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/power_manager.h"
+#include "openfalcon/device_hal.h"
 #include "openfalcon/platform_config.h"
 
 #include <algorithm>
@@ -40,6 +41,9 @@ PowerManager::~PowerManager() {
 }
 
 int PowerManager::readBacklight() const {
+    if (DeviceHalHub::instance().isInitialized()) {
+        return DeviceHalHub::instance().getBacklightRaw();
+    }
     const auto &hal = activeDeviceProfile().hal;
     int defVal = std::clamp(hal.backlightDefault, 1, std::max(1, hal.backlightMax));
     if (hal.backlightPath.empty()) return defVal;
@@ -52,6 +56,10 @@ int PowerManager::readBacklight() const {
 }
 
 void PowerManager::writeBacklight(int val) {
+    if (DeviceHalHub::instance().isInitialized()) {
+        (void)DeviceHalHub::instance().setBacklightRawTransient(val);
+        return;
+    }
     const auto &hal = activeDeviceProfile().hal;
     if (hal.backlightPath.empty()) return;
     val = std::clamp(val, 0, std::max(1, hal.backlightMax));
@@ -151,7 +159,11 @@ void PowerManager::setBrightness(int level) {
     mDimmed = false;
     mLastActivityMs = nowMonotonicMs();
     if (!mScreenOff) {
-        writeBacklight(mActiveBrightness);
+        if (DeviceHalHub::instance().isInitialized()) {
+            (void)DeviceHalHub::instance().setBacklightRaw(mActiveBrightness);
+        } else {
+            writeBacklight(mActiveBrightness);
+        }
     }
 }
 

@@ -415,6 +415,7 @@ set_source_files_properties(src/ime/pinyin_dict_blob.S PROPERTIES
 # 4. Core runtime sources (platform-agnostic core + runtime JSON DeviceProfile)
 set(OF_PLATFORM_CORE_SRCS
     src/platform/device_profile.cpp
+    src/platform/sys_config_store.cpp
     src/platform/runtime_env.cpp
     src/platform/vfs_storage.cpp
     src/platform/app_manifest.cpp
@@ -438,6 +439,9 @@ set(OF_RUNTIME_SRCS
     ${OF_PLATFORM_CORE_SRCS}
     src/hal/device_hal.cpp
     src/hal/hal_display_power.cpp
+    src/hal/hal_audio_route.cpp
+    src/hal/hal_connectivity.cpp
+    src/hal/hal_input_keys.cpp
     src/hal/host_audio_mixer.cpp
     src/renderer/font_manager.cpp
     src/ime/pinyin_dict_blob.S
@@ -448,14 +452,18 @@ set(OF_RUNTIME_SRCS
     src/runtime/audio_player.cpp
     src/runtime/sfx_mixer.cpp
     src/media/mpv_addon_runner.cpp
+    src/media/gst_pipeline_underlay.cpp
     src/runtime/compat_audit.cpp
-    src/runtime/guardrail.cpp
+    src/runtime/guardrail_rules.cpp
+    src/runtime/guardrail_policy.cpp
+    src/runtime/cmodule_inspector.cpp
     src/runtime/intent_broker.cpp
     src/runtime/media_session.cpp
     src/runtime/notification_center.cpp
     src/runtime/power_manager.cpp
     src/runtime/aid_client.cpp
     src/runtime/vhal.cpp
+    src/runtime/vhal_elf_patcher.cpp
     src/runtime/crash_diagnostics.cpp
     src/runtime/elf_abi_probe.cpp
     src/runtime/subengine_host.cpp
@@ -598,6 +606,7 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
         set(OF_SIDECAR_SRCS
             src/stock_sidecar/stock_sidecar_preload.cpp
             src/stock_sidecar/sidecar_qjs_polyfills.cpp
+            src/runtime/guardrail_rules.cpp
             src/platform/stock_ocr_voice.cpp
             ${OF_COMPAT_SRCS}
         )
@@ -752,7 +761,9 @@ if(NOT CMAKE_CROSSCOMPILING)
         src/abi/jquick_json.cpp
         ${OF_PLATFORM_CORE_SRCS}
         src/runtime/intent_broker.cpp
-        src/runtime/guardrail.cpp
+        src/runtime/guardrail_rules.cpp
+        src/runtime/guardrail_policy.cpp
+        src/media/gst_pipeline_underlay.cpp
     )
     target_compile_options(pkg_security_test PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(pkg_security_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
@@ -784,7 +795,8 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_executable(lifecycle_policy_test
         src/runtime/lifecycle_policy_test.cpp
         ${OF_PLATFORM_CORE_SRCS}
-        src/runtime/guardrail.cpp
+        src/runtime/guardrail_rules.cpp
+        src/runtime/guardrail_policy.cpp
         src/abi/jquick_json.cpp
         src/runtime/intent_broker.cpp
     )
@@ -799,4 +811,37 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_executable(display_power_test
         src/hal/display_power_test.cpp
     )
+    target_link_libraries(display_power_test PRIVATE m)
+
+    # 14. Shared guardrail rules (Host/Sidecar/VHAL parity), multi-session isolation & VHAL caller attribution test
+    add_executable(guardrail_rules_test
+        src/runtime/guardrail_rules_test.cpp
+        ${OF_PLATFORM_CORE_SRCS}
+        src/runtime/guardrail_rules.cpp
+        src/runtime/guardrail_policy.cpp
+        src/runtime/vhal_elf_patcher.cpp
+        src/abi/jquick_json.cpp
+        src/runtime/intent_broker.cpp
+    )
+    target_compile_options(guardrail_rules_test PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(guardrail_rules_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
+    target_link_libraries(guardrail_rules_test PRIVATE JQuickBase quickjs dl pthread m)
+
+    # 15. Headless HAL key state machine, audio curve/headset parsing & HalWindowBridge decoupling test
+    add_executable(hal_input_audio_test
+        src/hal/hal_input_audio_test.cpp
+        src/hal/device_hal.cpp
+        src/hal/hal_display_power.cpp
+        src/hal/hal_audio_route.cpp
+        src/hal/hal_connectivity.cpp
+        src/hal/hal_input_keys.cpp
+        src/hal/host_audio_mixer.cpp
+        ${OF_PLATFORM_CORE_SRCS}
+        src/abi/jquick_json.cpp
+        src/runtime/intent_broker.cpp
+    )
+    target_include_directories(hal_input_audio_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/hal")
+    target_compile_options(hal_input_audio_test PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(hal_input_audio_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
+    target_link_libraries(hal_input_audio_test PRIVATE JQuickBase quickjs dl pthread m)
 endif()

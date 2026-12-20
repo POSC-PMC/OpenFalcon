@@ -3,7 +3,7 @@
 
 #include "wl_gles_renderer.h"
 #include "openfalcon/font_manager.h"
-#include "openfalcon/guardrail.h"
+#include "openfalcon/gst_pipeline_underlay.h"
 #include "openfalcon/platform_config.h"
 #include "openfalcon/richtext.h"
 

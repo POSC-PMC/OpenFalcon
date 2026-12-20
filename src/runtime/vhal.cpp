@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/vhal.h"
+#include "vhal_internal.h"
 #include "../hal/alsa_dyn.h"
 #include "openfalcon/device_hal.h"
 #include "openfalcon/guardrail.h"
@@ -492,11 +493,13 @@ bool isWriteIntentMode(const char *mode) {
     return false;
 }
 
-bool checkFsWriteGuard(const char *rawPath, const char *opName) {
-    if (!rawPath || !rawPath[0] || !isGuardrailEnabled()) return true;
+bool checkFsWriteGuard(const char *rawPath, const char *opName, const std::string &callerAppId) {
+    if (!rawPath || !rawPath[0]) return true;
     if (startsWith(rawPath, "/dev/")) return true; // /dev handled separately (fb0/evdev)
+    const GuardrailMode effMode = effectiveGuardrailModeForApp(callerAppId);
+    if (effMode == GuardrailMode::Off) return true;
     std::string reason;
-    if (!checkFsMutationAllowed(vhalCurrentAppId(), "", opName, rawPath, reason, true)) {
+    if (!checkFsMutationAllowed(callerAppId, "", opName, rawPath, reason, true)) {
         {
             std::lock_guard<std::mutex> lk(g_vhalMutex);
             ++g_vhalFsBlockedCount;
@@ -556,7 +559,6 @@ const std::string &resolvePreferredAlsaControl() {
     static std::once_flag sOnce;
     static std::string sCtrl;
     std::call_once(sOnce, []() {
-        const auto &rf = realLibc();
         const auto &hal = activeDeviceProfile().hal;
         std::vector<std::string> cands;
         if (hal.alsaVolumeControl == "DAC Playback Volume") {
@@ -571,14 +573,11 @@ const std::string &resolvePreferredAlsaControl() {
         if (!hal.alsaFallbackControl.empty()) cands.push_back(hal.alsaFallbackControl);
         cands.emplace_back("Speaker");
         cands.emplace_back("PCM");
-        for (const auto &c : cands) {
-            std::string cmd = "amixer -c " + std::to_string(hal.alsaCard) +
-                              " sget '" + c + "' >/dev/null 2>&1";
-            int rc = rf.system ? rf.system(cmd.c_str()) : -1;
-            if (rc == 0) {
-                sCtrl = c;
-                return;
-            }
+        // In-process AlsaDyn mixer probe (<0.2 ms, zero `amixer` shell forks).
+        std::string probed = probeFirstAvailableAlsaPlaybackControl(hal.alsaCard, cands);
+        if (!probed.empty()) {
+            sCtrl = std::move(probed);
+            return;
         }
         sCtrl = hal.alsaVolumeControl.empty() ? std::string("Master") : hal.alsaVolumeControl;
     });
@@ -594,7 +593,7 @@ struct ShellRewriteResult {
     std::string rewrittenCmd;
 };
 
-ShellRewriteResult evaluateAndAdaptShellCommand(const std::string &rawCmd, const char *opName) {
+ShellRewriteResult evaluateAndAdaptShellCommand(const std::string &rawCmd, const char *opName, const std::string &callerAppId) {
     ShellRewriteResult res;
     if (rawCmd.empty()) return res;
 
@@ -613,11 +612,12 @@ ShellRewriteResult evaluateAndAdaptShellCommand(const std::string &rawCmd, const
         }
     }
 
-    if (isGuardrailEnabled()) {
-        GuardrailVerdict v = classifyShellCommand(work, vhalCurrentAppId());
+    const GuardrailMode effMode = effectiveGuardrailModeForApp(callerAppId);
+    if (effMode != GuardrailMode::Off) {
+        GuardrailVerdict v = classifyShellCommand(work, callerAppId);
         if (v.blocked) {
-            const bool enforcing = isGuardrailEnforcing();
-            recordGuardrailEvent(vhalCurrentAppId(), v.category,
+            const bool enforcing = (effMode == GuardrailMode::Enforce);
+            recordGuardrailEvent(callerAppId, v.category,
                                  std::string("vhal.") + opName,
                                  enforcing ? (v.neutralizeSuccess ? "sanitized" : "blocked") : "warned",
                                  vhalTruncate(v.target.empty() ? work : v.target, 160),
@@ -765,6 +765,7 @@ void *vhal_dlsym(void *handle, const char *symbol) {
 void *vhal_dlopen(const char *filename, int flag) {
     const auto &rf = realLibc();
     if (!rf.dlopen) return nullptr;
+    const void *callerPc = __builtin_return_address(0);
     void *h = rf.dlopen(filename, flag);
     if (g_inVhalHook || !h || !filename || !filename[0]) {
         return h;
@@ -780,7 +781,8 @@ void *vhal_dlopen(const char *filename, int flag) {
         !hasDirPrefix(canon, "/userdisk/openfalcon/compat32-glibc/lib") &&
         canon.find("/compat32-uclibc/lib/") == std::string::npos &&
         canon.find("/compat32-glibc/lib/") == std::string::npos) {
-        installPluginVhalHooks(canon);
+        const std::string ownerAppId = vhalResolveCallerAppId(callerPc);
+        installPluginVhalHooks(canon, ownerAppId);
     }
     return h;
 }
@@ -792,8 +794,9 @@ FILE *vhal_popen(const char *command, const char *type) {
         return rf.popen(command, type);
     }
     ScopedVhalGuard guard;
+    const std::string callerAppId = vhalResolveCallerAppId(__builtin_return_address(0));
     const bool writeMode = (type && type[0] == 'w');
-    ShellRewriteResult r = evaluateAndAdaptShellCommand(command, "popen");
+    ShellRewriteResult r = evaluateAndAdaptShellCommand(command, "popen", callerAppId);
     if (r.blocked) {
         return writeMode ? makeSyntheticPopenWriteSink(r.exitCode)
                          : makeSyntheticPopenReadPipe(r.blockMessage, r.exitCode);
@@ -829,7 +832,8 @@ int vhal_system(const char *command) {
         return rf.system(command);
     }
     ScopedVhalGuard guard;
-    ShellRewriteResult r = evaluateAndAdaptShellCommand(command, "system");
+    const std::string callerAppId = vhalResolveCallerAppId(__builtin_return_address(0));
+    ShellRewriteResult r = evaluateAndAdaptShellCommand(command, "system", callerAppId);
     if (r.blocked) {
         return (r.exitCode & 0xff) << 8;
     }
@@ -840,7 +844,7 @@ int vhal_system(const char *command) {
     return rf.system(execCmd);
 }
 
-int runExecvCommon(bool usePath, const char *file, char *const argv[]) {
+int runExecvCommon(bool usePath, const char *file, char *const argv[], const void *callerPc) {
     const auto &rf = realLibc();
     if (!file || !argv) {
         errno = EINVAL;
@@ -848,13 +852,14 @@ int runExecvCommon(bool usePath, const char *file, char *const argv[]) {
     }
     if (!g_inVhalHook) {
         ScopedVhalGuard guard;
+        const std::string callerAppId = vhalResolveCallerAppId(callerPc);
         std::string joined;
         for (int i = 0; i < 64 && argv[i]; ++i) {
             if (i > 0) joined.push_back(' ');
             joined += argv[i];
         }
         if (joined.empty()) joined = file;
-        ShellRewriteResult r = evaluateAndAdaptShellCommand(joined, "exec");
+        ShellRewriteResult r = evaluateAndAdaptShellCommand(joined, "exec", callerAppId);
         if (r.blocked) {
             errno = EPERM;
             return -1;
@@ -892,7 +897,7 @@ int runExecvCommon(bool usePath, const char *file, char *const argv[]) {
 }
 
 int vhal_execvp(const char *file, char *const argv[]) {
-    return runExecvCommon(true, file, argv);
+    return runExecvCommon(true, file, argv, __builtin_return_address(0));
 }
 
 int vhal_execlp(const char *file, const char *arg, ...) {
@@ -910,7 +915,7 @@ int vhal_execlp(const char *file, const char *arg, ...) {
     } else {
         args.push_back(nullptr);
     }
-    return runExecvCommon(true, file, args.data());
+    return runExecvCommon(true, file, args.data(), __builtin_return_address(0));
 }
 
 int vhal_execl(const char *path, const char *arg, ...) {
@@ -928,7 +933,7 @@ int vhal_execl(const char *path, const char *arg, ...) {
     } else {
         args.push_back(nullptr);
     }
-    return runExecvCommon(false, path, args.data());
+    return runExecvCommon(false, path, args.data(), __builtin_return_address(0));
 }
 
 bool endsWith(const std::string &s, const char *suf) {
@@ -967,7 +972,7 @@ int readSiblingMaxBrightness(const std::string &brightnessPath) {
     return std::max(1, maxV);
 }
 
-int openVirtualEvdevFd(const std::string &rawPath) {
+int openVirtualEvdevFd(const std::string &rawPath, const std::string &ownerAppId) {
     int pfd[2] = {-1, -1};
 #ifdef O_NONBLOCK
     if (::pipe2(pfd, O_NONBLOCK | O_CLOEXEC) != 0) return -1;
@@ -979,7 +984,7 @@ int openVirtualEvdevFd(const std::string &rawPath) {
     VirtualEvdevEntry ent;
     ent.readFd = pfd[0];
     ent.writeFd = pfd[1];
-    ent.ownerAppId = vhalCurrentAppId();
+    ent.ownerAppId = ownerAppId;
     {
         std::lock_guard<std::mutex> lk(g_vhalMutex);
         g_vhalEvdevFds[pfd[0]] = std::move(ent);
@@ -1016,7 +1021,7 @@ bool handleSysfsSemanticWrite(const TrackedSysfsEntry &ent, const void *buf, siz
     return false;
 }
 
-int handleOpenPathCommon(const char *path, int oflag, mode_t mode, bool hasMode, bool isOpen64, int dirfd = -1, bool isOpenAt = false) {
+int handleOpenPathCommon(const char *path, int oflag, mode_t mode, bool hasMode, bool isOpen64, int dirfd = -1, bool isOpenAt = false, const void *callerPc = nullptr) {
     const auto &rf = realLibc();
     auto forwardReal = [&](const char *target) -> int {
         if (isOpenAt && rf.openat) {
@@ -1048,6 +1053,7 @@ int handleOpenPathCommon(const char *path, int oflag, mode_t mode, bool hasMode,
     }
 
     ScopedVhalGuard guard;
+    const std::string callerAppId = vhalResolveCallerAppId(callerPc);
     if (cfgProbe) {
         int cfd = openVirtualMiniappCfgFd();
         if (cfd >= 0) {
@@ -1056,7 +1062,7 @@ int handleOpenPathCommon(const char *path, int oflag, mode_t mode, bool hasMode,
         }
     }
     if (evdevProbe) {
-        int efd = openVirtualEvdevFd(path);
+        int efd = openVirtualEvdevFd(path, callerAppId);
         if (efd >= 0) return efd;
     }
     if (isFbDevicePath(path) && shouldVirtualizeFb0()) {
@@ -1070,7 +1076,7 @@ int handleOpenPathCommon(const char *path, int oflag, mode_t mode, bool hasMode,
             ent.kind = TrackedSysfsKind::Backlight;
             ent.sourcePath = lexPath;
             ent.maxVal = readSiblingMaxBrightness(lexPath);
-            ent.ownerAppId = vhalCurrentAppId();
+            ent.ownerAppId = callerAppId;
             std::lock_guard<std::mutex> lk(g_vhalMutex);
             g_vhalSysfsFds[fd] = std::move(ent);
         }
@@ -1078,7 +1084,7 @@ int handleOpenPathCommon(const char *path, int oflag, mode_t mode, bool hasMode,
     }
 
     if (writeIntent && (!isOpenAt || path[0] == '/') && !ledWrite) {
-        if (!checkFsWriteGuard(path, "open")) {
+        if (!checkFsWriteGuard(path, "open", callerAppId)) {
             errno = EACCES;
             return -1;
         }
@@ -1094,7 +1100,7 @@ int handleOpenPathCommon(const char *path, int oflag, mode_t mode, bool hasMode,
         ent.kind = TrackedSysfsKind::Led;
         ent.sourcePath = lexPath;
         ent.realPath = eff;
-        ent.ownerAppId = vhalCurrentAppId();
+        ent.ownerAppId = callerAppId;
         std::lock_guard<std::mutex> lk(g_vhalMutex);
         g_vhalSysfsFds[ret] = std::move(ent);
     }
@@ -1120,7 +1126,7 @@ int vhal_open(const char *path, int oflag, ...) {
         mode = static_cast<mode_t>(va_arg(ap, unsigned int));
         va_end(ap);
     }
-    return handleOpenPathCommon(path, oflag, mode, hasMode, false);
+    return handleOpenPathCommon(path, oflag, mode, hasMode, false, -1, false, __builtin_return_address(0));
 }
 
 int vhal_open64(const char *path, int oflag, ...) {
@@ -1132,7 +1138,7 @@ int vhal_open64(const char *path, int oflag, ...) {
         mode = static_cast<mode_t>(va_arg(ap, unsigned int));
         va_end(ap);
     }
-    return handleOpenPathCommon(path, oflag, mode, hasMode, true);
+    return handleOpenPathCommon(path, oflag, mode, hasMode, true, -1, false, __builtin_return_address(0));
 }
 
 int vhal_openat(int dirfd, const char *path, int oflag, ...) {
@@ -1144,10 +1150,10 @@ int vhal_openat(int dirfd, const char *path, int oflag, ...) {
         mode = static_cast<mode_t>(va_arg(ap, unsigned int));
         va_end(ap);
     }
-    return handleOpenPathCommon(path, oflag, mode, hasMode, false, dirfd, true);
+    return handleOpenPathCommon(path, oflag, mode, hasMode, false, dirfd, true, __builtin_return_address(0));
 }
 
-FILE *handleFopenCommon(const char *path, const char *mode, bool is64) {
+FILE *handleFopenCommon(const char *path, const char *mode, bool is64, const void *callerPc) {
     const auto &rf = realLibc();
     auto forwardReal = [&](const char *target) -> FILE * {
         if (is64 && rf.fopen64) return rf.fopen64(target, mode);
@@ -1170,6 +1176,7 @@ FILE *handleFopenCommon(const char *path, const char *mode, bool is64) {
     }
 
     ScopedVhalGuard guard;
+    const std::string callerAppId = vhalResolveCallerAppId(callerPc);
     if (cfgProbe) {
         int cfd = openVirtualMiniappCfgFd();
         if (cfd >= 0) {
@@ -1196,14 +1203,14 @@ FILE *handleFopenCommon(const char *path, const char *mode, bool is64) {
             ent.kind = TrackedSysfsKind::Backlight;
             ent.sourcePath = lexPath;
             ent.maxVal = readSiblingMaxBrightness(lexPath);
-            ent.ownerAppId = vhalCurrentAppId();
+            ent.ownerAppId = callerAppId;
             std::lock_guard<std::mutex> lk(g_vhalMutex);
             g_vhalSysfsFiles[fp] = std::move(ent);
         }
         return fp;
     }
 
-    if (writeIntent && !ledWrite && !checkFsWriteGuard(path, "fopen")) {
+    if (writeIntent && !ledWrite && !checkFsWriteGuard(path, "fopen", callerAppId)) {
         errno = EACCES;
         return nullptr;
     }
@@ -1217,7 +1224,7 @@ FILE *handleFopenCommon(const char *path, const char *mode, bool is64) {
         ent.kind = TrackedSysfsKind::Led;
         ent.sourcePath = lexPath;
         ent.realPath = eff;
-        ent.ownerAppId = vhalCurrentAppId();
+        ent.ownerAppId = callerAppId;
         std::lock_guard<std::mutex> lk(g_vhalMutex);
         g_vhalSysfsFiles[ret] = std::move(ent);
     }
@@ -1235,11 +1242,11 @@ FILE *handleFopenCommon(const char *path, const char *mode, bool is64) {
 }
 
 FILE *vhal_fopen(const char *path, const char *mode) {
-    return handleFopenCommon(path, mode, false);
+    return handleFopenCommon(path, mode, false, __builtin_return_address(0));
 }
 
 FILE *vhal_fopen64(const char *path, const char *mode) {
-    return handleFopenCommon(path, mode, true);
+    return handleFopenCommon(path, mode, true, __builtin_return_address(0));
 }
 
 template <typename Fn>
@@ -1530,11 +1537,13 @@ int vhal_ioctl(int fd, unsigned long request, ...) {
     }
 
     if (request == EVIOCGRAB) {
+        const std::string callerAppId = vhalResolveCallerAppId(__builtin_return_address(0));
+        const GuardrailMode effMode = effectiveGuardrailModeForApp(callerAppId);
         int grabFlag = static_cast<int>(reinterpret_cast<uintptr_t>(argPtr));
-        if (grabFlag != 0 && isGuardrailEnabled() &&
+        if (grabFlag != 0 && effMode != GuardrailMode::Off &&
             (guardrailCategoryFlags() & kGuardProtectInputGrab) != 0) {
-            const bool enforcing = isGuardrailEnforcing();
-            recordGuardrailEvent(vhalCurrentAppId(), "input_grab", "vhal.ioctl",
+            const bool enforcing = (effMode == GuardrailMode::Enforce);
+            recordGuardrailEvent(callerAppId, "input_grab", "vhal.ioctl",
                                  enforcing ? "sanitized" : "warned",
                                  "EVIOCGRAB", "Blocked exclusive evdev EVIOCGRAB ioctl");
             recordVhalAudit("ioctl", "EVIOCGRAB", "", enforcing ? "blocked" : "warned", 0);
@@ -1663,55 +1672,63 @@ int vhal_close(int fd) {
 }
 
 // ---------------------------------------------------------------------------
-// Unified ELF GOT/PLT patcher
+// Internal bridge exposed to vhal_elf_patcher.cpp
 // ---------------------------------------------------------------------------
-#if defined(__linux__)
-#if defined(__LP64__) || defined(_LP64) || UINTPTR_MAX == 0xffffffffffffffffULL
-using VhalElfSym  = Elf64_Sym;
-using VhalElfRel  = Elf64_Rel;
-using VhalElfRela = Elf64_Rela;
-using VhalElfDyn  = Elf64_Dyn;
-using VhalElfPhdr = Elf64_Phdr;
-using VhalElfAddr = Elf64_Addr;
-#define VHAL_ELF_R_SYM(i) ELF64_R_SYM(i)
-#else
-using VhalElfSym  = Elf32_Sym;
-using VhalElfRel  = Elf32_Rel;
-using VhalElfRela = Elf32_Rela;
-using VhalElfDyn  = Elf32_Dyn;
-using VhalElfPhdr = Elf32_Phdr;
-using VhalElfAddr = Elf32_Addr;
-#define VHAL_ELF_R_SYM(i) ELF32_R_SYM(i)
-#endif
+} // namespace
 
-struct VhalHookSlotSpec {
-    const char *symName;
-    void *replacement;
-};
+namespace vhal_internal {
+
+std::string resolvePathReal(const std::string &path) {
+    return ::openfalcon::resolvePathReal(path);
+}
+
+bool hasDirPrefix(const std::string &path, const char *prefix) {
+    return ::openfalcon::hasDirPrefix(path, prefix);
+}
+
+std::string inferAppIdFromPluginPath(const std::string &canonPath) {
+    size_t pos = canonPath.find("/pkg/");
+    if (pos != std::string::npos) {
+        size_t start = pos + 5;
+        size_t slash = canonPath.find('/', start);
+        if (slash != std::string::npos && slash > start) {
+            return canonPath.substr(start, slash - start);
+        }
+    }
+    return vhalCurrentAppId();
+}
+
+bool isSubEngineMode() {
+    return g_vhalSubEngineMode.load(std::memory_order_acquire);
+}
+
+void ensureRealLibcLoaded() {
+    (void)realLibc();
+}
 
 const std::vector<VhalHookSlotSpec> &vhalHookTable(bool fsAndOpenOnly) {
     static const std::vector<VhalHookSlotSpec> kFull = {
-        {"dlsym",      reinterpret_cast<void *>(&vhal_dlsym)},
-        {"dlopen",     reinterpret_cast<void *>(&vhal_dlopen)},
-        {"popen",      reinterpret_cast<void *>(&vhal_popen)},
-        {"pclose",     reinterpret_cast<void *>(&vhal_pclose)},
-        {"system",     reinterpret_cast<void *>(&vhal_system)},
-        {"execvp",     reinterpret_cast<void *>(&vhal_execvp)},
-        {"execlp",     reinterpret_cast<void *>(&vhal_execlp)},
-        {"execl",      reinterpret_cast<void *>(&vhal_execl)},
-        {"open",       reinterpret_cast<void *>(&vhal_open)},
-        {"open64",     reinterpret_cast<void *>(&vhal_open64)},
-        {"openat",     reinterpret_cast<void *>(&vhal_openat)},
-        {"fopen",      reinterpret_cast<void *>(&vhal_fopen)},
-        {"fopen64",    reinterpret_cast<void *>(&vhal_fopen64)},
-        {"stat",       reinterpret_cast<void *>(&vhal_stat)},
-        {"__xstat",    reinterpret_cast<void *>(&vhal___xstat)},
-        {"stat64",     reinterpret_cast<void *>(&vhal_stat64)},
-        {"__xstat64",  reinterpret_cast<void *>(&vhal___xstat64)},
-        {"lstat",      reinterpret_cast<void *>(&vhal_lstat)},
-        {"__lxstat",   reinterpret_cast<void *>(&vhal___lxstat)},
-        {"lstat64",    reinterpret_cast<void *>(&vhal_lstat64)},
-        {"__lxstat64", reinterpret_cast<void *>(&vhal___lxstat64)},
+        {"dlsym",        reinterpret_cast<void *>(&vhal_dlsym)},
+        {"dlopen",       reinterpret_cast<void *>(&vhal_dlopen)},
+        {"popen",        reinterpret_cast<void *>(&vhal_popen)},
+        {"pclose",       reinterpret_cast<void *>(&vhal_pclose)},
+        {"system",       reinterpret_cast<void *>(&vhal_system)},
+        {"execvp",       reinterpret_cast<void *>(&vhal_execvp)},
+        {"execlp",       reinterpret_cast<void *>(&vhal_execlp)},
+        {"execl",        reinterpret_cast<void *>(&vhal_execl)},
+        {"open",         reinterpret_cast<void *>(&vhal_open)},
+        {"open64",       reinterpret_cast<void *>(&vhal_open64)},
+        {"openat",       reinterpret_cast<void *>(&vhal_openat)},
+        {"fopen",        reinterpret_cast<void *>(&vhal_fopen)},
+        {"fopen64",      reinterpret_cast<void *>(&vhal_fopen64)},
+        {"stat",         reinterpret_cast<void *>(&vhal_stat)},
+        {"__xstat",      reinterpret_cast<void *>(&vhal___xstat)},
+        {"stat64",       reinterpret_cast<void *>(&vhal_stat64)},
+        {"__xstat64",    reinterpret_cast<void *>(&vhal___xstat64)},
+        {"lstat",        reinterpret_cast<void *>(&vhal_lstat)},
+        {"__lxstat",     reinterpret_cast<void *>(&vhal___lxstat)},
+        {"lstat64",      reinterpret_cast<void *>(&vhal_lstat64)},
+        {"__lxstat64",   reinterpret_cast<void *>(&vhal___lxstat64)},
         {"access",       reinterpret_cast<void *>(&vhal_access)},
         {"ioctl",        reinterpret_cast<void *>(&vhal_ioctl)},
         {"write",        reinterpret_cast<void *>(&vhal_write)},
@@ -1739,137 +1756,7 @@ const std::vector<VhalHookSlotSpec> &vhalHookTable(bool fsAndOpenOnly) {
     return fsAndOpenOnly ? kFsOnly : kFull;
 }
 
-struct VhalGotPatchCtx {
-    std::string targetCanon;
-    std::string targetBase;
-    bool matchSubEngineStdcpp = false;
-    int patchedSlots = 0;
-};
-
-int dlIteratePatchVhalCb(struct dl_phdr_info *info, size_t /*size*/, void *data) {
-    if (!info || !info->dlpi_name || !info->dlpi_name[0] || !data) return 0;
-    auto *pctx = static_cast<VhalGotPatchCtx *>(data);
-
-    std::string curName(info->dlpi_name);
-    std::string curCanon = resolvePathReal(curName);
-    size_t sl = curName.rfind('/');
-    std::string curBase = (sl == std::string::npos) ? curName : curName.substr(sl + 1);
-
-    bool matchedPrimary = (curCanon == pctx->targetCanon || curName == pctx->targetCanon ||
-                           curBase == pctx->targetBase);
-    bool matchedStdcpp = pctx->matchSubEngineStdcpp &&
-                         (curBase == "libstdc++.so.6" || curBase.rfind("libstdc++.so.", 0) == 0);
-    if (!matchedPrimary && !matchedStdcpp) return 0;
-
-    // Never patch shared OS/vendor libs outside third-party apps (except compat32 stdc++ in sub-engine)
-    if (!matchedStdcpp &&
-        (hasDirPrefix(curCanon, "/etc") || hasDirPrefix(curCanon, "/oem") ||
-         hasDirPrefix(curCanon, "/usr") || hasDirPrefix(curCanon, "/lib") ||
-         hasDirPrefix(curCanon, "/lib64"))) {
-        return 0;
-    }
-
-    const VhalElfDyn *dyn = nullptr;
-    for (int i = 0; i < info->dlpi_phnum; ++i) {
-        const VhalElfPhdr &ph = info->dlpi_phdr[i];
-        if (ph.p_type == PT_DYNAMIC) {
-            dyn = reinterpret_cast<const VhalElfDyn *>(info->dlpi_addr + ph.p_vaddr);
-            break;
-        }
-    }
-    if (!dyn) return 0;
-
-    VhalElfAddr strtabAddr = 0;
-    VhalElfAddr symtabAddr = 0;
-    VhalElfAddr jmprelAddr = 0;
-    size_t jmprelSize = 0;
-    VhalElfAddr pltrelType = DT_RELA;
-    VhalElfAddr relaAddr = 0;
-    size_t relaSize = 0;
-    VhalElfAddr relAddr = 0;
-    size_t relSize = 0;
-
-    auto normAddr = [&](VhalElfAddr val) -> VhalElfAddr {
-        if (val == 0) return 0;
-        return (val < info->dlpi_addr) ? (info->dlpi_addr + val) : val;
-    };
-
-    for (const VhalElfDyn *d = dyn; d->d_tag != DT_NULL; ++d) {
-        switch (d->d_tag) {
-            case DT_STRTAB:   strtabAddr = normAddr(d->d_un.d_ptr); break;
-            case DT_SYMTAB:   symtabAddr = normAddr(d->d_un.d_ptr); break;
-            case DT_JMPREL:   jmprelAddr = normAddr(d->d_un.d_ptr); break;
-            case DT_PLTRELSZ: jmprelSize = static_cast<size_t>(d->d_un.d_val); break;
-            case DT_PLTREL:   pltrelType = static_cast<VhalElfAddr>(d->d_un.d_val); break;
-            case DT_RELA:     relaAddr   = normAddr(d->d_un.d_ptr); break;
-            case DT_RELASZ:   relaSize   = static_cast<size_t>(d->d_un.d_val); break;
-            case DT_REL:      relAddr    = normAddr(d->d_un.d_ptr); break;
-            case DT_RELSZ:    relSize    = static_cast<size_t>(d->d_un.d_val); break;
-            default: break;
-        }
-    }
-    if (!strtabAddr || !symtabAddr) return 0;
-
-    const char *strtab = reinterpret_cast<const char *>(strtabAddr);
-    const VhalElfSym *symtab = reinterpret_cast<const VhalElfSym *>(symtabAddr);
-    const long pageSz = ::sysconf(_SC_PAGESIZE);
-    const size_t pageBytes = static_cast<size_t>(pageSz > 0 ? pageSz : 4096);
-    const uintptr_t pageMask = ~(static_cast<uintptr_t>(pageBytes) - 1);
-    const auto &table = vhalHookTable(!matchedPrimary && matchedStdcpp);
-
-    auto patchSlot = [&](VhalElfAddr rOffset, unsigned long rSym) {
-        if (rSym == 0) return;
-        const VhalElfSym &sym = symtab[rSym];
-        const char *sname = strtab + sym.st_name;
-        if (!sname || !sname[0]) return;
-        for (const auto &spec : table) {
-            if (std::strcmp(sname, spec.symName) == 0) {
-                void **slot = reinterpret_cast<void **>(info->dlpi_addr + rOffset);
-                uintptr_t page = reinterpret_cast<uintptr_t>(slot) & pageMask;
-                if (::mprotect(reinterpret_cast<void *>(page), pageBytes,
-                               PROT_READ | PROT_WRITE) == 0) {
-                    *slot = spec.replacement;
-                    ++pctx->patchedSlots;
-                }
-                break;
-            }
-        }
-    };
-
-    if (jmprelAddr && jmprelSize > 0) {
-        if (pltrelType == DT_RELA) {
-            const auto *ents = reinterpret_cast<const VhalElfRela *>(jmprelAddr);
-            size_t cnt = jmprelSize / sizeof(VhalElfRela);
-            for (size_t i = 0; i < cnt; ++i) {
-                patchSlot(ents[i].r_offset, VHAL_ELF_R_SYM(ents[i].r_info));
-            }
-        } else {
-            const auto *ents = reinterpret_cast<const VhalElfRel *>(jmprelAddr);
-            size_t cnt = jmprelSize / sizeof(VhalElfRel);
-            for (size_t i = 0; i < cnt; ++i) {
-                patchSlot(ents[i].r_offset, VHAL_ELF_R_SYM(ents[i].r_info));
-            }
-        }
-    }
-    if (relaAddr && relaSize > 0) {
-        const auto *ents = reinterpret_cast<const VhalElfRela *>(relaAddr);
-        size_t cnt = relaSize / sizeof(VhalElfRela);
-        for (size_t i = 0; i < cnt; ++i) {
-            patchSlot(ents[i].r_offset, VHAL_ELF_R_SYM(ents[i].r_info));
-        }
-    }
-    if (relAddr && relSize > 0) {
-        const auto *ents = reinterpret_cast<const VhalElfRel *>(relAddr);
-        size_t cnt = relSize / sizeof(VhalElfRel);
-        for (size_t i = 0; i < cnt; ++i) {
-            patchSlot(ents[i].r_offset, VHAL_ELF_R_SYM(ents[i].r_info));
-        }
-    }
-    return 0;
-}
-#endif
-
-} // namespace
+} // namespace vhal_internal
 
 void vhalConfigureExternalVfb(int memfd,
                               int width,
@@ -1892,6 +1779,7 @@ void vhalSetSubEngineMode(bool enabled) {
 }
 
 void vhalSetCurrentAppId(const std::string &appId) {
+    vhalResetThreadPluginAppId();
     std::lock_guard<std::mutex> lk(g_vhalMutex);
     g_vhalAppId = appId;
 }
@@ -1962,6 +1850,7 @@ void vhalNotifyLogicalTouch(int phase, int lx, int ly, int screenW, int screenH)
 
 void vhalCleanupForSessionClosing(const std::string &appId) {
     if (appId.empty()) return;
+    vhalClearModuleAddressRangesForApp(appId);
     std::vector<std::string> ledsToReset;
     std::vector<int> evdevWritesToClose;
     {
@@ -2002,38 +1891,6 @@ void vhalCleanupForSessionClosing(const std::string &appId) {
             recordVhalAudit("led_cleanup", ledPath, "0", "virtualized", 0);
         }
     }
-}
-
-void installPluginVhalHooks(const std::string &pluginSoPath) {
-    if (pluginSoPath.empty()) return;
-    std::string canon = resolvePathReal(pluginSoPath);
-    if (canon.empty()) canon = pluginSoPath;
-    if (hasDirPrefix(canon, "/etc/miniapp") || hasDirPrefix(canon, "/oem") ||
-        hasDirPrefix(canon, "/usr/lib")) {
-        return;
-    }
-
-    (void)realLibc();
-
-    bool alreadyHooked = false;
-    {
-        std::lock_guard<std::mutex> lk(g_vhalMutex);
-        alreadyHooked = !g_vhalHookedMods.insert(canon).second;
-    }
-    if (alreadyHooked) return;
-
-#if defined(__linux__)
-    VhalGotPatchCtx ctx;
-    ctx.targetCanon = canon;
-    size_t sl = canon.rfind('/');
-    ctx.targetBase = (sl == std::string::npos) ? canon : canon.substr(sl + 1);
-    ctx.matchSubEngineStdcpp = g_vhalSubEngineMode.load(std::memory_order_acquire);
-    dl_iterate_phdr(dlIteratePatchVhalCb, &ctx);
-    std::fprintf(stderr,
-                 "[OpenFalcon/VHAL] Hooked plugin %s (got_slots=%d, subEngine=%d)\n",
-                 ctx.targetBase.c_str(), ctx.patchedSlots,
-                 ctx.matchSubEngineStdcpp ? 1 : 0);
-#endif
 }
 
 void recordVhalAudit(const std::string &op,

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "openfalcon/guardrail_rules.h"
 #include "openfalcon/pkg_manager.h"
 #include "jquick/jquick_json.h"
 #include "openfalcon/device_identity.h"
@@ -2216,15 +2217,9 @@ bool PackageManager::installAmr(JSContext *parseCtx, const std::string &amrPath,
 std::set<std::string> PackageManager::collectProtectedPackageIds(JSContext *parseCtx) {
     std::lock_guard<std::recursive_mutex> lk(mMutex);
     std::set<std::string> protectedIds = loadSystemPresetAppIds(parseCtx);
-    protectedIds.insert("openpen-home");
-    protectedIds.insert("openfalcon-sysui");
-    protectedIds.insert("openfalcon-video");
-    protectedIds.insert("8080261207849201");
-    protectedIds.insert("8080222437664451");
-    protectedIds.insert("8080222501178405");
-    protectedIds.insert("8080282888534774");
-    protectedIds.insert("8001666679481944");
-    protectedIds.insert("8080272540443923");
+    for (const auto &id : builtinProtectedSystemPackageIds()) {
+        protectedIds.insert(id);
+    }
     const auto all = listInstalledApps(parseCtx, true);
     for (const auto &app : all) {
         if (app.appid.empty()) continue;

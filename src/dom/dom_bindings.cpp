@@ -20,6 +20,7 @@
 #include <deque>
 #include <fcntl.h>
 #include <fstream>
+#include <sstream>
 #include <mutex>
 #include <poll.h>
 #include <signal.h>

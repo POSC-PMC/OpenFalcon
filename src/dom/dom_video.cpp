@@ -18,6 +18,7 @@
 #include <ctime>
 #include <fcntl.h>
 #include <fstream>
+#include <sstream>
 #include <memory>
 #include <mutex>
 #include <poll.h>

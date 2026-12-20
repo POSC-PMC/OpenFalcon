@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "openfalcon/gst_pipeline_underlay.h"
+#include "openfalcon/guardrail_rules.h"
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -33,14 +36,6 @@ enum class AppGuardrailChoice : uint8_t {
     Off = 3,
 };
 
-enum GuardrailCategoryFlags : uint32_t {
-    kGuardProtectInputGrab     = 1u << 0,
-    kGuardProtectSystemFs      = 1u << 1,
-    kGuardProtectCoreDaemons   = 1u << 2,
-    kGuardProtectDisplayHijack = 1u << 3,
-    kGuardProtectAllDefault    = 0x0Fu,
-};
-
 struct AppRuntimeOverride {
     AppEngineChoice engine = AppEngineChoice::Auto;
     AppGuardrailChoice guardrail = AppGuardrailChoice::Inherit;
@@ -70,14 +65,6 @@ struct GuardrailStats {
     uint64_t sanitizedCount = 0;
     uint64_t warnedCount = 0;
     uint64_t reapedGrabCount = 0;
-};
-
-struct GuardrailVerdict {
-    bool blocked = false;
-    bool neutralizeSuccess = false; // Return code=0 empty output instead of failure (e.g. dualkey auto-launch)
-    std::string category;           // input_grab, drm_hijack, adb_kill, runtime_kill, boot_or_sys_mutation
-    std::string target;
-    std::string reason;
 };
 
 extern std::atomic<uint8_t> g_guardrailMode;
@@ -132,9 +119,16 @@ AppEngineChoice resolveEffectiveEngine(const std::string &appId,
                                        bool requires32BitCompat,
                                        bool stockSidecarAvailable);
 GuardrailMode resolveEffectiveGuardrailMode(const std::string &appId);
+// Fast in-memory per-app Guardrail mode resolution (no disk stat() on hot path, immune to foreground global cross-talk).
+GuardrailMode effectiveGuardrailModeForApp(const std::string &appId);
+std::string activeGuardrailAppId();
 void setActiveGuardrailAppContext(const std::string &appId,
                                   GuardrailMode effectiveMode,
                                   uint32_t categoryFlags);
+
+// Decoupled callbacks registered by gst_pipeline_underlay.cpp so policy tests need zero GStreamer/DRM code.
+void setGuardrailVideoBackendSummaryProvider(std::function<std::string()> provider);
+void setGuardrailKmssinkPlaneValidator(KmssinkPlaneValidator validator);
 
 GuardrailStats getGuardrailStats();
 std::vector<GuardrailEventRecord> getRecentGuardrailEvents(size_t maxCount = 16);
@@ -144,31 +138,6 @@ void setCModuleTraceEnabled(bool enabled);
 
 using GuardrailToastCallback = std::function<void(const std::string &message)>;
 void setGuardrailToastCallback(GuardrailToastCallback cb);
-
-// Hardware capability probe: returns true only if kmssink and overlay planeId are valid/safe on this device.
-bool probeDrmOverlayPlane(int planeId);
-
-// Track active compositor window 180-degree flip state (left vs right grip hand) for video virtualization.
-void setActiveWindowRotated180(bool rotated180);
-bool isActiveWindowRotated180();
-
-// Patch third-party plugin ELF GOT/PLT hooks (e.g. VHAL + gst_parse_launch via dlsym) and register media cleanup callbacks.
-void installPluginMediaHooks(const std::string &pluginSoPath);
-void forceReleasePluginMediaPipelines();
-void forceReleasePluginMediaPipelinesForApp(const std::string &appId);
-std::string rewriteGstPipelineForDevice(const std::string &desc);
-
-// Shared BGRx underlay frame bridge when third-party GStreamer pipelines (e.g. shota/loli)
-// run inside an active Wayland compositor without Rockchip bottom-layer waylandsink.
-uint64_t getExternalVideoUnderlaySeq();
-bool lockExternalVideoUnderlayFrame(const uint32_t **outArgb,
-                                    int *outW,
-                                    int *outH,
-                                    int *outStrideBytes,
-                                    uint64_t *outSeq);
-void unlockExternalVideoUnderlayFrame();
-void clearExternalVideoUnderlayFrame();
-void setExternalVideoUnderlayWakeCallback(std::function<void()> cb);
 
 // Classifies a shell command string (and any referenced script file on disk) for hazardous operations.
 GuardrailVerdict classifyShellCommand(const std::string &cmd, const std::string &appId = "");

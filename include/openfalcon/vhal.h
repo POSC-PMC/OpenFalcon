@@ -29,13 +29,17 @@ void vhalSetSubEngineMode(bool enabled);
 void vhalSetCurrentAppId(const std::string &appId);
 std::string vhalCurrentAppId();
 void vhalSetForegroundAppId(const std::string &appId);
+void vhalRegisterModuleAddressRange(uintptr_t start, uintptr_t end, const std::string &appId);
+void vhalClearModuleAddressRangesForApp(const std::string &appId);
+void vhalResetThreadPluginAppId();
+std::string vhalResolveCallerAppId(const void *retAddr);
 void vhalNotifyLogicalTouch(int phase, int lx, int ly, int screenW, int screenH);
 void vhalCleanupForSessionClosing(const std::string &appId);
 
 // Patch third-party plugin ELF GOT/PLT tables for VHAL interception:
 // - Layer 2: popen, pclose, system, execvp, execlp, execl (guardrails + cmd translation)
 // - Layer 3: open, open64, openat, fopen, fopen64, stat*, lstat*, access, ioctl, close, dlopen, dlsym
-void installPluginVhalHooks(const std::string &pluginSoPath);
+void installPluginVhalHooks(const std::string &pluginSoPath, const std::string &ownerAppId = "");
 
 // Intercept GST pipelines from plugin dlsym("gst_parse_launch") lookups.
 void *vhalLookupPluginDlsym(void *handle, const char *symbol);
