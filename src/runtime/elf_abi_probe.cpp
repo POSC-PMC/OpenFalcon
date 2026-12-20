@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "elf_abi_probe.h"
+#include "openfalcon/sidecar_registry.h"
 #include "crash_diagnostics.h"
 #include "openfalcon/platform_config.h"
 
@@ -78,42 +79,7 @@ std::string findFirstExisting(const std::vector<std::string> &candidates) {
 }
 
 std::vector<std::string> resolveExtraLibsDirs() {
-    std::vector<std::string> raw;
-    if (const char *env = std::getenv("OPENFALCON_EXTRA_LIBS_DIR"); env && env[0]) {
-        std::string s(env);
-        size_t pos = 0;
-        while (pos <= s.size()) {
-            size_t colon = s.find(':', pos);
-            std::string item =
-                (colon == std::string::npos) ? s.substr(pos) : s.substr(pos, colon - pos);
-            if (!item.empty()) raw.push_back(std::move(item));
-            if (colon == std::string::npos) break;
-            pos = colon + 1;
-        }
-    }
-    const std::string modDir = runtimeModuleDir();
-    const std::string exeDir = executableDir();
-    if (!modDir.empty()) raw.push_back(modDir + "/../extra-libs");
-    if (!exeDir.empty()) raw.push_back(exeDir + "/../extra-libs");
-    raw.emplace_back("/userdisk/openfalcon/current/extra-libs");
-    raw.emplace_back("/userdata/openfalcon/current/extra-libs");
-    raw.emplace_back("/userdisk/openfalcon/extra-libs");
-    raw.emplace_back("/userdata/openfalcon/extra-libs");
-
-    std::vector<std::string> out;
-    std::unordered_set<std::string> seen;
-    for (const auto &cand : raw) {
-        if (cand.empty() || ::access(cand.c_str(), F_OK) != 0) continue;
-        std::string key = cand;
-        if (char *rp = ::realpath(cand.c_str(), nullptr)) {
-            key.assign(rp);
-            ::free(rp);
-        }
-        if (seen.insert(key).second) {
-            out.push_back(cand);
-        }
-    }
-    return out;
+    return openfalcon::resolveRegisteredExtraLibsDirs(runtimeModuleDir(), executableDir());
 }
 
 void appendColonPathUnique(std::string &colonList, const std::string &dir) {

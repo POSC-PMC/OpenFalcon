@@ -7,6 +7,7 @@ extern "C" {
 
 #include <string>
 
+#pragma GCC visibility push(hidden)
 namespace openfalcon::sidecar_internal {
 
 // Provided by stock_sidecar_preload.cpp
@@ -23,3 +24,4 @@ std::string querySidecarFallbackAppId();
 void ensureStockSidecarJqPolyfills();
 
 } // namespace openfalcon::sidecar_internal
+#pragma GCC visibility pop

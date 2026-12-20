@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/platform_config.h"
+#include "openfalcon/sidecar_registry.h"
 #include "platform_fs_utils.h"
 
 #include <algorithm>
@@ -25,44 +26,7 @@ std::string runtimeDeviceTier(const RuntimePlatformProfile &prof) {
 }
 
 std::string resolveFlutterV1AddonDir() {
-    auto isValidBase = [](const std::string &dir) -> bool {
-        if (dir.empty()) return false;
-        const std::string bin = dir + "/bin/flutter_subengine";
-        const std::string eng = dir + "/lib/libflutter_engine.so";
-        const std::string icu = dir + "/share/icudtl.dat";
-        return ::access(bin.c_str(), X_OK) == 0 &&
-               ::access(eng.c_str(), R_OK) == 0 &&
-               ::access(icu.c_str(), R_OK) == 0;
-    };
-    if (const char *envDir = std::getenv("OPENFALCON_COMPAT_FLUTTER_V1_DIR")) {
-        if (envDir[0] && isValidBase(envDir)) return envDir;
-    }
-    const std::string ofRoot = resolveOpenFalconRootDir();
-    std::vector<std::string> cands = {
-        ofRoot + "/compat-flutter-v1",
-        "/userdisk/openfalcon/compat-flutter-v1",
-        "/userdata/openfalcon/compat-flutter-v1",
-    };
-#if defined(OF_PLATFORM_HOST)
-    cands.push_back("./build/host-flutter-v1-pack");
-    cands.push_back("./openfalcon/build/host-flutter-v1-pack");
-    char exeBuf[512] = {};
-    ssize_t exeLen = ::readlink("/proc/self/exe", exeBuf, sizeof(exeBuf) - 1);
-    if (exeLen > 0) {
-        exeBuf[exeLen] = '\0';
-        std::string exeStr(exeBuf);
-        size_t sl = exeStr.rfind('/');
-        if (sl != std::string::npos) {
-            std::string binDir = exeStr.substr(0, sl);
-            cands.push_back(binDir + "/../host-flutter-v1-pack");
-            cands.push_back(binDir + "/host-flutter-v1-pack");
-        }
-    }
-#endif
-    for (const auto &c : cands) {
-        if (isValidBase(c)) return c;
-    }
-    return {};
+    return resolveRegisteredAddonDir("compat-flutter-v1");
 }
 
 bool isFlutterV1AddonInstalled() {
@@ -70,46 +34,7 @@ bool isFlutterV1AddonInstalled() {
 }
 
 std::string resolveAddonDir(const std::string &addonId) {
-    if (addonId.empty()) return {};
-    if (addonId == "compat-flutter-v1") return resolveFlutterV1AddonDir();
-
-    auto isValidAddon = [&](const std::string &dir) -> bool {
-        if (dir.empty()) return false;
-        if (addonId == "media-mpv-v1") {
-            return (::access((dir + "/lib/libmpv.so.2").c_str(), R_OK) == 0) ||
-                   (::access((dir + "/lib/libmpv.so").c_str(), R_OK) == 0);
-        }
-        return dirExists(dir);
-    };
-
-    std::vector<std::string> cands;
-    if (const char *envDir = std::getenv("OPENFALCON_ADDONS_DIR")) {
-        if (envDir[0]) cands.push_back(std::string(envDir) + "/" + addonId);
-    }
-    cands.push_back(resolveOpenFalconRootDir() + "/addons/" + addonId);
-    cands.push_back("/userdisk/openfalcon/addons/" + addonId);
-    cands.push_back("/userdata/openfalcon/addons/" + addonId);
-    cands.push_back("/usr/share/openfalcon/addons/" + addonId);
-#if defined(OF_PLATFORM_HOST)
-    cands.push_back("./build/addon-" + addonId + "-pack");
-    cands.push_back("./openfalcon/build/addon-" + addonId + "-pack");
-    char exeBuf[512] = {};
-    ssize_t exeLen = ::readlink("/proc/self/exe", exeBuf, sizeof(exeBuf) - 1);
-    if (exeLen > 0) {
-        exeBuf[exeLen] = '\0';
-        std::string exeStr(exeBuf);
-        size_t sl = exeStr.rfind('/');
-        if (sl != std::string::npos) {
-            std::string binDir = exeStr.substr(0, sl);
-            cands.push_back(binDir + "/../addon-" + addonId + "-pack");
-            cands.push_back(binDir + "/addon-" + addonId + "-pack");
-        }
-    }
-#endif
-    for (const auto &c : cands) {
-        if (isValidAddon(c)) return c;
-    }
-    return {};
+    return resolveRegisteredAddonDir(addonId);
 }
 
 bool isMediaMpvV1AddonInstalled() {
@@ -135,22 +60,7 @@ long readDeviceMemTotalKB() {
 }
 
 bool hasHeadlessEglRuntime() {
-    if (const char *envDir = std::getenv("OPENFALCON_GPU_RUNTIME"); envDir && envDir[0]) {
-        const std::string p = std::string(envDir) + "/mali/lib/libEGL.so.1";
-        if (::access(p.c_str(), R_OK) == 0) return true;
-    }
-    static const char *const kEglPaths[] = {
-        "/usr/lib/libEGL.so.1",
-        "/usr/lib/aarch64-linux-gnu/libEGL.so.1",
-        "/usr/lib/x86_64-linux-gnu/libEGL.so.1",
-        "/usr/lib/arm-linux-gnueabihf/libEGL.so.1",
-        "/userdisk/openfalcon/gpu-runtime/mali/lib/libEGL.so.1",
-        "/userdata/openfalcon/gpu-runtime/mali/lib/libEGL.so.1",
-    };
-    for (const char *p : kEglPaths) {
-        if (::access(p, R_OK) == 0) return true;
-    }
-    return false;
+    return resolveGpuRuntimePaths().hasHeadlessEgl;
 }
 
 bool supportsNativeGameV1(const RuntimePlatformProfile &prof) {

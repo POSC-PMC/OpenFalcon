@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "openfalcon/mpv_addon_runner.h"
 #include "openfalcon/platform_config.h"
+#include "openfalcon/sidecar_registry.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -58,43 +59,7 @@ void setSelfOomScoreAdjMpv(int score) {
 }
 
 std::string resolveNamedWorkerBinary(const char *envVar, const char *binName) {
-    std::vector<std::string> cands;
-    if (envVar) {
-        if (const char *envBin = std::getenv(envVar)) {
-            if (envBin[0]) cands.emplace_back(envBin);
-        }
-    }
-    Dl_info dli{};
-    if (::dladdr(reinterpret_cast<const void *>(&isMpvWorkerAvailable), &dli) != 0 && dli.dli_fname) {
-        std::string libPath(dli.dli_fname);
-        size_t sl = libPath.rfind('/');
-        if (sl != std::string::npos) {
-            std::string libDir = libPath.substr(0, sl);
-            cands.push_back(libDir + "/../bin/" + binName);
-            cands.push_back(libDir + "/" + binName);
-        }
-    }
-    char exeBuf[512] = {};
-    ssize_t exeLen = ::readlink("/proc/self/exe", exeBuf, sizeof(exeBuf) - 1);
-    if (exeLen > 0) {
-        exeBuf[exeLen] = '\0';
-        std::string exeStr(exeBuf);
-        size_t sl = exeStr.rfind('/');
-        if (sl != std::string::npos) {
-            std::string binDir = exeStr.substr(0, sl);
-            cands.push_back(binDir + "/" + binName);
-        }
-    }
-    cands.emplace_back(std::string("/userdisk/openfalcon/current/bin/") + binName);
-    cands.emplace_back(std::string("/userdisk/openfalcon/bin/") + binName);
-    cands.emplace_back(std::string("/userdata/openfalcon/current/bin/") + binName);
-    cands.emplace_back(std::string("/usr/bin/") + binName);
-    for (const auto &c : cands) {
-        if (!c.empty() && ::access(c.c_str(), X_OK) == 0) {
-            return c;
-        }
-    }
-    return {};
+    return resolveRuntimeWorkerBinary(envVar, binName);
 }
 
 bool hasFirmwareLibPair(const char *libA, const char *libB) {
@@ -135,39 +100,36 @@ MpvLaunchEnv resolveMpvLaunchEnv() {
         env.workerBin = resolveNamedWorkerBinary("OPENFALCON_MPV_WORKER", "of-mpv-worker");
         if (!env.workerBin.empty()) {
 #if defined(__aarch64__)
-            const std::string mpvDir = resolveAddonDir("media-mpv-v1");
-            const std::string flutterDir = resolveFlutterV1AddonDir();
-            if (!mpvDir.empty() && !flutterDir.empty()) {
-                std::string ldCand = flutterDir + "/lib/ld-linux-aarch64.so.1";
-                if (::access(ldCand.c_str(), X_OK) == 0) {
-                    env.ldLinuxPath = ldCand;
-                    std::vector<std::string> libs;
-                    std::string mpvLib = mpvDir + "/lib";
-                    std::string flutterLib = flutterDir + "/lib";
-                    if (::access(mpvLib.c_str(), F_OK) == 0) libs.push_back(mpvLib);
-                    if (::access(flutterLib.c_str(), F_OK) == 0) libs.push_back(flutterLib);
-                    if (::access("/usr/lib/aarch64-linux-gnu", F_OK) == 0) libs.emplace_back("/usr/lib/aarch64-linux-gnu");
-                    if (::access("/usr/lib", F_OK) == 0) libs.emplace_back("/usr/lib");
-                    std::string fallback = mpvDir + "/lib/fallback";
-                    if (::access(fallback.c_str(), F_OK) == 0) libs.push_back(fallback);
-                    for (size_t i = 0; i < libs.size(); ++i) {
-                        if (i > 0) env.ldLibPath.push_back(':');
-                        env.ldLibPath += libs[i];
-                    }
-                    std::string addonAlsa = mpvDir + "/lib/alsa-lib";
-                    std::string ofshmSo = resolveOfShmAlsaPluginSo({}, {}, addonAlsa);
-                    if (!ofshmSo.empty() &&
-                        buildMergedAlsaPluginDir("/tmp/of-flutter-alsa-plugins", addonAlsa, ofshmSo)) {
-                        env.alsaPluginDir = "/tmp/of-flutter-alsa-plugins";
-                        env.useOfAudioShm = true;
-                    } else if (::access(addonAlsa.c_str(), F_OK) == 0) {
-                        env.alsaPluginDir = addonAlsa;
-                        env.useOfAudioShm =
-                            (::access((addonAlsa + "/libasound_module_pcm_ofshm.so").c_str(), R_OK) == 0);
-                    }
-                    env.valid = true;
-                    return env;
+            const std::string mpvDir = resolveRegisteredAddonDir("media-mpv-v1");
+            const BookwormLoaderPaths bw = resolveBookwormCompatLoader();
+            if (!mpvDir.empty() && bw.valid) {
+                env.ldLinuxPath = bw.ldLinuxPath;
+                std::vector<std::string> libs;
+                std::string mpvLib = mpvDir + "/lib";
+                if (::access(mpvLib.c_str(), F_OK) == 0) libs.push_back(mpvLib);
+                if (::access(bw.libDir.c_str(), F_OK) == 0) libs.push_back(bw.libDir);
+                if (::access("/usr/lib/aarch64-linux-gnu", F_OK) == 0) libs.emplace_back("/usr/lib/aarch64-linux-gnu");
+                if (::access("/usr/lib", F_OK) == 0) libs.emplace_back("/usr/lib");
+                std::string fallback = mpvDir + "/lib/fallback";
+                if (::access(fallback.c_str(), F_OK) == 0) libs.push_back(fallback);
+                for (size_t i = 0; i < libs.size(); ++i) {
+                    if (i > 0) env.ldLibPath.push_back(':');
+                    env.ldLibPath += libs[i];
                 }
+                std::string addonAlsa = mpvDir + "/lib/alsa-lib";
+                std::string ofshmSo = resolveOfShmAlsaPluginSo({}, {}, addonAlsa);
+                const std::string mergedAlsaDir = ensureScopedRuntimeTempDir() + "/of-flutter-alsa-plugins";
+                if (!ofshmSo.empty() &&
+                    buildMergedAlsaPluginDir(mergedAlsaDir, addonAlsa, ofshmSo)) {
+                    env.alsaPluginDir = mergedAlsaDir;
+                    env.useOfAudioShm = true;
+                } else if (::access(addonAlsa.c_str(), F_OK) == 0) {
+                    env.alsaPluginDir = addonAlsa;
+                    env.useOfAudioShm =
+                        (::access((addonAlsa + "/libasound_module_pcm_ofshm.so").c_str(), R_OK) == 0);
+                }
+                env.valid = true;
+                return env;
             }
             // Check system native libmpv as fallback on non-sidecar aarch64
             for (const char *p : {"/usr/lib/aarch64-linux-gnu/libmpv.so.2", "/usr/lib/libmpv.so.2"}) {

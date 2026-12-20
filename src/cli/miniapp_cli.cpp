@@ -104,6 +104,7 @@ void printUsage() {
         "  net-diag                  Inspect runtime/sub-engine network libs, DNS/TLS, sockets, threads & JS errors\n"
         "  profile-diag              Dump effective device profile, capability axes, provenance trace & active env\n"
         "  stock-diag                Inspect stock DAL symbol resolution, guarded buffers & OCR/Voice hook stats\n"
+        "  sidecar-diag              Inspect registered addons/sidecars, StockSidecar residency & plugin scan cache\n"
         "  ime-diag [status|voice-toggle|voice-start|voice-stop|voice-cancel|test-ocr <text>] Inspect/drive IME OCR & voice\n");
 }
 
@@ -437,6 +438,10 @@ int main(int argc, char **argv) {
     } else if (cmd == "stock-diag" || cmd == "stockDiag") {
         method = "GET";
         uri = "/stock-diag";
+        body.clear();
+    } else if (cmd == "sidecar-diag" || cmd == "sidecarDiag") {
+        method = "GET";
+        uri = "/sidecar-diag";
         body.clear();
     } else if (cmd == "ime-diag" || cmd == "imeDiag") {
         method = "POST";

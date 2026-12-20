@@ -592,6 +592,18 @@ bool applyDeviceProfileJsonText(const std::string &txt,
         if (mem["maxImageDecodeHeight"].is_number() && mem["maxImageDecodeHeight"].int_value() > 0) {
             prof.memory.maxImageDecodeHeight = mem["maxImageDecodeHeight"].int_value();
         }
+        if (mem["stockSidecarIdleTimeoutSec"].is_number() && mem["stockSidecarIdleTimeoutSec"].int_value() >= 0) {
+            prof.memory.stockSidecarIdleTimeoutSec = mem["stockSidecarIdleTimeoutSec"].int_value();
+        }
+        if (mem["stockSidecarAbundantMemMB"].is_number() && mem["stockSidecarAbundantMemMB"].int_value() >= 0) {
+            prof.memory.stockSidecarAbundantMemMB = mem["stockSidecarAbundantMemMB"].int_value();
+        }
+        if (mem["stockSidecarPressureMemMB"].is_number() && mem["stockSidecarPressureMemMB"].int_value() >= 0) {
+            prof.memory.stockSidecarPressureMemMB = mem["stockSidecarPressureMemMB"].int_value();
+        }
+        if (mem["stockSidecarCriticalMemMB"].is_number() && mem["stockSidecarCriticalMemMB"].int_value() >= 0) {
+            prof.memory.stockSidecarCriticalMemMB = mem["stockSidecarCriticalMemMB"].int_value();
+        }
     }
 
     const JQuick::Json &cap = j["capabilities"];
@@ -813,7 +825,11 @@ std::string exportEffectiveProfileDiagJson(const RuntimePlatformProfile &prof) {
     out += ",\"memory\":{\"detectedMemTotalKb\":" + std::to_string(prof.detectedMemTotalKb) +
            ",\"jsHeapLimitBytes\":" + std::to_string(prof.memory.jsHeapLimitBytes) +
            ",\"maxIdleBackgroundApps\":" + std::to_string(prof.memory.maxIdleBackgroundApps) +
-           ",\"protectedResidentCount\":" + std::to_string(prof.protectedResidentAppIds.size()) + "}";
+           ",\"protectedResidentCount\":" + std::to_string(prof.protectedResidentAppIds.size()) +
+           ",\"stockSidecarIdleTimeoutSec\":" + std::to_string(prof.memory.stockSidecarIdleTimeoutSec) +
+           ",\"stockSidecarAbundantMemMB\":" + std::to_string(prof.memory.stockSidecarAbundantMemMB) +
+           ",\"stockSidecarPressureMemMB\":" + std::to_string(prof.memory.stockSidecarPressureMemMB) +
+           ",\"stockSidecarCriticalMemMB\":" + std::to_string(prof.memory.stockSidecarCriticalMemMB) + "}";
     out += ",\"quirks\":{\"readOnlyStockFs\":" + std::string(prof.quirks.readOnlyStockFs ? "true" : "false") +
            ",\"useStockFalconSidecar\":" + std::string(prof.quirks.useStockFalconSidecar ? "true" : "false") +
            ",\"westonHandlesSpinRotation\":" + std::string(prof.quirks.westonHandlesSpinRotation ? "true" : "false") +

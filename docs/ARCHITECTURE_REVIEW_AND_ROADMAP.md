@@ -273,6 +273,18 @@
 
 > Host C++ 单测已进一步扩充至 **10 套**（新增 `stock_integration_test`），均由 `scripts/check-all.sh` / `make check` 统一门禁驱动；全部 4 个原厂目标的 `libof_stock_sidecar.so` 均已通过 `readelf -Ws` 验证零 `JS_`/`JQuick` 未定义符号。
 
+### Phase 6（Sidecar 统一注册表、插件缓存、`StockSidecar` 分级驻留与 5 模块拆分）—— 已落地完成
+
+| 主题 | 核心交付 | 新增/重构模块与单测 |
+| :--- | :--- | :--- |
+| **统一 `SidecarRegistry` 与 `addons/<id>` 规范布局** | C++ 与 `of-agent` 统一收口 addon/worker/gpu-runtime/extra-libs 发现与元数据解析（`addon.json`/`addon_meta.json`）；`of-agent` 安装至 `addons/<id>` 并为 `compat32-uclibc`/`compat32-glibc`/`compat-flutter-v1` 维护顶层相对符号链接以兼容硬编码 ELF `PT_INTERP`/`DT_RUNPATH`，同时保留未迁移设备的顶层目录回退 | `include/openfalcon/sidecar_registry.h` (97)、`src/platform/sidecar_registry.cpp` (609)、`openfalcon-hub/crates/of-agent/src/{storage.rs,updater.rs}` |
+| **分级内存驻留 + 覆盖免疫 `StockSidecarCoordinator`** | 消除下拉 `openfalcon-sysui` 即触发硬编码 `<200MB` / `45s` 强杀 `StockSidecar` 的问题：`overlayPinned` 暂停/清零 `hiddenElapsedMs` 并免除常规低内存卸载（仅紧急 OOM 可回收）；按 `DeviceRamTier` + 实时 `MemAvailable` 分级（`High1GPlus` 充足内存 `abundantIdleTimeoutMs=0` 永久热驻留，`Standard512M` 600s/90s/85MB，`Sub256M` 严格遵循低内存铁律 30s/10s/32MB），支持 `keepAlive`/`backStack`、`MemoryPolicyConfig` 与环境变量覆盖；新增 `miniapp_cli sidecar-diag` / `/sidecar-diag` | `src/runtime/stock_sidecar_coordinator.{h,cpp}` (158/333)、`src/runtime/main.cpp` (10,215)、`src/cli/miniapp_cli.cpp` |
+| **单遍缓存 `AppPluginInspector` 与 `subengine_host.h` 瘦身** | 用单遍 `(workspaceDir, mtime)` 缓存、64KB 分块滑窗扫描器替代 3 处重复目录与 32MB 整文件扫描；将 `subengine_host.h` 从 1,526 LOC 压至纯声明 175 LOC，实现迁入 `subengine_host.cpp` | `src/runtime/app_plugin_inspector.{h,cpp}` (60/627)、`src/runtime/subengine_host.{h,cpp}` (175/1,376) |
+| **`src/stock_sidecar/` 5 模块拆分** | 将 5,457 LOC 的 `stock_sidecar_preload.cpp` 按职责拆分为 5 个内聚模块（保持 4 个原厂目标 `libof_stock_sidecar.so` 零 `JS_`/`JQuick` 未定义符号及全部 `LD_PRELOAD` `GLOBAL DEFAULT` 导出） | `sidecar_internal.h` (377)、`stock_sidecar_preload.cpp` (1,583)、`sidecar_wayland_server.cpp` (858)、`sidecar_virtual_drm_fb.cpp` (1,831)、`sidecar_posix_hooks.cpp` (604)、`sidecar_stock_hooks.cpp` (407) |
+| **单测扩充与 P5 实机验证** | 新增 `sidecar_lifecycle_test.cpp` 覆盖 `High1GPlus`/`Standard512M`/`Sub256M`、覆盖免疫、`SidecarRegistry` 双布局与 64KB 跨块边界扫描；实机 P5 (`p5-stock-0.4.3-beta.33-local`) 验证 `memAvailableKB` 177–190 MB 下拉 `openfalcon-sysui` 6s (`overlayPinned: true`, `hiddenElapsedMs: 0`, `hibernateCount: 0`)、返回桌面 6s (`nextHibernateInMs: -1`) 与热恢复同一 `pid: 31951` (`coldSpawnCount: 1`) | `src/runtime/sidecar_lifecycle_test.cpp` (272) |
+
+> Host C++ 单测已扩充至 **11 套**（新增 `sidecar_lifecycle_test`），均由 `scripts/check-all.sh` / `make check` 统一门禁驱动；`p5-stock`+`p5-compat64`、`x7p-stock`、`x5-stock`、`r3-stock`、`compat32-uclibc` 与 `compat-flutter-v1` 全部交叉编译通过。
+
 ### 后续演进建议（按需渐进）
 当后续业务需要改动对应子系统时，再顺势继续拆分：
 - `main.cpp` 中的 `RuntimeHost`（`debug_http_server`、`panel_slide_controller`、`stock_sidecar_manager`、`session_manager`）；

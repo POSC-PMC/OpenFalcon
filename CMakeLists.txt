@@ -422,6 +422,7 @@ set(OF_PLATFORM_CORE_SRCS
     src/platform/runtime_capabilities.cpp
     src/platform/shell_prefs.cpp
     src/platform/edge_gesture.cpp
+    src/platform/sidecar_registry.cpp
     src/platform/mini_json.cpp
     src/platform/elf_got_patcher.cpp
 )
@@ -468,7 +469,9 @@ set(OF_RUNTIME_SRCS
     src/runtime/vhal_elf_patcher.cpp
     src/runtime/crash_diagnostics.cpp
     src/runtime/elf_abi_probe.cpp
+    src/runtime/app_plugin_inspector.cpp
     src/runtime/subengine_host.cpp
+    src/runtime/stock_sidecar_coordinator.cpp
     src/runtime/main.cpp
     ${OF_COMPAT_SRCS}
 )
@@ -608,6 +611,10 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
     if(OF_PLATFORM STREQUAL "youdao_stock")
         set(OF_SIDECAR_SRCS
             src/stock_sidecar/stock_sidecar_preload.cpp
+            src/stock_sidecar/sidecar_wayland_server.cpp
+            src/stock_sidecar/sidecar_virtual_drm_fb.cpp
+            src/stock_sidecar/sidecar_posix_hooks.cpp
+            src/stock_sidecar/sidecar_stock_hooks.cpp
             src/stock_sidecar/sidecar_qjs_polyfills.cpp
             src/runtime/guardrail_rules.cpp
             src/platform/mini_json.cpp
@@ -873,4 +880,22 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_compile_options(stock_integration_test PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(stock_integration_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
     target_link_libraries(stock_integration_test PRIVATE JQuickBase quickjs dl pthread m)
+
+    # 17. Sidecar lifecycle, tiered memory retention, SidecarRegistry & AppPluginInspector
+    add_executable(sidecar_lifecycle_test
+        src/runtime/sidecar_lifecycle_test.cpp
+        src/runtime/app_plugin_inspector.cpp
+        src/runtime/elf_abi_probe.cpp
+        src/runtime/crash_diagnostics.cpp
+        ${OF_PLATFORM_CORE_SRCS}
+        src/abi/jquick_json.cpp
+        src/runtime/intent_broker.cpp
+    )
+    target_compile_definitions(sidecar_lifecycle_test PRIVATE
+        OF_PROFILES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/profiles"
+    )
+    target_include_directories(sidecar_lifecycle_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime")
+    target_compile_options(sidecar_lifecycle_test PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(sidecar_lifecycle_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
+    target_link_libraries(sidecar_lifecycle_test PRIVATE JQuickBase quickjs dl pthread m)
 endif()

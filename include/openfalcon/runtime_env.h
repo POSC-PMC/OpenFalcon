@@ -41,6 +41,8 @@ struct RuntimeEnvConfig {
     std::string videoSinkOverride;
     std::string stockSidecarEnabled;
     std::string stockSidecarMode;
+    std::string stockSidecarIdleSec;
+    std::string stockSidecarPressureMb;
     std::string stockPlatformId;
     std::string stockHomeId;
     std::string stockPanelId;

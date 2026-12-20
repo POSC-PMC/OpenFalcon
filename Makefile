@@ -329,6 +329,7 @@ check:
 	@./build/host/guardrail_rules_test
 	@./build/host/hal_input_audio_test
 	@./build/host/stock_integration_test
+	@./build/host/sidecar_lifecycle_test
 
 clean:
 	rm -rf build

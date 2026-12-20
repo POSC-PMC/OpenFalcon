@@ -137,6 +137,11 @@ struct MemoryPolicyConfig {
     size_t imageCacheMaxBytes = 32ULL * 1024ULL * 1024ULL;
     int maxImageDecodeWidth = 1600;
     int maxImageDecodeHeight = 1200;
+    // Optional StockSidecar residency overrides (-1 = auto-derive from effectiveRamTier()).
+    int stockSidecarIdleTimeoutSec = -1;
+    int stockSidecarAbundantMemMB = -1;
+    int stockSidecarPressureMemMB = -1;
+    int stockSidecarCriticalMemMB = -1;
 };
 
 struct StoragePathsConfig {

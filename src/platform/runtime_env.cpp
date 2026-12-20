@@ -92,6 +92,8 @@ RuntimeEnvConfig readRuntimeEnvSnapshot() {
     c.videoSinkOverride = getEnvStr("OPENFALCON_VIDEO_SINK");
     c.stockSidecarEnabled = getEnvStr("OPENFALCON_STOCK_SIDECAR");
     c.stockSidecarMode = getEnvStr("OPENFALCON_STOCK_SIDECAR_MODE");
+    c.stockSidecarIdleSec = getEnvStr("OPENFALCON_STOCK_SIDECAR_IDLE_SEC");
+    c.stockSidecarPressureMb = getEnvStr("OPENFALCON_STOCK_SIDECAR_PRESSURE_MB");
     c.stockPlatformId = getEnvStr("OPENFALCON_STOCK_PLATFORM_ID");
     c.stockHomeId = getEnvStr("OPENFALCON_STOCK_HOME_ID");
     c.stockPanelId = getEnvStr("OPENFALCON_STOCK_PANEL_ID");

@@ -79,7 +79,10 @@
 
 #include "crash_diagnostics.h"
 #include "elf_abi_probe.h"
+#include "app_plugin_inspector.h"
+#include "openfalcon/sidecar_registry.h"
 #include "subengine_host.h"
+#include "stock_sidecar_coordinator.h"
 
 namespace {
 
@@ -279,68 +282,58 @@ public:
                                            immersiveActive)) {
                 cancelActiveSubEngineTouches(eventTimeMs);
 #if !defined(OF_DISPLAY_SHM_PROXY)
-                if (stockSidecarActive && mStockSidecar && mStockSidecarForwardedDown) {
-                    mStockSidecar->sendTouch(openfalcon::TouchPhase::Cancel, lx, ly, eventTimeMs);
+                if (stockSidecarActive && mStockCoord.sidecar() && mStockCoord.forwardedDown()) {
+                    mStockCoord.sidecar()->sendTouch(openfalcon::TouchPhase::Cancel, lx, ly, eventTimeMs);
                 }
-                mStockSidecarTouchHold = false;
-                mStockSidecarForwardedDown = false;
+                mStockCoord.clearTouchState();
 #endif
                 return;
             }
 #if !defined(OF_DISPLAY_SHM_PROXY)
-            if (stockSidecarActive && mStockSidecar) {
+            if (stockSidecarActive && mStockCoord.sidecar()) {
                 if (pointerSlot > 0) return;
                 const bool trackingPanel = (mBackend && mBackend->isTrackingPanelGesture());
                 if (phase == openfalcon::TouchPhase::Down) {
                     if (trackingPanel) {
-                        mStockSidecarTouchHold = true;
-                        mStockSidecarHoldDownLx = lx;
-                        mStockSidecarHoldDownLy = ly;
-                        mStockSidecarHoldDownMs = eventTimeMs;
-                        mStockSidecarForwardedDown = false;
+                        mStockCoord.setTouchHold(lx, ly, eventTimeMs);
                         return;
                     }
-                    mStockSidecarTouchHold = false;
-                    mStockSidecarForwardedDown = true;
-                    mStockSidecar->sendTouch(phase, lx, ly, eventTimeMs);
+                    mStockCoord.markForwardedDown();
+                    mStockCoord.sidecar()->sendTouch(phase, lx, ly, eventTimeMs);
                     return;
                 }
-                if (mStockSidecarTouchHold) {
+                if (mStockCoord.touchHold()) {
                     if (phase == openfalcon::TouchPhase::Move) {
                         if (trackingPanel) {
                             return;
                         }
-                        mStockSidecarTouchHold = false;
-                        mStockSidecarForwardedDown = true;
-                        mStockSidecar->sendTouch(openfalcon::TouchPhase::Down,
-                                                 mStockSidecarHoldDownLx,
-                                                 mStockSidecarHoldDownLy,
-                                                 mStockSidecarHoldDownMs);
-                        mStockSidecar->sendTouch(phase, lx, ly, eventTimeMs);
+                        mStockCoord.markForwardedDown();
+                        mStockCoord.sidecar()->sendTouch(openfalcon::TouchPhase::Down,
+                                                         mStockCoord.holdDownLx(),
+                                                         mStockCoord.holdDownLy(),
+                                                         mStockCoord.holdDownMs());
+                        mStockCoord.sidecar()->sendTouch(phase, lx, ly, eventTimeMs);
                         return;
                     }
                     if (phase == openfalcon::TouchPhase::Up) {
-                        mStockSidecarTouchHold = false;
-                        mStockSidecarForwardedDown = false;
-                        mStockSidecar->sendTouch(openfalcon::TouchPhase::Down,
-                                                 mStockSidecarHoldDownLx,
-                                                 mStockSidecarHoldDownLy,
-                                                 mStockSidecarHoldDownMs);
-                        mStockSidecar->sendTouch(openfalcon::TouchPhase::Up, lx, ly, eventTimeMs);
+                        mStockCoord.clearTouchState();
+                        mStockCoord.sidecar()->sendTouch(openfalcon::TouchPhase::Down,
+                                                         mStockCoord.holdDownLx(),
+                                                         mStockCoord.holdDownLy(),
+                                                         mStockCoord.holdDownMs());
+                        mStockCoord.sidecar()->sendTouch(openfalcon::TouchPhase::Up, lx, ly, eventTimeMs);
                         return;
                     }
-                    mStockSidecarTouchHold = false;
-                    mStockSidecarForwardedDown = false;
+                    mStockCoord.clearTouchState();
                     return;
                 }
                 if (phase == openfalcon::TouchPhase::Up || phase == openfalcon::TouchPhase::Cancel) {
-                    mStockSidecarForwardedDown = false;
+                    mStockCoord.clearTouchState();
                 }
-                mStockSidecar->sendTouch(phase, lx, ly, eventTimeMs);
+                mStockCoord.sidecar()->sendTouch(phase, lx, ly, eventTimeMs);
                 return;
             }
-            mStockSidecarTouchHold = false;
-            mStockSidecarForwardedDown = false;
+            mStockCoord.clearTouchState();
             if (mSession && mSession->subEngine) {
                 mSubTouchPipe.setViewport(mWindow.logicalWidth(), mWindow.logicalHeight());
                 mSubTouchPipe.setProfile(resolveEffectiveTouchProfile());
@@ -565,10 +558,10 @@ public:
         if (!mIsSubEngine && mProfile.quirks.useStockFalconSidecar) {
             mWindow.setImeVoiceCallback([this](bool cancelOnly) {
                 if (cancelOnly) {
-                    if (mStockSidecar) mStockSidecar->sendVoiceControl(3u /*Cancel*/);
+                    if (mStockCoord.sidecar()) mStockCoord.sidecar()->sendVoiceControl(3u /*Cancel*/);
                 } else {
-                    if ((mStockSidecar || ensureStockSidecarAlive(/*waitFirstFrame=*/false)) && mStockSidecar) {
-                        mStockSidecar->sendVoiceControl(0u /*Toggle*/);
+                    if ((mStockCoord.sidecar() || ensureStockSidecarAlive(/*waitFirstFrame=*/false)) && mStockCoord.sidecar()) {
+                        mStockCoord.sidecar()->sendVoiceControl(0u /*Toggle*/);
                     } else {
                         mWindow.showToast("原厂语音子引擎未就绪", 1800);
                     }
@@ -636,11 +629,9 @@ public:
                             mHomeAppId = homeTarget;
                         }
 #if !defined(OF_DISPLAY_SHM_PROXY)
-                        if (mStockSidecar && homeTarget != mProfile.stockHomeAppId) {
-                            mStockSidecar->sendLifecycleShow(false);
-                            if (mStockSidecarHiddenSinceMs == 0) {
-                                mStockSidecarHiddenSinceMs = monotonicNowMs();
-                            }
+                        if (mStockCoord.sidecar() && homeTarget != mProfile.stockHomeAppId) {
+                            mStockCoord.sidecar()->sendLifecycleShow(false);
+                            mStockCoord.markHiddenIfNeeded(monotonicNowMs());
                         }
 #endif
                         launchApp(homeTarget, "index", /*forceCloseCurrent=*/false, /*recordBackStack=*/false);
@@ -757,8 +748,8 @@ public:
                     if (mSession && mSession->subEngine) {
                         mSession->subEngine->syncRotate180(rotated180);
                     }
-                    if (mStockSidecar && mStockSidecar->checkAlive()) {
-                        mStockSidecar->syncRotate180(rotated180);
+                    if (mStockCoord.sidecar() && mStockCoord.sidecar()->checkAlive()) {
+                        mStockCoord.sidecar()->syncRotate180(rotated180);
                     }
                     mWindow.markDirty();
                 });
@@ -769,8 +760,8 @@ public:
             });
             hal.setWifiToggleHook([this](bool enable) -> bool {
 #if !defined(OF_DISPLAY_SHM_PROXY) && defined(OF_PLATFORM_YOUDAO_STOCK)
-                if (mProfile.quirks.useStockFalconSidecar && mStockSidecar && mStockSidecar->checkAlive()) {
-                    mStockSidecar->sendSyncStockToggle(/*isBluetooth=*/false, enable);
+                if (mProfile.quirks.useStockFalconSidecar && mStockCoord.sidecar() && mStockCoord.sidecar()->checkAlive()) {
+                    mStockCoord.sidecar()->sendSyncStockToggle(/*isBluetooth=*/false, enable);
                 }
 #else
                 (void)enable;
@@ -779,8 +770,8 @@ public:
             });
             hal.setBluetoothToggleHook([this](bool enable) -> bool {
 #if !defined(OF_DISPLAY_SHM_PROXY) && defined(OF_PLATFORM_YOUDAO_STOCK)
-                if (mProfile.quirks.useStockFalconSidecar && mStockSidecar && mStockSidecar->checkAlive()) {
-                    mStockSidecar->sendSyncStockToggle(/*isBluetooth=*/true, enable);
+                if (mProfile.quirks.useStockFalconSidecar && mStockCoord.sidecar() && mStockCoord.sidecar()->checkAlive()) {
+                    mStockCoord.sidecar()->sendSyncStockToggle(/*isBluetooth=*/true, enable);
                 }
 #else
                 (void)enable;
@@ -812,12 +803,13 @@ public:
                                                  const std::string &devName) {
 #if !defined(OF_DISPLAY_SHM_PROXY)
                 if (mProfile.quirks.useStockFalconSidecar) {
-                    mCachedStockAudioRoute.valid = true;
-                    mCachedStockAudioRoute.stockType = stockType;
-                    mCachedStockAudioRoute.btMac = btMac;
-                    mCachedStockAudioRoute.devName = devName;
-                    if (mStockSidecar && mStockSidecar->checkAlive()) {
-                        mStockSidecar->sendSetAudioRoute(static_cast<uint32_t>(stockType), btMac, devName);
+                    auto &car = mStockCoord.cachedAudioRoute();
+                    car.valid = true;
+                    car.stockType = stockType;
+                    car.btMac = btMac;
+                    car.devName = devName;
+                    if (mStockCoord.sidecar() && mStockCoord.sidecar()->checkAlive()) {
+                        mStockCoord.sidecar()->sendSetAudioRoute(static_cast<uint32_t>(stockType), btMac, devName);
                     }
                     return;
                 }
@@ -928,8 +920,7 @@ public:
 #if !defined(OF_DISPLAY_SHM_PROXY)
             const bool stockShell = (openfalcon::loadShellModePref(mProfile) == "stock");
             if (stockShell && !(mSession && mSession->isStockSidecarProxy)) {
-                mStockSidecarPrewarmPending = true;
-                mStockSidecarPrewarmDueMs = monotonicNowMs() + 300;
+                mStockCoord.schedulePrewarm(monotonicNowMs() + 300);
             }
 #endif
             if (!mProfile.topPanelAppId.empty() && mProfile.topPanelAppId != mCurrentAppId &&
@@ -1460,15 +1451,15 @@ public:
         syncPackagesAndNotifyHome();
 #if !defined(OF_DISPLAY_SHM_PROXY)
         if (norm != "stock") {
-            mStockSidecarPrewarmPending = false;
-            if (mStockSidecar && mStockSidecarHiddenSinceMs == 0) {
-                mStockSidecarHiddenSinceMs = monotonicNowMs();
+            mStockCoord.cancelPrewarm();
+            if (mStockCoord.sidecar()) {
+                mStockCoord.markHiddenIfNeeded(monotonicNowMs());
             }
         } else {
-            mStockSidecarHiddenSinceMs = 0;
+            mStockCoord.resetHiddenTimer();
         }
-        if (mStockSidecar) {
-            mStockSidecar->sendSetShellMode(norm == "stock");
+        if (mStockCoord.sidecar()) {
+            mStockCoord.sidecar()->sendSetShellMode(norm == "stock");
         }
 #endif
         if (!mProfile.topPanelAppId.empty() && mProfile.memory.maxIdleBackgroundApps > 0) {
@@ -1514,12 +1505,10 @@ public:
         syncPackagesAndNotifyHome();
 #if !defined(OF_DISPLAY_SHM_PROXY)
         if (activateNow) {
-            mStockSidecarPrewarmPending = false;
-            if (mStockSidecar) {
-                mStockSidecar->sendSetShellMode(false);
-                if (mStockSidecarHiddenSinceMs == 0) {
-                    mStockSidecarHiddenSinceMs = monotonicNowMs();
-                }
+            mStockCoord.cancelPrewarm();
+            if (mStockCoord.sidecar()) {
+                mStockCoord.sidecar()->sendSetShellMode(false);
+                mStockCoord.markHiddenIfNeeded(monotonicNowMs());
             }
         }
 #endif
@@ -1736,10 +1725,7 @@ public:
         }
         openfalcon::forceReleasePluginMediaPipelines();
 #if !defined(OF_DISPLAY_SHM_PROXY)
-        if (mStockSidecar) {
-            mStockSidecar->shutdown();
-            mStockSidecar.reset();
-        }
+        mStockCoord.shutdown();
 #endif
         reapRetiredSessions(true);
         if (mBootstrapLooper.get()) {
@@ -1943,11 +1929,11 @@ public:
             return true;
         }
         if (mSession && mSession->isStockSidecarProxy && appId == mCurrentAppId) {
-            if (mStockSidecar) {
-                mStockSidecar->sendLifecycleShow(true);
-                mStockSidecarHiddenSinceMs = 0;
+            if (mStockCoord.sidecar()) {
+                mStockCoord.sidecar()->sendLifecycleShow(true);
+                mStockCoord.resetHiddenTimer();
                 if (entryPage != "__stock_resumed__" && !entryPage.empty()) {
-                    mStockSidecar->sendLaunchStockApp(
+                    mStockCoord.sidecar()->sendLaunchStockApp(
                         appId, entryPage, (!mProfile.stockHomeAppId.empty() && appId == mProfile.stockHomeAppId),
                         buildStockAppPolicyBits(appId));
                 }
@@ -2036,7 +2022,7 @@ public:
                 mSession->lastActiveMs = monotonicNowMs();
 #if !defined(OF_DISPLAY_SHM_PROXY)
                 if (mSession->isStockSidecarProxy) {
-                    const bool sidecarColdSpawned = !(mStockSidecar && mStockSidecar->checkAlive());
+                    const bool sidecarColdSpawned = !(mStockCoord.sidecar() && mStockCoord.sidecar()->checkAlive());
                     if (!ensureStockSidecarAlive(/*waitFirstFrame=*/true)) {
                         destroySession(std::move(mSession));
                         mRt = nullptr;
@@ -2057,7 +2043,7 @@ public:
                         {
                             std::lock_guard<std::mutex> lk(mControlMutex);
                             mCurrentAppIdCopy = mCurrentAppId;
-                            mActiveSubEnginePid = mStockSidecar->pid();
+                            mActiveSubEnginePid = mStockCoord.sidecar()->pid();
                             mActiveSubEngineSockPath.clear();
                             oldActiveLooper = std::move(mActiveLooper);
                             mActiveLooper = mBootstrapLooper;
@@ -2072,12 +2058,12 @@ public:
                     mSession->domBridge->setForeground(true);
                 mSession->backgroundSinceMs = 0;
                     syncStockSidecarCanvas();
-                    mStockSidecar->sendLifecycleShow(true);
-                    mStockSidecarHiddenSinceMs = 0;
+                    mStockCoord.sidecar()->sendLifecycleShow(true);
+                    mStockCoord.resetHiddenTimer();
                     if (sidecarColdSpawned || entryPage != "__stock_resumed__") {
                         const std::string targetPage =
                             (entryPage == "__stock_resumed__" || entryPage.empty()) ? std::string("index") : entryPage;
-                        mStockSidecar->sendLaunchStockApp(
+                        mStockCoord.sidecar()->sendLaunchStockApp(
                             mCurrentAppId, targetPage,
                             (!mProfile.stockHomeAppId.empty() && mCurrentAppId == mProfile.stockHomeAppId),
                             buildStockAppPolicyBits(mCurrentAppId));
@@ -2089,7 +2075,8 @@ public:
                 if (mSession->subEngine) {
                     if (mSession->subEngine->kind() == SubEngineKind::FlutterV1 ||
                         mSession->subEngine->kind() == SubEngineKind::NativeGameV1) {
-                        (void)hibernateStockSidecar("heavy-subengine-resume", /*forceForHeavySubEngine=*/true);
+                        (void)mStockCoord.evaluateAndMaybeHibernate(
+                            mProfile, monotonicNowMs(), /*heavySubEngineLaunching=*/true, makeStockSidecarDeps());
                         mWindow.trimImageCache();
                     }
                     mRt = nullptr;
@@ -2351,7 +2338,7 @@ public:
                     root->layout.y = 0.0f;
                     root->layout.w = static_cast<float>(mWindow.logicalWidth());
                     root->layout.h = static_cast<float>(mWindow.logicalHeight());
-                    if (cairo_surface_t *surf = mStockSidecar->currentSlotSurface()) {
+                    if (cairo_surface_t *surf = mStockCoord.sidecar()->currentSlotSurface()) {
                         root->canvasSurface = cairo_surface_reference(surf);
                         ++root->canvasGen;
                     }
@@ -2362,7 +2349,7 @@ public:
                     {
                         std::lock_guard<std::mutex> lk(mControlMutex);
                         mCurrentAppIdCopy = appId;
-                        mActiveSubEnginePid = mStockSidecar->pid();
+                        mActiveSubEnginePid = mStockCoord.sidecar()->pid();
                         mActiveSubEngineSockPath.clear();
                         mAppDataDirCache[appId] = dataDir;
                         mAppAliasCache[appId] = appId;
@@ -2374,10 +2361,10 @@ public:
                 JQuick::Looper::setMainLooper(mBootstrapLooper);
                 if (mBackend) mBackend->onActiveDomChanged(mSession->domBridge.get());
                 updateKeepScreenOnState();
-                mStockSidecar->sendLifecycleShow(true);
-                mStockSidecarHiddenSinceMs = 0;
+                mStockCoord.sidecar()->sendLifecycleShow(true);
+                mStockCoord.resetHiddenTimer();
                 if (entryPage != "__stock_resumed__") {
-                    mStockSidecar->sendLaunchStockApp(
+                    mStockCoord.sidecar()->sendLaunchStockApp(
                         appId, entryPage,
                         (!mProfile.stockHomeAppId.empty() && appId == mProfile.stockHomeAppId),
                         buildStockAppPolicyBits(appId));
@@ -2394,7 +2381,7 @@ public:
                 }
                 fprintf(stderr,
                         "[OpenFalcon] Routed '%s' to StockFalcon sidecar (pid=%d) in %lld ms\n",
-                        appId.c_str(), static_cast<int>(mStockSidecar->pid()),
+                        appId.c_str(), static_cast<int>(mStockCoord.sidecar()->pid()),
                         static_cast<long long>(monotonicNowMs() - launchT0Ms));
                 syncImeCaptureState();
                 return true;
@@ -2439,7 +2426,8 @@ public:
                 if (subCand.kind == SubEngineKind::FlutterV1 ||
                     subCand.kind == SubEngineKind::NativeGameV1) {
                     evictIdleUnpinnedHeavySubEngines();
-                    (void)hibernateStockSidecar("heavy-subengine-launch", /*forceForHeavySubEngine=*/true);
+                    (void)mStockCoord.evaluateAndMaybeHibernate(
+                        mProfile, monotonicNowMs(), /*heavySubEngineLaunching=*/true, makeStockSidecarDeps());
                     mWindow.trimImageCache();
                     runGcAcrossAllSessions();
                     trimProcessHeap();
@@ -2881,9 +2869,9 @@ public:
             mWindow.flush();
 
 #if !defined(OF_DISPLAY_SHM_PROXY)
-            if (mStockSidecarPrewarmPending) {
+            if (mStockCoord.prewarmPending()) {
                 now = monotonicNowMs();
-                if (now >= mStockSidecarPrewarmDueMs) {
+                if (now >= mStockCoord.prewarmDueMs()) {
                     fgDom = activeDom();
                     const bool userBusy = mPanelSlide.active ||
                                           (fgDom && (fgDom->isDraggingHorizontalScroller() ||
@@ -2891,13 +2879,12 @@ public:
                                                      fgDom->isDraggingSeekbar() ||
                                                      fgDom->hasActiveAnimation()));
                     if (userBusy) {
-                        mStockSidecarPrewarmDueMs = now + 350;
+                        mStockCoord.schedulePrewarm(now + 350);
                     } else {
-                        mStockSidecarPrewarmPending = false;
+                        mStockCoord.cancelPrewarm();
                         if (ensureStockSidecarAlive(/*waitFirstFrame=*/false) &&
-                            mStockSidecar && !(mSession && mSession->isStockSidecarProxy) &&
-                            mStockSidecarHiddenSinceMs == 0) {
-                            mStockSidecarHiddenSinceMs = now;
+                            mStockCoord.sidecar() && !(mSession && mSession->isStockSidecarProxy)) {
+                            mStockCoord.markHiddenIfNeeded(now);
                         }
                     }
                 }
@@ -2980,20 +2967,12 @@ public:
                 mergeTimeout(std::max<int64_t>(0, mTopPanelPrewarmDueMs - now));
             }
 #if !defined(OF_DISPLAY_SHM_PROXY)
-            if (mStockSidecarPrewarmPending) {
-                mergeTimeout(std::max<int64_t>(0, mStockSidecarPrewarmDueMs - now));
+            if (mStockCoord.prewarmPending()) {
+                mergeTimeout(std::max<int64_t>(0, mStockCoord.prewarmDueMs() - now));
             }
-            if (mStockSidecar && !(mSession && mSession->isStockSidecarProxy) &&
-                !isStockShellModeActive()) {
-                if (mStockSidecarHiddenSinceMs == 0) {
-                    mStockSidecarHiddenSinceMs = now;
-                }
-                const int64_t elapsed = now - mStockSidecarHiddenSinceMs;
-                if (elapsed >= 45000) {
-                    (void)hibernateStockSidecar("openfalcon-shell-idle");
-                } else {
-                    mergeTimeout(45000 - elapsed);
-                }
+            if (mStockCoord.hasSidecar()) {
+                mergeTimeout(mStockCoord.evaluateAndMaybeHibernate(
+                    mProfile, now, /*heavySubEngineLaunching=*/false, makeStockSidecarDeps()));
             }
 #endif
             if (mDeferredLaunchCleanupPending) {
@@ -3056,10 +3035,10 @@ public:
             }
             size_t stockSidecarIdx = pfds.size();
             int stockSidecarFd = -1;
-            if (mStockSidecar) {
-                mStockSidecar->syncRotate180(mWindow.isRotated180());
-                if (mStockSidecar->ipcFd() >= 0) {
-                    stockSidecarFd = mStockSidecar->ipcFd();
+            if (mStockCoord.sidecar()) {
+                mStockCoord.sidecar()->syncRotate180(mWindow.isRotated180());
+                if (mStockCoord.sidecar()->ipcFd() >= 0) {
+                    stockSidecarFd = mStockCoord.sidecar()->ipcFd();
                     pfds.push_back(pollfd{stockSidecarFd, POLLIN, 0});
                 }
             }
@@ -3105,18 +3084,9 @@ public:
                 if (!idleBusy && !mWindow.isDirty() && (idleNow - mLastIdleMemTrimMs) >= 15000) {
                     mLastIdleMemTrimMs = idleNow;
 #if !defined(OF_DISPLAY_SHM_PROXY)
-                    if (mStockSidecar && !(mSession && mSession->isStockSidecarProxy)) {
-                        if (!isStockShellModeActive()) {
-                            if (mStockSidecarHiddenSinceMs == 0) {
-                                mStockSidecarHiddenSinceMs = idleNow;
-                            } else if ((idleNow - mStockSidecarHiddenSinceMs) >= 45000) {
-                                (void)hibernateStockSidecar("openfalcon-shell-idle");
-                            }
-                        }
-                        const long availKb = readMemAvailableKB();
-                        if (mStockSidecar && availKb >= 0 && availKb < 200 * 1024) {
-                            (void)hibernateStockSidecar("idle-low-memory");
-                        }
+                    if (mStockCoord.hasSidecar()) {
+                        (void)mStockCoord.evaluateAndMaybeHibernate(
+                            mProfile, idleNow, /*heavySubEngineLaunching=*/false, makeStockSidecarDeps());
                     }
 #endif
                     bool reapedSvc = pruneIdleHeadlessServiceSessions(idleNow);
@@ -3223,14 +3193,14 @@ public:
                     }
                 }
             }
-            if (mStockSidecar) {
+            if (mStockCoord.sidecar()) {
                 const bool hasStockEv = (stockSidecarFd >= 0 && stockSidecarIdx < pfds.size() &&
                                          (pfds[stockSidecarIdx].revents & (POLLIN | POLLHUP | POLLERR)) != 0);
-                if (hasStockEv || mStockSidecar->hasExited()) {
+                if (hasStockEv || mStockCoord.sidecar()->hasExited()) {
                     bool dirty = false, navReq = false, navForce = false;
                     std::string toastMsg, navApp, navPage;
-                    mStockSidecar->pollEvents(dirty, toastMsg, navReq, navApp, navPage, navForce);
-                    auto aidEvs = mStockSidecar->takePendingAidEvents();
+                    mStockCoord.sidecar()->pollEvents(dirty, toastMsg, navReq, navApp, navPage, navForce);
+                    auto aidEvs = mStockCoord.sidecar()->takePendingAidEvents();
                     if (!aidEvs.empty()) {
                         {
                             std::lock_guard<std::mutex> lk(mControlMutex);
@@ -3274,23 +3244,19 @@ public:
                                 const bool isBgStockDaemon = isBackgroundOrOverlayStockApp(navApp);
                                 const bool withinBgCloseWindow =
                                     !(mSession && mSession->isStockSidecarProxy) &&
-                                    mLastBgStockCloseMs > 0 &&
-                                    (monotonicNowMs() - mLastBgStockCloseMs) < 1500;
+                                    mStockCoord.lastBgStockCloseMs() > 0 &&
+                                    (monotonicNowMs() - mStockCoord.lastBgStockCloseMs()) < 1500;
                                 if ((isBgStockDaemon || withinBgCloseWindow) &&
                                     !(mSession && mSession->isStockSidecarProxy && mCurrentAppId == navApp)) {
-                                    if (!(mSession && mSession->isStockSidecarProxy) && mStockSidecar) {
-                                        mStockSidecar->sendLifecycleShow(false);
-                                        if (mStockSidecarHiddenSinceMs == 0) {
-                                            mStockSidecarHiddenSinceMs = monotonicNowMs();
-                                        }
+                                    if (!(mSession && mSession->isStockSidecarProxy) && mStockCoord.sidecar()) {
+                                        mStockCoord.sidecar()->sendLifecycleShow(false);
+                                        mStockCoord.markHiddenIfNeeded(monotonicNowMs());
                                     }
                                 } else if (!navApp.empty() && shouldCaptureImeOcr()) {
-                                    if (mStockSidecar) {
-                                        mStockSidecar->sendLifecycleShow(false);
-                                        if (mStockSidecarHiddenSinceMs == 0) {
-                                            mStockSidecarHiddenSinceMs = monotonicNowMs();
-                                        }
-                                        mStockSidecar->sendSetImeCapture(true);
+                                    if (mStockCoord.sidecar()) {
+                                        mStockCoord.sidecar()->sendLifecycleShow(false);
+                                        mStockCoord.markHiddenIfNeeded(monotonicNowMs());
+                                        mStockCoord.sidecar()->sendSetImeCapture(true);
                                     }
                                 } else if (!navApp.empty() &&
                                            !(mSession && mSession->isStockSidecarProxy && mCurrentAppId == navApp)) {
@@ -3307,11 +3273,9 @@ public:
                                         mSession && mSession->isStockSidecarProxy &&
                                         mCurrentAppId != mProfile.stockHomeAppId &&
                                         !mAppBackStack.empty() && mAppBackStack.back() != mProfile.stockHomeAppId) {
-                                        if (mStockSidecar) {
-                                            mStockSidecar->sendLifecycleShow(false);
-                                            if (mStockSidecarHiddenSinceMs == 0) {
-                                                mStockSidecarHiddenSinceMs = monotonicNowMs();
-                                            }
+                                        if (mStockCoord.sidecar()) {
+                                            mStockCoord.sidecar()->sendLifecycleShow(false);
+                                            mStockCoord.markHiddenIfNeeded(monotonicNowMs());
                                         }
                                         std::string prevApp = popPreviousAppOrHome();
                                         fprintf(stderr,
@@ -3321,12 +3285,10 @@ public:
                                                   /*forceCloseCurrent=*/true,
                                                   /*recordBackStack=*/false);
                                     } else if (!wantStock) {
-                                        if (mStockSidecar) {
-                                            mStockSidecar->sendCloseStockApp(navApp, true);
-                                            mStockSidecar->sendLifecycleShow(false);
-                                            if (mStockSidecarHiddenSinceMs == 0) {
-                                                mStockSidecarHiddenSinceMs = monotonicNowMs();
-                                            }
+                                        if (mStockCoord.sidecar()) {
+                                            mStockCoord.sidecar()->sendCloseStockApp(navApp, true);
+                                            mStockCoord.sidecar()->sendLifecycleShow(false);
+                                            mStockCoord.markHiddenIfNeeded(monotonicNowMs());
                                         }
                                         launchApp(navApp, "index",
                                                   /*forceCloseCurrent=*/false,
@@ -3353,13 +3315,12 @@ public:
                                 }
                             }
                         }
-                    } else if (mStockSidecar->hasExited()) {
+                    } else if (mStockCoord.sidecar()->hasExited()) {
                         fprintf(stderr, "[OpenFalcon] StockFalcon sidecar exited unexpectedly (status=%d)\n",
-                                mStockSidecar->lastExitStatus());
-                        mStockSidecarHiddenSinceMs = 0;
+                                mStockCoord.sidecar()->lastExitStatus());
+                        mStockCoord.resetHiddenTimer();
                         detachAllStockSidecarSurfaces(/*markNonHomeDestroyed=*/true);
-                        mStockSidecar->shutdown();
-                        mStockSidecar.reset();
+                        mStockCoord.shutdown();
                         if (mSession && mSession->isStockSidecarProxy) {
                             mWindow.showToast("原厂引擎已重启", 2000);
                             launchApp(popPreviousAppOrHome(), "index",
@@ -3371,8 +3332,7 @@ public:
                              mSession->subEngine->kind() == SubEngineKind::NativeGameV1);
                         if (!mIsSubEngine && mProfile.quirks.useStockFalconSidecar &&
                             isStockShellModeActive() && !heavyFg) {
-                            mStockSidecarPrewarmPending = true;
-                            mStockSidecarPrewarmDueMs = monotonicNowMs() + 1500;
+                            mStockCoord.schedulePrewarm(monotonicNowMs() + 1500);
                         }
                     }
                 }
@@ -3881,19 +3841,19 @@ private:
                         const bool wantStock = shouldRouteAppToStockSidecar(changedAppId, info.pkgDir, ofm);
                         if (JsSession *live = findLiveSession(changedAppId)) {
                             if (live->isStockSidecarProxy != wantStock) {
-                                if (live->isStockSidecarProxy && mStockSidecar) {
+                                if (live->isStockSidecarProxy && mStockCoord.sidecar()) {
                                     if (!(mSession && mSession->isStockSidecarProxy)) {
-                                        mLastBgStockCloseMs = monotonicNowMs();
+                                        mStockCoord.noteBgStockClose(monotonicNowMs());
                                     }
-                                    mStockSidecar->sendCloseStockApp(changedAppId, true);
+                                    mStockCoord.sidecar()->sendCloseStockApp(changedAppId, true);
                                 }
                                 stopAppById(changedAppId);
                             }
-                        } else if (!wantStock && mStockSidecar) {
+                        } else if (!wantStock && mStockCoord.sidecar()) {
                             if (!(mSession && mSession->isStockSidecarProxy)) {
-                                mLastBgStockCloseMs = monotonicNowMs();
+                                mStockCoord.noteBgStockClose(monotonicNowMs());
                             }
-                            mStockSidecar->sendCloseStockApp(changedAppId, true);
+                            mStockCoord.sidecar()->sendCloseStockApp(changedAppId, true);
                         }
                     }
                 }
@@ -5132,8 +5092,8 @@ private:
         }
         if (mProfile.quirks.useStockFalconSidecar) {
             postMainCallback([this, action]() {
-                if (ensureStockSidecarAlive(/*waitFirstFrame=*/false) && mStockSidecar) {
-                    mStockSidecar->sendVoiceControl(action);
+                if (ensureStockSidecarAlive(/*waitFirstFrame=*/false) && mStockCoord.sidecar()) {
+                    mStockCoord.sidecar()->sendVoiceControl(action);
                 }
                 mWindow.setImeVoiceState(action == 1u, action == 2u);
             });
@@ -6275,8 +6235,8 @@ private:
             }
 #if !defined(OF_DISPLAY_SHM_PROXY)
             if (mSession && mSession->isStockSidecarProxy) {
-                if (mStockSidecar) {
-                    (void)mStockSidecar->sendNavigateBack();
+                if (mStockCoord.sidecar()) {
+                    (void)mStockCoord.sidecar()->sendNavigateBack();
                 } else {
                     launchApp(popPreviousAppOrHome(), "index", /*forceCloseCurrent=*/true, /*recordBackStack=*/false);
                 }
@@ -6436,11 +6396,9 @@ private:
             if (mWindow.isImeActive()) mWindow.closeIme("", false);
             if (mBackend) mBackend->onSessionClosing(mSession->domBridge.get(), mSession->appId);
             if (mSession->domBridge) mSession->domBridge->setForeground(false);
-            if (mStockSidecar) {
-                mStockSidecar->sendLifecycleShow(false);
-                if (mStockSidecarHiddenSinceMs == 0) {
-                    mStockSidecarHiddenSinceMs = monotonicNowMs();
-                }
+            if (mStockCoord.sidecar()) {
+                mStockCoord.sidecar()->sendLifecycleShow(false);
+                mStockCoord.markHiddenIfNeeded(monotonicNowMs());
             }
             {
                 std::lock_guard<std::mutex> lk(mControlMutex);
@@ -6589,9 +6547,8 @@ private:
         if ((memAvailKb >= 0 && memAvailKb < 220 * 1024) || mProfile.memory.maxIdleBackgroundApps <= 1) {
             evictIdleUnpinnedHeavySubEngines();
         }
-        if (memAvailKb >= 0 && memAvailKb < 200 * 1024) {
-            (void)hibernateStockSidecar("low-memory");
-        }
+        (void)mStockCoord.evaluateAndMaybeHibernate(
+            mProfile, monotonicNowMs(), /*heavySubEngineLaunching=*/false, makeStockSidecarDeps());
 #endif
         const size_t kMaxIdleMiniApps = mProfile.memory.maxIdleBackgroundApps;
         for (;;) {
@@ -6756,16 +6713,16 @@ private:
         if (s->isStockSidecarProxy) {
             {
                 std::lock_guard<std::mutex> lk(mControlMutex);
-                if (mStockSidecar && mActiveSubEnginePid == mStockSidecar->pid()) {
+                if (mStockCoord.sidecar() && mActiveSubEnginePid == mStockCoord.sidecar()->pid()) {
                     mActiveSubEnginePid = 0;
                     mActiveSubEngineSockPath.clear();
                 }
             }
-            if (!skipRemoteClose && mStockSidecar && !s->appId.empty() && s->appId != mProfile.stockHomeAppId) {
+            if (!skipRemoteClose && mStockCoord.sidecar() && !s->appId.empty() && s->appId != mProfile.stockHomeAppId) {
                 if (!(mSession && mSession->isStockSidecarProxy)) {
-                    mLastBgStockCloseMs = monotonicNowMs();
+                    mStockCoord.noteBgStockClose(monotonicNowMs());
                 }
-                mStockSidecar->sendCloseStockApp(s->appId, true);
+                mStockCoord.sidecar()->sendCloseStockApp(s->appId, true);
             }
         }
         if (s->subEngine) {
@@ -7312,6 +7269,40 @@ private:
                    jsonEscapeStr(mProfile.platformId) + "\",\"aidSocketPresent\":" +
                    std::string(::access(openfalcon::AidClient::socketPath().c_str(), F_OK) == 0 ? "true" : "false") +
                    "}";
+#endif
+        }
+
+        if (uri == "/sidecar-diag" || uri == "/sidecarDiag") {
+#if !defined(OF_DISPLAY_SHM_PROXY)
+            std::string out = "{\"ok\":true";
+            out += ",\"stockSidecar\":" + mStockCoord.exportDiagJson(mProfile, monotonicNowMs(), makeStockSidecarDeps());
+            out += ",\"activeSubEngine\":";
+            if (mSession && mSession->subEngine) {
+                out += "{\"appId\":\"" + jsonEscapeStr(mSession->appId) + "\"" +
+                       ",\"kind\":" + std::to_string(static_cast<int>(mSession->subEngine->kind())) +
+                       ",\"pid\":" + std::to_string(static_cast<int>(mSession->subEngine->pid())) +
+                       ",\"alive\":" + (mSession->subEngine->checkAlive() ? "true" : "false") + "}";
+            } else {
+                out += "null";
+            }
+            out += ",\"backgroundSubEngines\":[";
+            bool firstBg = true;
+            for (const auto &bg : mBackgroundSessions) {
+                if (!bg || (!bg->subEngine && !bg->isStockSidecarProxy)) continue;
+                if (!firstBg) out += ",";
+                firstBg = false;
+                out += "{\"appId\":\"" + jsonEscapeStr(bg->appId) + "\"" +
+                       ",\"isStockSidecarProxy\":" + (bg->isStockSidecarProxy ? "true" : "false") +
+                       ",\"hasSubEngine\":" + (bg->subEngine ? "true" : "false") +
+                       ",\"keepAlive\":" + (isUserKeepAlivePinned(bg->appId) ? "true" : "false") + "}";
+            }
+            out += "]";
+            out += ",\"addons\":" + openfalcon::exportRegisteredAddonsDiagJson(mModDir, mExeDir);
+            out += ",\"pluginProfileCache\":" + exportAppPluginCacheDiagJson();
+            out += "}";
+            return out;
+#else
+            return "{\"ok\":true,\"isSubEngine\":true}";
 #endif
         }
 
@@ -7954,19 +7945,19 @@ private:
                             const bool wantStock = shouldRouteAppToStockSidecar(changedAppId, info.pkgDir, ofm);
                             if (JsSession *live = findLiveSession(changedAppId)) {
                                 if (live->isStockSidecarProxy != wantStock) {
-                                    if (live->isStockSidecarProxy && mStockSidecar) {
+                                    if (live->isStockSidecarProxy && mStockCoord.sidecar()) {
                                         if (!(mSession && mSession->isStockSidecarProxy)) {
-                                            mLastBgStockCloseMs = monotonicNowMs();
+                                            mStockCoord.noteBgStockClose(monotonicNowMs());
                                         }
-                                        mStockSidecar->sendCloseStockApp(changedAppId, true);
+                                        mStockCoord.sidecar()->sendCloseStockApp(changedAppId, true);
                                     }
                                     stopAppById(changedAppId);
                                 }
-                            } else if (!wantStock && mStockSidecar) {
+                            } else if (!wantStock && mStockCoord.sidecar()) {
                                 if (!(mSession && mSession->isStockSidecarProxy)) {
-                                    mLastBgStockCloseMs = monotonicNowMs();
+                                    mStockCoord.noteBgStockClose(monotonicNowMs());
                                 }
-                                mStockSidecar->sendCloseStockApp(changedAppId, true);
+                                mStockCoord.sidecar()->sendCloseStockApp(changedAppId, true);
                             }
                         }
                     }
@@ -8649,8 +8640,8 @@ private:
                     uint32_t code = (act == "voice-start") ? 1u : ((act == "voice-stop") ? 2u : 3u);
 #if !defined(OF_DISPLAY_SHM_PROXY)
                     if (mProfile.quirks.useStockFalconSidecar) {
-                        if (ensureStockSidecarAlive(/*waitFirstFrame=*/false) && mStockSidecar) {
-                            mStockSidecar->sendVoiceControl(code);
+                        if (ensureStockSidecarAlive(/*waitFirstFrame=*/false) && mStockCoord.sidecar()) {
+                            mStockCoord.sidecar()->sendVoiceControl(code);
                         }
                         mWindow.setImeVoiceState(code == 1u, code == 2u);
                     } else
@@ -8666,8 +8657,8 @@ private:
                 } else if (act == "test-ocr") {
 #if !defined(OF_DISPLAY_SHM_PROXY)
                     if (mProfile.quirks.useStockFalconSidecar) {
-                        if (ensureStockSidecarAlive(/*waitFirstFrame=*/false) && mStockSidecar) {
-                            mStockSidecar->sendInjectTestOcr(txt);
+                        if (ensureStockSidecarAlive(/*waitFirstFrame=*/false) && mStockCoord.sidecar()) {
+                            mStockCoord.sidecar()->sendInjectTestOcr(txt);
                         }
                     } else
 #endif
@@ -9546,7 +9537,7 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
 #if !defined(OF_DISPLAY_SHM_PROXY)
         if (mProfile.quirks.useStockFalconSidecar) {
             if (want) {
-                const bool sidecarAlive = (mStockSidecar && mStockSidecar->checkAlive());
+                const bool sidecarAlive = (mStockCoord.sidecar() && mStockCoord.sidecar()->checkAlive());
                 const bool heavyFg =
                     mSession && mSession->subEngine &&
                     (mSession->subEngine->kind() == SubEngineKind::FlutterV1 ||
@@ -9558,8 +9549,8 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
                     (void)ensureStockSidecarAlive(/*waitFirstFrame=*/false);
                 }
             }
-            if (mStockSidecar) {
-                mStockSidecar->sendSetImeCapture(want);
+            if (mStockCoord.sidecar()) {
+                mStockCoord.sidecar()->sendSetImeCapture(want);
             }
         }
 #endif
@@ -9620,110 +9611,106 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     bool mTopPanelPrewarmPending = false;
     int64_t mTopPanelPrewarmDueMs = 0;
 #if !defined(OF_DISPLAY_SHM_PROXY)
-    bool ensureStockSidecarAlive(bool waitFirstFrame) {
-        if (mStockSidecar && mStockSidecar->checkAlive()) {
-            if (waitFirstFrame) {
-                (void)mStockSidecar->waitFirstFrameReady(1800);
-            }
+    bool isStockSidecarOverlayPinned() const {
+        if (mPanelSlide.active && mSession && mSession->isStockSidecarProxy) {
             return true;
         }
-        if (mStockSidecar) {
-            mStockSidecar->shutdown();
-            mStockSidecar.reset();
+        if (mWindow.isIntentChooserActive() && mSession && mSession->isStockSidecarProxy) {
+            return true;
         }
-        auto ctrl = std::make_unique<SubEngineHostController>();
-        if (!ctrl->startStockSidecar(mProfile, mModDir, mExeDir,
-                                     mWindow.logicalWidth(), mWindow.logicalHeight(),
-                                     mWindow.isRotated180(), waitFirstFrame)) {
+        if (!mProfile.topPanelAppId.empty() && mCurrentAppId == mProfile.topPanelAppId) {
+            if (JsSession *under = peekUnderlyingSessionForTopPanel()) {
+                if (under->isStockSidecarProxy) return true;
+            }
+            for (auto it = mAppBackStack.rbegin(); it != mAppBackStack.rend(); ++it) {
+                if (!it->empty() && *it != mProfile.topPanelAppId) {
+                    if (JsSession *bg = findLiveSession(*it)) {
+                        if (bg->isStockSidecarProxy) return true;
+                    }
+                    break;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool hasBackStackStockSession() const {
+        for (const auto &bg : mBackgroundSessions) {
+            if (!bg || !bg->isStockSidecarProxy) continue;
+            if (std::find(mAppBackStack.begin(), mAppBackStack.end(), bg->appId) != mAppBackStack.end()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool hasKeepAlivePinnedStockSession() const {
+        if (mSession && mSession->isStockSidecarProxy && isUserKeepAlivePinned(mSession->appId)) {
+            return true;
+        }
+        for (const auto &bg : mBackgroundSessions) {
+            if (bg && bg->isStockSidecarProxy && isUserKeepAlivePinned(bg->appId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    StockSidecarHostDeps makeStockSidecarDeps() {
+        StockSidecarHostDeps d;
+        d.lookupAppIsPreset = [this](const std::string &appId, bool &outIsPreset) {
+            openfalcon::MiniAppInfo info;
+            if (findAppFast(appId, info)) {
+                outIsPreset = info.isSystemPreset || info.isSystem;
+                return true;
+            }
+            outIsPreset = false;
             return false;
-        }
-        mStockSidecar = std::move(ctrl);
-        if (!(mSession && mSession->isStockSidecarProxy)) {
-            mStockSidecarHiddenSinceMs = monotonicNowMs();
-        } else {
-            mStockSidecarHiddenSinceMs = 0;
-        }
-        syncGuardrailPolicyToSidecar();
-        if (mCachedStockAudioRoute.valid) {
-            mStockSidecar->sendSetAudioRoute(
-                static_cast<uint32_t>(mCachedStockAudioRoute.stockType),
-                mCachedStockAudioRoute.btMac,
-                mCachedStockAudioRoute.devName);
-        }
-        if (shouldCaptureImeOcr()) {
-            mStockSidecar->sendSetImeCapture(true);
-        }
-        return true;
+        };
+        d.collectProtectedPackageIds = [this]() -> std::set<std::string> {
+            TempJsParser parser;
+            if (!parser.ctx) return {};
+            return mPkgMgr.collectProtectedPackageIds(parser.ctx);
+        };
+        d.listInstalledAppDirs = [this](bool includeSystem) {
+            std::vector<std::pair<std::string, std::string>> out;
+            TempJsParser parser;
+            if (!parser.ctx) return out;
+            auto allApps = mPkgMgr.listInstalledApps(parser.ctx, true);
+            for (const auto &a : allApps) {
+                if (!includeSystem && (a.isSystemPreset || a.isSystem)) continue;
+                if (a.appid.empty()) continue;
+                out.emplace_back(a.appid, a.pkgDir);
+            }
+            return out;
+        };
+        d.isStockInForeground = [this]() { return mSession && mSession->isStockSidecarProxy; };
+        d.isStockShellMode = [this]() { return isStockShellModeActive(); };
+        d.isOverlayPinned = [this]() { return isStockSidecarOverlayPinned(); };
+        d.isPlayingAudio = [this]() { return isAppPlayingAudio("stock-falcon"); };
+        d.isImeVoiceRecording = [this]() { return mWindow.isImeActive() && mWindow.isImeVoiceRecording(); };
+        d.isImeOcrCapturing = [this]() { return shouldCaptureImeOcr(); };
+        d.hasBackStackStockSession = [this]() { return hasBackStackStockSession(); };
+        d.hasKeepAlivePinnedStockSession = [this]() { return hasKeepAlivePinnedStockSession(); };
+        d.onBeforeHibernateDetach = [this](bool markNonHomeDestroyed) {
+            detachAllStockSidecarSurfaces(markNonHomeDestroyed);
+        };
+        return d;
+    }
+
+    bool ensureStockSidecarAlive(bool waitFirstFrame) {
+        return mStockCoord.ensureAlive(mProfile, mModDir, mExeDir,
+                                       mWindow.logicalWidth(), mWindow.logicalHeight(),
+                                       mWindow.isRotated180(), waitFirstFrame,
+                                       makeStockSidecarDeps());
     }
 
     uint32_t buildStockAppPolicyBits(const std::string &appId) {
-        const auto pol = openfalcon::getRuntimeGuardrailPolicy();
-        const auto ov = openfalcon::getAppRuntimePolicyOverride(appId);
-        const auto effMode = openfalcon::resolveEffectiveGuardrailMode(appId);
-        openfalcon::MiniAppInfo info;
-        bool isPreset = false;
-        if (findAppFast(appId, info)) {
-            isPreset = info.isSystemPreset || info.isSystem;
-        }
-        uint32_t bits = (static_cast<uint32_t>(effMode) & 0xFFu) |
-                        ((pol.categoryFlags & 0xFFu) << 8);
-        if (isPreset) bits |= 0x10000u;
-        if (ov.guardrail != openfalcon::AppGuardrailChoice::Inherit) bits |= 0x20000u;
-        return bits;
+        return mStockCoord.buildAppPolicyBits(appId, makeStockSidecarDeps());
     }
 
     void syncGuardrailPolicyToSidecar() {
-        if (!mStockSidecar || !mStockSidecar->checkAlive()) return;
-        const auto pol = openfalcon::getRuntimeGuardrailPolicy();
-        TempJsParser parser;
-        std::vector<openfalcon::MiniAppInfo> allApps;
-        if (parser.ctx) {
-            allApps = mPkgMgr.listInstalledApps(parser.ctx, true);
-        }
-        std::vector<std::string> protectedList;
-        std::set<std::string> protectedSet;
-        if (parser.ctx) {
-            protectedSet = mPkgMgr.collectProtectedPackageIds(parser.ctx);
-            protectedList.assign(protectedSet.begin(), protectedSet.end());
-            openfalcon::setGuardrailProtectedPackageIds(protectedList);
-        }
-        std::string json = "{\"presets\":[";
-        bool firstP = true;
-        for (const auto &pid : protectedSet) {
-            std::string entry = (firstP ? std::string("") : std::string(",")) + "\"" + jsonEscapeStr(pid) + "\"";
-            if (json.size() + entry.size() > 1400) break;
-            json += entry;
-            firstP = false;
-        }
-        json += "],\"ofApps\":[";
-        bool firstOf = true;
-        for (const auto &a : allApps) {
-            if (a.isSystemPreset || a.isSystem || a.appid.empty()) continue;
-            auto ofm = openfalcon::parseAppOpenFalconManifest(a.pkgDir);
-            if (!shouldRouteAppToStockSidecar(a.appid, a.pkgDir, ofm)) {
-                std::string entry = (firstOf ? std::string("") : std::string(",")) +
-                                    "\"" + jsonEscapeStr(a.appid) + "\"";
-                if (json.size() + entry.size() > 1800) break;
-                json += entry;
-                firstOf = false;
-            }
-        }
-        json += "],\"overrides\":{";
-        bool firstO = true;
-        for (const auto &kv : pol.perApp) {
-            if (kv.second.guardrail == openfalcon::AppGuardrailChoice::Inherit) continue;
-            int mv = 2;
-            if (kv.second.guardrail == openfalcon::AppGuardrailChoice::Off) mv = 0;
-            else if (kv.second.guardrail == openfalcon::AppGuardrailChoice::Warn) mv = 1;
-            std::string entry = (firstO ? std::string("") : std::string(",")) +
-                                "\"" + jsonEscapeStr(kv.first) + "\":" + std::to_string(mv);
-            if (json.size() + entry.size() > 1920) break;
-            json += entry;
-            firstO = false;
-        }
-        json += "}}";
-        (void)mStockSidecar->sendSetGuardrailPolicy(
-            static_cast<uint32_t>(pol.globalMode), pol.categoryFlags, json);
+        mStockCoord.syncGuardrailPolicy(mProfile, makeStockSidecarDeps());
     }
 
     bool detectExclusiveDrmConflict(const std::string &appId,
@@ -9732,183 +9719,25 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
                                     const openfalcon::AppOpenFalconManifest &ofManifest,
                                     std::string &outTitle,
                                     std::string &outDetail) const {
-        if (mIsSubEngine || workspaceDir.empty()) return false;
-#if !defined(OF_DISPLAY_KMS)
-        if (!mProfile.quirks.useStockFalconSidecar) return false;
-#endif
-        if (openfalcon::resolveEffectiveGuardrailMode(appId) != openfalcon::GuardrailMode::Enforce) {
-            return false;
-        }
-        bool isDrmTakeover = ofManifest.hasPermission("drm.exclusive");
-        if (!isDrmTakeover) {
-            for (const auto &cap : ofManifest.requiresCapabilities) {
-                if (cap == "drm.exclusive" || cap == "display.exclusive") {
-                    isDrmTakeover = true;
-                    break;
-                }
-            }
-        }
-        if (!isDrmTakeover) {
-            isDrmTakeover =
-                (::access((workspaceDir + "/assets/browser-runtime/browser-supervisor").c_str(), F_OK) == 0) ||
-                (::access((workspaceDir + "/assets/browser-runtime/pen_browser").c_str(), F_OK) == 0) ||
-                (::access((workspaceDir + "/assets/scp-web-host").c_str(), F_OK) == 0) ||
-                (::access((workspaceDir + "/assets/bin/retro-wrap").c_str(), F_OK) == 0) ||
-                (::access((workspaceDir + "/assets/bin/gbaplayer2").c_str(), F_OK) == 0);
-        }
-        if (!isDrmTakeover) {
-            static std::mutex sDrmScanMu;
-            static std::unordered_map<std::string, bool> sDrmScanCache;
-            {
-                std::lock_guard<std::mutex> lk(sDrmScanMu);
-                auto it = sDrmScanCache.find(workspaceDir);
-                if (it != sDrmScanCache.end()) {
-                    isDrmTakeover = it->second;
-                    goto drm_scan_done;
-                }
-            }
-            {
-                auto elfContainsDrmTakeover = [](const std::string &path) -> bool {
-                    struct stat st{};
-                    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
-                        st.st_size < 64 || st.st_size > 32 * 1024 * 1024 ||
-                        ::access(path.c_str(), X_OK) != 0) {
-                        return false;
-                    }
-                    std::ifstream ifs(path, std::ios::binary);
-                    if (!ifs.is_open()) return false;
-                    char hdr[4] = {};
-                    ifs.read(hdr, 4);
-                    if (ifs.gcount() != 4 || hdr[0] != 0x7F || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F') {
-                        return false;
-                    }
-                    ifs.seekg(0, std::ios::beg);
-                    std::string buf((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-                    return buf.find("drmModeSetCrtc") != std::string::npos ||
-                           buf.find("drmModeAtomicCommit") != std::string::npos ||
-                           buf.find("libweston-") != std::string::npos;
-                };
-                const std::string assetsDir = workspaceDir + "/assets";
-                if (DIR *d0 = ::opendir(assetsDir.c_str())) {
-                    struct dirent *e0 = nullptr;
-                    while (!isDrmTakeover && (e0 = ::readdir(d0)) != nullptr) {
-                        if (e0->d_name[0] == '.') continue;
-                        std::string p0 = assetsDir + "/" + e0->d_name;
-                        struct stat s0{};
-                        if (::stat(p0.c_str(), &s0) != 0) continue;
-                        if (S_ISREG(s0.st_mode)) {
-                            if (elfContainsDrmTakeover(p0)) isDrmTakeover = true;
-                        } else if (S_ISDIR(s0.st_mode)) {
-                            if (DIR *d1 = ::opendir(p0.c_str())) {
-                                struct dirent *e1 = nullptr;
-                                while (!isDrmTakeover && (e1 = ::readdir(d1)) != nullptr) {
-                                    if (e1->d_name[0] == '.') continue;
-                                    if (elfContainsDrmTakeover(p0 + "/" + e1->d_name)) isDrmTakeover = true;
-                                }
-                                ::closedir(d1);
-                            }
-                        }
-                    }
-                    ::closedir(d0);
-                }
-                std::lock_guard<std::mutex> lk(sDrmScanMu);
-                sDrmScanCache[workspaceDir] = isDrmTakeover;
-            }
-        }
-    drm_scan_done:
-        if (!isDrmTakeover) return false;
-        outTitle = "独占屏幕应用需在原厂系统运行";
-        outDetail = "「" + appNameForUi + "」自带独立 DRM/Weston 显示进程，需要独占 " +
-                    mProfile.display.drmDevice + "，与 OpenFalcon 合成器冲突。请在 OpenFalcon Hub 切回原厂系统后运行。";
-        return true;
+        return mStockCoord.detectExclusiveDrmConflict(
+            mProfile, mIsSubEngine, appId, workspaceDir, appNameForUi, ofManifest, outTitle, outDetail);
     }
 
     bool shouldRouteAppToStockSidecar(const std::string &appId,
                                       const std::string &workspaceDir,
                                       const openfalcon::AppOpenFalconManifest &ofManifest) {
-        if (!mProfile.quirks.useStockFalconSidecar || mIsSubEngine || appId.empty()) return false;
-        const bool isOfExclusive =
-            (appId == "openpen-home" || appId == "openfalcon-sysui" || appId == "openfalcon-video" ||
-             appId == "8080261207849201" ||
-             workspaceDir.find("/openfalcon/") != std::string::npos ||
-             !ofManifest.runtime.empty() ||
-             openfalcon::isOpenFalconExclusiveManifest(appId, workspaceDir) ||
-             ::access((workspaceDir + "/of_app/app.js").c_str(), R_OK) == 0 ||
-             ::access((workspaceDir + "/of_app/app.js.bin").c_str(), R_OK) == 0 ||
-             ::access((workspaceDir + "/of_flutter").c_str(), F_OK) == 0 ||
-             ::access((workspaceDir + "/of_game").c_str(), F_OK) == 0);
-        if (isOfExclusive) return false;
-
-        openfalcon::MiniAppInfo info;
-        const bool found = findAppFast(appId, info);
-        const bool isSystemPreset = found && (info.isSystemPreset || info.isSystem);
-        const SubEngineCandidate subCand = detectSubEngineForApp(workspaceDir, ofManifest, appId, mProfile);
-        const bool requiresCompatSubEngine =
-            (subCand.kind == SubEngineKind::Compat32Uclibc ||
-             subCand.kind == SubEngineKind::Compat32Glibc ||
-             subCand.kind == SubEngineKind::Compat64Glibc);
-
-        // Third-party native CModule video players (shota / loli / VideoBridge) rely on
-        // OpenFalcon Host's VHAL + gst_parse_launch plugin hooks (waylandsink/kmssink/appsink);
-        // route them directly to OpenFalcon Host unless the user explicitly forced StockSidecar.
-        if (!isSystemPreset &&
-            openfalcon::getAppRuntimePolicyOverride(appId).engine == openfalcon::AppEngineChoice::Auto) {
-            auto hasThirdPartyNativeVideoPlugin = [](const std::string &wsDir) -> bool {
-                static std::mutex sCacheMu;
-                static std::unordered_map<std::string, bool> sCache;
-                if (wsDir.empty()) return false;
-                {
-                    std::lock_guard<std::mutex> lk(sCacheMu);
-                    auto it = sCache.find(wsDir);
-                    if (it != sCache.end()) return it->second;
-                }
-                auto scanFile = [](const std::string &p) -> bool {
-                    std::ifstream ifs(p, std::ios::binary);
-                    if (!ifs.is_open()) return false;
-                    std::string buf((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-                    return buf.find("VideoBridge") != std::string::npos ||
-                           buf.find("shota_vsink") != std::string::npos ||
-                           buf.find("gst_parse_launch") != std::string::npos;
-                };
-                bool hit = false;
-                for (const char *sub : {"", "/lib", "/libs", "/assets", "/assets/lib", "/plugins"}) {
-                    std::string d = wsDir + sub;
-                    DIR *dir = ::opendir(d.c_str());
-                    if (!dir) continue;
-                    struct dirent *ent = nullptr;
-                    while ((ent = ::readdir(dir)) != nullptr) {
-                        std::string nm(ent->d_name);
-                        if (nm.size() > 3 && nm.compare(nm.size() - 3, 3, ".so") == 0) {
-                            if (scanFile(d + "/" + nm)) {
-                                hit = true;
-                                break;
-                            }
-                        }
-                    }
-                    ::closedir(dir);
-                    if (hit) break;
-                }
-                std::lock_guard<std::mutex> lk(sCacheMu);
-                sCache[wsDir] = hit;
-                return hit;
-            };
-            if (hasThirdPartyNativeVideoPlugin(workspaceDir)) {
-                return false;
-            }
-        }
-
-        return openfalcon::resolveEffectiveEngine(
-                   appId, isSystemPreset, isOfExclusive, requiresCompatSubEngine, true) ==
-               openfalcon::AppEngineChoice::StockSidecar;
+        return mStockCoord.shouldRouteAppToStockSidecar(
+            mProfile, mIsSubEngine, appId, workspaceDir, ofManifest, makeStockSidecarDeps());
     }
 
     void syncStockSidecarCanvas() {
-        if (!mStockSidecar || !mSession || !mSession->isStockSidecarProxy ||
+        SubEngineHostController *sc = mStockCoord.sidecar();
+        if (!sc || !mSession || !mSession->isStockSidecarProxy ||
             !mSession->domBridge || mSession->stockCanvasNodeId <= 0) {
             return;
         }
         openfalcon::DomNode *node = mSession->domBridge->getNode(mSession->stockCanvasNodeId);
-        cairo_surface_t *surf = mStockSidecar->currentSlotSurface();
+        cairo_surface_t *surf = sc->currentSlotSurface();
         if (!node || !surf) return;
         cairo_surface_t *old = node->canvasSurface;
         node->canvasSurface = cairo_surface_reference(surf);
@@ -9948,40 +9777,10 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     }
 
     bool hibernateStockSidecar(const char *reason, bool forceForHeavySubEngine = false) {
-        if (!mStockSidecar) return false;
-        if (mSession && mSession->isStockSidecarProxy) return false;
-        if (isAppPlayingAudio("stock-falcon")) return false;
-        if (mWindow.isImeActive() && mWindow.isImeVoiceRecording()) return false;
-        if (!forceForHeavySubEngine && shouldCaptureImeOcr()) return false;
-
-        mStockSidecarPrewarmPending = false;
-        mStockSidecarHiddenSinceMs = 0;
-        detachAllStockSidecarSurfaces(/*markNonHomeDestroyed=*/true);
-        mStockSidecar->shutdown();
-        mStockSidecar.reset();
-        fprintf(stderr, "[OpenFalcon] Hibernated StockFalcon sidecar (reason=%s, MemAvailable=%ld KB)\n",
-                reason ? reason : "auto", readMemAvailableKB());
-        return true;
+        return mStockCoord.hibernate(reason, forceForHeavySubEngine, makeStockSidecarDeps());
     }
 
-    struct CachedStockAudioRoute {
-        bool valid = false;
-        int stockType = 0;
-        std::string btMac;
-        std::string devName;
-    };
-
-    std::unique_ptr<SubEngineHostController> mStockSidecar;
-    bool mStockSidecarPrewarmPending = false;
-    int64_t mStockSidecarPrewarmDueMs = 0;
-    int64_t mStockSidecarHiddenSinceMs = 0;
-    int64_t mLastBgStockCloseMs = 0;
-    CachedStockAudioRoute mCachedStockAudioRoute;
-    bool mStockSidecarTouchHold = false;
-    bool mStockSidecarForwardedDown = false;
-    float mStockSidecarHoldDownLx = 0.0f;
-    float mStockSidecarHoldDownLy = 0.0f;
-    int64_t mStockSidecarHoldDownMs = 0;
+    StockSidecarCoordinator mStockCoord;
 #endif
     bool mDeferredLaunchCleanupPending = false;
     int64_t mDeferredLaunchCleanupDueMs = 0;
