@@ -8,6 +8,7 @@
 #include "openfalcon/platform_config.h"
 #include "openfalcon/qrcode_gen.h"
 #include "openfalcon/richtext.h"
+#include "openfalcon/runtime_env.h"
 #include "openfalcon/vhal.h"
 
 #if defined(OF_DISPLAY_KMS)
@@ -1393,6 +1394,7 @@ bool WlCairoWindow::createShmBuffer(ShmBuffer &buf, int w, int h) {
     buf.height = h;
     buf.stride = w * 4;
     buf.size = static_cast<size_t>(buf.stride) * static_cast<size_t>(h);
+    buf.paintedGen = 0;
 
     int fd = memfd_create("openfalcon-shm", MFD_CLOEXEC);
     if (fd < 0) return false;
@@ -1854,6 +1856,11 @@ bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stri
         mMeasureCr = cairo_create(mMeasureSurface);
     }
     const auto &prof = activeDeviceProfile();
+    const auto envCfg = readRuntimeEnvSnapshot();
+    mDirtyRectEnabled = !(envCfg.dirtyRectOverride == "0" || envCfg.dirtyRectOverride == "false" ||
+                          envCfg.dirtyRectOverride == "FALSE" || envCfg.dirtyRectOverride == "off" ||
+                          envCfg.dirtyRectOverride == "OFF");
+    invalidateDirtyTracking();
     mStripMode = x3sStripMode;
     mLogicalW = logicalW;
     mLogicalH = logicalH;
@@ -2042,6 +2049,7 @@ bool WlCairoWindow::rebindSelfManagedWeston() {
         return false;
     }
     mLastPresentMs = 0;
+    invalidateDirtyTracking();
     mDirty = true;
     fprintf(stderr, "[OpenFalcon/Weston] Rebound self-managed compositor pid=%d\n", mSelfWestonPid);
     return true;
@@ -2289,6 +2297,7 @@ void WlCairoWindow::setScreenPower(bool on) {
     }
     mWlScreenPowerOff = !on;
     if (on) {
+        invalidateDirtyTracking();
         mDirty = true;
     }
 #else
@@ -2323,13 +2332,16 @@ void WlCairoWindow::onDisplayHardwareWoke() {
             mDpmsWaitStartMs = 0;
             mWakeFrameProbeArmed = true;
             mWakeFrameProbeDeadlineMs = 0;
+            invalidateDirtyTracking();
             mDirty = true;
         }
     } else {
+        invalidateDirtyTracking();
         mDirty = true;
     }
 #else
     setScreenPower(true);
+    invalidateDirtyTracking();
     mDirty = true;
 #endif
 }
@@ -2337,6 +2349,9 @@ void WlCairoWindow::onDisplayHardwareWoke() {
 void WlCairoWindow::setAppWorkspace(const std::string &workspaceDir,
                                     const std::string &dataDir,
                                     const std::string &appId) {
+    if (mWorkspaceDir != workspaceDir || mDataDir != dataDir || mAppId != appId) {
+        invalidateDirtyTracking();
+    }
     mWorkspaceDir = workspaceDir;
     mDataDir = dataDir;
     mAppId = appId;
@@ -2690,6 +2705,7 @@ void WlCairoWindow::invalidateCachedImage(const std::string &src) {
         }
         evictByKey("file:" + resolved);
     }
+    ++mImageCacheMutationEpoch;
     mDirty = true;
 }
 
@@ -2706,6 +2722,7 @@ void WlCairoWindow::trimImageCache() {
     mImageCache.clear();
     mFailedLocalImages.clear();
     mImageCacheBytes = 0;
+    ++mImageCacheMutationEpoch;
     mPendingImageEvents.clear();
     std::vector<CompletedImageDecode> staleDecodes;
     if (mDownloadState) {
@@ -2801,6 +2818,7 @@ void WlCairoWindow::insertImageCacheEntry(const std::string &src, cairo_surface_
         existing->second = CachedImageEntry{surf, nullptr, origW, origH, surfBytes, ++mImageUseSeq,
                                             mtimeSec, mtimeNsec, fileSize};
         mImageCacheBytes += surfBytes;
+        ++mImageCacheMutationEpoch;
         return;
     }
 
@@ -2834,6 +2852,7 @@ void WlCairoWindow::insertImageCacheEntry(const std::string &src, cairo_surface_
     mImageCache.emplace(src, CachedImageEntry{surf, nullptr, origW, origH, surfBytes, ++mImageUseSeq,
                                               mtimeSec, mtimeNsec, fileSize});
     mImageCacheBytes += surfBytes;
+    ++mImageCacheMutationEpoch;
 }
 
 void WlCairoWindow::drainCompletedImageDecodes() {
@@ -3353,9 +3372,17 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
 
     cairo_save(cr);
     if (selfViewportFixed) {
-        // Reset transform & clip to logical viewport origin for position: fixed
+        // Reset transform & clip to logical viewport origin for position: fixed,
+        // while preserving any active physical dirty-rectangle damage clip.
         cairo_reset_clip(cr);
         cairo_identity_matrix(cr);
+        if (!mActivePhysicalDamageRects.empty()) {
+            for (const auto &dr : mActivePhysicalDamageRects) {
+                cairo_rectangle(cr, static_cast<double>(dr.x), static_cast<double>(dr.y),
+                                static_cast<double>(dr.w), static_cast<double>(dr.h));
+            }
+            cairo_clip(cr);
+        }
         if (mSceneFlip180) {
             cairo_translate(cr, mBufW, mBufH);
             cairo_rotate(cr, M_PI);
@@ -4786,7 +4813,47 @@ void WlCairoWindow::setGripHand(PenGripHand hand) {
     if (mGripHand == hand && mRotate180 == rot180) return;
     mGripHand = hand;
     mRotate180 = rot180;
+    invalidateDirtyTracking();
     mDirty = true;
+}
+
+void WlCairoWindow::invalidateDirtyTracking() {
+    mSceneDirtyTracker.invalidateAll();
+    mSurfaceDamageHistory.invalidateAll();
+    mActivePhysicalDamageRects.clear();
+#if defined(OF_DISPLAY_WAYLAND)
+    mBuffers[0].paintedGen = 0;
+    mBuffers[1].paintedGen = 0;
+#endif
+}
+
+SceneDirtyTracker::SceneParams WlCairoWindow::buildDirtySceneParams(const DomNode *root,
+                                                                    bool hasModal,
+                                                                    const std::string &modalSig) const {
+    SceneDirtyTracker::SceneParams params;
+    params.root = root;
+    params.slideOverlayRoot = mSlideOverlay.root;
+    params.slideOverlayOffsetY = mSlideOverlay.offsetY;
+    params.bufW = mBufW;
+    params.bufH = mBufH;
+    params.logicalW = mLogicalW;
+    params.logicalH = mLogicalH;
+    params.offsetY = mOffsetY;
+    params.stripMode = mStripMode;
+    params.flip180 = mRotate180;
+    params.hasModal = hasModal;
+    params.modalSig = modalSig;
+    params.hudSig = hudOverlaySignature();
+#if !defined(OF_DISPLAY_SHM_PROXY)
+    params.hostVfbActive = mHostVfbActive.load(std::memory_order_relaxed);
+    params.hostVfbYOffset = mHostVfbYOffset.load(std::memory_order_relaxed);
+    params.hostVfbPanCount = mHostVfbPanCount.load(std::memory_order_relaxed);
+#endif
+    params.touchDiagOverlay = mTouchDiagOverlay;
+    params.videoUnderlaySeq = openfalcon::getExternalVideoUnderlaySeq();
+    params.imageCacheEpoch = mImageCacheMutationEpoch;
+    params.fontEpoch = layoutFontEpoch();
+    return params;
 }
 
 void WlCairoWindow::setSlideOverlay(DomNode *overlayRoot,
@@ -4919,9 +4986,38 @@ void WlCairoWindow::paintScene(cairo_t *cr, DomNode *root, bool flip180) {
 void WlCairoWindow::renderAndPresent(DomNode *root) {
 #if defined(OF_DISPLAY_KMS)
     if (!mConfigured || !mKms || !mKms->isReady()) return;
-    mKms->renderAndPresent([this, root](cairo_t *cr) {
-        paintScene(cr, root, mRotate180);
-    });
+    drainCompletedImageDecodes();
+    const bool hasModal = mPowerMenu.active || mIntentChooser.active || isImeActive();
+    std::string modalSig;
+    if (mPowerMenu.active) {
+        modalSig = "PWR:" + std::to_string(mPowerMenu.openSeq) + ":" + mPowerMenu.pressedAction;
+    } else if (mIntentChooser.active) {
+        modalSig = "CHOOSER:" + std::to_string(mIntentChooser.openSeq) + ":" +
+                   std::to_string(mIntentChooser.pressedIdx) + ":" +
+                   (mIntentChooser.alwaysChecked ? "1" : "0") + ":" +
+                   std::to_string(static_cast<int>(std::lround(mIntentChooser.scrollX)));
+    } else if (isImeActive()) {
+        modalSig = mIme->modalSignature();
+    }
+    const bool overlayCoversAll = (mSlideOverlay.root != nullptr && mSlideOverlay.offsetY >= -0.5f);
+    if (!hasModal && root && !overlayCoversAll) {
+        computeFlexLayout(root, static_cast<float>(mLogicalW), static_cast<float>(mLogicalH), mMeasureCr);
+    }
+    DirtyRectSet canvasDmg(mBufW, mBufH);
+    if (!mDirtyRectEnabled) {
+        canvasDmg.markFull();
+    } else {
+        canvasDmg = mSceneDirtyTracker.computeNextDamage(buildDirtySceneParams(root, hasModal, modalSig));
+    }
+    mLastDirtyRectCount = canvasDmg.isFull() ? 1 : canvasDmg.rects().size();
+    mLastDirtyAreaPct = canvasDmg.areaPercent();
+    mKms->renderAndPresent(
+        [this, root](cairo_t *cr, const std::vector<DirtyRectI> &activeClipRects) {
+            mActivePhysicalDamageRects = activeClipRects;
+            paintScene(cr, root, mRotate180);
+            mActivePhysicalDamageRects.clear();
+        },
+        &canvasDmg);
     mLastPresentMs = monotonicMs();
     mDirty = false;
 #elif defined(OF_DISPLAY_SHM_PROXY)
@@ -5054,6 +5150,7 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
             wl_region_destroy(region);
         }
     };
+    drainCompletedImageDecodes();
     syncOpaqueRegionForHoles();
 
     auto attachFrameCallback = [&]() {
@@ -5158,15 +5255,71 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
     mCurBuf = 1 - idx;
     ShmBuffer &buf = mBuffers[idx];
 
+    const bool hasModal = mPowerMenu.active || mIntentChooser.active || isImeActive();
+    std::string modalSig;
+    if (mPowerMenu.active) {
+        modalSig = "PWR:" + std::to_string(mPowerMenu.openSeq) + ":" + mPowerMenu.pressedAction;
+    } else if (mIntentChooser.active) {
+        modalSig = "CHOOSER:" + std::to_string(mIntentChooser.openSeq) + ":" +
+                   std::to_string(mIntentChooser.pressedIdx) + ":" +
+                   (mIntentChooser.alwaysChecked ? "1" : "0") + ":" +
+                   std::to_string(static_cast<int>(std::lround(mIntentChooser.scrollX)));
+    } else if (isImeActive()) {
+        modalSig = mIme->modalSignature();
+    }
+    const bool overlayCoversAll = (mSlideOverlay.root != nullptr && mSlideOverlay.offsetY >= -0.5f);
+    if (!hasModal && root && !overlayCoversAll) {
+        computeFlexLayout(root, static_cast<float>(mLogicalW), static_cast<float>(mLogicalH), mMeasureCr);
+    }
+
+    DirtyRectSet frameDmg(mBufW, mBufH);
+    if (!mDirtyRectEnabled || mWakeFrameProbeArmed) {
+        frameDmg.markFull();
+    } else {
+        frameDmg = mSceneDirtyTracker.computeNextDamage(buildDirtySceneParams(root, hasModal, modalSig));
+    }
+    if (mSurfaceDamageHistory.currentGen() == 0) {
+        frameDmg.markFull();
+    }
+    if (!frameDmg.empty()) {
+        mSurfaceDamageHistory.pushFrameDamage(frameDmg);
+    }
+    DirtyRectSet bufDmg = mSurfaceDamageHistory.damageSince(buf.paintedGen, mBufW, mBufH);
+    if (bufDmg.empty()) {
+        mLastDirtyRectCount = 0;
+        mLastDirtyAreaPct = 0;
+        mDirty = false;
+        return;
+    }
+
+    mLastDirtyRectCount = bufDmg.isFull() ? 1 : bufDmg.rects().size();
+    mLastDirtyAreaPct = bufDmg.areaPercent();
+
     cairo_t *cr = cairo_create(buf.cairoSurface);
+    if (!bufDmg.isFull()) {
+        mActivePhysicalDamageRects = bufDmg.rects();
+        for (const auto &dr : bufDmg.rects()) {
+            cairo_rectangle(cr, static_cast<double>(dr.x), static_cast<double>(dr.y),
+                            static_cast<double>(dr.w), static_cast<double>(dr.h));
+        }
+        cairo_clip(cr);
+    }
     paintScene(cr, root, mRotate180);
+    mActivePhysicalDamageRects.clear();
     cairo_destroy(cr);
     cairo_surface_flush(buf.cairoSurface);
 
     attachFrameCallback();
     buf.busy = true;
+    buf.paintedGen = mSurfaceDamageHistory.currentGen();
     wl_surface_attach(mSurface, buf.buffer, 0, 0);
-    wl_surface_damage_buffer(mSurface, 0, 0, mBufW, mBufH);
+    if (bufDmg.isFull()) {
+        wl_surface_damage_buffer(mSurface, 0, 0, mBufW, mBufH);
+    } else {
+        for (const auto &dr : bufDmg.rects()) {
+            wl_surface_damage_buffer(mSurface, dr.x, dr.y, dr.w, dr.h);
+        }
+    }
     wl_surface_commit(mSurface);
     wl_display_flush(mDisplay);
     mDirty = false;
@@ -5279,17 +5432,31 @@ std::string WlCairoWindow::exportDisplayDiagJson() const {
         return mKms->exportDisplayDiagJson();
     }
 #endif
-    char buf[512];
+    uint32_t lastDrawCalls = 0;
+    size_t atlasPages = 0;
+#if defined(OF_DISPLAY_WAYLAND)
+    if (mGlRenderer && mGlRenderer->isReady()) {
+        lastDrawCalls = mGlRenderer->lastFrameDrawCalls();
+        atlasPages = mGlRenderer->textAtlasPageCount();
+    }
+#endif
+    char buf[640];
     snprintf(buf, sizeof(buf),
              "{\"backend\":\"%s\",\"logicalW\":%d,\"logicalH\":%d,"
              "\"surfaceW\":%d,\"surfaceH\":%d,\"rotate180\":%s,"
-             "\"gpuAccelerated\":%s,\"glTextureCacheCount\":%zu,\"lastFrameUs\":%lld}",
+             "\"gpuAccelerated\":%s,\"glTextureCacheCount\":%zu,\"lastFrameUs\":%lld,"
+             "\"lastDrawCalls\":%u,\"atlasPages\":%zu,"
+             "\"lastDirtyRects\":%zu,\"lastDirtyAreaPct\":%d}",
              rendererName().c_str(),
              mLogicalW, mLogicalH, mBufW, mBufH,
              mRotate180 ? "true" : "false",
              isGpuAccelerated() ? "true" : "false",
              glTextureCacheCount(),
-             static_cast<long long>(lastFrameUs()));
+             static_cast<long long>(lastFrameUs()),
+             lastDrawCalls,
+             atlasPages,
+             mLastDirtyRectCount,
+             mLastDirtyAreaPct);
     return buf;
 }
 

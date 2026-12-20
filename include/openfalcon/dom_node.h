@@ -191,6 +191,7 @@ struct DomNode {
     bool hasFixedDescendant = false;
     bool hasImageDescendant = false;
     bool hasOverflowingChild = false;
+    bool hasAnimatedPosition = false;
     float activeBlend = 0.0f;
     int minSubtreeZ = 0;
     int maxSubtreeZ = 0;

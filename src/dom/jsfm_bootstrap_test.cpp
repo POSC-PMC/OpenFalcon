@@ -80,6 +80,28 @@ int main() {
     JS_FreeValue(ctx, ok);
     printf("[PASS] pre-vue bootstrap runtime smoke checks\n");
 
+    // Verify inline style delta fast-path (__of_apply_inline_style) avoids re-invoking __of_apply_style_Batch
+    const char *inlineCheck =
+        "(function(){"
+        "  var batchCalls = 0, inlineCalls = 0;"
+        "  globalThis.__of_apply_style_Batch = function(){ batchCalls++; };"
+        "  globalThis.__of_apply_inline_style = function(){ inlineCalls++; return true; };"
+        "  globalThis.__of_apply_cached_style = function(){ return false; };"
+        "  globalThis.__of_global_styles = { danmaku: { position: 'absolute', color: '#fff', fontSize: '20px' } };"
+        "  var el = globalThis.document.createElement('div');"
+        "  el.setAttribute('class', 'danmaku');"
+        "  batchCalls = 0; inlineCalls = 0;"
+        "  el.style.transform = 'translateX(-10px)';"
+        "  var b1 = batchCalls, i1 = inlineCalls;"
+        "  el.style.transform = 'translateX(-20px)';"
+        "  return (b1 === 1 && i1 === 0 && batchCalls === 1 && inlineCalls === 1);"
+        "})()";
+    JSValue inlineOk = JS_Eval(ctx, inlineCheck, std::strlen(inlineCheck), "<inline_check>", JS_EVAL_TYPE_GLOBAL);
+    assert(!JS_IsException(inlineOk));
+    assert(JS_ToBool(ctx, inlineOk) == 1);
+    JS_FreeValue(ctx, inlineOk);
+    printf("[PASS] inline style delta fast-path (__of_apply_inline_style)\n");
+
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
     printf("ALL jsfm_bootstrap_test PASSED\n");

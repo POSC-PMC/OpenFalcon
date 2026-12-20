@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/compat_audit.h"
 #include "openfalcon/dom_bridge.h"
+#include "openfalcon/dom_style_fastpath.h"
 #include "dom_internal.h"
 #include "openfalcon/font_manager.h"
 #include "openfalcon/host_audio_mixer.h"
@@ -907,79 +908,25 @@ JSValue js_of_apply_cached_style(JSContext *ctx, JSValueConst, int argc, JSValue
     return JS_NewBool(ctx, hit);
 }
 
-static inline bool sameCssLen(const CssLength &a, const CssLength &b) {
-    return a.unit == b.unit && (a.isAuto() || std::fabs(a.value - b.value) < 1e-4f);
-}
-
-static inline bool sameFloat(float a, float b) {
-    return std::fabs(a - b) < 1e-4f;
-}
-
-static bool sameLayoutStyle(const ComputedStyle &a, const ComputedStyle &b) {
-    return a.displayNone == b.displayNone &&
-           a.position == b.position &&
-           a.flexDirection == b.flexDirection &&
-           a.flexWrap == b.flexWrap &&
-           sameFloat(a.flexGrow, b.flexGrow) &&
-           sameFloat(a.flexShrink, b.flexShrink) &&
-           a.flexShrinkExplicit == b.flexShrinkExplicit &&
-           a.flexBasisFromFlexShorthand == b.flexBasisFromFlexShorthand &&
-           sameCssLen(a.flexBasis, b.flexBasis) &&
-           a.justifyContent == b.justifyContent &&
-           a.alignItems == b.alignItems &&
-           a.alignSelf == b.alignSelf &&
-           sameCssLen(a.width, b.width) &&
-           sameCssLen(a.height, b.height) &&
-           sameCssLen(a.minWidth, b.minWidth) &&
-           sameCssLen(a.minHeight, b.minHeight) &&
-           sameCssLen(a.maxWidth, b.maxWidth) &&
-           sameCssLen(a.maxHeight, b.maxHeight) &&
-           sameCssLen(a.left, b.left) &&
-           sameCssLen(a.top, b.top) &&
-           sameCssLen(a.right, b.right) &&
-           sameCssLen(a.bottom, b.bottom) &&
-           sameCssLen(a.paddingTop, b.paddingTop) &&
-           sameCssLen(a.paddingRight, b.paddingRight) &&
-           sameCssLen(a.paddingBottom, b.paddingBottom) &&
-           sameCssLen(a.paddingLeft, b.paddingLeft) &&
-           sameCssLen(a.marginTop, b.marginTop) &&
-           sameCssLen(a.marginRight, b.marginRight) &&
-           sameCssLen(a.marginBottom, b.marginBottom) &&
-           sameCssLen(a.marginLeft, b.marginLeft) &&
-           sameCssLen(a.rowGap, b.rowGap) &&
-           sameCssLen(a.columnGap, b.columnGap) &&
-           sameFloat(a.borderTopWidth, b.borderTopWidth) &&
-           sameFloat(a.borderRightWidth, b.borderRightWidth) &&
-           sameFloat(a.borderBottomWidth, b.borderBottomWidth) &&
-           sameFloat(a.borderLeftWidth, b.borderLeftWidth) &&
-           a.zIndex == b.zIndex &&
-           a.overflowHidden == b.overflowHidden &&
-           a.overflowExplicit == b.overflowExplicit &&
-           a.objectFit == b.objectFit &&
-           sameFloat(a.fontSize, b.fontSize) &&
-           a.fontWeight == b.fontWeight &&
-           a.fontItalic == b.fontItalic &&
-           a.textAlign == b.textAlign &&
-           a.textDecoration == b.textDecoration &&
-           a.hasExplicitFontSize == b.hasExplicitFontSize &&
-           a.hasExplicitFontWeight == b.hasExplicitFontWeight &&
-           a.hasExplicitFontItalic == b.hasExplicitFontItalic &&
-           a.hasExplicitTextDecoration == b.hasExplicitTextDecoration &&
-           a.textOverflowEllipsis == b.textOverflowEllipsis &&
-           a.maxLines == b.maxLines &&
-           sameFloat(a.lineHeight, b.lineHeight) &&
-           sameFloat(a.letterSpacing, b.letterSpacing) &&
-           sameFloat(a.scaleX, b.scaleX) &&
-           sameFloat(a.scaleY, b.scaleY) &&
-           sameFloat(a.rotateDeg, b.rotateDeg) &&
-           sameCssLen(a.transformOriginX, b.transformOriginX) &&
-           sameCssLen(a.transformOriginY, b.transformOriginY);
-}
-
-static inline float resolveTranslateOrZero(const CssLength &len, float refPx, float vw, float vh) {
-    if (len.isAuto()) return 0.0f;
-    float v = len.resolve(refPx, vw, vh);
-    return std::isfinite(v) ? v : 0.0f;
+static void parseStyleObjectInto(JSContext *ctx, JSValueConst obj, ComputedStyle &out,
+                                 float vw, float vh, float pxScale, float designH) {
+    JSPropertyEnum *tab = nullptr;
+    uint32_t len = 0;
+    if (JS_GetOwnPropertyNames(ctx, &tab, &len, obj, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+        for (uint32_t i = 0; i < len; ++i) {
+            const char *k = JS_AtomToCString(ctx, tab[i].atom);
+            JSValue v = JS_GetProperty(ctx, obj, tab[i].atom);
+            const char *vs = JS_ToCString(ctx, v);
+            if (k && vs) {
+                applyStyleProp(out, k, vs, vw, vh, pxScale, designH);
+            }
+            if (vs) JS_FreeCString(ctx, vs);
+            if (k) JS_FreeCString(ctx, k);
+            JS_FreeValue(ctx, v);
+            JS_FreeAtom(ctx, tab[i].atom);
+        }
+        js_free(ctx, tab);
+    }
 }
 
 JSValue js_of_apply_style_batch(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
@@ -989,28 +936,13 @@ JSValue js_of_apply_style_batch(JSContext *ctx, JSValueConst, int argc, JSValueC
     JS_ToInt32(ctx, &id, argv[0]);
 
     ComputedStyle fresh;
-    float vw = static_cast<float>(bridge->window()->logicalWidth());
-    float vh = static_cast<float>(bridge->window()->logicalHeight());
+    const auto &prof = activeDeviceProfile();
+    float vw = bridge->window() ? static_cast<float>(bridge->window()->logicalWidth()) : static_cast<float>(prof.screenWidth);
+    float vh = bridge->window() ? static_cast<float>(bridge->window()->logicalHeight()) : static_cast<float>(prof.screenHeight);
+    const float pxScale = bridge->pxScale();
+    const float designH = bridge->designViewportHeight();
 
-    JSPropertyEnum *tab = nullptr;
-    uint32_t len = 0;
-    if (JS_GetOwnPropertyNames(ctx, &tab, &len, argv[1], JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
-        const float pxScale = bridge->pxScale();
-        const float designH = bridge->designViewportHeight();
-        for (uint32_t i = 0; i < len; ++i) {
-            const char *k = JS_AtomToCString(ctx, tab[i].atom);
-            JSValue v = JS_GetProperty(ctx, argv[1], tab[i].atom);
-            const char *vs = JS_ToCString(ctx, v);
-            if (k && vs) {
-                applyStyleProp(fresh, k, vs, vw, vh, pxScale, designH);
-            }
-            if (vs) JS_FreeCString(ctx, vs);
-            if (k) JS_FreeCString(ctx, k);
-            JS_FreeValue(ctx, v);
-            JS_FreeAtom(ctx, tab[i].atom);
-        }
-        js_free(ctx, tab);
-    }
+    parseStyleObjectInto(ctx, argv[1], fresh, vw, vh, pxScale, designH);
 
     if (argc >= 3 && JS_IsString(argv[2])) {
         const char *ck = JS_ToCString(ctx, argv[2]);
@@ -1019,45 +951,50 @@ JSValue js_of_apply_style_batch(JSContext *ctx, JSValueConst, int argc, JSValueC
         }
         if (ck) JS_FreeCString(ctx, ck);
     }
+    if (argc >= 5 && JS_IsString(argv[3]) && JS_IsObject(argv[4])) {
+        const char *bk = JS_ToCString(ctx, argv[3]);
+        if (bk && bk[0]) {
+            ComputedStyle baseStyle;
+            parseStyleObjectInto(ctx, argv[4], baseStyle, vw, vh, pxScale, designH);
+            bridge->storeCachedStyle(bk, baseStyle);
+        }
+        if (bk) JS_FreeCString(ctx, bk);
+    }
 
     DomNode *n = bridge->getNode(id);
     if (!n) return JS_UNDEFINED;
-
-    if (fresh.maxLines == 0) {
-        auto itLines = n->attrs.find("lines");
-        if (itLines != n->attrs.end() && !itLines->second.empty()) {
-            fresh.maxLines = std::max(0, std::atoi(itLines->second.c_str()));
-        }
-    }
-    if (n->tag == "modal") {
-        enforceModalStyle(n, fresh, vw, vh);
-    }
-    if (n->layoutValid && !n->intrinsicDirty && !n->subtreeLayoutDirty &&
-        sameLayoutStyle(n->style, fresh)) {
-        const float oldTx = resolveTranslateOrZero(n->style.translateX, n->layout.w, vw, vh);
-        const float newTx = resolveTranslateOrZero(fresh.translateX, n->layout.w, vw, vh);
-        const float oldTy = resolveTranslateOrZero(n->style.translateY, n->layout.h, vw, vh);
-        const float newTy = resolveTranslateOrZero(fresh.translateY, n->layout.h, vw, vh);
-        const float dx = newTx - oldTx;
-        const float dy = newTy - oldTy;
-        const bool noTranslateDelta = (std::fabs(dx) < 1e-4f && std::fabs(dy) < 1e-4f);
-        const bool parentClipsChildren =
-            (n->parent && n->parent->layoutValid && n->style.position != PositionType::Fixed &&
-             (n->parent->isScrollable() ||
-              (n->parent->style.overflowHidden && n->parent->style.overflowExplicit &&
-               n->parent->layout.w > 0.1f && n->parent->layout.h > 0.1f)));
-        if (noTranslateDelta || parentClipsChildren) {
-            n->style = fresh;
-            n->layout.x += dx;
-            n->layout.y += dy;
-            bridge->markWindowDirty();
-            return JS_UNDEFINED;
-        }
-    }
-    n->style = fresh;
-    n->markLayoutDirty();
-    bridge->markWindowDirty();
+    bridge->commitNodeStyle(n, fresh);
     return JS_UNDEFINED;
+}
+
+JSValue js_of_apply_inline_style(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge || argc < 3 || !JS_IsObject(argv[2])) return JS_FALSE;
+    int32_t id = 0;
+    JS_ToInt32(ctx, &id, argv[0]);
+
+    ComputedStyle fresh;
+    if (JS_IsString(argv[1])) {
+        const char *bk = JS_ToCString(ctx, argv[1]);
+        if (bk && bk[0]) {
+            if (!bridge->lookupCachedStyle(bk, fresh)) {
+                JS_FreeCString(ctx, bk);
+                return JS_FALSE;
+            }
+        }
+        if (bk) JS_FreeCString(ctx, bk);
+    }
+
+    const auto &prof = activeDeviceProfile();
+    float vw = bridge->window() ? static_cast<float>(bridge->window()->logicalWidth()) : static_cast<float>(prof.screenWidth);
+    float vh = bridge->window() ? static_cast<float>(bridge->window()->logicalHeight()) : static_cast<float>(prof.screenHeight);
+    parseStyleObjectInto(ctx, argv[2], fresh, vw, vh, bridge->pxScale(), bridge->designViewportHeight());
+
+    DomNode *n = bridge->getNode(id);
+    if (n) {
+        bridge->commitNodeStyle(n, fresh);
+    }
+    return JS_TRUE;
 }
 
 JSValue js_of_set_event_flag(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
@@ -2521,7 +2458,8 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     regFn("__of_remove_child", js_of_remove_child, 2);
     regFn("__of_set_attr", js_of_set_attr, 3);
     regFn("__of_set_text", js_of_set_text, 2);
-    regFn("__of_apply_style_Batch", js_of_apply_style_batch, 3);
+    regFn("__of_apply_style_Batch", js_of_apply_style_batch, 5);
+    regFn("__of_apply_inline_style", js_of_apply_inline_style, 3);
     regFn("__of_apply_cached_style", js_of_apply_cached_style, 2);
     regFn("__of_set_event_flag", js_of_set_event_flag, 3);
     regFn("__of_get_rect", js_of_get_rect, 1);
@@ -2894,35 +2832,65 @@ bool DomBridge::scrollToNode(int nodeId, float offsetPx) {
     return true;
 }
 
-bool DomBridge::applyCachedStyle(int nodeId, const std::string &cacheKey) {
+bool DomBridge::lookupCachedStyle(const std::string &cacheKey, ComputedStyle &outStyle) {
     auto it = mStyleCache.find(cacheKey);
     if (it == mStyleCache.end()) return false;
-    DomNode *n = getNode(nodeId);
-    if (!n) return true;
-    ComputedStyle fresh = it->second;
+    it->second.lastUseSeq = ++mStyleCacheSeq;
+    outStyle = it->second.style;
+    return true;
+}
+
+void DomBridge::commitNodeStyle(DomNode *n, ComputedStyle &fresh) {
+    if (!n) return;
     if (fresh.maxLines == 0) {
         auto itLines = n->attrs.find("lines");
         if (itLines != n->attrs.end() && !itLines->second.empty()) {
             fresh.maxLines = std::max(0, std::atoi(itLines->second.c_str()));
         }
     }
+    const auto &prof = activeDeviceProfile();
+    float vw = mWindow ? static_cast<float>(mWindow->logicalWidth()) : static_cast<float>(prof.screenWidth);
+    float vh = mWindow ? static_cast<float>(mWindow->logicalHeight()) : static_cast<float>(prof.screenHeight);
     if (n->tag == "modal") {
-        const auto &prof = activeDeviceProfile();
-        float vw = mWindow ? static_cast<float>(mWindow->logicalWidth()) : static_cast<float>(prof.screenWidth);
-        float vh = mWindow ? static_cast<float>(mWindow->logicalHeight()) : static_cast<float>(prof.screenHeight);
         enforceModalStyle(n, fresh, vw, vh);
     }
-    n->style = fresh;
-    n->markLayoutDirty();
+    if (!tryApplyAnimatedStyleFastPath(n, fresh, vw, vh)) {
+        n->style = fresh;
+        n->markLayoutDirty();
+    }
     markWindowDirty();
+}
+
+bool DomBridge::applyCachedStyle(int nodeId, const std::string &cacheKey) {
+    ComputedStyle fresh;
+    if (!lookupCachedStyle(cacheKey, fresh)) return false;
+    DomNode *n = getNode(nodeId);
+    if (!n) return true;
+    commitNodeStyle(n, fresh);
     return true;
 }
 
 void DomBridge::storeCachedStyle(const std::string &cacheKey, const ComputedStyle &st) {
-    if (mStyleCache.size() >= 2048) {
-        mStyleCache.clear();
+    auto it = mStyleCache.find(cacheKey);
+    if (it != mStyleCache.end()) {
+        it->second.style = st;
+        it->second.lastUseSeq = ++mStyleCacheSeq;
+        return;
     }
-    mStyleCache[cacheKey] = st;
+    if (mStyleCache.size() >= 2048) {
+        std::vector<std::pair<uint64_t, std::string>> entries;
+        entries.reserve(mStyleCache.size());
+        for (const auto &kv : mStyleCache) {
+            entries.emplace_back(kv.second.lastUseSeq, kv.first);
+        }
+        const size_t evictCount = std::max<size_t>(1, entries.size() / 4);
+        std::nth_element(entries.begin(), entries.begin() + static_cast<ptrdiff_t>(evictCount), entries.end(),
+                         [](const auto &a, const auto &b) { return a.first < b.first; });
+        for (size_t i = 0; i < evictCount; ++i) {
+            mStyleCache.erase(entries[i].second);
+        }
+    }
+    mStyleCache.emplace(cacheKey, CachedStyleEntry{st, ++mStyleCacheSeq});
 }
 
 void DomBridge::ensureLayout() {

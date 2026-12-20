@@ -106,7 +106,9 @@ public:
     void registerAppearNode(int nodeId, bool enabled);
     bool scrollToNode(int nodeId, float offsetPx);
     bool applyCachedStyle(int nodeId, const std::string &cacheKey);
+    bool lookupCachedStyle(const std::string &cacheKey, ComputedStyle &outStyle);
     void storeCachedStyle(const std::string &cacheKey, const ComputedStyle &st);
+    void commitNodeStyle(DomNode *n, ComputedStyle &fresh);
 
     void setDesignViewportWidth(float width);
     void setDesignViewportHeight(float height, bool scalePxByHeight = false);
@@ -191,7 +193,12 @@ private:
     std::unordered_map<int, std::unique_ptr<DomNode>> mNodes;
     std::unordered_set<int> mAppearNodes;
     std::unordered_set<int> mImageFrameNodes;
-    std::unordered_map<std::string, ComputedStyle> mStyleCache;
+    struct CachedStyleEntry {
+        ComputedStyle style;
+        uint64_t lastUseSeq = 0;
+    };
+    uint64_t mStyleCacheSeq = 0;
+    std::unordered_map<std::string, CachedStyleEntry> mStyleCache;
     std::unordered_map<int, CanvasDrawState> mCanvasStates;
     std::unordered_map<int, std::shared_ptr<VideoPlayerState>> mVideoPlayers;
     std::map<std::string, JQuickCModuleLoaderFn> mCoreCModLoaders;

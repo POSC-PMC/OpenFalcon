@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: MIT
+#include "openfalcon/dirty_region.h"
+#include "openfalcon/dom_style_fastpath.h"
+
+#define STB_RECT_PACK_IMPLEMENTATION
+#include "../../third_party/stb/stb_rect_pack.h"
+
+#include <cairo/cairo.h>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+using namespace openfalcon;
+
+static void testStbRectPackAtlas() {
+    constexpr int kAtlas = 1024;
+    std::vector<stbrp_node> nodes(kAtlas);
+    stbrp_context ctx{};
+    stbrp_init_target(&ctx, kAtlas, kAtlas, nodes.data(), kAtlas);
+
+    constexpr int kCount = 150;
+    constexpr int kEntryW = 180 + 2; // +1px gutter each side
+    constexpr int kEntryH = 30 + 2;
+    std::vector<stbrp_rect> rects(kCount);
+    for (int i = 0; i < kCount; ++i) {
+        rects[i] = stbrp_rect{i, kEntryW, kEntryH, 0, 0, 0};
+    }
+    int allPacked = stbrp_pack_rects(&ctx, rects.data(), kCount);
+    assert(allPacked == 1);
+
+    for (int i = 0; i < kCount; ++i) {
+        assert(rects[i].was_packed == 1);
+        assert(rects[i].x >= 0 && rects[i].y >= 0);
+        assert(rects[i].x + rects[i].w <= kAtlas);
+        assert(rects[i].y + rects[i].h <= kAtlas);
+    }
+
+    // Verify zero pairwise overlap (including the 1px anti-bleed gutter).
+    for (int i = 0; i < kCount; ++i) {
+        for (int j = i + 1; j < kCount; ++j) {
+            const bool disjoint =
+                (rects[i].x + rects[i].w <= rects[j].x) ||
+                (rects[j].x + rects[j].w <= rects[i].x) ||
+                (rects[i].y + rects[i].h <= rects[j].y) ||
+                (rects[j].y + rects[j].h <= rects[i].y);
+            assert(disjoint);
+        }
+    }
+
+    // Verify overflow returns was_packed == 0 cleanly.
+    stbrp_rect huge{999, 900, 900, 0, 0, 0};
+    int ok = stbrp_pack_rects(&ctx, &huge, 1);
+    assert(ok == 0);
+    assert(huge.was_packed == 0);
+    printf("[PASS] stb_rect_pack skyline atlas (150 rects, zero overlap, overflow check)\n");
+}
+
+static void assertPairwiseDisjoint(const DirtyRectSet &s) {
+    const auto &rs = s.rects();
+    for (size_t i = 0; i < rs.size(); ++i) {
+        assert(!rs[i].empty());
+        assert(rs[i].x >= 0 && rs[i].y >= 0);
+        assert(rs[i].right() <= s.boundW() && rs[i].bottom() <= s.boundH());
+        for (size_t j = i + 1; j < rs.size(); ++j) {
+            assert(!rs[i].intersectsOrNear(rs[j], 0));
+        }
+    }
+}
+
+static void testDirtyRectSetAndHistory() {
+    DirtyRectSet set(800, 480);
+    assert(set.empty());
+
+    // Overlapping and adjacent rects coalesce into a disjoint set.
+    set.addRect(DirtyRectI{10, 10, 50, 20});
+    set.addRect(DirtyRectI{55, 10, 40, 20}); // overlaps
+    set.addRect(DirtyRectI{97, 10, 30, 20}); // within gapPx=4
+    assert(!set.isFull());
+    assert(set.rects().size() == 1);
+    assert(set.rects()[0] == (DirtyRectI{10, 10, 117, 20}));
+    assertPairwiseDisjoint(set);
+
+    // >12 rects coalesce down to <= kMaxRects and remain pairwise disjoint.
+    set.reset(800, 480);
+    for (int i = 0; i < 20; ++i) {
+        int col = i % 5;
+        int row = i / 5;
+        set.addRect(DirtyRectI{col * 120 + 10, row * 80 + 10, 20, 20});
+    }
+    assert(!set.isFull());
+    assert(set.rects().size() <= DirtyRectSet::kMaxRects);
+    assertPairwiseDisjoint(set);
+
+    // >65% area collapses to full.
+    set.reset(800, 480);
+    set.addRect(DirtyRectI{0, 0, 800, 320}); // 66.7%
+    assert(set.isFull());
+    assert(set.rects().size() == 1);
+    assert(set.rects()[0] == (DirtyRectI{0, 0, 800, 480}));
+
+    // DamageHistoryRing age rules.
+    DamageHistoryRing ring;
+    DirtyRectSet d1(800, 480); d1.addRect(DirtyRectI{10, 10, 20, 20});
+    DirtyRectSet d2(800, 480); d2.addRect(DirtyRectI{200, 20, 20, 20});
+    DirtyRectSet d3(800, 480); d3.addRect(DirtyRectI{300, 30, 20, 20});
+    DirtyRectSet d4(800, 480); d4.addRect(DirtyRectI{400, 40, 20, 20});
+    DirtyRectSet d5(800, 480); d5.addRect(DirtyRectI{500, 50, 20, 20});
+    DirtyRectSet d6(800, 480); d6.addRect(DirtyRectI{600, 60, 20, 20});
+
+    assert(ring.damageSince(0, 800, 480).isFull());
+    uint64_t g1 = ring.pushFrameDamage(d1);
+    assert(ring.damageSince(0, 800, 480).isFull());
+    assert(ring.damageSince(g1, 800, 480).empty());
+
+    uint64_t g2 = ring.pushFrameDamage(d2);
+    DirtyRectSet age1 = ring.damageSince(g1, 800, 480);
+    assert(!age1.isFull() && age1.rects().size() == 1 && age1.rects()[0] == (DirtyRectI{200, 20, 20, 20}));
+
+    uint64_t g3 = ring.pushFrameDamage(d3);
+    (void)g3;
+    DirtyRectSet age2 = ring.damageSince(g1, 800, 480);
+    assert(!age2.isFull() && age2.rects().size() == 2);
+    assertPairwiseDisjoint(age2);
+
+    (void)ring.pushFrameDamage(d4);
+    (void)ring.pushFrameDamage(d5);
+    (void)ring.pushFrameDamage(d6);
+    assert(ring.damageSince(g1, 800, 480).isFull()); // age = 5 > 4
+    assert(!ring.damageSince(g2, 800, 480).isFull()); // age = 4 == kHistoryLen
+    printf("[PASS] DirtyRectSet coalescing/disjoint & 4-frame DamageHistoryRing\n");
+}
+
+static void fillPatternArgb32(std::vector<uint8_t> &buf, int w, int h, int stride) {
+    for (int y = 0; y < h; ++y) {
+        auto *row = reinterpret_cast<uint32_t *>(buf.data() + static_cast<size_t>(y) * stride);
+        for (int x = 0; x < w; ++x) {
+            uint32_t r = static_cast<uint32_t>((x * 3 + y * 5) & 0xFF);
+            uint32_t g = static_cast<uint32_t>((x * 7 + y * 2) & 0xFF);
+            uint32_t b = static_cast<uint32_t>((x * 11 + y * 13) & 0xFF);
+            row[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+    }
+}
+
+static void paintPatchArgb32(std::vector<uint8_t> &buf, int stride, DirtyRectI r, uint32_t color) {
+    for (int y = r.y; y < r.bottom(); ++y) {
+        auto *row = reinterpret_cast<uint32_t *>(buf.data() + static_cast<size_t>(y) * stride);
+        for (int x = r.x; x < r.right(); ++x) {
+            row[x] = color;
+        }
+    }
+}
+
+static void runKmsRotationCase(int srcW, int srcH, int rot, int bpp) {
+    const bool transposed = (rot == 90 || rot == 270);
+    const int dstW = transposed ? srcH : srcW;
+    const int dstH = transposed ? srcW : srcH;
+    const uint32_t bytesPerPx = static_cast<uint32_t>(bpp / 8);
+    // Deliberately pad dstPitch slightly to verify stride handling.
+    const uint32_t dstPitch = ((static_cast<uint32_t>(dstW) * bytesPerPx) + 15u) & ~15u;
+    const size_t dstBytes = static_cast<size_t>(dstPitch) * static_cast<size_t>(dstH);
+    const int srcStride = srcW * 4;
+
+    std::vector<uint8_t> src(static_cast<size_t>(srcStride) * static_cast<size_t>(srcH), 0);
+    fillPatternArgb32(src, srcW, srcH, srcStride);
+
+    std::vector<uint8_t> stage(dstBytes, 0);
+    std::vector<uint8_t> fb[2] = {std::vector<uint8_t>(dstBytes, 0x55), std::vector<uint8_t>(dstBytes, 0x33)};
+    uint64_t fbGen[2] = {0, 0};
+    DamageHistoryRing ring;
+
+    std::vector<uint8_t> refStage(dstBytes, 0);
+
+    // Frame 0: full initial blit
+    DirtyRectSet fullSrc(srcW, srcH);
+    fullSrc.markFull();
+    DirtyRectSet s0 = rotateArgb32DirtyRegionToStage(src.data(), srcW, srcH, srcStride,
+                                                     stage.data(), dstPitch, dstW, dstH, bpp, rot, fullSrc);
+    ring.pushFrameDamage(s0);
+    copyStageRegionToTarget(fb[0].data(), stage.data(), dstPitch, dstW, dstH, bpp,
+                            ring.damageSince(fbGen[0], dstW, dstH));
+    fbGen[0] = ring.currentGen();
+
+    // Reference full blit
+    rotateArgb32DirtyRegionToStage(src.data(), srcW, srcH, srcStride,
+                                   refStage.data(), dstPitch, dstW, dstH, bpp, rot, fullSrc);
+    assert(std::memcmp(fb[0].data(), refStage.data(), dstBytes) == 0);
+
+    // 8 incremental frames alternating between fb[0] and fb[1]
+    DirtyRectI prevPatch{};
+    for (int f = 1; f <= 8; ++f) {
+        const int backIdx = f & 1;
+        DirtyRectSet canvasDmg(srcW, srcH);
+
+        // Erase previous patch and draw a moving danmaku patch
+        if (!prevPatch.empty()) {
+            paintPatchArgb32(src, srcStride, prevPatch, 0xFF000000u);
+            canvasDmg.addRect(prevPatch);
+        }
+        DirtyRectI patch{std::min(srcW - 40, 20 + f * 55), std::min(srcH - 28, 12 + (f % 4) * 30), 37, 25};
+        const uint32_t col = 0xFF000000u | (static_cast<uint32_t>((f * 53) & 0xFF) << 16) |
+                             (static_cast<uint32_t>((f * 97) & 0xFF) << 8) |
+                             static_cast<uint32_t>((f * 151) & 0xFF);
+        paintPatchArgb32(src, srcStride, patch, col);
+        canvasDmg.addRect(patch);
+        prevPatch = patch;
+
+        DirtyRectSet stageDmg = rotateArgb32DirtyRegionToStage(
+            src.data(), srcW, srcH, srcStride,
+            stage.data(), dstPitch, dstW, dstH, bpp, rot, canvasDmg);
+        if (!stageDmg.empty()) {
+            ring.pushFrameDamage(stageDmg);
+        }
+        DirtyRectSet copyDmg = ring.damageSince(fbGen[backIdx], dstW, dstH);
+        copyStageRegionToTarget(fb[backIdx].data(), stage.data(), dstPitch, dstW, dstH, bpp, copyDmg);
+        fbGen[backIdx] = ring.currentGen();
+
+        // Compute fresh full-screen reference and require exact byte identity.
+        std::fill(refStage.begin(), refStage.end(), 0);
+        rotateArgb32DirtyRegionToStage(src.data(), srcW, srcH, srcStride,
+                                       refStage.data(), dstPitch, dstW, dstH, bpp, rot, fullSrc);
+        if (std::memcmp(fb[backIdx].data(), refStage.data(), dstBytes) != 0) {
+            fprintf(stderr, "[FAIL] KMS rotation mismatch %dx%d rot=%d bpp=%d frame=%d\n",
+                    srcW, srcH, rot, bpp, f);
+            std::exit(1);
+        }
+    }
+}
+
+static void testKmsPartialRotationAllCombos() {
+    const int rots[] = {0, 90, 180, 270};
+    const int bpps[] = {16, 24, 32};
+    for (int rot : rots) {
+        for (int bpp : bpps) {
+            runKmsRotationCase(800, 254, rot, bpp);
+            runKmsRotationCase(640, 172, rot, bpp);
+        }
+    }
+    printf("[PASS] KMS partial rotation & ping-pong exact memcmp (4 rots x 3 bpp x 2 sizes x 8 frames)\n");
+}
+
+static void testSceneDirtyTracker() {
+    cairo_surface_t *ms = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 16, 16);
+    cairo_t *cr = cairo_create(ms);
+
+    auto makeNode = [](int id, const char *tag) {
+        auto n = std::make_unique<DomNode>();
+        n->id = id;
+        n->tag = tag;
+        return n;
+    };
+
+    auto root = makeNode(1, "div");
+    root->style.width = {UnitType::Px, 800.0f};
+    root->style.height = {UnitType::Px, 254.0f};
+    root->style.backgroundColor = {0.0f, 0.0f, 0.0f, 1.0f};
+
+    auto dm = makeNode(2, "div");
+    dm->style.position = PositionType::Absolute;
+    dm->style.left = {UnitType::Px, 500.0f};
+    dm->style.top = {UnitType::Px, 40.0f};
+    dm->style.width = {UnitType::Px, 120.0f};
+    dm->style.height = {UnitType::Px, 28.0f};
+    dm->style.backgroundColor = {1.0f, 0.2f, 0.2f, 1.0f};
+    dm->parent = root.get();
+    root->children.push_back(dm.get());
+
+    computeFlexLayout(root.get(), 800.0f, 254.0f, cr);
+
+    for (bool flip180 : {false, true}) {
+        SceneDirtyTracker tracker;
+        SceneDirtyTracker::SceneParams p;
+        p.root = root.get();
+        p.bufW = 800;
+        p.bufH = 480;
+        p.logicalW = 800;
+        p.logicalH = 254;
+        p.offsetY = 113;
+        p.stripMode = true;
+        p.flip180 = flip180;
+
+        // Frame 1: full buffer
+        dm->style.left = {UnitType::Px, 500.0f};
+        dm->markLayoutDirty();
+        computeFlexLayout(root.get(), 800.0f, 254.0f, cr);
+        DirtyRectSet f1 = tracker.computeNextDamage(p);
+        assert(f1.isFull());
+        assert(f1.rects().size() == 1 && f1.rects()[0] == (DirtyRectI{0, 0, 800, 480}));
+
+        // Frame 2: unchanged -> empty
+        DirtyRectSet f2 = tracker.computeNextDamage(p);
+        assert(f2.empty());
+
+        // Frame 3: single danmaku moves x: 500 -> 480
+        dm->style.left = {UnitType::Px, 480.0f};
+        dm->markLayoutDirty();
+        computeFlexLayout(root.get(), 800.0f, 254.0f, cr);
+        DirtyRectSet f3 = tracker.computeNextDamage(p);
+        assert(!f3.empty() && !f3.isFull());
+        assert(f3.areaPercent() < 15);
+        assertPairwiseDisjoint(f3);
+
+        // Verify expected physical coordinates (both old [500,620] and new [480,600] covered)
+        const int expectX0 = flip180 ? (800 - 620) : 480;
+        const int expectX1 = flip180 ? (800 - 480) : 620;
+        const int expectY0 = flip180 ? (480 - (113 + 68)) : (113 + 40);
+        const int expectY1 = flip180 ? (480 - (113 + 40)) : (113 + 68);
+        bool coversExpected = false;
+        for (const auto &r : f3.rects()) {
+            if (r.x <= expectX0 && r.right() >= expectX1 && r.y <= expectY0 && r.bottom() >= expectY1) {
+                coversExpected = true;
+            }
+        }
+        assert(coversExpected);
+
+        // Flip180 change forces full damage
+        p.flip180 = !flip180;
+        DirtyRectSet f4 = tracker.computeNextDamage(p);
+        assert(f4.isFull());
+
+        // Modal state change forces full damage
+        p.hasModal = true;
+        p.modalSig = "IME:1";
+        DirtyRectSet f5 = tracker.computeNextDamage(p);
+        assert(f5.isFull());
+    }
+
+    cairo_destroy(cr);
+    cairo_surface_destroy(ms);
+    printf("[PASS] SceneDirtyTracker (stripMode, flip180=false/true, <15%% partial dmg, invalidations)\n");
+}
+
+static void testDomAnimationFastPath() {
+    cairo_surface_t *ms = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 16, 16);
+    cairo_t *cr = cairo_create(ms);
+
+    auto root = std::make_unique<DomNode>();
+    root->id = 1;
+    root->tag = "div";
+    root->style.width = {UnitType::Px, 800.0f};
+    root->style.height = {UnitType::Px, 254.0f};
+    root->style.overflowHidden = true;
+    root->style.overflowExplicit = true;
+
+    auto absChild = std::make_unique<DomNode>();
+    absChild->id = 2;
+    absChild->tag = "div";
+    absChild->style.position = PositionType::Absolute;
+    absChild->style.left = {UnitType::Px, 700.0f};
+    absChild->style.top = {UnitType::Px, 20.0f};
+    absChild->style.width = {UnitType::Px, 80.0f};
+    absChild->style.height = {UnitType::Px, 30.0f};
+    absChild->parent = root.get();
+    root->children.push_back(absChild.get());
+
+    auto txChild = std::make_unique<DomNode>();
+    txChild->id = 3;
+    txChild->tag = "div";
+    txChild->style.position = PositionType::Absolute;
+    txChild->style.left = {UnitType::Px, 100.0f};
+    txChild->style.top = {UnitType::Px, 80.0f};
+    txChild->style.width = {UnitType::Px, 60.0f};
+    txChild->style.height = {UnitType::Px, 24.0f};
+    txChild->parent = root.get();
+    root->children.push_back(txChild.get());
+
+    computeFlexLayout(root.get(), 800.0f, 254.0f, cr);
+    assert(!root->hasOverflowingChild);
+    const bool prevAbsIntr = absChild->intrinsicDirty;
+    const bool prevTxIntr = txChild->intrinsicDirty;
+    const bool prevRootIntr = root->intrinsicDirty;
+
+    // 10 fast-path steps of `left` moving absChild past parent's right edge (700 + 10*10 + 80 = 880 > 800)
+    for (int i = 1; i <= 10; ++i) {
+        ComputedStyle next = absChild->style;
+        next.left = {UnitType::Px, 700.0f + i * 10.0f};
+        bool ok = tryApplyAnimatedStyleFastPath(absChild.get(), next, 800.0f, 254.0f);
+        assert(ok);
+        assert(absChild->intrinsicDirty == prevAbsIntr && !absChild->subtreeLayoutDirty);
+        assert(root->intrinsicDirty == prevRootIntr && !root->subtreeLayoutDirty);
+        assert(absChild->hasAnimatedPosition);
+    }
+    assert(root->hasOverflowingChild); // must flip true when crossing parent right edge!
+    const float fastAbsX = absChild->layout.x;
+    const float fastAbsY = absChild->layout.y;
+
+    // 10 fast-path steps of `translateX`
+    for (int i = 1; i <= 10; ++i) {
+        ComputedStyle next = txChild->style;
+        next.translateX = {UnitType::Px, -static_cast<float>(i * 7)};
+        bool ok = tryApplyAnimatedStyleFastPath(txChild.get(), next, 800.0f, 254.0f);
+        assert(ok);
+        assert(txChild->intrinsicDirty == prevTxIntr && !txChild->subtreeLayoutDirty);
+        assert(root->intrinsicDirty == prevRootIntr && !root->subtreeLayoutDirty);
+        assert(txChild->hasAnimatedPosition);
+    }
+    const float fastTxX = txChild->layout.x;
+    const float fastTxY = txChild->layout.y;
+
+    // Compare against fresh full layout
+    absChild->markLayoutDirty();
+    txChild->markLayoutDirty();
+    computeFlexLayout(root.get(), 800.0f, 254.0f, cr);
+    assert(std::fabs(absChild->layout.x - fastAbsX) < 1e-3f);
+    assert(std::fabs(absChild->layout.y - fastAbsY) < 1e-3f);
+    assert(std::fabs(txChild->layout.x - fastTxX) < 1e-3f);
+    assert(std::fabs(txChild->layout.y - fastTxY) < 1e-3f);
+
+    // Changing width must reject fast-path and fall back to full layout
+    ComputedStyle widen = absChild->style;
+    widen.width = {UnitType::Px, 120.0f};
+    assert(!tryApplyAnimatedStyleFastPath(absChild.get(), widen, 800.0f, 254.0f));
+
+    // Changing left from auto -> px must reject fast-path
+    absChild->style.left = {UnitType::Auto, 0.0f};
+    ComputedStyle fromAuto = absChild->style;
+    fromAuto.left = {UnitType::Px, 20.0f};
+    assert(!tryApplyAnimatedStyleFastPath(absChild.get(), fromAuto, 800.0f, 254.0f));
+
+    cairo_destroy(cr);
+    cairo_surface_destroy(ms);
+    printf("[PASS] DOM animation fast-path (abs left/translateX, overflow flag, fallback guards)\n");
+}
+
+int main() {
+    testStbRectPackAtlas();
+    testDirtyRectSetAndHistory();
+    testKmsPartialRotationAllCombos();
+    testSceneDirtyTracker();
+    testDomAnimationFastPath();
+    printf("ALL render_pipeline_test PASSED\n");
+    return 0;
+}

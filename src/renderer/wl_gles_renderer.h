@@ -6,9 +6,13 @@
 #include <cairo/cairo.h>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+struct stbrp_context;
+struct stbrp_node;
 
 struct wl_display;
 struct wl_surface;
@@ -42,6 +46,8 @@ public:
         return mImageTexCache.size() + mTextTexCache.size() + mCanvasTexCache.size();
     }
     int64_t lastFrameUs() const { return mLastFrameUs; }
+    uint32_t lastFrameDrawCalls() const { return mLastFrameDrawCalls; }
+    size_t textAtlasPageCount() const { return mTextAtlasPages.size(); }
 
     void clearCaches();
     void invalidateImageCache();
@@ -109,7 +115,20 @@ private:
         uint32_t tex = 0;
         int w = 0;
         int h = 0;
+        float u0 = 0.0f;
+        float v0 = 0.0f;
+        float u1 = 1.0f;
+        float v1 = 1.0f;
+        int16_t atlasPage = -1;
         uint64_t lastFrame = 0;
+    };
+
+    struct TextAtlasPage;
+
+    enum class SubpixelTextMode : uint8_t {
+        Auto = 0,
+        Always = 1,
+        Never = 2
     };
 
     struct CanvasTexEntry {
@@ -148,8 +167,10 @@ private:
                      int logicalW,
                      int logicalH,
                      const ImageResolver &imgResolver,
-                     bool isStackingRoot = true);
+                     bool isStackingRoot = true,
+                     bool inMovingSubtree = false);
 
+    void bindActiveVboAttribs();
     void applyClipState(const ClipState &cs);
     void pushClip(float x, float y, float w, float h, const Radii4 &radii);
     void pushClip(float x, float y, float w, float h, float radius);
@@ -167,11 +188,13 @@ private:
     void emitTexturedQuad(uint32_t tex, float x, float y, float w, float h,
                           float clipBoxX, float clipBoxY, float clipBoxW, float clipBoxH,
                           const Radii4 &clipRadii, float opacity, float rotateDeg = 0.0f,
-                          float rotPivotX = NAN, float rotPivotY = NAN);
+                          float rotPivotX = NAN, float rotPivotY = NAN,
+                          float u0 = 0.0f, float v0 = 0.0f, float u1 = 1.0f, float v1 = 1.0f);
     void emitTexturedQuad(uint32_t tex, float x, float y, float w, float h,
                           float clipBoxX, float clipBoxY, float clipBoxW, float clipBoxH,
                           float clipRadius, float opacity, float rotateDeg = 0.0f,
-                          float rotPivotX = NAN, float rotPivotY = NAN);
+                          float rotPivotX = NAN, float rotPivotY = NAN,
+                          float u0 = 0.0f, float v0 = 0.0f, float u1 = 1.0f, float v1 = 1.0f);
 
     uint32_t uploadCairoSurface(cairo_surface_t *surf, uint32_t existingTex, int *outW, int *outH);
     const GlTexEntry *resolveImageTex(const std::string &src, DomNode *ownerNode, const ImageResolver &imgResolver);
@@ -184,6 +207,7 @@ private:
     void pruneImageCacheIfNeeded();
     void pruneTextCacheIfNeeded();
     const TextTexEntry *storeTextTexEntry(uint64_t key, uint32_t tex, int w, int h);
+    const TextTexEntry *storeOrPackTextSurface(uint64_t key, cairo_surface_t *surf);
     void prefetchSubtreeImages(DomNode *node, float baseX, float baseY, int stripOffsetY,
                                const ImageResolver &imgResolver);
 
@@ -199,9 +223,19 @@ private:
     int mActiveTargetH = 0;
     bool mActiveFlip180 = false;
 
+    static constexpr int kTextAtlasSize = 1024;
+    static constexpr int kTextAtlasMaxEntryW = 896;
+    static constexpr int kTextAtlasMaxEntryH = 256;
+    static constexpr size_t kVboRingSlots = 16;
+
     uint32_t mProgram = 0;
-    uint32_t mVbo = 0;
+    uint32_t mVboRing[kVboRingSlots]{};
+    int mActiveVboSlot = 0;
+    uint32_t mFrameDrawCalls = 0;
+    uint32_t mLastFrameDrawCalls = 0;
     uint32_t mWhiteTex = 0;
+    bool mTextAtlasEnabled = true;
+    SubpixelTextMode mSubpixelTextMode = SubpixelTextMode::Auto;
 
     int mAttrPosUV = -1;
     int mAttrColor = -1;
@@ -241,6 +275,8 @@ private:
     size_t mImageTexBytes = 0;
     std::unordered_map<uint64_t, TextTexEntry> mTextTexCache;
     size_t mTextTexBytes = 0;
+    std::vector<std::unique_ptr<TextAtlasPage>> mTextAtlasPages;
+    std::vector<uint8_t> mAtlasUploadScratch;
     std::unordered_map<int, CanvasTexEntry> mCanvasTexCache;
 
     uint32_t mModalOverlayTex = 0;

@@ -19,6 +19,9 @@ struct RuntimeEnvConfig {
     std::string designHeightOverride;
     std::string fontFamilyOverride;
     std::string rendererOverride;
+    std::string dirtyRectOverride;
+    std::string textAtlasOverride;
+    std::string subpixelTextOverride;
     std::string westonTransformOverride;
     std::string gripHandOverride;
     std::string socketPath;

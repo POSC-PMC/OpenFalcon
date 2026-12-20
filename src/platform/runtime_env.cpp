@@ -70,6 +70,9 @@ RuntimeEnvConfig readRuntimeEnvSnapshot() {
     c.designHeightOverride = getEnvStr("OPENFALCON_DESIGN_HEIGHT");
     c.fontFamilyOverride = getEnvStr("OPENFALCON_FONT_FAMILY");
     c.rendererOverride = getEnvStr("OPENFALCON_RENDERER");
+    c.dirtyRectOverride = getEnvStr("OPENFALCON_DIRTY_RECT");
+    c.textAtlasOverride = getEnvStr("OPENFALCON_TEXT_ATLAS");
+    c.subpixelTextOverride = getEnvStr("OPENFALCON_SUBPIXEL_TEXT");
     c.westonTransformOverride = getEnvStr("OPENFALCON_WESTON_TRANSFORM");
     c.gripHandOverride = getEnvStr("OPENFALCON_GRIP_HAND");
     c.socketPath = getEnvStr("OPENFALCON_SOCKET");

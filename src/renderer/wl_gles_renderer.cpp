@@ -6,6 +6,10 @@
 #include "openfalcon/gst_pipeline_underlay.h"
 #include "openfalcon/platform_config.h"
 #include "openfalcon/richtext.h"
+#include "openfalcon/runtime_env.h"
+
+#define STB_RECT_PACK_IMPLEMENTATION
+#include "../../third_party/stb/stb_rect_pack.h"
 
 #include <wayland-client.h>
 #include <wayland-egl.h>
@@ -183,6 +187,16 @@ GLuint compileGlShader(GLenum type, const char *src) {
 
 } // namespace
 
+struct Gles2Renderer::TextAtlasPage {
+    uint32_t tex = 0;
+    uint64_t lastResetFrame = 0;
+    uint64_t lastUseFrame = 0;
+    stbrp_context ctx{};
+    std::vector<stbrp_node> nodes;
+
+    TextAtlasPage() : nodes(static_cast<size_t>(Gles2Renderer::kTextAtlasSize)) {}
+};
+
 Gles2Renderer::Gles2Renderer() {
     mBatch.reserve(2048);
 }
@@ -354,9 +368,24 @@ bool Gles2Renderer::init(struct wl_display *display, struct wl_surface *surface,
     mUniClipBox    = glGetUniformLocation(prog, "uClipBox");
     mUniClipRadii  = glGetUniformLocation(prog, "uClipRadii");
 
-    GLuint vbo = 0;
-    glGenBuffers(1, &vbo);
-    mVbo = vbo;
+    const auto envCfg = readRuntimeEnvSnapshot();
+    auto isDisabledFlag = [](const std::string &v) {
+        return v == "0" || v == "false" || v == "FALSE" || v == "off" || v == "OFF";
+    };
+    mTextAtlasEnabled = !isDisabledFlag(envCfg.textAtlasOverride);
+    if (envCfg.subpixelTextOverride == "1" || envCfg.subpixelTextOverride == "true" ||
+        envCfg.subpixelTextOverride == "always") {
+        mSubpixelTextMode = SubpixelTextMode::Always;
+    } else if (isDisabledFlag(envCfg.subpixelTextOverride) || envCfg.subpixelTextOverride == "never") {
+        mSubpixelTextMode = SubpixelTextMode::Never;
+    } else {
+        mSubpixelTextMode = SubpixelTextMode::Auto;
+    }
+
+    glGenBuffers(static_cast<GLsizei>(kVboRingSlots), mVboRing);
+    mActiveVboSlot = 0;
+    mFrameDrawCalls = 0;
+    mLastFrameDrawCalls = 0;
 
     GLuint wtex = 0;
     glGenTextures(1, &wtex);
@@ -395,6 +424,7 @@ void Gles2Renderer::clearCaches() {
         mImageTexBytes = 0;
         mTextTexCache.clear();
         mTextTexBytes = 0;
+        mTextAtlasPages.clear();
         mCanvasTexCache.clear();
         mRotSubtreeTex = 0;
         mUnderlayTex = 0;
@@ -418,13 +448,21 @@ void Gles2Renderer::clearCaches() {
     mImageTexBytes = 0;
 
     for (auto &kv : mTextTexCache) {
-        if (kv.second.tex) {
+        if (kv.second.atlasPage < 0 && kv.second.tex) {
             GLuint t = kv.second.tex;
             glDeleteTextures(1, &t);
         }
     }
     mTextTexCache.clear();
     mTextTexBytes = 0;
+    for (auto &page : mTextAtlasPages) {
+        if (page && page->tex) {
+            GLuint t = page->tex;
+            glDeleteTextures(1, &t);
+            page->tex = 0;
+        }
+    }
+    mTextAtlasPages.clear();
 
     for (auto &kv : mCanvasTexCache) {
         if (kv.second.tex) {
@@ -475,10 +513,12 @@ void Gles2Renderer::shutdown() {
             glDeleteTextures(1, &t);
             mWhiteTex = 0;
         }
-        if (mVbo) {
-            GLuint b = mVbo;
-            glDeleteBuffers(1, &b);
-            mVbo = 0;
+        for (size_t i = 0; i < kVboRingSlots; ++i) {
+            if (mVboRing[i]) {
+                GLuint b = mVboRing[i];
+                glDeleteBuffers(1, &b);
+                mVboRing[i] = 0;
+            }
         }
         if (mProgram) {
             glDeleteProgram(mProgram);
@@ -700,10 +740,12 @@ void Gles2Renderer::pruneTextCacheIfNeeded() {
     glBindTexture(GL_TEXTURE_2D, mWhiteTex);
     for (auto it = mTextTexCache.begin(); it != mTextTexCache.end(); ) {
         if (mFrameSeq > it->second.lastFrame + 6) {
-            size_t b = calcGlTexBytes(it->second.w, it->second.h);
-            mTextTexBytes = (mTextTexBytes >= b) ? (mTextTexBytes - b) : 0;
-            GLuint t = it->second.tex;
-            if (t) glDeleteTextures(1, &t);
+            if (it->second.atlasPage < 0) {
+                size_t b = calcGlTexBytes(it->second.w, it->second.h);
+                mTextTexBytes = (mTextTexBytes >= b) ? (mTextTexBytes - b) : 0;
+                GLuint t = it->second.tex;
+                if (t) glDeleteTextures(1, &t);
+            }
             it = mTextTexCache.erase(it);
         } else {
             ++it;
@@ -722,10 +764,12 @@ void Gles2Renderer::pruneTextCacheIfNeeded() {
             }
             auto it = mTextTexCache.find(entry.second);
             if (it != mTextTexCache.end()) {
-                size_t b = calcGlTexBytes(it->second.w, it->second.h);
-                mTextTexBytes = (mTextTexBytes >= b) ? (mTextTexBytes - b) : 0;
-                GLuint t = it->second.tex;
-                if (t) glDeleteTextures(1, &t);
+                if (it->second.atlasPage < 0) {
+                    size_t b = calcGlTexBytes(it->second.w, it->second.h);
+                    mTextTexBytes = (mTextTexBytes >= b) ? (mTextTexBytes - b) : 0;
+                    GLuint t = it->second.tex;
+                    if (t) glDeleteTextures(1, &t);
+                }
                 mTextTexCache.erase(it);
             }
         }
@@ -734,17 +778,180 @@ void Gles2Renderer::pruneTextCacheIfNeeded() {
 
 const Gles2Renderer::TextTexEntry *Gles2Renderer::storeTextTexEntry(
     uint64_t key, uint32_t tex, int w, int h) {
-    auto [it, inserted] = mTextTexCache.emplace(key, TextTexEntry{tex, w, h, mFrameSeq});
+    TextTexEntry fresh{tex, w, h, 0.0f, 0.0f, 1.0f, 1.0f, -1, mFrameSeq};
+    auto [it, inserted] = mTextTexCache.emplace(key, fresh);
     if (!inserted) {
-        size_t oldBytes = calcGlTexBytes(it->second.w, it->second.h);
-        mTextTexBytes = (mTextTexBytes >= oldBytes) ? (mTextTexBytes - oldBytes) : 0;
-        if (it->second.tex && it->second.tex != tex) {
-            GLuint oldTex = it->second.tex;
-            glDeleteTextures(1, &oldTex);
+        if (it->second.atlasPage < 0) {
+            size_t oldBytes = calcGlTexBytes(it->second.w, it->second.h);
+            mTextTexBytes = (mTextTexBytes >= oldBytes) ? (mTextTexBytes - oldBytes) : 0;
+            if (it->second.tex && it->second.tex != tex) {
+                GLuint oldTex = it->second.tex;
+                glDeleteTextures(1, &oldTex);
+            }
         }
-        it->second = TextTexEntry{tex, w, h, mFrameSeq};
+        it->second = fresh;
     }
     mTextTexBytes += calcGlTexBytes(w, h);
+    return &it->second;
+}
+
+const Gles2Renderer::TextTexEntry *Gles2Renderer::storeOrPackTextSurface(
+    uint64_t key, cairo_surface_t *surf) {
+    if (!surf) return nullptr;
+    cairo_surface_flush(surf);
+    const int w = cairo_image_surface_get_width(surf);
+    const int h = cairo_image_surface_get_height(surf);
+    const int stride = cairo_image_surface_get_stride(surf);
+    const unsigned char *data = cairo_image_surface_get_data(surf);
+    if (w <= 0 || h <= 0 || !data) return nullptr;
+
+    if (!mTextAtlasEnabled || w > kTextAtlasMaxEntryW || h > kTextAtlasMaxEntryH) {
+        int outW = 0, outH = 0;
+        uint32_t tex = uploadCairoSurface(surf, 0, &outW, &outH);
+        if (!tex) return nullptr;
+        return storeTextTexEntry(key, tex, outW, outH);
+    }
+
+    const int pw = w + 2;
+    const int ph = h + 2;
+    int packedPageIdx = -1;
+    stbrp_rect rect{0, pw, ph, 0, 0, 0};
+
+    for (size_t i = 0; i < mTextAtlasPages.size(); ++i) {
+        auto &page = mTextAtlasPages[i];
+        if (!page || !page->tex) continue;
+        rect = stbrp_rect{0, pw, ph, 0, 0, 0};
+        if (stbrp_pack_rects(&page->ctx, &rect, 1) && rect.was_packed) {
+            packedPageIdx = static_cast<int>(i);
+            break;
+        }
+    }
+
+    const size_t maxAtlasPages = activeDeviceProfile().isLowMemorySub256M() ? 1u : 3u;
+
+    if (packedPageIdx < 0) {
+        if (mTextAtlasPages.size() < maxAtlasPages) {
+            auto page = std::make_unique<TextAtlasPage>();
+            GLuint tex = 0;
+            glGenTextures(1, &tex);
+            if (!tex) {
+                int outW = 0, outH = 0;
+                uint32_t stex = uploadCairoSurface(surf, 0, &outW, &outH);
+                return stex ? storeTextTexEntry(key, stex, outW, outH) : nullptr;
+            }
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kTextAtlasSize, kTextAtlasSize,
+                         0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            if (mBoundTex) glBindTexture(GL_TEXTURE_2D, mBoundTex);
+
+            page->tex = tex;
+            page->lastResetFrame = mFrameSeq;
+            page->lastUseFrame = mFrameSeq;
+            stbrp_init_target(&page->ctx, kTextAtlasSize, kTextAtlasSize,
+                              page->nodes.data(), kTextAtlasSize);
+            rect = stbrp_rect{0, pw, ph, 0, 0, 0};
+            if (stbrp_pack_rects(&page->ctx, &rect, 1) && rect.was_packed) {
+                packedPageIdx = static_cast<int>(mTextAtlasPages.size());
+                mTextAtlasPages.push_back(std::move(page));
+            } else {
+                glDeleteTextures(1, &tex);
+                int outW = 0, outH = 0;
+                uint32_t stex = uploadCairoSurface(surf, 0, &outW, &outH);
+                return stex ? storeTextTexEntry(key, stex, outW, outH) : nullptr;
+            }
+        } else {
+            // Choose victim page with oldest lastResetFrame, preferring one unused in the current frame.
+            int victimIdx = 0;
+            bool foundUnusedThisFrame = false;
+            for (size_t i = 0; i < mTextAtlasPages.size(); ++i) {
+                const bool unusedNow = (mTextAtlasPages[i]->lastUseFrame < mFrameSeq);
+                if (unusedNow && !foundUnusedThisFrame) {
+                    victimIdx = static_cast<int>(i);
+                    foundUnusedThisFrame = true;
+                } else if (unusedNow == foundUnusedThisFrame &&
+                           mTextAtlasPages[i]->lastResetFrame < mTextAtlasPages[victimIdx]->lastResetFrame) {
+                    victimIdx = static_cast<int>(i);
+                }
+            }
+            // Flush queued draws referencing the victim atlas texture before overwriting pixels.
+            flushBatch();
+            for (auto it = mTextTexCache.begin(); it != mTextTexCache.end(); ) {
+                if (it->second.atlasPage == static_cast<int16_t>(victimIdx)) {
+                    it = mTextTexCache.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            auto &victim = mTextAtlasPages[victimIdx];
+            stbrp_init_target(&victim->ctx, kTextAtlasSize, kTextAtlasSize,
+                              victim->nodes.data(), kTextAtlasSize);
+            victim->lastResetFrame = mFrameSeq;
+            victim->lastUseFrame = mFrameSeq;
+            rect = stbrp_rect{0, pw, ph, 0, 0, 0};
+            if (!stbrp_pack_rects(&victim->ctx, &rect, 1) || !rect.was_packed) {
+                int outW = 0, outH = 0;
+                uint32_t stex = uploadCairoSurface(surf, 0, &outW, &outH);
+                return stex ? storeTextTexEntry(key, stex, outW, outH) : nullptr;
+            }
+            packedPageIdx = victimIdx;
+        }
+    }
+
+    auto &page = mTextAtlasPages[packedPageIdx];
+    const size_t rowBytes = static_cast<size_t>(pw) * 4ULL;
+    const size_t needBytes = rowBytes * static_cast<size_t>(ph);
+    if (mAtlasUploadScratch.size() < needBytes) {
+        mAtlasUploadScratch.resize(needBytes);
+    }
+    uint8_t *dst = mAtlasUploadScratch.data();
+    memset(dst, 0, rowBytes); // Top 1px transparent gutter
+    for (int y = 0; y < h; ++y) {
+        uint8_t *dstRow = dst + static_cast<size_t>(y + 1) * rowBytes;
+        memset(dstRow, 0, 4); // Left 1px transparent gutter
+        memcpy(dstRow + 4, data + static_cast<size_t>(y) * static_cast<size_t>(stride),
+               static_cast<size_t>(w) * 4ULL);
+        memset(dstRow + 4 + static_cast<size_t>(w) * 4ULL, 0, 4); // Right 1px transparent gutter
+    }
+    memset(dst + static_cast<size_t>(ph - 1) * rowBytes, 0, rowBytes); // Bottom 1px transparent gutter
+
+    glBindTexture(GL_TEXTURE_2D, page->tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, rect.x, rect.y, pw, ph,
+                    GL_RGBA, GL_UNSIGNED_BYTE, dst);
+    if (mBoundTex) {
+        glBindTexture(GL_TEXTURE_2D, mBoundTex);
+    }
+
+    const float inv = 1.0f / static_cast<float>(kTextAtlasSize);
+    TextTexEntry entry{
+        page->tex,
+        w,
+        h,
+        static_cast<float>(rect.x + 1) * inv,
+        static_cast<float>(rect.y + 1) * inv,
+        static_cast<float>(rect.x + 1 + w) * inv,
+        static_cast<float>(rect.y + 1 + h) * inv,
+        static_cast<int16_t>(packedPageIdx),
+        mFrameSeq
+    };
+    page->lastUseFrame = mFrameSeq;
+
+    auto [it, inserted] = mTextTexCache.emplace(key, entry);
+    if (!inserted) {
+        if (it->second.atlasPage < 0) {
+            size_t oldBytes = calcGlTexBytes(it->second.w, it->second.h);
+            mTextTexBytes = (mTextTexBytes >= oldBytes) ? (mTextTexBytes - oldBytes) : 0;
+            if (it->second.tex) {
+                GLuint oldTex = it->second.tex;
+                glDeleteTextures(1, &oldTex);
+            }
+        }
+        it->second = entry;
+    }
     return &it->second;
 }
 
@@ -793,6 +1000,10 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveTextTex(
     auto it = mTextTexCache.find(h.h);
     if (it != mTextTexCache.end()) {
         it->second.lastFrame = mFrameSeq;
+        if (it->second.atlasPage >= 0 &&
+            static_cast<size_t>(it->second.atlasPage) < mTextAtlasPages.size()) {
+            mTextAtlasPages[it->second.atlasPage]->lastUseFrame = mFrameSeq;
+        }
         return &it->second;
     }
 
@@ -907,12 +1118,9 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveTextTex(
     }
 
     cairo_destroy(cr);
-    int outW = 0, outH = 0;
-    uint32_t tex = uploadCairoSurface(surf, 0, &outW, &outH);
+    const TextTexEntry *entry = storeOrPackTextSurface(h.h, surf);
     cairo_surface_destroy(surf);
-    if (!tex) return nullptr;
-
-    return storeTextTexEntry(h.h, tex, outW, outH);
+    return entry;
 }
 
 const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveRichTextTex(
@@ -960,6 +1168,10 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveRichTextTex(
     auto it = mTextTexCache.find(key);
     if (it != mTextTexCache.end()) {
         it->second.lastFrame = mFrameSeq;
+        if (it->second.atlasPage >= 0 &&
+            static_cast<size_t>(it->second.atlasPage) < mTextAtlasPages.size()) {
+            mTextAtlasPages[it->second.atlasPage]->lastUseFrame = mFrameSeq;
+        }
         return &it->second;
     }
 
@@ -980,6 +1192,10 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveRichTextTex(
         auto it2 = mTextTexCache.find(key);
         if (it2 != mTextTexCache.end()) {
             it2->second.lastFrame = mFrameSeq;
+            if (it2->second.atlasPage >= 0 &&
+                static_cast<size_t>(it2->second.atlasPage) < mTextAtlasPages.size()) {
+                mTextAtlasPages[it2->second.atlasPage]->lastUseFrame = mFrameSeq;
+            }
             return &it2->second;
         }
     }
@@ -999,12 +1215,9 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveRichTextTex(
     paintRichTextLayout(cr, rtl, node, padL, baseTop, 1.0f, imgResolver);
 
     cairo_destroy(cr);
-    int outW = 0, outH = 0;
-    uint32_t tex = uploadCairoSurface(surf, 0, &outW, &outH);
+    const TextTexEntry *entry = storeOrPackTextSurface(key, surf);
     cairo_surface_destroy(surf);
-    if (!tex) return nullptr;
-
-    return storeTextTexEntry(key, tex, outW, outH);
+    return entry;
 }
 
 const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveGradientTex(
@@ -1032,6 +1245,10 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveGradientTex(
     auto it = mTextTexCache.find(kh.h);
     if (it != mTextTexCache.end()) {
         it->second.lastFrame = mFrameSeq;
+        if (it->second.atlasPage >= 0 &&
+            static_cast<size_t>(it->second.atlasPage) < mTextAtlasPages.size()) {
+            mTextAtlasPages[it->second.atlasPage]->lastUseFrame = mFrameSeq;
+        }
         return &it->second;
     }
 
@@ -1079,12 +1296,9 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveGradientTex(
     cairo_pattern_destroy(pat);
     cairo_destroy(cr);
 
-    int outW = 0, outH = 0;
-    uint32_t tex = uploadCairoSurface(surf, 0, &outW, &outH);
+    const TextTexEntry *entry = storeOrPackTextSurface(kh.h, surf);
     cairo_surface_destroy(surf);
-    if (!tex) return nullptr;
-
-    return storeTextTexEntry(kh.h, tex, outW, outH);
+    return entry;
 }
 
 const Gles2Renderer::CanvasTexEntry *Gles2Renderer::resolveCanvasTex(DomNode *node) {
@@ -1120,37 +1334,33 @@ const Gles2Renderer::CanvasTexEntry *Gles2Renderer::resolveCanvasTex(DomNode *no
     return entry.tex ? &entry : nullptr;
 }
 
+void Gles2Renderer::bindActiveVboAttribs() {
+    const GLsizei stride = sizeof(GlVertex);
+    glVertexAttribPointer(mAttrPosUV, 4, GL_FLOAT, GL_FALSE, stride,
+                          reinterpret_cast<const void *>(offsetof(GlVertex, x)));
+    glVertexAttribPointer(mAttrColor, 4, GL_FLOAT, GL_FALSE, stride,
+                          reinterpret_cast<const void *>(offsetof(GlVertex, r)));
+    glVertexAttribPointer(mAttrBox, 4, GL_FLOAT, GL_FALSE, stride,
+                          reinterpret_cast<const void *>(offsetof(GlVertex, cx)));
+    glVertexAttribPointer(mAttrRadii, 4, GL_FLOAT, GL_FALSE, stride,
+                          reinterpret_cast<const void *>(offsetof(GlVertex, rTL)));
+    glVertexAttribPointer(mAttrParams, 2, GL_FLOAT, GL_FALSE, stride,
+                          reinterpret_cast<const void *>(offsetof(GlVertex, borderW)));
+}
+
 void Gles2Renderer::flushBatch() {
     if (mBatch.empty()) return;
 
-    glBindBuffer(GL_ARRAY_BUFFER, mVbo);
+    mActiveVboSlot = static_cast<int>((static_cast<size_t>(mActiveVboSlot) + 1) % kVboRingSlots);
+    glBindBuffer(GL_ARRAY_BUFFER, mVboRing[mActiveVboSlot]);
     glBufferData(GL_ARRAY_BUFFER,
                  static_cast<GLsizeiptr>(mBatch.size() * sizeof(GlVertex)),
                  mBatch.data(),
                  GL_STREAM_DRAW);
-
-    const GLsizei stride = sizeof(GlVertex);
-    glEnableVertexAttribArray(mAttrPosUV);
-    glVertexAttribPointer(mAttrPosUV, 4, GL_FLOAT, GL_FALSE, stride,
-                          reinterpret_cast<const void *>(offsetof(GlVertex, x)));
-
-    glEnableVertexAttribArray(mAttrColor);
-    glVertexAttribPointer(mAttrColor, 4, GL_FLOAT, GL_FALSE, stride,
-                          reinterpret_cast<const void *>(offsetof(GlVertex, r)));
-
-    glEnableVertexAttribArray(mAttrBox);
-    glVertexAttribPointer(mAttrBox, 4, GL_FLOAT, GL_FALSE, stride,
-                          reinterpret_cast<const void *>(offsetof(GlVertex, cx)));
-
-    glEnableVertexAttribArray(mAttrRadii);
-    glVertexAttribPointer(mAttrRadii, 4, GL_FLOAT, GL_FALSE, stride,
-                          reinterpret_cast<const void *>(offsetof(GlVertex, rTL)));
-
-    glEnableVertexAttribArray(mAttrParams);
-    glVertexAttribPointer(mAttrParams, 2, GL_FLOAT, GL_FALSE, stride,
-                          reinterpret_cast<const void *>(offsetof(GlVertex, borderW)));
+    bindActiveVboAttribs();
 
     glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(mBatch.size()));
+    ++mFrameDrawCalls;
     mBatch.clear();
 }
 
@@ -1195,6 +1405,96 @@ Gles2Renderer::Radii4 resolveNodeRadii4(const ComputedStyle &st, float w, float 
     }
     float rr = std::max(0.0f, st.borderRadius);
     return normalizeCornerRadii({rr, rr, rr, rr}, w, h);
+}
+
+bool cornerClipsPoint(float dxInward, float dyInward, float rad) {
+    if (rad <= 0.5f || dxInward >= rad || dyInward >= rad) {
+        return false;
+    }
+    const float safeR = rad - 1.5f;
+    if (safeR <= 0.0f) {
+        return true;
+    }
+    const float ox = rad - dxInward;
+    const float oy = rad - dyInward;
+    return (ox * ox + oy * oy) > (safeR * safeR);
+}
+
+bool isPaintlessFlexWrapper(const DomNode *n) {
+    if (!n) return false;
+    const ComputedStyle &st = n->style;
+    if (st.backgroundColor.isVisible() || st.hasActiveBgColor) return false;
+    if (st.bgGradient.active && st.bgGradient.stops.size() >= 2) return false;
+    if (!st.backgroundImage.empty() || !st.activeBgImage.empty()) return false;
+    if (st.borderColor.isVisible()) {
+        const float maxBw = std::max({st.borderTopWidth, st.borderRightWidth,
+                                      st.borderBottomWidth, st.borderLeftWidth});
+        if (maxBw > 0.1f) return false;
+    }
+    if (n->isScrollable() || styleHas2DTransform(st)) return false;
+    const std::string &t = n->tag;
+    if (isImageTag(t) || t == "hole" || t == "canvas" || t == "video" ||
+        t == "seekbar" || t == "richtext" || t == "text" || t == "#text" ||
+        t == "input" || t == "textarea") {
+        return false;
+    }
+    return true;
+}
+
+bool roundedContainerNeedsChildClip(DomNode *node, const Gles2Renderer::Radii4 &r) {
+    const float maxR = std::max({r.tl, r.tr, r.br, r.bl});
+    if (node->hasOverflowingChild) {
+        return node->style.overflowHidden || maxR > 0.5f;
+    }
+    if (maxR <= 0.5f) {
+        return false;
+    }
+
+    const float W = node->layout.w;
+    const float H = node->layout.h;
+    int budget = 24;
+
+    auto checkChildren = [&](auto &self, DomNode *parent, float offX, float offY, int depth) -> bool {
+        for (DomNode *cur : parent->children) {
+            if (!cur || cur->style.displayNone || cur->tag == "#comment" || cur->style.opacity <= 0.002f) {
+                continue;
+            }
+            if (isViewportFixedNode(cur)) {
+                continue;
+            }
+            if (cur->tag == "#text" && cur->isWhitespaceOnlyText()) {
+                continue;
+            }
+            if (--budget < 0 || styleHas2DTransform(cur->style)) {
+                return true;
+            }
+            if (depth < 3 && isPaintlessFlexWrapper(cur) && !cur->hasOverflowingChild) {
+                if (self(self, cur, offX + cur->layout.x, offY + cur->layout.y, depth + 1)) {
+                    return true;
+                }
+                continue;
+            }
+            if (cur->layout.w <= 0.05f && cur->layout.h <= 0.05f && cur->children.empty()) {
+                continue;
+            }
+            const float x0 = offX + cur->layout.x + std::min(0.0f, cur->visualMinX + 2.0f);
+            const float y0 = offY + cur->layout.y + std::min(0.0f, cur->visualMinY + 2.0f);
+            const float x1 = offX + cur->layout.x + std::max(cur->layout.w, cur->visualMaxX - 2.0f);
+            const float y1 = offY + cur->layout.y + std::max(cur->layout.h, cur->visualMaxY - 2.0f);
+            if (x0 < -0.05f || y0 < -0.05f || x1 > W + 0.05f || y1 > H + 0.05f) {
+                return true;
+            }
+            if (cornerClipsPoint(x0, y0, r.tl) ||
+                cornerClipsPoint(W - x1, y0, r.tr) ||
+                cornerClipsPoint(W - x1, H - y1, r.br) ||
+                cornerClipsPoint(x0, H - y1, r.bl)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    return checkChildren(checkChildren, node, 0.0f, 0.0f, 0);
 }
 
 } // namespace
@@ -1368,7 +1668,8 @@ void Gles2Renderer::emitRoundedBorder(float x, float y, float w, float h, float 
 void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, float h,
                                      float clipBoxX, float clipBoxY, float clipBoxW, float clipBoxH,
                                      const Radii4 &clipRadii, float opacity, float rotateDeg,
-                                     float rotPivotX, float rotPivotY) {
+                                     float rotPivotX, float rotPivotY,
+                                     float u0, float v0, float u1, float v1) {
     Radii4 rr = clipRadii;
     if (mScaleXf.active) {
         x = mScaleXf.ox + (x - mScaleXf.ox) * mScaleXf.sx;
@@ -1451,22 +1752,23 @@ void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, fl
         }
     }
 
-    GlVertex v0{p0x, p0y, 0.0f, 0.0f, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, 2.0f};
-    GlVertex v1{p1x, p1y, 1.0f, 0.0f, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, 2.0f};
-    GlVertex v2{p2x, p2y, 1.0f, 1.0f, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, 2.0f};
-    GlVertex v3{p3x, p3y, 0.0f, 1.0f, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, 2.0f};
+    GlVertex vt0{p0x, p0y, u0, v0, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, 2.0f};
+    GlVertex vt1{p1x, p1y, u1, v0, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, 2.0f};
+    GlVertex vt2{p2x, p2y, u1, v1, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, 2.0f};
+    GlVertex vt3{p3x, p3y, u0, v1, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr.tl, rr.tr, rr.br, rr.bl, 0.0f, 2.0f};
 
-    mBatch.push_back(v0); mBatch.push_back(v1); mBatch.push_back(v2);
-    mBatch.push_back(v0); mBatch.push_back(v2); mBatch.push_back(v3);
+    mBatch.push_back(vt0); mBatch.push_back(vt1); mBatch.push_back(vt2);
+    mBatch.push_back(vt0); mBatch.push_back(vt2); mBatch.push_back(vt3);
 }
 
 void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, float h,
                                      float clipBoxX, float clipBoxY, float clipBoxW, float clipBoxH,
                                      float clipRadius, float opacity, float rotateDeg,
-                                     float rotPivotX, float rotPivotY) {
+                                     float rotPivotX, float rotPivotY,
+                                     float u0, float v0, float u1, float v1) {
     emitTexturedQuad(tex, x, y, w, h, clipBoxX, clipBoxY, clipBoxW, clipBoxH,
                      Radii4{clipRadius, clipRadius, clipRadius, clipRadius}, opacity, rotateDeg,
-                     rotPivotX, rotPivotY);
+                     rotPivotX, rotPivotY, u0, v0, u1, v1);
 }
 
 void Gles2Renderer::prefetchSubtreeImages(DomNode *node,
@@ -1520,6 +1822,7 @@ struct GlStackingLayer {
     float parentOpacity;
     float clipX0, clipY0, clipX1, clipY1;
     bool hasAncestorClip;
+    bool inMovingSubtree;
     int order;
 };
 
@@ -1530,6 +1833,7 @@ void collectGlStackingLayers(DomNode *container,
                              int stripOffsetY,
                              float clipX0, float clipY0, float clipX1, float clipY1,
                              bool hasAncestorClip,
+                             bool inMovingSubtree,
                              int &orderCounter,
                              std::vector<GlStackingLayer> &negLayers,
                              std::vector<GlStackingLayer> &posLayers) {
@@ -1537,10 +1841,13 @@ void collectGlStackingLayers(DomNode *container,
         if (!ch || ch->style.displayNone || ch->tag == "#comment" || ch->style.opacity <= 0.002f) {
             continue;
         }
+        const bool chMoving = inMovingSubtree || ch->hasAnimatedPosition ||
+                              (!ch->style.translateX.isAuto() && std::fabs(ch->style.translateX.value) > 0.01f) ||
+                              (!ch->style.translateY.isAuto() && std::fabs(ch->style.translateY.value) > 0.01f);
         if (ch->style.zIndex != 0) {
             GlStackingLayer item{
                 ch, childX, childY, effOpacity,
-                clipX0, clipY0, clipX1, clipY1, hasAncestorClip,
+                clipX0, clipY0, clipX1, clipY1, hasAncestorClip, chMoving,
                 orderCounter++
             };
             if (ch->style.zIndex < 0) negLayers.push_back(item);
@@ -1561,8 +1868,7 @@ void collectGlStackingLayers(DomNode *container,
         const bool chZero = (ch->layout.w <= 0.1f || ch->layout.h <= 0.1f);
         bool chClips = ch->isScrollable() ||
                        (!chZero && !ch->children.empty() &&
-                        (ch->style.borderRadius > 0.5f || ch->style.hasPerCornerRadius ||
-                         (ch->style.overflowHidden && ch->hasOverflowingChild)));
+                        roundedContainerNeedsChildClip(ch, resolveNodeRadii4(ch->style, ch->layout.w, ch->layout.h)));
         if (chClips) {
             if (nextHasClip) {
                 nextCx0 = std::max(nextCx0, cnx);
@@ -1583,7 +1889,7 @@ void collectGlStackingLayers(DomNode *container,
         float subX = ch->isScrollable() ? (cnx - ch->scrollX) : cnx;
         float subY = ch->isScrollable() ? (cny - ch->scrollY) : cny;
         collectGlStackingLayers(ch, subX, subY, effOpacity * ch->style.opacity, stripOffsetY,
-                                nextCx0, nextCy0, nextCx1, nextCy1, nextHasClip,
+                                nextCx0, nextCy0, nextCx1, nextCy1, nextHasClip, chMoving,
                                 orderCounter, negLayers, posLayers);
     }
 }
@@ -1598,10 +1904,16 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
                                 int logicalW,
                                 int logicalH,
                                 const ImageResolver &imgResolver,
-                                bool isStackingRoot) {
+                                bool isStackingRoot,
+                                bool inMovingSubtree) {
     if (!node || node->style.displayNone || node->tag == "#comment") return;
     const LayoutBox &box = node->layout;
     const ComputedStyle &st = node->style;
+    const bool selfMoving = inMovingSubtree || node->hasAnimatedPosition ||
+                            (!st.translateX.isAuto() && std::fabs(st.translateX.value) > 0.01f) ||
+                            (!st.translateY.isAuto() && std::fabs(st.translateY.value) > 0.01f);
+    const bool useSubpixelText = (mSubpixelTextMode == SubpixelTextMode::Always) ||
+                                 (mSubpixelTextMode == SubpixelTextMode::Auto && selfMoving);
 
     const float actT = (st.hasActiveStyle && node->activeBlend > 0.005f) ? node->activeBlend : 0.0f;
     const float nodeOpacity = (actT > 0.0f && st.hasActiveOpacity)
@@ -1763,7 +2075,8 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
                 emitTexturedQuad(gt->tex,
                                  nx, ny, box.w, box.h,
                                  nx, ny, box.w, box.h,
-                                 radii4, effOpacity);
+                                 radii4, effOpacity, 0.0f, NAN, NAN,
+                                 gt->u0, gt->v0, gt->u1, gt->v1);
             }
         }
         if (!bgImgSrc.empty()) {
@@ -1777,12 +2090,10 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
         }
     }
 
-    // Only emit glScissor + VBO flush when scrollable, rounded with children, or an overflowHidden container
-    // actually has a child extending outside its box!
+    // Only emit glScissor + VBO flush when scrollable, overflowing, or a child actually intersects a rounded corner.
     bool doClip = node->isScrollable() ||
                   (!zeroBox && !node->children.empty() &&
-                   (st.borderRadius > 0.5f || st.hasPerCornerRadius ||
-                    (st.overflowHidden && node->hasOverflowingChild)));
+                   roundedContainerNeedsChildClip(node, radii4));
     if (doClip) {
         pushClip(nx, ny, std::max(0.0f, box.w), std::max(0.0f, box.h),
                  zeroBox ? Radii4{} : radii4);
@@ -1962,11 +2273,12 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
         if (visible) {
             const TextTexEntry *tt = resolveRichTextTex(node, logicalW, logicalH, mActiveMeasureCr, imgResolver);
             if (tt) {
-                float sx = std::round(nx);
-                float sy = std::round(ny);
+                float sx = useSubpixelText ? nx : std::round(nx);
+                float sy = useSubpixelText ? ny : std::round(ny);
                 auto fw = static_cast<float>(tt->w);
                 auto fh = static_cast<float>(tt->h);
-                emitTexturedQuad(tt->tex, sx, sy, fw, fh, sx, sy, fw, fh, 0.0f, effOpacity);
+                emitTexturedQuad(tt->tex, sx, sy, fw, fh, sx, sy, fw, fh, 0.0f, effOpacity,
+                                 0.0f, NAN, NAN, tt->u0, tt->v0, tt->u1, tt->v1);
             }
         }
     } else if (node->tag == "#text" || node->tag == "text" ||
@@ -1999,11 +2311,12 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
             if (visible) {
                 const TextTexEntry *tt = resolveTextTex(node, *txtPtr, col, logicalW, logicalH);
                 if (tt) {
-                    float sx = std::round(nx);
-                    float sy = std::round(ny);
+                    float sx = useSubpixelText ? nx : std::round(nx);
+                    float sy = useSubpixelText ? ny : std::round(ny);
                     auto fw = static_cast<float>(tt->w);
                     auto fh = static_cast<float>(tt->h);
-                    emitTexturedQuad(tt->tex, sx, sy, fw, fh, sx, sy, fw, fh, 0.0f, effOpacity);
+                    emitTexturedQuad(tt->tex, sx, sy, fw, fh, sx, sy, fw, fh, 0.0f, effOpacity,
+                                     0.0f, NAN, NAN, tt->u0, tt->v0, tt->u1, tt->v1);
                 }
             }
         }
@@ -2018,7 +2331,7 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
             std::vector<GlStackingLayer> posLayers;
             int orderCounter = 0;
             collectGlStackingLayers(node, childX, childY, effOpacity, stripOffsetY,
-                                    0.0f, 0.0f, 0.0f, 0.0f, false,
+                                    0.0f, 0.0f, 0.0f, 0.0f, false, selfMoving,
                                     orderCounter, negLayers, posLayers);
 
             auto cmpLayer = [](const GlStackingLayer &a, const GlStackingLayer &b) {
@@ -2040,7 +2353,8 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
                         pushedExtraClip = true;
                     }
                     paintNodeGl(ly.node, ly.parentX, ly.parentY, ly.parentOpacity,
-                                stripOffsetY, logicalW, logicalH, imgResolver, /*isStackingRoot=*/true);
+                                stripOffsetY, logicalW, logicalH, imgResolver,
+                                /*isStackingRoot=*/true, ly.inMovingSubtree);
                     if (pushedExtraClip) {
                         popClip();
                     }
@@ -2054,7 +2368,7 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
                     continue;
                 }
                 paintNodeGl(ch, childX, childY, effOpacity, stripOffsetY, logicalW, logicalH,
-                            imgResolver, /*isStackingRoot=*/false);
+                            imgResolver, /*isStackingRoot=*/false, selfMoving);
             }
             paintLayers(posLayers);
         } else {
@@ -2064,7 +2378,7 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
                     continue;
                 }
                 paintNodeGl(ch, childX, childY, effOpacity, stripOffsetY, logicalW, logicalH,
-                            imgResolver, /*isStackingRoot=*/false);
+                            imgResolver, /*isStackingRoot=*/false, selfMoving);
             }
         }
 
@@ -2158,6 +2472,7 @@ void Gles2Renderer::renderTargetPass(int targetW,
     mActiveMeasureCr = measureCr;
     mBatch.clear();
     mClipStack.clear();
+    mFrameDrawCalls = 0;
 
     glViewport(0, 0, targetW, targetH);
     glDisable(GL_SCISSOR_TEST);
@@ -2167,6 +2482,11 @@ void Gles2Renderer::renderTargetPass(int targetW,
     glClear(GL_COLOR_BUFFER_BIT);
 
     glUseProgram(mProgram);
+    glEnableVertexAttribArray(mAttrPosUV);
+    glEnableVertexAttribArray(mAttrColor);
+    glEnableVertexAttribArray(mAttrBox);
+    glEnableVertexAttribArray(mAttrRadii);
+    glEnableVertexAttribArray(mAttrParams);
     glUniform2f(mUniScreenSize, static_cast<float>(targetW), static_cast<float>(targetH));
     glUniform1f(mUniFlip180, flip180 ? 1.0f : 0.0f);
     glUniform1i(mUniTex, 0);
@@ -2254,6 +2574,7 @@ void Gles2Renderer::renderTargetPass(int targetW,
 
     popClip();
     flushBatch();
+    mLastFrameDrawCalls = mFrameDrawCalls;
     glDisable(GL_SCISSOR_TEST);
 }
 

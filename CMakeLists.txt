@@ -898,4 +898,19 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_compile_options(sidecar_lifecycle_test PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(sidecar_lifecycle_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
     target_link_libraries(sidecar_lifecycle_test PRIVATE JQuickBase quickjs dl pthread m)
+
+    # 18. Phase 7 render pipeline: stb_rect_pack atlas, DirtyRectSet/DamageHistoryRing, KMS partial rotation, SceneDirtyTracker & DOM animation fast-path
+    add_executable(render_pipeline_test
+        src/renderer/render_pipeline_test.cpp
+        src/layout/flexbox.cpp
+        src/layout/richtext.cpp
+        src/renderer/font_manager.cpp
+        src/runtime/compat_audit.cpp
+        ${OF_PLATFORM_CORE_SRCS}
+        src/abi/jquick_json.cpp
+        src/runtime/intent_broker.cpp
+    )
+    target_compile_options(render_pipeline_test PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(render_pipeline_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
+    target_link_libraries(render_pipeline_test PRIVATE JQuickBase quickjs cairo freetype fontconfig dl pthread m)
 endif()

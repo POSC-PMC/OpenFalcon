@@ -57,9 +57,15 @@ std::string kebabToCamel(const std::string &s) {
 
 std::vector<std::string> splitWs(const std::string &s) {
     std::vector<std::string> parts;
-    std::istringstream iss(s);
-    std::string tok;
-    while (iss >> tok) parts.push_back(tok);
+    const size_t n = s.size();
+    size_t i = 0;
+    while (i < n) {
+        while (i < n && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        if (i >= n) break;
+        size_t start = i;
+        while (i < n && !std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        parts.emplace_back(s, start, i - start);
+    }
     return parts;
 }
 
@@ -1574,6 +1580,10 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
         node->layout.x = x + tx;
         node->layout.y = y + ty;
         return;
+    }
+
+    if (std::fabs(w - node->lastLayoutW) >= 0.5f || std::fabs(h - node->lastLayoutH) >= 0.5f) {
+        node->hasAnimatedPosition = false;
     }
 
     node->layout.x = x + tx;

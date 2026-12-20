@@ -581,6 +581,13 @@ void KmsDisplayBackend::shutdown() {
     mFbFrontPage = 0;
     mLastFbPresentMs = 0;
     mHasFbVinfo = false;
+    mCanvasValid = false;
+    mRotateBufValid = false;
+    mTargetDamageHistory.invalidateAll();
+    mFbPageGen[0] = mFbPageGen[1] = 0;
+    mBuffers[0].paintedGen = mBuffers[1].paintedGen = 0;
+    mLastDirtyRectCount = 0;
+    mLastDirtyAreaPct = 100;
     mFbName.clear();
     mTouchDevPath.clear();
     if (mFbFd >= 0) {
@@ -604,6 +611,10 @@ void KmsDisplayBackend::setScreenPower(bool on) {
         if (on && !mScreenOn) {
             applyConnectorDpms(DRM_MODE_DPMS_ON);
             mNeedSetCrtc = true;
+            mCanvasValid = false;
+            mRotateBufValid = false;
+            mTargetDamageHistory.invalidateAll();
+            mBuffers[0].paintedGen = mBuffers[1].paintedGen = 0;
         } else if (!on && mScreenOn) {
             applyConnectorDpms(DRM_MODE_DPMS_OFF);
         }
@@ -614,6 +625,12 @@ void KmsDisplayBackend::setScreenPower(bool on) {
     if (mFbFd >= 0 && on != mScreenOn) {
         (void)ioctl(mFbFd, FBIOBLANK, on ? FB_BLANK_UNBLANK : FB_BLANK_POWERDOWN);
         mScreenOn = on;
+        if (on) {
+            mCanvasValid = false;
+            mRotateBufValid = false;
+            mTargetDamageHistory.invalidateAll();
+            mFbPageGen[0] = mFbPageGen[1] = 0;
+        }
     }
 }
 
@@ -878,13 +895,66 @@ void KmsDisplayBackend::blitCanvasToTarget(uint8_t *dst, uint32_t dstPitch, int 
 }
 
 void KmsDisplayBackend::renderAndPresent(const std::function<void(cairo_t *cr)> &paintFn) {
+    renderAndPresent([&paintFn](cairo_t *cr, const std::vector<DirtyRectI> &) {
+        if (paintFn) paintFn(cr);
+    }, nullptr);
+}
+
+void KmsDisplayBackend::renderAndPresent(
+    const std::function<void(cairo_t *cr, const std::vector<DirtyRectI> &activeClipRects)> &paintFn,
+    const DirtyRectSet *canvasDamage) {
     if (!mCanvasCr || !mCanvasSurface || !paintFn) return;
 
+    const int srcW = cairo_image_surface_get_width(mCanvasSurface);
+    const int srcH = cairo_image_surface_get_height(mCanvasSurface);
+    const int srcStride = cairo_image_surface_get_stride(mCanvasSurface);
+
+    DirtyRectSet effCanvasDmg(srcW, srcH);
+    if (!mCanvasValid || !canvasDamage) {
+        effCanvasDmg.markFull();
+    } else {
+        effCanvasDmg = *canvasDamage;
+    }
+
+    auto determineBackGen = [&]() -> uint64_t {
+#if defined(OF_HAVE_DRM)
+        if (mDrmFd >= 0) return mBuffers[1 - mFrontBuf].paintedGen;
+#endif
+        if (mFbDoubleBuffered && mFbFd >= 0) return mFbPageGen[1 - mFbFrontPage];
+        return mFbPageGen[0];
+    };
+
+    if (effCanvasDmg.empty() && mCanvasValid && mRotateBufValid &&
+        determineBackGen() == mTargetDamageHistory.currentGen() &&
+        mTargetDamageHistory.currentGen() > 0) {
+        mLastDirtyRectCount = 0;
+        mLastDirtyAreaPct = 0;
+        return;
+    }
+
     int64_t t0 = kmsMonotonicUs();
-    paintFn(mCanvasCr);
-    cairo_surface_flush(mCanvasSurface);
-    int64_t tPaint = kmsMonotonicUs();
-    mLastPaintUs = tPaint - t0;
+    int64_t tPaint = t0;
+    if (!effCanvasDmg.empty()) {
+        std::vector<DirtyRectI> clipVec;
+        cairo_save(mCanvasCr);
+        if (!effCanvasDmg.isFull()) {
+            clipVec = effCanvasDmg.rects();
+            for (const auto &dr : clipVec) {
+                cairo_rectangle(mCanvasCr,
+                                static_cast<double>(dr.x), static_cast<double>(dr.y),
+                                static_cast<double>(dr.w), static_cast<double>(dr.h));
+            }
+            cairo_clip(mCanvasCr);
+        }
+        paintFn(mCanvasCr, clipVec);
+        cairo_restore(mCanvasCr);
+        cairo_surface_flush(mCanvasSurface);
+        mCanvasValid = true;
+        tPaint = kmsMonotonicUs();
+        mLastPaintUs = tPaint - t0;
+    } else {
+        mLastPaintUs = 0;
+    }
 
     auto recordFrameTiming = [&](int64_t totalUs) {
         mLastFrameUs = totalUs;
@@ -893,12 +963,44 @@ void KmsDisplayBackend::renderAndPresent(const std::function<void(cairo_t *cr)> 
         if (mFrameHistCount < kFrameHistCap) ++mFrameHistCount;
     };
 
+    const uint8_t *srcBase = cairo_image_surface_get_data(mCanvasSurface);
+
+    auto updateStageAndCopy = [&](uint8_t *dst, uint32_t dstPitch, int dstW, int dstH,
+                                  int dstBpp, uint64_t &ioBufGen) {
+        const size_t totalBytes = static_cast<size_t>(dstPitch) * static_cast<size_t>(dstH);
+        if (mRotateBuf.size() < totalBytes) {
+            mRotateBuf.assign(totalBytes, 0);
+            mRotateBufValid = false;
+        }
+        DirtyRectSet rotSrcDmg = effCanvasDmg;
+        if (!mRotateBufValid) {
+            rotSrcDmg.reset(srcW, srcH);
+            rotSrcDmg.markFull();
+        }
+        if (!rotSrcDmg.empty()) {
+            DirtyRectSet stageDmg = rotateArgb32DirtyRegionToStage(
+                srcBase, srcW, srcH, srcStride,
+                mRotateBuf.data(), dstPitch, dstW, dstH, dstBpp,
+                mPanelRotation, rotSrcDmg);
+            mRotateBufValid = true;
+            if (!stageDmg.empty() || mTargetDamageHistory.currentGen() == 0) {
+                if (stageDmg.empty()) stageDmg.markFull();
+                mTargetDamageHistory.pushFrameDamage(stageDmg);
+            }
+        }
+        DirtyRectSet copyDmg = mTargetDamageHistory.damageSince(ioBufGen, dstW, dstH);
+        mLastDirtyRectCount = copyDmg.isFull() ? 1 : copyDmg.rects().size();
+        mLastDirtyAreaPct = copyDmg.areaPercent();
+        copyStageRegionToTarget(dst, mRotateBuf.data(), dstPitch, dstW, dstH, dstBpp, copyDmg);
+        ioBufGen = mTargetDamageHistory.currentGen();
+    };
+
 #if defined(OF_HAVE_DRM)
     if (mDrmFd >= 0) {
         int backIdx = 1 - mFrontBuf;
         DumbBuffer &back = mBuffers[backIdx];
-        blitCanvasToTarget(back.map, back.pitch, static_cast<int>(back.width),
-                           static_cast<int>(back.height), mDrmBpp);
+        updateStageAndCopy(back.map, back.pitch, static_cast<int>(back.width),
+                           static_cast<int>(back.height), mDrmBpp, back.paintedGen);
         int64_t tBlit = kmsMonotonicUs();
         mLastBlitRotateUs = tBlit - tPaint;
 
@@ -944,7 +1046,8 @@ void KmsDisplayBackend::renderAndPresent(const std::function<void(cairo_t *cr)> 
         }
         if (mFbDoubleBuffered && mFbFd >= 0) {
             const int backPage = 1 - mFbFrontPage;
-            blitCanvasToTarget(mFbMap + static_cast<size_t>(backPage) * pageBytes, mFbPitch, mFbW, safeFbH, mFbBpp);
+            updateStageAndCopy(mFbMap + static_cast<size_t>(backPage) * pageBytes,
+                               mFbPitch, mFbW, safeFbH, mFbBpp, mFbPageGen[backPage]);
             int64_t tBlit = kmsMonotonicUs();
             mLastBlitRotateUs = tBlit - tPaint;
 
@@ -969,14 +1072,22 @@ void KmsDisplayBackend::renderAndPresent(const std::function<void(cairo_t *cr)> 
                     vinfo.yoffset = 0;
                     (void)ioctl(mFbFd, FBIOPAN_DISPLAY, &vinfo);
                     memcpy(mFbVinfoStorage, &vinfo, sizeof(vinfo));
-                    blitCanvasToTarget(mFbMap, mFbPitch, mFbW, safeFbH, mFbBpp);
+                    DirtyRectSet fullCopy(mFbW, safeFbH);
+                    fullCopy.markFull();
+                    copyStageRegionToTarget(mFbMap, mRotateBuf.data(), mFbPitch, mFbW, safeFbH, mFbBpp, fullCopy);
+                    mTargetDamageHistory.invalidateAll();
+                    mFbPageGen[0] = mFbPageGen[1] = 0;
                 }
             } else {
-                blitCanvasToTarget(mFbMap, mFbPitch, mFbW, safeFbH, mFbBpp);
+                DirtyRectSet fullCopy(mFbW, safeFbH);
+                fullCopy.markFull();
+                copyStageRegionToTarget(mFbMap, mRotateBuf.data(), mFbPitch, mFbW, safeFbH, mFbBpp, fullCopy);
+                mTargetDamageHistory.invalidateAll();
+                mFbPageGen[0] = mFbPageGen[1] = 0;
             }
             mLastPresentIoctlUs = kmsMonotonicUs() - tBlit;
         } else {
-            blitCanvasToTarget(mFbMap, mFbPitch, mFbW, safeFbH, mFbBpp);
+            updateStageAndCopy(mFbMap, mFbPitch, mFbW, safeFbH, mFbBpp, mFbPageGen[0]);
             mLastBlitRotateUs = kmsMonotonicUs() - tPaint;
             mLastPresentIoctlUs = 0;
         }
@@ -1436,7 +1547,8 @@ std::string KmsDisplayBackend::exportDisplayDiagJson() const {
              "\"drmW\":%u,\"drmH\":%u,\"drmBpp\":%d,\"flipPending\":%s,"
              "\"frameCount\":%llu,\"lastFrameUs\":%lld,\"lastPaintUs\":%lld,"
              "\"lastBlitRotateUs\":%lld,\"lastPresentIoctlUs\":%lld,"
-             "\"avgFrameUs\":%lld,\"maxFrameUs\":%lld}",
+             "\"avgFrameUs\":%lld,\"maxFrameUs\":%lld,"
+             "\"lastDirtyRects\":%zu,\"lastDirtyAreaPct\":%d}",
              (mDrmFd >= 0) ? "drm" : ((mFbFd >= 0) ? "fbdev" : "none"),
              mScreenOn ? "true" : "false",
              mLogicalW, mLogicalH, mPanelRotation,
@@ -1450,7 +1562,9 @@ std::string KmsDisplayBackend::exportDisplayDiagJson() const {
              static_cast<long long>(mLastBlitRotateUs),
              static_cast<long long>(mLastPresentIoctlUs),
              static_cast<long long>(avgFrameUs),
-             static_cast<long long>(maxFrameUs));
+             static_cast<long long>(maxFrameUs),
+             mLastDirtyRectCount,
+             mLastDirtyAreaPct);
     return buf;
 }
 

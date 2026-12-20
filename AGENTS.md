@@ -15,7 +15,7 @@
 | `src/jsapi_proxy/` | `libjsapi_proxy.so`：`ObjectTemplate` 与跨平台 JSAPI 追踪 (`jsapi_trace.cpp`) |
 | `src/dom/` | DOM 绑定与 Canvas 2D (`dom_bindings.cpp`, 5.3k LOC)、`<video>` worker (`dom_video.cpp`, 1.6k LOC)、独立 JS 引导 (`jsfm_pre_vue.js` 2.1k / `jsfm_post_vue.js` 2.4k + `tools/gen_jsfm_header.py`) 与单测 (`jsfm_bootstrap_test.cpp`) |
 | `src/layout/` | Flexbox 布局与富文本 (`flexbox.cpp`, `richtext.cpp`) |
-| `src/renderer/` | `wl_gles_renderer.cpp` (2.4k LOC)、`wl_cairo_window.cpp` (5.3k LOC，**三后端共用编译**)、`kms_display.cpp` (1.5k LOC)、`shm_proxy_display.cpp`、`font_manager.cpp` |
+| `src/renderer/` | `wl_gles_renderer.cpp`（分页 Skyline Atlas + 3 槽位 Ring VBO + 运动亚像素文本）、`wl_cairo_window.cpp` (**三后端共用编译**，Wayland SHM 脏区裁剪与 damage）、`kms_display.cpp`（乒乓脏区局部旋转）、`render_pipeline_test.cpp`、`shm_proxy_display.cpp`、`font_manager.cpp`；辅助头文件：`include/openfalcon/{dirty_region.h,dom_style_fastpath.h}`、`third_party/stb/stb_rect_pack.h` |
 | `src/platform/` | 拆分后的平台模块：`device_profile.cpp` (1.2k LOC)、`sys_config_store.cpp` (351 LOC)、`runtime_env.cpp`（统一 `RuntimeEnvConfig`）、`self_weston_supervisor.cpp` (549 LOC)、`sidecar_registry.{h,cpp}` (97/609，统一 `addons/<id>` 布局与分级驻留策略)、`elf_got_patcher.{h,cpp}` (41/261，共享 GOT/PLT 补丁 + RELRO 恢复)、`mini_json.{h,cpp}` (55/423，零依赖 RFC 8259 JSON)、`stock_dal_symbols.{h,cpp}` (55/329，原厂 DAL 符号与 `PROT_NONE` 守卫页)、`stock_ocr_voice.cpp` (1,267)、`stock_platform.cpp` (669)、`stock_integration_test.cpp` (297)、`vfs_storage.cpp`、`app_manifest.cpp`、`runtime_capabilities.cpp`、`shell_prefs.cpp`、`edge_gesture.cpp`、`profile_matrix_test.cpp`、`glibc_229_compat.cpp` |
 | `src/hal/` | `device_hal.cpp` (467 LOC，`HalWindowBridge` 解耦渲染器 + 统一 grip-hand 回调)、`hal_display_power.cpp` (599 LOC)、`hal_audio_route.cpp` (785 LOC，进程内 `AlsaDyn`)、`hal_connectivity.cpp` (869 LOC，零 fork ioctl/UNIX socket、可 join 异步扫描队列与 DHCP 回退)、`hal_input_keys.cpp` (301 LOC)、`hal_key_policy.h` (181 LOC)、`device_hal_internal.h`、`display_power_test.cpp`、`hal_input_audio_test.cpp` (225 LOC)、`host_audio_mixer.cpp`、`alsa_pcm_ofshm.c` |
 | `src/ime/` | 拼音输入法引擎、绘制、LocalSend 接收与单测 (`ime_engine_test.cpp`) |
@@ -40,7 +40,7 @@
 | **Flutter / mpv 子引擎** | `src/flutter_subengine/main.cpp` (`L986` `initHeadlessEgl`, `L1357` `onGlRequestFbo`, `L1422` `onGlPresent`, `L1469` `onSoftwarePresent`, `L1801` `drainIpc`)；`src/runtime/subengine_host.cpp` (`L59` `start`, `L1209` `pollEvents`)；`src/media/{mpv_addon_runner.cpp,of_mpv_worker.c,gst_pipeline_underlay.cpp}` | [ROCKCHIP_VPU_RGA_RE_AND_ACCEL.md](docs/ROCKCHIP_VPU_RGA_RE_AND_ACCEL.md) · `../openfalcon-sdk/AGENTS.md` |
 | **JSAPI 新增 / 排障** | `src/jsapi/system_jsapis.cpp` (`L259` `global`, `L1001` `systemInfo`, `L1107` `volume`, `L1589` `wifi`/`bluetooth`, `L1873` `pm`/`$am`, `L2946` `ocr`/`asr`/`ai`, `L5022` Clipboard/IME/Dev)；`jsapi_fs_storage.cpp` (`L44`/`L639`/`L760`)；`jsapi_crypto_zip_sqlite.cpp` (`L43`/`L679`/`L777`)；`jsapi_http_ws.cpp` (`L44`/`L1548`) | [CODE_MAP.md](docs/CODE_MAP.md) 第 2 节 · `/mod-diag` · `/trace` |
 | **跨机型 Profile / OTA** | `profiles/*.json`；`src/platform/device_profile.cpp` (`L127` `applyStockCfgJson`, `L371` `applyDeviceProfileJsonText`, `L789` `exportEffectiveProfileDiagJson`)；`../openfalcon-hub/scripts/publish-ota.sh` (`L126–L218`, `L303+`)；`../openfalcon-sdk/packages/cli/src/presets.ts` | `profile_matrix_test` · `../scripts/check-contracts.sh` · `miniapp_cli profile-diag` |
-| **构建工具链 / 单测** | `Makefile` · `CMakeLists.txt` (`L55–L205` sysroot/libc, `L308–L328` subengine, `L751–L901` 11 套单测)；`../scripts/setup-{r3,x5,x7p}-sdk.sh`；`tools/build-{addon-mpv,compat32,compat-flutter}.sh` | `make check` · `python3 ../scripts/gen-code-map.py --check` |
+| **构建工具链 / 单测** | `Makefile` · `CMakeLists.txt` (`L55–L205` sysroot/libc, `L308–L328` subengine, `L751–L918` 12 套单测)；`../scripts/setup-{r3,x5,x7p}-sdk.sh`；`tools/build-{addon-mpv,compat32,compat-flutter}.sh` | `make check` · `python3 ../scripts/gen-code-map.py --check` |
 
 ---
 
@@ -85,14 +85,14 @@ make addon-mpv-v1-pack          # mpv 硬件/软件视频解码扩展包
 
 ## 5. 改完代码后的强制最小验证与诊断
 
-任何 C++ 运行时修改提交前，必须通过 Host 构建与 **11 套单测**（或在根仓执行 `make check` 联动契约校验与 Hub Rust 测试）；修改大文件后同步执行 `python3 ../scripts/gen-code-map.py` 刷新 `docs/CODE_MAP.md`：
+任何 C++ 运行时修改提交前，必须通过 Host 构建与 **12 套单测**（或在根仓执行 `make check` 联动契约校验与 Hub Rust 测试）；修改大文件后同步执行 `python3 ../scripts/gen-code-map.py` 刷新 `docs/CODE_MAP.md`：
 
 ```bash
-make check                      # 构建 build/host 并运行全部 11 套单测：
+make check                      # 构建 build/host 并运行全部 12 套单测：
 # ime_engine_test / touch_filter_test / pkg_security_test / profile_matrix_test /
 # jsfm_bootstrap_test / lifecycle_policy_test / display_power_test /
 # guardrail_rules_test / hal_input_audio_test / stock_integration_test /
-# sidecar_lifecycle_test
+# sidecar_lifecycle_test / render_pipeline_test
 
 # 诊断生效设备配置、能力枚举、resolutionTrace 溯源与活跃环境变量
 miniapp_cli profile-diag        # 对应运行时 HTTP 端点 /profile-diag

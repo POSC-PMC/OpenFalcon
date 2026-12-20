@@ -330,6 +330,7 @@ check:
 	@./build/host/hal_input_audio_test
 	@./build/host/stock_integration_test
 	@./build/host/sidecar_lifecycle_test
+	@./build/host/render_pipeline_test
 
 clean:
 	rm -rf build

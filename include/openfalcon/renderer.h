@@ -2,6 +2,7 @@
 #pragma once
 
 #include "openfalcon/device_identity.h"
+#include "openfalcon/dirty_region.h"
 #include "openfalcon/dom_node.h"
 
 #include <atomic>
@@ -50,6 +51,7 @@ struct ShmBuffer {
     int height = 0;
     int stride = 0;
     bool busy = false;
+    uint64_t paintedGen = 0;
     cairo_surface_t *cairoSurface = nullptr;
 };
 #endif
@@ -245,7 +247,7 @@ public:
     std::string exportDisplayDiagJson() const;
     std::string exportTouchDiagJson() const;
     void clearTouchDiag();
-    void setTouchDiagOverlay(bool enabled) { mTouchDiagOverlay = enabled; mDirty = true; }
+    void setTouchDiagOverlay(bool enabled) { mTouchDiagOverlay = enabled; invalidateDirtyTracking(); mDirty = true; }
     bool touchDiagOverlay() const { return mTouchDiagOverlay; }
 
     // Pen grip hand (Left = 0 deg, Right = 180 deg screen/touch rotation + reversed OCR stitch axis)
@@ -285,6 +287,10 @@ private:
     void emitMappedWaylandEvdevTouch(TouchPhase phase, int rawX, int rawY, int64_t eventTimeMs, uint32_t pointerSlot = 0);
 #endif
     void paintScene(cairo_t *cr, DomNode *root, bool flip180 = false);
+    void invalidateDirtyTracking();
+    SceneDirtyTracker::SceneParams buildDirtySceneParams(const DomNode *root,
+                                                         bool hasModal,
+                                                         const std::string &modalSig) const;
 #if !defined(OF_DISPLAY_SHM_PROXY)
     void initHostVfb();
     void shutdownHostVfb();
@@ -535,6 +541,13 @@ private:
         IntentChooserCallback cb;
     } mIntentChooser;
     uint64_t mLastExternalVideoSeq = 0;
+    SceneDirtyTracker mSceneDirtyTracker;
+    DamageHistoryRing mSurfaceDamageHistory;
+    std::vector<DirtyRectI> mActivePhysicalDamageRects;
+    uint64_t mImageCacheMutationEpoch = 1;
+    bool mDirtyRectEnabled = true;
+    size_t mLastDirtyRectCount = 0;
+    int mLastDirtyAreaPct = 100;
 };
 
 } // namespace openfalcon

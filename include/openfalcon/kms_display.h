@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "openfalcon/dirty_region.h"
 #include "openfalcon/platform_config.h"
 
 #include <cairo/cairo.h>
@@ -35,6 +36,8 @@ public:
     int64_t nextFrameWaitMs(int64_t nowMs) const;
 
     void renderAndPresent(const std::function<void(cairo_t *cr)> &paintFn);
+    void renderAndPresent(const std::function<void(cairo_t *cr, const std::vector<DirtyRectI> &activeClipRects)> &paintFn,
+                          const DirtyRectSet *canvasDamage);
     void setScreenPower(bool on);
 
     void appendPollFds(std::vector<struct pollfd> &pfds) const;
@@ -70,6 +73,7 @@ private:
         uint32_t pitch = 0;
         uint64_t size = 0;
         uint8_t *map = nullptr;
+        uint64_t paintedGen = 0;
     };
 
     bool initDrm(const RuntimePlatformProfile &profile);
@@ -139,6 +143,12 @@ private:
     cairo_surface_t *mCanvasSurface = nullptr;
     cairo_t *mCanvasCr = nullptr;
     mutable std::vector<uint8_t> mRotateBuf;
+    bool mCanvasValid = false;
+    bool mRotateBufValid = false;
+    DamageHistoryRing mTargetDamageHistory;
+    uint64_t mFbPageGen[2]{0, 0};
+    size_t mLastDirtyRectCount = 0;
+    int mLastDirtyAreaPct = 100;
 
     // Touch state (tslib + raw evdev fallback)
     struct tsdev *mTs = nullptr;

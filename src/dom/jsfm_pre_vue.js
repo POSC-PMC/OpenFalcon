@@ -1244,11 +1244,19 @@
 
   function recomputeElementStyle(el) {
     var rawCls = el._rawClass || "";
+    var baseKey = rawCls ? (g.__of_global_style_ver + "|" + el._styleMapSig + "|" + rawCls) : "";
     var cacheKey = "";
     if (!el._hasInlineStyle) {
-      cacheKey = g.__of_global_style_ver + "|" + el._styleMapSig + "|" + rawCls;
+      cacheKey = baseKey;
       if (__of_apply_cached_style(el._nid, cacheKey)) {
         return;
+      }
+    } else if (typeof __of_apply_inline_style === "function" &&
+               (!el._inlineStyle.animationName || el._inlineStyle.animationName === "none")) {
+      if (baseKey === "" || (el._cachedBaseKey === baseKey && !el._hasClassKeyframes)) {
+        if (__of_apply_inline_style(el._nid, baseKey, el._inlineStyle)) {
+          return;
+        }
       }
     }
     var merged = {};
@@ -1265,7 +1273,13 @@
         if (sm && sm[cname]) Object.assign(merged, sm[cname]);
       }
     }
-    var animName = merged.animationName || (el._hasInlineStyle && el._inlineStyle.animationName);
+    var classAnimName = merged.animationName;
+    var hasClassKf = !!(classAnimName && classAnimName !== "none");
+    var baseOnly = null;
+    if (el._hasInlineStyle && baseKey && !hasClassKf) {
+      baseOnly = Object.assign({}, merged);
+    }
+    var animName = classAnimName || (el._hasInlineStyle && el._inlineStyle.animationName);
     if (animName && animName !== "none") {
       var iter = (el._hasInlineStyle && el._inlineStyle.animationIterationCount !== undefined)
         ? el._inlineStyle.animationIterationCount
@@ -1310,6 +1324,13 @@
     }
     if (el._hasInlineStyle) {
       Object.assign(merged, el._inlineStyle);
+      if (baseOnly) {
+        el._cachedBaseKey = baseKey;
+        el._hasClassKeyframes = false;
+        __of_apply_style_Batch(el._nid, merged, cacheKey, baseKey, baseOnly);
+        return;
+      }
+      el._hasClassKeyframes = hasClassKf;
     }
     __of_apply_style_Batch(el._nid, merged, cacheKey);
   }
