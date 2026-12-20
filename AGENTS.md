@@ -1,7 +1,8 @@
 # OpenFalcon 子模块 Agent 速查指南
 
 > 当在 `OpenPenOS` 工作区内工作时，请同时遵守根级 [../AGENTS.md](../AGENTS.md) 中的多仓拓扑、跨机型矩阵与 IDA 缓存规范。  
-> 完整架构复盘、3 处现存隐患与四期重构路线图见 [docs/ARCHITECTURE_REVIEW_AND_ROADMAP.md](docs/ARCHITECTURE_REVIEW_AND_ROADMAP.md)。
+> 完整架构复盘与早期路线图见 [docs/ARCHITECTURE_REVIEW_AND_ROADMAP.md](docs/ARCHITECTURE_REVIEW_AND_ROADMAP.md)；Phase 6 后复盘、弹幕掉帧根因与第三方库选型见 [docs/POST_REFACTOR_REVIEW_AND_RENDER_ROADMAP.md](docs/POST_REFACTOR_REVIEW_AND_RENDER_ROADMAP.md)。  
+> **自动生成符号与行号速查**：见 [docs/CODE_MAP.md](docs/CODE_MAP.md)（修改大文件后执行 `python3 ../scripts/gen-code-map.py` 刷新，`--check` 校验过期）。
 
 ---
 
@@ -14,7 +15,7 @@
 | `src/jsapi_proxy/` | `libjsapi_proxy.so`：`ObjectTemplate` 与跨平台 JSAPI 追踪 (`jsapi_trace.cpp`) |
 | `src/dom/` | DOM 绑定与 Canvas 2D (`dom_bindings.cpp`, 5.3k LOC)、`<video>` worker (`dom_video.cpp`, 1.6k LOC)、独立 JS 引导 (`jsfm_pre_vue.js` 2.1k / `jsfm_post_vue.js` 2.4k + `tools/gen_jsfm_header.py`) 与单测 (`jsfm_bootstrap_test.cpp`) |
 | `src/layout/` | Flexbox 布局与富文本 (`flexbox.cpp`, `richtext.cpp`) |
-| `src/renderer/` | `wl_gles_renderer.cpp`、`wl_cairo_window.cpp` (5.2k LOC，**三后端共用编译**)、`kms_display.cpp`、`shm_proxy_display.cpp`、`font_manager.cpp` |
+| `src/renderer/` | `wl_gles_renderer.cpp` (2.4k LOC)、`wl_cairo_window.cpp` (5.3k LOC，**三后端共用编译**)、`kms_display.cpp` (1.5k LOC)、`shm_proxy_display.cpp`、`font_manager.cpp` |
 | `src/platform/` | 拆分后的平台模块：`device_profile.cpp` (1.2k LOC)、`sys_config_store.cpp` (351 LOC)、`runtime_env.cpp`（统一 `RuntimeEnvConfig`）、`self_weston_supervisor.cpp` (549 LOC)、`sidecar_registry.{h,cpp}` (97/609，统一 `addons/<id>` 布局与分级驻留策略)、`elf_got_patcher.{h,cpp}` (41/261，共享 GOT/PLT 补丁 + RELRO 恢复)、`mini_json.{h,cpp}` (55/423，零依赖 RFC 8259 JSON)、`stock_dal_symbols.{h,cpp}` (55/329，原厂 DAL 符号与 `PROT_NONE` 守卫页)、`stock_ocr_voice.cpp` (1,267)、`stock_platform.cpp` (669)、`stock_integration_test.cpp` (297)、`vfs_storage.cpp`、`app_manifest.cpp`、`runtime_capabilities.cpp`、`shell_prefs.cpp`、`edge_gesture.cpp`、`profile_matrix_test.cpp`、`glibc_229_compat.cpp` |
 | `src/hal/` | `device_hal.cpp` (467 LOC，`HalWindowBridge` 解耦渲染器 + 统一 grip-hand 回调)、`hal_display_power.cpp` (599 LOC)、`hal_audio_route.cpp` (785 LOC，进程内 `AlsaDyn`)、`hal_connectivity.cpp` (869 LOC，零 fork ioctl/UNIX socket、可 join 异步扫描队列与 DHCP 回退)、`hal_input_keys.cpp` (301 LOC)、`hal_key_policy.h` (181 LOC)、`device_hal_internal.h`、`display_power_test.cpp`、`hal_input_audio_test.cpp` (225 LOC)、`host_audio_mixer.cpp`、`alsa_pcm_ofshm.c` |
 | `src/ime/` | 拼音输入法引擎、绘制、LocalSend 接收与单测 (`ime_engine_test.cpp`) |
@@ -28,7 +29,22 @@
 
 ---
 
-## 2. 构建矩阵与关键编译宏
+## 2. 常见任务 → 首读文件与精确行号（零 `grep` 直达表）
+
+| 高频任务 | 首读文件与精确行号 | 补充文档 / 诊断命令 |
+| :--- | :--- | :--- |
+| **显示 / 弹幕掉帧** | `src/renderer/wl_gles_renderer.cpp` (`L751` `resolveTextTex`, `L1123` `flushBatch`, `L1593` `paintNodeGl`, `L2260` `renderAndPresent`)；`wl_cairo_window.cpp` (`L3298` `paintNode`, `L4919` `renderAndPresent`)；`kms_display.cpp` (`L648` `blitCanvasToTarget`, `L880` `renderAndPresent`)；`dom_bindings.cpp` (`L985` `js_of_apply_style_batch`, `L2921` `storeCachedStyle`) | [POST_REFACTOR_REVIEW_AND_RENDER_ROADMAP.md](docs/POST_REFACTOR_REVIEW_AND_RENDER_ROADMAP.md) · [display-rendering-weston-and-greenui-re.md](../docs/re-archive/display-rendering-weston-and-greenui-re.md) · `/displayDiag` |
+| **触控偏移 / 去重** | `src/renderer/wl_cairo_window.cpp` (`L1540` `initWaylandEvdevFallback`, `L1661` `drainWaylandEvdevEvents`, `L5296` `exportTouchDiagJson`)；`kms_display.cpp` (`L421` `initTouch`, `L1037` `drainTslibEvents`, `L1118` `drainEvdevEvents`) | `touch_filter_test` · `/touchDiag` · `/touchMode` |
+| **物理按键 / 息屏 / 背光** | `src/hal/hal_input_keys.cpp` · `hal_key_policy.h` · `hal_display_power.cpp`；`src/runtime/power_manager.cpp`；`src/runtime/main.cpp` (`L5264` `device.setBrightness`, `L5781` `device.setBrightnessPercent`) | [device-sleep-prevention.md](docs/device-sleep-prevention.md) · `display_power_test` · `hal_input_audio_test` |
+| **原厂 Sidecar / Hook** | `src/stock_sidecar/stock_sidecar_preload.cpp` · `sidecar_wayland_server.cpp` · `sidecar_virtual_drm_fb.cpp` · `sidecar_stock_hooks.cpp`；`src/runtime/stock_sidecar_coordinator.cpp`；`src/runtime/main.cpp` (`L7261` `/stock-diag`, `L7275` `/sidecar-diag`, `L9779` `hibernateStockSidecar`) | [STOCK_SIDECAR_RE_AND_ADAPTATION.md](docs/STOCK_SIDECAR_RE_AND_ADAPTATION.md) · `sidecar_lifecycle_test` · `miniapp_cli sidecar-diag` |
+| **Flutter / mpv 子引擎** | `src/flutter_subengine/main.cpp` (`L986` `initHeadlessEgl`, `L1357` `onGlRequestFbo`, `L1422` `onGlPresent`, `L1469` `onSoftwarePresent`, `L1801` `drainIpc`)；`src/runtime/subengine_host.cpp` (`L59` `start`, `L1209` `pollEvents`)；`src/media/{mpv_addon_runner.cpp,of_mpv_worker.c,gst_pipeline_underlay.cpp}` | [ROCKCHIP_VPU_RGA_RE_AND_ACCEL.md](docs/ROCKCHIP_VPU_RGA_RE_AND_ACCEL.md) · `../openfalcon-sdk/AGENTS.md` |
+| **JSAPI 新增 / 排障** | `src/jsapi/system_jsapis.cpp` (`L259` `global`, `L1001` `systemInfo`, `L1107` `volume`, `L1589` `wifi`/`bluetooth`, `L1873` `pm`/`$am`, `L2946` `ocr`/`asr`/`ai`, `L5022` Clipboard/IME/Dev)；`jsapi_fs_storage.cpp` (`L44`/`L639`/`L760`)；`jsapi_crypto_zip_sqlite.cpp` (`L43`/`L679`/`L777`)；`jsapi_http_ws.cpp` (`L44`/`L1548`) | [CODE_MAP.md](docs/CODE_MAP.md) 第 2 节 · `/mod-diag` · `/trace` |
+| **跨机型 Profile / OTA** | `profiles/*.json`；`src/platform/device_profile.cpp` (`L127` `applyStockCfgJson`, `L371` `applyDeviceProfileJsonText`, `L789` `exportEffectiveProfileDiagJson`)；`../openfalcon-hub/scripts/publish-ota.sh` (`L126–L218`, `L303+`)；`../openfalcon-sdk/packages/cli/src/presets.ts` | `profile_matrix_test` · `../scripts/check-contracts.sh` · `miniapp_cli profile-diag` |
+| **构建工具链 / 单测** | `Makefile` · `CMakeLists.txt` (`L55–L205` sysroot/libc, `L308–L328` subengine, `L751–L901` 11 套单测)；`../scripts/setup-{r3,x5,x7p}-sdk.sh`；`tools/build-{addon-mpv,compat32,compat-flutter}.sh` | `make check` · `python3 ../scripts/gen-code-map.py --check` |
+
+---
+
+## 3. 构建矩阵与关键编译宏
 
 `Makefile` 为 `CMakeLists.txt` 的薄封装，核心宏决定编译分支：
 
@@ -53,9 +69,12 @@ make addon-mpv-v1-pack          # mpv 硬件/软件视频解码扩展包
 
 ---
 
-## 3. 核心文档与 RE 指南
+## 4. 核心文档与 RE 指南
 
+- [docs/POST_REFACTOR_REVIEW_AND_RENDER_ROADMAP.md](docs/POST_REFACTOR_REVIEW_AND_RENDER_ROADMAP.md) — Phase 6 后复盘、弹幕掉帧根因、三方库选型与 Phase 7–10 路线图
+- [docs/CODE_MAP.md](docs/CODE_MAP.md) — 自动生成的符号与行号速查表（`../scripts/gen-code-map.py`）
 - [docs/ARCHITECTURE_REVIEW_AND_ROADMAP.md](docs/ARCHITECTURE_REVIEW_AND_ROADMAP.md) — 架构复盘、3 处现存隐患与拆分路线图
+- [../docs/re-archive/display-rendering-weston-and-greenui-re.md](../docs/re-archive/display-rendering-weston-and-greenui-re.md) — 原厂 `libfalcon.so` / Weston 10 / Mali 渲染能力逆向归档
 - [docs/STOCK_SIDECAR_RE_AND_ADAPTATION.md](docs/STOCK_SIDECAR_RE_AND_ADAPTATION.md) — `wl_shell` vs `xdg_wm_base` / `DRMNativeWindow` / `FBNativeWindow` 逆向契约
 - [docs/RK3562_GPU_RUNTIME_RE_AND_ADAPTATION.md](docs/RK3562_GPU_RUNTIME_RE_AND_ADAPTATION.md) — RK3562 四变体 Mali/DT 准入与 `finit_module` `-EEXIST` 陷阱
 - [docs/ROCKCHIP_VPU_RGA_RE_AND_ACCEL.md](docs/ROCKCHIP_VPU_RGA_RE_AND_ACCEL.md) — Rockchip VPU `rkmpp` + `RGA2` DMA-BUF 视频管线
@@ -64,9 +83,9 @@ make addon-mpv-v1-pack          # mpv 硬件/软件视频解码扩展包
 
 ---
 
-## 4. 改完代码后的强制最小验证与诊断
+## 5. 改完代码后的强制最小验证与诊断
 
-任何 C++ 运行时修改提交前，必须通过 Host 构建与 **11 套单测**（或在根仓执行 `make check` 联动契约校验与 Hub Rust 测试）：
+任何 C++ 运行时修改提交前，必须通过 Host 构建与 **11 套单测**（或在根仓执行 `make check` 联动契约校验与 Hub Rust 测试）；修改大文件后同步执行 `python3 ../scripts/gen-code-map.py` 刷新 `docs/CODE_MAP.md`：
 
 ```bash
 make check                      # 构建 build/host 并运行全部 11 套单测：

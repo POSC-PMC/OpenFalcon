@@ -1,7 +1,7 @@
 # OpenFalcon 架构复盘、混乱根因剖析与维护演进路线图
 
 > **审计基线**：`OpenPenOS` 主仓 + `openfalcon` (`5da5b0c` / `0.4.3-beta.31`) + `openfalcon-hub` (`v0.2.19`) + `openfalcon-sdk`（审计时间：2026-12-20）  
-> **重构状态更新**：Phase 0–3 已全部落地并逐阶段验证通过（详见文末[六、Phase 0–3 落地记录与前后对比](#六phase-03-落地记录与前后对比)）。配套的零冷启动协作索引见 [AGENTS.md](../../AGENTS.md) 与 [openfalcon/AGENTS.md](../AGENTS.md)。
+> **重构状态更新**：Phase 0–6 已全部落地并逐阶段验证通过（详见文末[六、Phase 0–3 落地记录与前后对比](#六phase-03-落地记录与前后对比)）。**Post-Phase-6 深度复盘（残余巨石、CMake 构建治理、弹幕掉帧 3 路径根因、三方库选型与 Phase 7–10 路线图）**请直接阅读 [POST_REFACTOR_REVIEW_AND_RENDER_ROADMAP.md](POST_REFACTOR_REVIEW_AND_RENDER_ROADMAP.md)。配套零冷启动导航见 [AGENTS.md](../../AGENTS.md)、[openfalcon/AGENTS.md](../AGENTS.md) 与自动生成的 [CODE_MAP.md](CODE_MAP.md)。
 
 ---
 
@@ -285,7 +285,5 @@
 
 > Host C++ 单测已扩充至 **11 套**（新增 `sidecar_lifecycle_test`），均由 `scripts/check-all.sh` / `make check` 统一门禁驱动；`p5-stock`+`p5-compat64`、`x7p-stock`、`x5-stock`、`r3-stock`、`compat32-uclibc` 与 `compat-flutter-v1` 全部交叉编译通过。
 
-### 后续演进建议（按需渐进）
-当后续业务需要改动对应子系统时，再顺势继续拆分：
-- `main.cpp` 中的 `RuntimeHost`（`debug_http_server`、`panel_slide_controller`、`stock_sidecar_manager`、`session_manager`）；
-- `wl_cairo_window.cpp` 按 `OF_DISPLAY` 后端解耦（Wayland / KMS / SHM proxy）。
+### 后续演进建议（已升级为 Phase 7–10 完整路线图）
+详细的残余巨石拆解、CMake 工具链治理、弹幕掉帧剖析、成熟三方库替换选型与 Phase 7–10 分阶段计划，见 [POST_REFACTOR_REVIEW_AND_RENDER_ROADMAP.md](POST_REFACTOR_REVIEW_AND_RENDER_ROADMAP.md)。
