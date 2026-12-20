@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/richtext.h"
 #include "openfalcon/font_manager.h"
+#include "openfalcon/text_breaker.h"
 #include "jquick/jquick_json.h"
 
 #include <algorithm>
@@ -949,16 +950,7 @@ void collectAllRuns(DomNode *root,
 
 double measureRichTextString(cairo_t *cr, const std::string &txt, const RichTextStyle &st) {
     if (txt.empty()) return 0.0;
-    if (!cr) {
-        double w = 0.0;
-        for (size_t i = 0; i < txt.size();) {
-            size_t nxt = nextUtf8(txt, i);
-            w += (nxt - i > 1) ? st.fontSize : (st.fontSize * 0.56);
-            i = nxt;
-        }
-        return w;
-    }
-    return measureCairoTextWithFallback(cr, txt.c_str(), st.fontSize, st.fontWeight, st.fontItalic);
+    return measureCachedTextAdvance(cr, txt, st.fontSize, st.fontWeight, st.fontItalic);
 }
 
 void hashSubtree(DomNode *node, float vw, float vh, Hash64 &h, int depth = 0) {
@@ -1155,43 +1147,34 @@ RichTextLayout computeRichTextLayout(DomNode *node,
                     ln.maxItemH = std::max(ln.maxItemH, fontLineH);
                     ln.frags.push_back(std::move(f));
                 } else {
-                    // Wrap paragraph across lines
-                    cpOffsets.clear();
-                    cpOffsets.push_back(0);
-                    for (size_t p = 0; p < para.size();) {
-                        p = nextUtf8(para, p);
-                        cpOffsets.push_back(p);
-                    }
-                    size_t idx = 0;
-                    const size_t nCp = cpOffsets.size() - 1;
+                    // Wrap paragraph across lines using UAX #14 break opportunities (libunibreak)
+                    const std::vector<size_t> unitEnds = computeUax14BreakOffsets(para);
+                    size_t unitIdx = 0;
+                    size_t bytePos = 0;
                     bool firstSlice = true;
-                    while (idx < nCp) {
+
+                    auto pushRichFrag = [&](std::string &&sliceText, double sliceW, bool isEndOfPara) {
+                        float mL = firstSlice ? run.style.marginLeft : 0.0f;
+                        LineBuf &ln = lines.back();
+                        RichTextFragment f;
+                        f.x = ln.curX + mL;
+                        f.w = static_cast<float>(sliceW) + padH;
+                        f.h = fontLineH;
+                        f.text = std::move(sliceText);
+                        f.style = run.style;
+                        f.pseudoRef = run.pseudoRef;
+                        f.sourceNodeId = run.sourceNodeId;
+                        float mR = isEndOfPara ? run.style.marginRight : 0.0f;
+                        ln.curX = f.x + f.w + mR;
+                        ln.maxFont = std::max(ln.maxFont, run.style.fontSize);
+                        ln.maxItemH = std::max(ln.maxItemH, fontLineH);
+                        ln.frags.push_back(std::move(f));
+                        firstSlice = false;
+                    };
+
+                    while (bytePos < para.size() && !truncated) {
                         float mL = firstSlice ? run.style.marginLeft : 0.0f;
                         float remW = limitW - lines.back().curX - mL - padH;
-
-                        // If current line already has content and the first word up to whitespace doesn't fit
-                        // (but would fit on a fresh line), break before placing it.
-                        if (lines.back().curX > 0.5f) {
-                            size_t firstSpaceCp = idx;
-                            while (firstSpaceCp < nCp) {
-                                size_t b0 = cpOffsets[firstSpaceCp];
-                                size_t b1 = cpOffsets[firstSpaceCp + 1];
-                                if (b1 - b0 == 1 && (para[b0] == ' ' || para[b0] == '\t')) break;
-                                if (static_cast<unsigned char>(para[b0]) >= 0x80) break;
-                                ++firstSpaceCp;
-                            }
-                            if (firstSpaceCp > idx && firstSpaceCp <= nCp) {
-                                subBuf.assign(para, cpOffsets[idx], cpOffsets[firstSpaceCp] - cpOffsets[idx]);
-                                double wordW = measureRichTextString(cr, subBuf, run.style);
-                                if (wordW > remW + 1.0 && wordW <= limitW + 1.0) {
-                                    if (!startNewLine()) {
-                                        truncated = true;
-                                        break;
-                                    }
-                                    remW = limitW - mL - padH;
-                                }
-                            }
-                        }
 
                         if (remW < run.style.fontSize * 0.4f && lines.back().curX > 0.5f) {
                             if (!startNewLine()) {
@@ -1201,62 +1184,84 @@ RichTextLayout computeRichTextLayout(DomNode *node,
                             remW = limitW - mL - padH;
                         }
 
-                        size_t lo = idx + 1;
-                        size_t hi = nCp;
-                        size_t bestIdx = idx + 1;
-                        double bestW = 0.0;
-                        while (lo <= hi) {
-                            size_t mid = lo + (hi - lo) / 2;
-                            subBuf.assign(para, cpOffsets[idx], cpOffsets[mid] - cpOffsets[idx]);
-                            double cw = measureRichTextString(cr, subBuf, run.style);
-                            if (cw <= remW + 1.0 || mid == idx + 1) {
-                                bestIdx = mid;
-                                bestW = cw;
-                                lo = mid + 1;
-                            } else {
-                                hi = mid - 1;
-                            }
-                        }
+                        std::string curSlice;
+                        double curW = 0.0;
+                        bool wrappedLine = false;
 
-                        // Snap ASCII word break back to whitespace if splitting mid-word
-                        if (bestIdx < nCp) {
-                            unsigned char nextCh = static_cast<unsigned char>(para[cpOffsets[bestIdx]]);
-                            unsigned char prevCh = static_cast<unsigned char>(para[cpOffsets[bestIdx] - 1]);
-                            if (nextCh < 0x80 && prevCh < 0x80 &&
-                                !std::isspace(nextCh) && !std::isspace(prevCh)) {
-                                for (size_t k = bestIdx; k > idx + 1; --k) {
-                                    unsigned char ck = static_cast<unsigned char>(para[cpOffsets[k] - 1]);
-                                    if (ck == ' ' || ck == '\t') {
-                                        bestIdx = k;
-                                        subBuf.assign(para, cpOffsets[idx], cpOffsets[bestIdx] - cpOffsets[idx]);
-                                        bestW = measureRichTextString(cr, subBuf, run.style);
+                        while (unitIdx < unitEnds.size()) {
+                            const size_t uEnd = unitEnds[unitIdx];
+                            std::string_view unit(para.data() + bytePos, uEnd - bytePos);
+                            std::string_view fitUnit = unit;
+                            while (!fitUnit.empty() && (fitUnit.back() == ' ' || fitUnit.back() == '\t')) {
+                                fitUnit.remove_suffix(1);
+                            }
+                            const double uFitW = measureCachedTextAdvance(
+                                cr, fitUnit, run.style.fontSize, run.style.fontWeight, run.style.fontItalic);
+
+                            if (!curSlice.empty() && curW + uFitW > remW + 1.0) {
+                                wrappedLine = true;
+                                break;
+                            }
+
+                            if (curSlice.empty() && uFitW > remW + 1.0) {
+                                // If current line already has content and this unit fits on a fresh line, break first.
+                                if (lines.back().curX > 0.5f && uFitW <= limitW + 1.0) {
+                                    wrappedLine = true;
+                                    break;
+                                }
+                                // Otherwise emergency-split oversized unit at UTF-8 codepoint boundaries
+                                size_t p = bytePos;
+                                while (p < uEnd) {
+                                    size_t cpEnd = nextUtf8(para, p);
+                                    std::string_view cp(para.data() + p, cpEnd - p);
+                                    double cpW = measureCachedTextAdvance(
+                                        cr, cp, run.style.fontSize, run.style.fontWeight, run.style.fontItalic);
+                                    if (!curSlice.empty() && curW + cpW > remW + 1.0) {
                                         break;
                                     }
+                                    curSlice.append(cp);
+                                    curW += cpW;
+                                    p = cpEnd;
                                 }
+                                bytePos = p;
+                                if (bytePos == uEnd) ++unitIdx;
+                                wrappedLine = (bytePos < para.size());
+                                break;
                             }
-                        } else {
-                            subBuf.assign(para, cpOffsets[idx], cpOffsets[bestIdx] - cpOffsets[idx]);
-                            bestW = measureRichTextString(cr, subBuf, run.style);
+
+                            curSlice.append(unit);
+                            curW += measureCachedTextAdvance(
+                                cr, unit, run.style.fontSize, run.style.fontWeight, run.style.fontItalic);
+                            bytePos = uEnd;
+                            ++unitIdx;
                         }
 
-                        LineBuf &ln = lines.back();
-                        RichTextFragment f;
-                        f.x = ln.curX + mL;
-                        f.w = static_cast<float>(bestW) + padH;
-                        f.h = fontLineH;
-                        f.text = para.substr(cpOffsets[idx], cpOffsets[bestIdx] - cpOffsets[idx]);
-                        f.style = run.style;
-                        f.pseudoRef = run.pseudoRef;
-                        f.sourceNodeId = run.sourceNodeId;
-                        float mR = (bestIdx == nCp) ? run.style.marginRight : 0.0f;
-                        ln.curX = f.x + f.w + mR;
-                        ln.maxFont = std::max(ln.maxFont, run.style.fontSize);
-                        ln.maxItemH = std::max(ln.maxItemH, fontLineH);
-                        ln.frags.push_back(std::move(f));
+                        if (!curSlice.empty()) {
+                            while (wrappedLine && !curSlice.empty() &&
+                                   (curSlice.back() == ' ' || curSlice.back() == '\t')) {
+                                curSlice.pop_back();
+                            }
+                            double finalW = curSlice.empty()
+                                                ? 0.0
+                                                : measureRichTextString(cr, curSlice, run.style);
+                            pushRichFrag(std::move(curSlice), finalW, bytePos >= para.size());
+                        } else if (wrappedLine && lines.back().curX > 0.5f) {
+                            if (!startNewLine()) {
+                                truncated = true;
+                                break;
+                            }
+                            continue;
+                        } else {
+                            // Safety guard to guarantee forward progress
+                            size_t cpEnd = nextUtf8(para, bytePos);
+                            std::string single = para.substr(bytePos, cpEnd - bytePos);
+                            double sw = measureRichTextString(cr, single, run.style);
+                            bytePos = cpEnd;
+                            while (unitIdx < unitEnds.size() && unitEnds[unitIdx] <= bytePos) ++unitIdx;
+                            pushRichFrag(std::move(single), sw, bytePos >= para.size());
+                        }
 
-                        idx = bestIdx;
-                        firstSlice = false;
-                        if (idx < nCp) {
+                        if (bytePos < para.size()) {
                             if (!startNewLine()) {
                                 truncated = true;
                                 break;

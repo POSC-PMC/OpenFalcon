@@ -9,6 +9,7 @@
 
 #include "flutter_embedder.h"
 #include "openfalcon/subengine_ipc.h"
+#include <yyjson.h>
 
 #include <algorithm>
 #include <atomic>
@@ -341,117 +342,111 @@ std::string jsonEscape(const std::string &s) {
     return out;
 }
 
-std::string jsonExtractStr(const std::string &json, const std::string &key) {
-    std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos) return {};
-    size_t col = json.find(':', pos + needle.size());
-    if (col == std::string::npos) return {};
-    size_t q = col + 1;
-    while (q < json.size() && (json[q] == ' ' || json[q] == '\t' || json[q] == '\n' || json[q] == '\r')) ++q;
-    if (q >= json.size() || json[q] != '"') return {};
-    ++q;
-    std::string out;
-    while (q < json.size()) {
-        char c = json[q++];
-        if (c == '\\' && q < json.size()) {
-            char n = json[q++];
-            if (n == 'n') out.push_back('\n');
-            else if (n == 'r') out.push_back('\r');
-            else if (n == 't') out.push_back('\t');
-            else if (n == 'b') out.push_back('\b');
-            else if (n == 'f') out.push_back('\f');
-            else out.push_back(n);
-        } else if (c == '"') {
-            break;
-        } else {
-            out.push_back(c);
+yyjson_val *yyjsonFindKeyRecursive(yyjson_val *v, const char *key, int depth = 0) {
+    if (!v || !key || depth > 16) return nullptr;
+    if (yyjson_is_obj(v)) {
+        if (yyjson_val *hit = yyjson_obj_get(v, key)) return hit;
+        yyjson_obj_iter it = yyjson_obj_iter_with(v);
+        yyjson_val *k = nullptr;
+        while ((k = yyjson_obj_iter_next(&it)) != nullptr) {
+            if (yyjson_val *hit = yyjsonFindKeyRecursive(yyjson_obj_iter_get_val(k), key, depth + 1)) {
+                return hit;
+            }
+        }
+    } else if (yyjson_is_arr(v)) {
+        yyjson_arr_iter it = yyjson_arr_iter_with(v);
+        yyjson_val *elem = nullptr;
+        while ((elem = yyjson_arr_iter_next(&it)) != nullptr) {
+            if (yyjson_val *hit = yyjsonFindKeyRecursive(elem, key, depth + 1)) {
+                return hit;
+            }
         }
     }
+    return nullptr;
+}
+
+std::string jsonExtractStr(const std::string &json, const std::string &key) {
+    if (json.empty() || key.empty()) return {};
+    yyjson_doc *doc = yyjson_read(json.data(), json.size(), 0);
+    if (!doc) return {};
+    std::string out;
+    if (yyjson_val *v = yyjsonFindKeyRecursive(yyjson_doc_get_root(doc), key.c_str())) {
+        if (yyjson_is_str(v)) {
+            const char *s = yyjson_get_str(v);
+            size_t len = yyjson_get_len(v);
+            if (s && len > 0) out.assign(s, len);
+        }
+    }
+    yyjson_doc_free(doc);
     return out;
 }
 
 int jsonExtractInt(const std::string &json, const std::string &key, int defVal) {
-    std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos) return defVal;
-    size_t col = json.find(':', pos + needle.size());
-    if (col == std::string::npos) return defVal;
-    size_t v = col + 1;
-    while (v < json.size() && (json[v] == ' ' || json[v] == '\t')) ++v;
-    if (v >= json.size()) return defVal;
-    char *endp = nullptr;
-    long parsed = std::strtol(json.c_str() + v, &endp, 10);
-    if (endp == json.c_str() + v) return defVal;
-    return static_cast<int>(parsed);
+    if (json.empty() || key.empty()) return defVal;
+    yyjson_doc *doc = yyjson_read(json.data(), json.size(), 0);
+    if (!doc) return defVal;
+    int out = defVal;
+    if (yyjson_val *v = yyjsonFindKeyRecursive(yyjson_doc_get_root(doc), key.c_str())) {
+        if (yyjson_is_int(v)) {
+            out = static_cast<int>(yyjson_get_sint(v));
+        } else if (yyjson_is_real(v)) {
+            out = static_cast<int>(yyjson_get_real(v));
+        } else if (yyjson_is_str(v)) {
+            const char *s = yyjson_get_str(v);
+            if (s && *s) {
+                char *endp = nullptr;
+                long parsed = std::strtol(s, &endp, 10);
+                if (endp != s) out = static_cast<int>(parsed);
+            }
+        }
+    }
+    yyjson_doc_free(doc);
+    return out;
 }
 
 // Extract the raw JSON value slice (object, array, string, number, bool, null) of `"args":<slice>`
 std::string jsonExtractRawField(const std::string &json, const std::string &key) {
-    std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos) return "null";
-    size_t col = json.find(':', pos + needle.size());
-    if (col == std::string::npos) return "null";
-    size_t p = col + 1;
-    while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
-    if (p >= json.size()) return "null";
-
-    char first = json[p];
-    if (first == '{' || first == '[') {
-        char openCh = first;
-        char closeCh = (first == '{') ? '}' : ']';
-        int depth = 0;
-        bool inStr = false;
-        size_t i = p;
-        for (; i < json.size(); ++i) {
-            char c = json[i];
-            if (inStr) {
-                if (c == '\\' && i + 1 < json.size()) {
-                    ++i;
-                } else if (c == '"') {
-                    inStr = false;
-                }
-            } else {
-                if (c == '"') inStr = true;
-                else if (c == openCh) ++depth;
-                else if (c == closeCh) {
-                    --depth;
-                    if (depth == 0) {
-                        return json.substr(p, i - p + 1);
-                    }
-                }
+    if (json.empty() || key.empty()) return "null";
+    yyjson_doc *doc = yyjson_read(json.data(), json.size(), 0);
+    if (!doc) return "null";
+    std::string out = "null";
+    if (yyjson_val *root = yyjson_doc_get_root(doc)) {
+        yyjson_val *v = yyjson_is_obj(root) ? yyjson_obj_get(root, key.c_str()) : nullptr;
+        if (v) {
+            size_t len = 0;
+            if (char *s = yyjson_val_write(v, 0, &len)) {
+                out.assign(s, len);
+                std::free(s);
             }
         }
-        return json.substr(p);
     }
-    if (first == '"') {
-        size_t i = p + 1;
-        for (; i < json.size(); ++i) {
-            if (json[i] == '\\' && i + 1 < json.size()) ++i;
-            else if (json[i] == '"') return json.substr(p, i - p + 1);
-        }
-        return json.substr(p);
-    }
-    size_t i = p;
-    while (i < json.size() && json[i] != ',' && json[i] != '}' && json[i] != ']' &&
-           !std::isspace(static_cast<unsigned char>(json[i]))) {
-        ++i;
-    }
-    return json.substr(p, i - p);
+    yyjson_doc_free(doc);
+    return out;
 }
 
 // Extract the first integer in `"args":[<int>, ...]` for TextInput.setClient
 int jsonExtractFirstArrayInt(const std::string &json, int defVal) {
-    size_t arr = json.find('[');
-    if (arr == std::string::npos) return defVal;
-    size_t p = arr + 1;
-    while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
-    if (p >= json.size()) return defVal;
-    char *endp = nullptr;
-    long v = std::strtol(json.c_str() + p, &endp, 10);
-    if (endp == json.c_str() + p) return defVal;
-    return static_cast<int>(v);
+    if (json.empty()) return defVal;
+    yyjson_doc *doc = yyjson_read(json.data(), json.size(), 0);
+    if (!doc) return defVal;
+    int out = defVal;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *arr = nullptr;
+    if (yyjson_is_arr(root)) {
+        arr = root;
+    } else if (yyjson_is_obj(root)) {
+        if (yyjson_val *args = yyjson_obj_get(root, "args"); yyjson_is_arr(args)) {
+            arr = args;
+        }
+    }
+    if (arr) {
+        if (yyjson_val *first = yyjson_arr_get_first(arr)) {
+            if (yyjson_is_int(first)) out = static_cast<int>(yyjson_get_sint(first));
+            else if (yyjson_is_real(first)) out = static_cast<int>(yyjson_get_real(first));
+        }
+    }
+    yyjson_doc_free(doc);
+    return out;
 }
 
 int utf16LengthOfUtf8(const std::string &utf8) {

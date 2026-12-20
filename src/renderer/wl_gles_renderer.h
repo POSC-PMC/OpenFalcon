@@ -224,6 +224,7 @@ private:
                           bool unswizzledRgba = false);
 
     uint32_t uploadCairoSurface(cairo_surface_t *surf, uint32_t existingTex, int *outW, int *outH);
+    void uploadCairoSurfaceSubRect(cairo_surface_t *surf, uint32_t tex, int dx, int dy, int dw, int dh);
     const GlTexEntry *resolveImageTex(const std::string &src, DomNode *ownerNode, const ImageResolver &imgResolver);
     const TextTexEntry *resolveGradientTex(const ComputedStyle &st, float w, float h);
     const TextTexEntry *resolveTextTex(DomNode *node, const std::string &txt, ColorRGBA col,
@@ -306,6 +307,7 @@ private:
     size_t mTextTexBytes = 0;
     std::vector<std::unique_ptr<TextAtlasPage>> mTextAtlasPages;
     std::vector<uint8_t> mAtlasUploadScratch;
+    std::vector<uint8_t> mCanvasSubUploadBuf;
     std::unordered_map<int, CanvasTexEntry> mCanvasTexCache;
     std::unordered_map<int, DmaBufRingEntry> mDmaBufRingCache;
 

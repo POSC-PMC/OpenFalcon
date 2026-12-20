@@ -114,19 +114,24 @@ flowchart LR
 
 每一步均可独立验证、独立回退，严守零跨机型误伤原则：
 
-### Phase 7：弹幕与显示止血快赢（1–3 天，高 ROI）
+### Phase 7：弹幕与显示止血快赢（✅ 已落地）
 1. **DOM 动画快车道**：修复 `storeCachedStyle` 2,048 条全量清空雪崩；对 `position: absolute/fixed` 且仅变更 `left`/`top`/`transform`/`opacity` 的更新，仅标记局部视觉脏框、不冒泡父级 `intrinsicDirty`。
-2. **GLES2 Glyph / Sprite Atlas**：引入 `stb_rect_pack.h` 构建 `1024×1024` 动态字形/小图图集，合并弹幕为 **1–2 个 DrawCall**；使用环形流式 VBO 避免每次 `glBufferData` 重分配；增加亚像素平滑开关消除 1px 抖动。
-3. **CPU / KMS / Wayland SHM 脏区**：接入已链接的 `pixman_region32_t` 实现双缓冲乒乓脏矩形；向 Weston 提交精确 `wl_surface_damage_buffer`；KMS 旋转改为仅处理脏矩形子区域（并可选 NEON 加速）。
+2. **GLES2 Glyph / Sprite Atlas**：引入 `stb_rect_pack.h` 构建 `1024×1024` 动态字形/小图图集，合并弹幕为 **1–2 个 DrawCall**；使用 16 槽位环形流式 VBO 避免每次 `glBufferData` 重分配；增加亚像素平滑开关消除 1px 抖动。
+3. **CPU / KMS / Wayland SHM 脏区**：接入 `DirtyRectSet` 实现双缓冲乒乓脏矩形；向 Weston 提交精确 `wl_surface_damage_buffer`；KMS 旋转改为仅处理脏矩形子区域。
 
-### Phase 8：SubEngine / Flutter / 视频零拷贝管线
-1. **`flutter_subengine` 零拷贝帧共享**：在支持 `EGL_EXT_image_dma_buf_import` + `EGL_KHR_fence_sync` 的机型（P5/X3S/X7P/X6P-RK3562/P6）上，通过 `gbm_bo` + `SCM_RIGHTS` 一次传递双缓冲 `dma_buf` fd，宿主直接 `glEGLImageTargetTexture2DOES` 采样；不支持的机型回退脏区 SHM + NEON swizzle。
-2. **`piliplus-openfalcon` 视频层**：将 `controller.dart:890` 的 `'rkmpp-copy'` 迁移为宿主 `<hole>` / `wl_subsurface` 硬件叠加层或 `'rkmpp'` 零拷贝 `DRMPRIME → RGA2`。
+### Phase 8：SubEngine / Flutter / 视频零拷贝管线（✅ 已落地）
+1. **`flutter_subengine` 零拷贝帧共享**：在支持 `EGL_EXT_image_dma_buf_import` + `EGL_KHR_fence_sync` 的机型上通过 4 槽位 DMA-BUF 环 + `SCM_RIGHTS` + fence 零拷贝共享；不支持的机型回退脏区 SHM + NEON swizzle。
+2. **`piliplus-openfalcon` 视频层**：升级为 `rkmpp` 零拷贝 `DRMPRIME → RGA2` 管线与 `openfalcon_mpv_bridge.c`。
 
-### Phase 9：统一 `DisplayList` + 四大巨石收尾 + CMake 工具链现代化
-1. 抽取轻量统一 `DisplayList` 录制层，消除 `paintNode` 与 `paintNodeGl` 双写；合并 `wl_cairo_window.cpp` 与 `kms_display.cpp` 的两套 `evdev` 多点触控状态机。
-2. 拆解残余巨石：`main.cpp`（抽离 `debug_http_server`、`subengine_rpc_router`、`panel_slide_controller`、`session_manager` → 目标 `<1,500 LOC`）、`system_jsapis.cpp`、`wl_cairo_window.cpp`（按后端拆分 + 系统弹窗声明式化）。
-3. 构建系统现代化：落地 `cmake/toolchains/*.cmake` 与 `CMakePresets.json`；抽离 `of_platform_core`/`of_hal_core`/`of_guardrail_core` 静态库消除 11 套单测重复编译；收敛 `tools/lib/elf_closure_check.py` 与 `tools/patches/*.patch`；在 `scripts/check-contracts.sh` 增加对 `openfalcon-sdk/packages/cli/src/presets.ts` 的自动化一致性校验。
+### Phase 9：统一 `DisplayList` + 三大巨石拆分 + CMake 工具链现代化（✅ 已落地）
+1. 抽取统一 `DisplayList` 录制层（`display_list.{h,cpp}`），消除 `paintNode` 与 `paintNodeGl` 双写；合并 `evdev` 多点触控状态机为 `include/openfalcon/evdev_touch_tracker.h`。
+2. 拆解三大巨石：`main.cpp`（10,215 → 2,159 LOC）、`system_jsapis.cpp`（7,398 → 5,535 LOC）、`wl_cairo_window.cpp`（5,530 → 2,897 LOC）。
+3. 构建系统现代化：落地 `cmake/toolchains/*.cmake`、`CMakePresets.json`、`of_test_{platform,guardrail,hal}_core`、`tools/lib/elf_closure_check.py` 与 `scripts/check-contracts.sh [5/5]` SDK 预设契约门禁。
 
-### Phase 10：成熟三方库收敛
-依次引入 `yyjson`（5 套 JSON 收口）、Meta `Yoga`（搭配 A/B Golden 单测替换手写 `flexbox.cpp`）、`libunibreak`（`O(N)` 折行），以及按需引入 `ThorVG` / `Blend2D` 加速 `<canvas>` 2D 与 Lottie 动画。
+### Phase 10：成熟三方库收敛、`dom_bindings` 三拆与 `<canvas>` 局部上传（✅ 本轮落地）
+1. **统一 JSON 层（`third_party/yyjson` `0.13.0`, MIT）**：将 `mini_json.cpp`、`jquick_json.cpp`（保持 `JQuick::Json` ABI 导出不变）、`flutter_subengine/main.cpp`、`sidecar_stock_hooks.cpp`、`openpenos_platform.cpp`、`miniapp_cli.cpp` 全部收敛至 `yyjson_core`（隐藏符号、`--exclude-libs`）。
+2. **统一 UAX #14 文本断行与缓存（`third_party/libunibreak` `6.1`, Zlib）**：新增 `text_breaker.{h,cpp}`（`O(N)` 断行 + `mutex` 保护的词元/段落缓存，兼容 `uClibc-ng`），消除 `flexbox.cpp`、`wl_cairo_window.cpp`、`wl_gles_renderer.cpp` 与 `richtext.cpp` 的 4 处二分查找重复实现，修复英文单词腰斩与中文行首标点禁则。
+3. **CSS 哈希分发与 `flexbox.cpp` 瘦身**：拆出 `src/layout/css_parser.cpp`（栈缓冲区零堆分配规范化 + 编译期 `static_assert` 零冲突 FNV-1a `switch` 分发），`flexbox.cpp` 由 2,202 → **1,012 LOC**。
+4. **`dom_bindings.cpp` 三拆与 `<canvas>` 局部 GPU 上传**：拆出 `dom_canvas2d.cpp`（594 LOC，FNV-1a opcode + 设备空间脏子矩形追踪）与 `dom_input_events.cpp`（2,282 LOC），`dom_bindings.cpp` 由 5,299 → **2,601 LOC**；`Gles2Renderer::resolveCanvasTex` 支持 `<75%` 面积时局部 `glTexSubImage2D` 上传。
+5. **工具脚本去重**：抽取 `tools/lib/build_sqlite3.sh` 统一 `compat32-uclibc` 与 `compat-flutter-v1` 的 `sqlite3` 交叉编译逻辑。
+6. **后续可选演进**：Meta `Yoga`（搭配 A/B Golden 单测平滑评估替换 `flexbox.cpp`）与按需评估 `ThorVG` / `Blend2D` 加速 `<canvas>` 2D 与 Lottie 动画。

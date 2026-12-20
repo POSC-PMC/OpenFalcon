@@ -161,27 +161,20 @@ package_pack() {
             local sq_build="${SDK_ROOT}/.compat-flutter-sqlite"
             if [[ ! -f "${sq_build}/libsqlite3.so.0.8.6" ]]; then
                 echo "[compat-flutter-v1] Building aarch64 libsqlite3.so.0.8.6 (FTS5)..."
-                rm -rf "${sq_build}"
-                mkdir -p "${sq_build}/src"
-                tar -xf "${DL_DIR}/sqlite3_3.40.1.orig.tar.xz" -C "${sq_build}/src"
-                local sq_src
-                sq_src="$(find "${sq_build}/src" -maxdepth 1 -type d -name 'sqlite*' | head -n 1)"
-                if [[ ! -f "${sq_src}/sqlite3.c" ]]; then
-                    mkdir -p "${sq_build}/gen"
-                    (cd "${sq_build}/gen" && "${sq_src}/configure" --disable-tcl >/dev/null && make -j"$(nproc)" sqlite3.c sqlite3.h >/dev/null)
-                    cp -f "${sq_build}/gen/sqlite3.c" "${sq_build}/gen/sqlite3.h" "${sq_src}/"
-                fi
-                aarch64-linux-gnu-gcc --sysroot="${BOOKWORM_SYSROOT}" \
+                # shellcheck source=lib/build_sqlite3.sh
+                source "${SCRIPT_DIR}/lib/build_sqlite3.sh"
+                build_shared_sqlite3 \
+                    "${DL_DIR}/sqlite3_3.40.1.orig.tar.xz" \
+                    "${sq_build}/work" \
+                    "${sq_build}" \
+                    "" \
+                    "${strip_bin}" \
+                    aarch64-linux-gnu-gcc \
+                    --sysroot="${BOOKWORM_SYSROOT}" \
                     -B"${BOOKWORM_SYSROOT}/usr/lib/aarch64-linux-gnu" \
                     -L"${BOOKWORM_SYSROOT}/usr/lib/aarch64-linux-gnu" \
                     -L"${BOOKWORM_SYSROOT}/lib/aarch64-linux-gnu" \
-                    -Wl,-rpath-link,"${BOOKWORM_SYSROOT}/usr/lib/aarch64-linux-gnu:${BOOKWORM_SYSROOT}/lib/aarch64-linux-gnu" \
-                    -O2 -fPIC -shared \
-                    -Wl,-soname,libsqlite3.so.0 -Wl,-rpath,'$ORIGIN' \
-                    -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_FTS5 \
-                    -DSQLITE_ENABLE_JSON1 -DSQLITE_ENABLE_RTREE -DSQLITE_DEFAULT_MEMSTATUS=0 \
-                    "${sq_src}/sqlite3.c" -o "${sq_build}/libsqlite3.so.0.8.6" -lpthread -ldl -lm
-                "${strip_bin}" --strip-unneeded "${sq_build}/libsqlite3.so.0.8.6" || true
+                    -Wl,-rpath-link,"${BOOKWORM_SYSROOT}/usr/lib/aarch64-linux-gnu:${BOOKWORM_SYSROOT}/lib/aarch64-linux-gnu"
             fi
             cp -f "${sq_build}/libsqlite3.so.0.8.6" "${stage_dir}/lib/libsqlite3.so.0.8.6"
             chmod 0755 "${stage_dir}/lib/libsqlite3.so.0.8.6"

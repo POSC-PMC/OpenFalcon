@@ -305,6 +305,21 @@ add_custom_command(
 )
 add_custom_target(of_jsfm_header DEPENDS "${OF_JSFM_GEN_HDR}")
 
+# 0. Static yyjson core (MIT, ANSI C, hidden visibility — unified JSON parser)
+add_library(yyjson_core STATIC
+    third_party/yyjson/yyjson.c
+)
+target_include_directories(yyjson_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/yyjson"
+)
+set_target_properties(yyjson_core PROPERTIES
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    POSITION_INDEPENDENT_CODE ON
+)
+target_compile_options(yyjson_core PRIVATE -ffunction-sections -fdata-sections)
+
 if(OF_BUILD_FLUTTER_SUBENGINE)
     add_executable(flutter_subengine
         src/flutter_subengine/main.cpp
@@ -322,8 +337,8 @@ if(OF_BUILD_FLUTTER_SUBENGINE)
         BUILD_WITH_INSTALL_RPATH TRUE
         INSTALL_RPATH "${OF_FLUTTER_RPATH}"
     )
-    target_link_options(flutter_subengine PRIVATE "-Wl,--disable-new-dtags")
-    target_link_libraries(flutter_subengine PRIVATE dl pthread m)
+    target_link_options(flutter_subengine PRIVATE "-Wl,--disable-new-dtags" "-Wl,--exclude-libs,libyyjson_core.a")
+    target_link_libraries(flutter_subengine PRIVATE yyjson_core dl pthread m)
     return()
 endif()
 
@@ -408,6 +423,27 @@ set_target_properties(miniaudio_core PROPERTIES
 )
 target_link_libraries(miniaudio_core PRIVATE m)
 
+# 3.7. Static libunibreak core (Zlib, UAX #14 line breaking, hidden visibility)
+add_library(unibreak_core STATIC
+    third_party/libunibreak/linebreak.c
+    third_party/libunibreak/linebreakdata.c
+    third_party/libunibreak/linebreakdef.c
+    third_party/libunibreak/eastasianwidthdef.c
+    third_party/libunibreak/emojidef.c
+    third_party/libunibreak/unibreakbase.c
+    third_party/libunibreak/unibreakdef.c
+)
+target_include_directories(unibreak_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libunibreak"
+)
+set_target_properties(unibreak_core PROPERTIES
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    POSITION_INDEPENDENT_CODE ON
+)
+target_compile_options(unibreak_core PRIVATE -ffunction-sections -fdata-sections)
+
 set_source_files_properties(src/ime/pinyin_dict_blob.S PROPERTIES
     COMPILE_OPTIONS "-I${CMAKE_CURRENT_SOURCE_DIR}/third_party/googlepinyin/data"
 )
@@ -431,8 +467,12 @@ set(OF_RUNTIME_SRCS
     src/abi/jquick_json.cpp
     src/abi/jquick_pkg_bridge.cpp
     src/layout/flexbox.cpp
+    src/layout/css_parser.cpp
     src/layout/richtext.cpp
+    src/layout/text_breaker.cpp
     src/dom/dom_bindings.cpp
+    src/dom/dom_canvas2d.cpp
+    src/dom/dom_input_events.cpp
     src/dom/dom_video.cpp
     src/ipc/pkg_manager.cpp
     src/jsapi/system_jsapis.cpp
@@ -583,9 +623,14 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
         BUILD_WITH_INSTALL_RPATH TRUE
         INSTALL_RPATH "${OF_FALCON_RPATH}"
     )
-    target_link_options(falcon PRIVATE ${OF_EXTRA_TARGET_LINK_OPTS} "-Wl,--exclude-libs,libgooglepinyin_core.a" "-Wl,--exclude-libs,libminiaudio_core.a")
+    target_link_options(falcon PRIVATE ${OF_EXTRA_TARGET_LINK_OPTS}
+        "-Wl,--exclude-libs,libgooglepinyin_core.a"
+        "-Wl,--exclude-libs,libminiaudio_core.a"
+        "-Wl,--exclude-libs,libyyjson_core.a"
+        "-Wl,--exclude-libs,libunibreak_core.a"
+    )
     target_link_libraries(falcon PRIVATE
-        jsapi_proxy JQuickBase quickjs googlepinyin_core miniaudio_core
+        jsapi_proxy JQuickBase quickjs googlepinyin_core miniaudio_core yyjson_core unibreak_core
         ${OF_DISPLAY_LIBS} ${OF_PLATFORM_LIBS}
         dl pthread m
     )
@@ -644,16 +689,16 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
             BUILD_WITH_INSTALL_RPATH TRUE
             INSTALL_RPATH "\$ORIGIN"
         )
-        target_link_options(of_stock_sidecar PRIVATE "-Wl,--disable-new-dtags")
+        target_link_options(of_stock_sidecar PRIVATE "-Wl,--disable-new-dtags" "-Wl,--exclude-libs,libyyjson_core.a")
         if(OF_DISPLAY STREQUAL "wayland" AND OF_HAS_WAYLAND_SERVER)
             set_target_properties(of_stock_sidecar PROPERTIES
                 INSTALL_RPATH "\$ORIGIN:/usr/lib:\$ORIGIN/../gpu-runtime/lib:/userdisk/openfalcon/gpu-runtime/lib"
             )
             target_compile_definitions(of_stock_sidecar PRIVATE OF_SIDECAR_HAS_WAYLAND=1)
-            target_link_libraries(of_stock_sidecar PRIVATE wayland-server dl pthread)
+            target_link_libraries(of_stock_sidecar PRIVATE yyjson_core wayland-server dl pthread)
         else()
             target_compile_definitions(of_stock_sidecar PRIVATE OF_SIDECAR_HAS_WAYLAND=0)
-            target_link_libraries(of_stock_sidecar PRIVATE dl pthread)
+            target_link_libraries(of_stock_sidecar PRIVATE yyjson_core dl pthread)
         endif()
     endif()
 
@@ -707,13 +752,15 @@ else()
         "-Wl,-rpath,${OF_BIN_RPATH}"
         "-Wl,--exclude-libs,libgooglepinyin_core.a"
         "-Wl,--exclude-libs,libminiaudio_core.a"
+        "-Wl,--exclude-libs,libyyjson_core.a"
+        "-Wl,--exclude-libs,libunibreak_core.a"
         ${OF_EXTRA_TARGET_LINK_OPTS}
     )
     if(OF_SYSROOT)
         target_link_options(miniapp PRIVATE "-Wl,--allow-shlib-undefined")
     endif()
     target_link_libraries(miniapp PRIVATE
-        jsapi_proxy JQuickBase quickjs googlepinyin_core miniaudio_core
+        jsapi_proxy JQuickBase quickjs googlepinyin_core miniaudio_core yyjson_core unibreak_core
         ${OF_DISPLAY_LIBS} ${OF_PLATFORM_LIBS}
         dl pthread m
     )
@@ -724,7 +771,9 @@ add_executable(miniapp_cli
     src/cli/miniapp_cli.cpp
     ${OF_COMPAT_SRCS}
 )
-target_link_libraries(miniapp_cli PRIVATE pthread)
+target_compile_options(miniapp_cli PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(miniapp_cli PRIVATE "-Wl,--gc-sections" "-Wl,--exclude-libs,libyyjson_core.a")
+target_link_libraries(miniapp_cli PRIVATE yyjson_core pthread)
 
 # 5b. Pure-C libmpv worker executable (runs under compat-flutter-v1 ld-linux on stock devices)
 add_executable(of-mpv-worker
@@ -766,7 +815,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         src/runtime/intent_broker.cpp
     )
     target_compile_options(of_test_platform_core PRIVATE -ffunction-sections -fdata-sections)
-    target_link_libraries(of_test_platform_core PUBLIC JQuickBase quickjs dl pthread m)
+    target_link_libraries(of_test_platform_core PUBLIC JQuickBase quickjs yyjson_core dl pthread m)
 
     add_library(of_test_guardrail_core STATIC
         src/runtime/guardrail_rules.cpp
@@ -902,11 +951,13 @@ if(NOT CMAKE_CROSSCOMPILING)
         src/renderer/render_pipeline_test.cpp
         src/renderer/display_list.cpp
         src/layout/flexbox.cpp
+        src/layout/css_parser.cpp
         src/layout/richtext.cpp
+        src/layout/text_breaker.cpp
         src/renderer/font_manager.cpp
         src/runtime/compat_audit.cpp
     )
     target_compile_options(render_pipeline_test PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(render_pipeline_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
-    target_link_libraries(render_pipeline_test PRIVATE of_test_platform_core cairo freetype fontconfig)
+    target_link_libraries(render_pipeline_test PRIVATE of_test_platform_core unibreak_core cairo freetype fontconfig)
 endif()

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "sidecar_internal.h"
+#include "openfalcon/mini_json.h"
 
 using namespace openfalcon::sidecar_internal;
 
@@ -208,26 +209,31 @@ static bool isSidecarBgOrOverlayCategory(const std::string &cat) {
            cat == "HOME_MODE";
 }
 
-static bool extractJsonStringFieldAfter(const std::string &txt, size_t start, size_t limit,
-                                        const char *key, std::string &out) {
-    const std::string pat = std::string("\"") + key + "\"";
-    size_t kpos = txt.find(pat, start);
-    if (kpos == std::string::npos || kpos >= limit) return false;
-    size_t p = txt.find(':', kpos + pat.size());
-    if (p == std::string::npos || p >= limit) return false;
-    ++p;
-    while (p < limit && (txt[p] == ' ' || txt[p] == '\t' || txt[p] == '\n' || txt[p] == '\r')) ++p;
-    if (p >= limit || txt[p] != '"') return false;
-    ++p;
-    std::string val;
-    while (p < limit && txt[p] != '"') {
-        if (txt[p] == '\\' && p + 1 < limit) {
-            ++p;
+static void scanSidecarBgEntries(const openfalcon::mini_json::Value &v,
+                                   std::unordered_set<std::string> &out) {
+    if (v.isArray()) {
+        for (const auto &elem : v.arrVal) {
+            scanSidecarBgEntries(elem, out);
         }
-        val.push_back(txt[p++]);
+        return;
     }
-    out = std::move(val);
-    return !out.empty();
+    if (!v.isObject()) return;
+
+    std::string appId = v.getString("id");
+    if (appId.empty()) appId = v.getString("appid");
+    if (!appId.empty()) {
+        std::string cat = v.getString("Category");
+        if (cat.empty()) cat = v.getString("category");
+        const bool hasInvisible = v.getBool("Invisible", false);
+        if (isSidecarBgOrOverlayCategory(cat) || hasInvisible) {
+            out.insert(appId);
+        }
+    }
+    for (const auto &kv : v.objVal) {
+        if (kv.second.isObject() || kv.second.isArray()) {
+            scanSidecarBgEntries(kv.second, out);
+        }
+    }
 }
 
 static void collectSidecarBgIdsFromRegistry(const char *path, std::unordered_set<std::string> &out) {
@@ -236,53 +242,9 @@ static void collectSidecarBgIdsFromRegistry(const char *path, std::unordered_set
     std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     if (txt.empty()) return;
 
-    size_t i = 0;
-    bool inStr = false;
-    while (i < txt.size()) {
-        char c = txt[i];
-        if (c == '"' && (i == 0 || txt[i - 1] != '\\')) {
-            inStr = !inStr;
-            ++i;
-            continue;
-        }
-        if (inStr) {
-            ++i;
-            continue;
-        }
-        if (c == '{') {
-            size_t objStart = i;
-            int depth = 1;
-            size_t j = i + 1;
-            bool innerStr = false;
-            while (j < txt.size() && depth > 0) {
-                char jc = txt[j];
-                if (jc == '"' && txt[j - 1] != '\\') {
-                    innerStr = !innerStr;
-                } else if (!innerStr) {
-                    if (jc == '{') ++depth;
-                    else if (jc == '}') --depth;
-                }
-                ++j;
-            }
-            if (depth == 0) {
-                std::string appId, cat;
-                if (!extractJsonStringFieldAfter(txt, objStart, j, "id", appId)) {
-                    (void)extractJsonStringFieldAfter(txt, objStart, j, "appid", appId);
-                }
-                if (!appId.empty()) {
-                    if (!extractJsonStringFieldAfter(txt, objStart, j, "Category", cat)) {
-                        (void)extractJsonStringFieldAfter(txt, objStart, j, "category", cat);
-                    }
-                    const bool hasInvisible = (txt.find("\"Invisible\":true", objStart) < j) ||
-                                              (txt.find("\"Invisible\": true", objStart) < j);
-                    if (isSidecarBgOrOverlayCategory(cat) || hasInvisible) {
-                        out.insert(appId);
-                    }
-                }
-            }
-        }
-        ++i;
-    }
+    openfalcon::mini_json::Value root;
+    if (!openfalcon::mini_json::parse(txt, root, nullptr, /*allowComments=*/true)) return;
+    scanSidecarBgEntries(root, out);
 }
 
 static bool isSidecarBgOrOverlayStockApp(const std::string &appId) {

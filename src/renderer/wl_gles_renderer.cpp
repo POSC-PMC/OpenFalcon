@@ -6,6 +6,7 @@
 #include "openfalcon/gst_pipeline_underlay.h"
 #include "openfalcon/platform_config.h"
 #include "openfalcon/richtext.h"
+#include "openfalcon/text_breaker.h"
 #include "openfalcon/runtime_env.h"
 
 #define STB_RECT_PACK_IMPLEMENTATION
@@ -770,6 +771,46 @@ uint32_t Gles2Renderer::uploadCairoSurface(cairo_surface_t *surf, uint32_t exist
     return tex;
 }
 
+void Gles2Renderer::uploadCairoSurfaceSubRect(cairo_surface_t *surf,
+                                              uint32_t tex,
+                                              int dx,
+                                              int dy,
+                                              int dw,
+                                              int dh) {
+    if (!surf || !tex || dw <= 0 || dh <= 0) return;
+    cairo_surface_flush(surf);
+    const int w = cairo_image_surface_get_width(surf);
+    const int h = cairo_image_surface_get_height(surf);
+    const int stride = cairo_image_surface_get_stride(surf);
+    const unsigned char *data = cairo_image_surface_get_data(surf);
+    if (!data || w <= 0 || h <= 0) return;
+
+    dx = std::clamp(dx, 0, w);
+    dy = std::clamp(dy, 0, h);
+    dw = std::min(dw, w - dx);
+    dh = std::min(dh, h - dy);
+    if (dw <= 0 || dh <= 0) return;
+
+    const size_t rowBytes = static_cast<size_t>(dw) * 4ULL;
+    const size_t totalBytes = rowBytes * static_cast<size_t>(dh);
+    mCanvasSubUploadBuf.resize(totalBytes);
+    for (int row = 0; row < dh; ++row) {
+        const unsigned char *srcRow =
+            data + static_cast<size_t>(dy + row) * static_cast<size_t>(stride) +
+            static_cast<size_t>(dx) * 4ULL;
+        std::memcpy(mCanvasSubUploadBuf.data() + static_cast<size_t>(row) * rowBytes,
+                    srcRow, rowBytes);
+    }
+
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, dx, dy, dw, dh,
+                    GL_RGBA, GL_UNSIGNED_BYTE, mCanvasSubUploadBuf.data());
+    if (mBoundTex) {
+        glBindTexture(GL_TEXTURE_2D, mBoundTex);
+    }
+}
+
 void Gles2Renderer::pruneImageCacheIfNeeded() {
     const size_t maxImgTexBytes =
         std::max<size_t>(8ULL * 1024ULL * 1024ULL, activeMemoryProfile().imageCacheMaxBytes * 2ULL);
@@ -1190,81 +1231,20 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveTextTex(
     cairo_font_extents(cr, &fext);
     cairo_set_source_rgba(cr, col.r, col.g, col.b, col.a);
 
-    std::vector<std::string> drawLines;
-    std::vector<size_t> cpOffsets;
-    std::string subBuf;
-    size_t lineStart = 0;
-    while (lineStart <= txt.size()) {
-        size_t nl = txt.find('\n', lineStart);
-        std::string para = (nl == std::string::npos) ? txt.substr(lineStart)
-                                                     : txt.substr(lineStart, nl - lineStart);
-        if (para.empty()) {
-            drawLines.emplace_back("");
-        } else {
-            double fullW = measureCairoTextWithFallback(
-                cr, para.c_str(), st.fontSize, st.fontWeight, st.fontItalic);
-            if (fullW <= availW + 1.5) {
-                drawLines.push_back(std::move(para));
-                if (st.maxLines > 0 && static_cast<int>(drawLines.size()) >= st.maxLines &&
-                    nl != std::string::npos && !drawLines.back().empty()) {
-                    popLastUtf8Char(drawLines.back());
-                    drawLines.back() += "…";
-                }
-            } else {
-                cpOffsets.clear();
-                cpOffsets.push_back(0);
-                for (size_t p = 0; p < para.size();) {
-                    p = nextUtf8Step(para, p);
-                    cpOffsets.push_back(p);
-                }
-                size_t idx = 0;
-                const size_t nCp = cpOffsets.size() - 1;
-                while (idx < nCp) {
-                    size_t lo = idx + 1;
-                    size_t hi = nCp;
-                    size_t bestIdx = idx + 1;
-                    while (lo <= hi) {
-                        size_t mid = lo + (hi - lo) / 2;
-                        subBuf.assign(para, cpOffsets[idx], cpOffsets[mid] - cpOffsets[idx]);
-                        double w = measureCairoTextWithFallback(
-                            cr, subBuf.c_str(), st.fontSize, st.fontWeight, st.fontItalic);
-                        if (w <= availW + 1.5 || mid == idx + 1) {
-                            bestIdx = mid;
-                            lo = mid + 1;
-                        } else {
-                            hi = mid - 1;
-                        }
-                    }
-                    drawLines.push_back(para.substr(cpOffsets[idx], cpOffsets[bestIdx] - cpOffsets[idx]));
-                    idx = bestIdx;
-                    if (st.maxLines > 0 && static_cast<int>(drawLines.size()) >= st.maxLines) {
-                        if (idx < nCp || nl != std::string::npos) {
-                            if (!drawLines.back().empty()) {
-                                popLastUtf8Char(drawLines.back());
-                                drawLines.back() += "…";
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        if (st.maxLines > 0 && static_cast<int>(drawLines.size()) >= st.maxLines) break;
-        if (nl == std::string::npos) break;
-        lineStart = nl + 1;
-    }
+    WrappedTextResult wrapped = wrapPlainText(
+        cr, txt, availW, st.fontSize, st.fontWeight, st.fontItalic,
+        st.maxLines, /*addEllipsis=*/true);
 
-    float totalTextH = static_cast<float>(drawLines.size()) * lineH;
+    float totalTextH = static_cast<float>(wrapped.lines.size()) * lineH;
     float baseTop = padT;
-    if (drawLines.size() == 1 && box.h > totalTextH + padT) {
+    if (wrapped.lines.size() == 1 && box.h > totalTextH + padT) {
         baseTop = std::max(padT, (box.h - lineH) * 0.5f);
     }
 
-    for (size_t i = 0; i < drawLines.size(); ++i) {
-        const std::string &ln = drawLines[i];
+    for (size_t i = 0; i < wrapped.lines.size(); ++i) {
+        const std::string &ln = wrapped.lines[i].text;
         if (ln.empty()) continue;
-        double tw = measureCairoTextWithFallback(
-            cr, ln.c_str(), st.fontSize, st.fontWeight, st.fontItalic);
+        double tw = static_cast<double>(wrapped.lines[i].width);
         double tx = padL;
         if (st.textAlign == TextAlign::Center) {
             tx = padL + std::max(0.0, (availW - tw) * 0.5);
@@ -1486,13 +1466,43 @@ const Gles2Renderer::CanvasTexEntry *Gles2Renderer::resolveCanvasTex(DomNode *no
 
     uintptr_t surfId = reinterpret_cast<uintptr_t>(node->canvasSurface);
     auto &entry = mCanvasTexCache[node->id];
-    const bool reuploaded =
-        (!entry.tex || entry.surfacePtr != surfId || entry.gen != node->canvasGen || entry.w != cw || entry.h != ch);
-    if (reuploaded) {
+    bool reuploaded = false;
+    if (!entry.tex || entry.surfacePtr != surfId || entry.w != cw || entry.h != ch) {
         entry.tex = uploadCairoSurface(node->canvasSurface, entry.tex, &entry.w, &entry.h);
         entry.gen = node->canvasGen;
         entry.surfacePtr = surfId;
         entry.nearest = false;
+        node->resetCanvasDirtyAfterUpload(node->canvasGen);
+        reuploaded = true;
+    } else if (entry.gen != node->canvasGen) {
+        if (node->canUseCanvasSubRectUpload(entry.gen)) {
+            if (!node->canvasDirtyValid) {
+                entry.gen = node->canvasGen;
+                node->resetCanvasDirtyAfterUpload(node->canvasGen);
+            } else {
+                const int dx = std::clamp(node->canvasDirtyX0, 0, cw);
+                const int dy = std::clamp(node->canvasDirtyY0, 0, ch);
+                const int x1 = std::clamp(node->canvasDirtyX1, 0, cw);
+                const int y1 = std::clamp(node->canvasDirtyY1, 0, ch);
+                const int dw = x1 - dx;
+                const int dh = y1 - dy;
+                if (dw > 0 && dh > 0 &&
+                    static_cast<int64_t>(dw) * static_cast<int64_t>(dh) * 4LL <
+                        static_cast<int64_t>(cw) * static_cast<int64_t>(ch) * 3LL) {
+                    uploadCairoSurfaceSubRect(node->canvasSurface, entry.tex, dx, dy, dw, dh);
+                } else {
+                    entry.tex = uploadCairoSurface(node->canvasSurface, entry.tex, &entry.w, &entry.h);
+                }
+                entry.gen = node->canvasGen;
+                node->resetCanvasDirtyAfterUpload(node->canvasGen);
+                reuploaded = true;
+            }
+        } else {
+            entry.tex = uploadCairoSurface(node->canvasSurface, entry.tex, &entry.w, &entry.h);
+            entry.gen = node->canvasGen;
+            node->resetCanvasDirtyAfterUpload(node->canvasGen);
+            reuploaded = true;
+        }
     }
     if (entry.tex && (reuploaded || entry.nearest != wantNearest)) {
         GLenum filter = wantNearest ? GL_NEAREST : GL_LINEAR;

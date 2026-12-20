@@ -3,6 +3,7 @@
 #include "openfalcon/display_list.h"
 #include "openfalcon/dom_style_fastpath.h"
 #include "openfalcon/subengine_ipc.h"
+#include "openfalcon/text_breaker.h"
 
 #define STB_RECT_PACK_IMPLEMENTATION
 #include "../../third_party/stb/stb_rect_pack.h"
@@ -713,6 +714,124 @@ void testDisplayListRecordingAndCtmParity() {
     printf("[PASS] DisplayList stacking/CTM parity, fixed viewport, seekbar, scroller & visibility\n");
 }
 
+void testUnibreakTextWrappingAndCache() {
+    // 1. English word boundary wrapping (cr == nullptr heuristic: 16px => ASCII 8.96px)
+    {
+        WrappedTextResult r = wrapPlainText(
+            nullptr, "alpha beta gamma delta", 95.0f, 16.0f, 400, false, 0, false);
+        assert(r.totalLines >= 2);
+        for (const auto &ln : r.lines) {
+            // No mid-word truncation of whole words
+            assert(ln.text.empty() || ln.text.find("alp") == std::string::npos ||
+                   ln.text.find("alpha") != std::string::npos);
+            assert(ln.text.empty() || ln.text.find("bet") == std::string::npos ||
+                   ln.text.find("beta") != std::string::npos);
+        }
+    }
+
+    // 2. CJK kinsoku leading-punctuation prohibition (，/。 must not start a line)
+    {
+        WrappedTextResult r = wrapPlainText(
+            nullptr, "你好世界，欢迎使用。", 68.0f, 16.0f, 400, false, 0, false);
+        assert(r.totalLines >= 2);
+        for (size_t i = 1; i < r.lines.size(); ++i) {
+            assert(r.lines[i].text.rfind("，", 0) != 0);
+            assert(r.lines[i].text.rfind("。", 0) != 0);
+        }
+    }
+
+    // 3. Oversized unbroken URL emergency codepoint split + zero infinite loop
+    {
+        WrappedTextResult r = wrapPlainText(
+            nullptr, "https://example.com/very/long/unbroken/path", 70.0f, 16.0f, 400, false, 0, false);
+        assert(r.totalLines >= 3);
+    }
+
+    // 4. maxLines truncation + ellipsis + font-cache epoch invalidation
+    {
+        WrappedTextResult r = wrapPlainText(
+            nullptr, "line one\nline two\nline three", 200.0f, 16.0f, 400, false, 2, true);
+        assert(r.totalLines == 2 && r.truncated);
+        assert(r.lines.back().text.size() >= 3 &&
+               r.lines.back().text.substr(r.lines.back().text.size() - 3) == "\xE2\x80\xA6");
+        clearLayoutFontCaches();
+        WrappedTextResult r2 = wrapPlainText(
+            nullptr, "line one\nline two\nline three", 200.0f, 16.0f, 400, false, 2, true);
+        assert(r2.totalLines == r.totalLines && r2.truncated == r.truncated &&
+               r2.lines.back().text == r.lines.back().text);
+    }
+
+    printf("[PASS] libunibreak UAX #14 wrapping, CJK kinsoku, URL fallback, ellipsis & cache\n");
+}
+
+void testCssPropHashDispatchParity() {
+    ComputedStyle st;
+    applyStyleProp(st, "flex-direction", "row-reverse", 960.0f, 266.0f, 1.0f, 266.0f);
+    assert(st.flexDirection == FlexDir::Row);
+    applyStyleProp(st, "padding", "4px 8px 12px 16px", 960.0f, 266.0f, 1.0f, 266.0f);
+    assert(st.paddingTop.value == 4.0f && st.paddingRight.value == 8.0f &&
+           st.paddingBottom.value == 12.0f && st.paddingLeft.value == 16.0f);
+    applyStyleProp(st, "margin", "10% 20vw", 960.0f, 266.0f, 1.0f, 266.0f);
+    assert(st.marginTop.unit == UnitType::Percent && st.marginTop.value == 10.0f);
+    assert(st.marginLeft.unit == UnitType::Vw && st.marginLeft.value == 20.0f);
+    applyStyleProp(st, "width", "200rpx", 960.0f, 266.0f, 1.0f, 266.0f);
+    assert(st.width.unit == UnitType::Rpx && st.width.value == 200.0f);
+    applyStyleProp(st, "height", "50spx", 960.0f, 266.0f, 1.0f, 266.0f);
+    assert(st.height.unit == UnitType::Spx &&
+           std::fabs(st.height.value - (50.0f * (240.0f / 266.0f))) < 1e-3f);
+    applyStyleProp(st, "border", "2px solid #ff0000", 960.0f, 266.0f, 1.0f, 266.0f);
+    assert(st.borderLeftWidth == 2.0f && st.borderColor.r > 0.9f && st.borderColor.g < 0.1f);
+    applyStyleProp(st, "flex", "1 0 32wx", 960.0f, 266.0f, 1.0f, 266.0f);
+    assert(st.flexGrow == 1.0f && st.flexShrink == 0.0f &&
+           st.flexBasis.unit == UnitType::Px && st.flexBasis.value == 32.0f);
+    applyStyleProp(st, "opacity:active", "0.5", 960.0f, 266.0f, 1.0f, 266.0f);
+    assert(st.hasActiveStyle && st.hasActiveOpacity && std::fabs(st.activeOpacity - 0.5f) < 1e-4f);
+    applyStyleProp(st, "background-color:active", "#00ff00", 960.0f, 266.0f, 1.0f, 266.0f);
+    assert(st.hasActiveBgColor && st.activeBgColor.g > 0.9f);
+    applyStyleProp(st, "transform", "translateX(12px) scale(1.5, 0.5)", 960.0f, 266.0f, 1.0f, 266.0f);
+    assert(st.translateX.value == 12.0f && std::fabs(st.scaleX - 1.5f) < 1e-4f &&
+           std::fabs(st.scaleY - 0.5f) < 1e-4f);
+
+    printf("[PASS] CSS FNV-1a dispatch parity (kebab/camel/:active/shorthands/units)\n");
+}
+
+void testCanvasDirtySubRectTracking() {
+    DomNode n;
+    n.canvasGen = 1;
+    n.resetCanvasDirtyAfterUpload(1);
+    assert(!n.canvasDirtyValid && !n.canvasDirtyFull &&
+           n.canvasDirtyBaseGen == 1 && n.canvasDirtyTrackedGen == 1);
+
+    // Pure <canvas> 2D 3-op batch keeps generation tracking contiguous -> sub-rect upload allowed
+    n.bumpCanvasGenWithSubRect(-10, 20, 40, 60, 200, 100);
+    n.bumpCanvasGenWithSubRect(30, 10, 250, 80, 200, 100);
+    n.bumpCanvasGenWithSubRect(0, 0, 0, 0, 200, 100);
+    assert(n.canvasGen == 4 && n.canUseCanvasSubRectUpload(1));
+    assert(n.canvasDirtyValid && !n.canvasDirtyFull);
+    assert(n.canvasDirtyX0 == 0 && n.canvasDirtyY0 == 10 &&
+           n.canvasDirtyX1 == 200 && n.canvasDirtyY1 == 80);
+
+    // Simulated <video> / SubEngine SHM / StockSidecar raw `++canvasGen` must force FULL upload
+    n.resetCanvasDirtyAfterUpload(4);
+    ++n.canvasGen; // frame 2 arrives without sub-rect tracking
+    assert(n.canvasGen == 5 && !n.canUseCanvasSubRectUpload(4));
+
+    // A tracked <canvas> op arriving after an untracked raw bump must also force full upload
+    n.bumpCanvasGenWithSubRect(5, 5, 10, 10, 200, 100);
+    assert(n.canvasGen == 6 && n.canvasDirtyFull && !n.canUseCanvasSubRectUpload(4));
+
+    n.resetCanvasDirtyAfterUpload(6);
+    assert(!n.canvasDirtyFull && !n.canvasDirtyValid &&
+           n.canvasDirtyBaseGen == 6 && n.canvasDirtyTrackedGen == 6);
+
+    // Full-dirty latch blocks subsequent sub-rect narrowing until upload resets it
+    n.markCanvasFullDirty();
+    n.bumpCanvasGenWithSubRect(5, 5, 10, 10, 200, 100);
+    assert(n.canvasDirtyFull && !n.canUseCanvasSubRectUpload(6));
+
+    printf("[PASS] DomNode canvas dirty sub-rect & raw-gen full-upload fail-safe\n");
+}
+
 int main() {
     testStbRectPackAtlas();
     testDirtyRectSetAndHistory();
@@ -721,6 +840,9 @@ int main() {
     testDomAnimationFastPath();
     testSubEngineIpcScmRightsAndFenceCleanup();
     testDisplayListRecordingAndCtmParity();
+    testUnibreakTextWrappingAndCache();
+    testCssPropHashDispatchParity();
+    testCanvasDirtySubRectTracking();
     printf("ALL render_pipeline_test PASSED\n");
     return 0;
 }

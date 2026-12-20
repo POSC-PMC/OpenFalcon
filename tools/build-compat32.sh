@@ -88,33 +88,16 @@ build_uclibc_deps() {
     rm -rf "${src_dir:?}"/*
 
     echo "[compat32-uclibc] Building libsqlite3.so.0.8.6..."
-    tar -xf "${DL_DIR}/sqlite3_3.40.1.orig.tar.xz" -C "${src_dir}"
-    local sqlite_src
-    sqlite_src="$(find "${src_dir}" -maxdepth 1 -type d -name 'sqlite*' | head -n 1)"
-    if [[ ! -f "${sqlite_src}/sqlite3.c" ]]; then
-        mkdir -p "${src_dir}/build-sqlite-gen"
-        (
-            cd "${src_dir}/build-sqlite-gen"
-            "${sqlite_src}/configure" --disable-tcl >/dev/null
-            make -j"$(nproc)" sqlite3.c sqlite3.h >/dev/null
-        )
-        cp -f "${src_dir}/build-sqlite-gen/sqlite3.c" "${src_dir}/build-sqlite-gen/sqlite3.h" "${sqlite_src}/"
-    fi
+    # shellcheck source=lib/build_sqlite3.sh
+    source "${SCRIPT_DIR}/lib/build_sqlite3.sh"
     # shellcheck disable=SC2086
-    "${cc}" --sysroot="${sysroot}" ${arch_flags} -O2 -fPIC -shared \
-        -Wl,-soname,libsqlite3.so.0 -Wl,-rpath,'$ORIGIN' \
-        -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_FTS5 \
-        -DSQLITE_ENABLE_JSON1 -DSQLITE_ENABLE_RTREE -DSQLITE_DEFAULT_MEMSTATUS=0 \
-        "${sqlite_src}/sqlite3.c" \
-        -o "${deps_dir}/lib/libsqlite3.so.0.8.6" -lpthread -ldl -lm
-    ln -sfn libsqlite3.so.0.8.6 "${deps_dir}/lib/libsqlite3.so.0"
-    ln -sfn libsqlite3.so.0 "${deps_dir}/lib/libsqlite3.so"
-    cp -f "${sqlite_src}/sqlite3.h" "${deps_dir}/include/sqlite3.h"
-    if [[ -f "${sqlite_src}/src/sqlite3ext.h" ]]; then
-        cp -f "${sqlite_src}/src/sqlite3ext.h" "${deps_dir}/include/sqlite3ext.h"
-    elif [[ -f "${sqlite_src}/sqlite3ext.h" ]]; then
-        cp -f "${sqlite_src}/sqlite3ext.h" "${deps_dir}/include/sqlite3ext.h"
-    fi
+    build_shared_sqlite3 \
+        "${DL_DIR}/sqlite3_3.40.1.orig.tar.xz" \
+        "${src_dir}/build-sqlite-work" \
+        "${deps_dir}/lib" \
+        "${deps_dir}/include" \
+        "" \
+        "${cc}" --sysroot="${sysroot}" ${arch_flags}
 
     echo "[compat32-uclibc] Building static PIC mbedTLS 2.28.3..."
     tar -xf "${DL_DIR}/mbedtls_2.28.3.orig.tar.gz" -C "${src_dir}"

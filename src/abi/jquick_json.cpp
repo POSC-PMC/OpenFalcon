@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "jquick/jquick_json.h"
 
+#include <yyjson.h>
+
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -267,277 +270,122 @@ bool Json::operator<(const Json &other) const {
 
 namespace {
 
-static inline std::string esc_char(char c) {
-    char buf[12];
-    if (static_cast<uint8_t>(c) >= 0x20 && static_cast<uint8_t>(c) <= 0x7f) {
-        std::snprintf(buf, sizeof(buf), "'%c' (%d)", c, c);
-    } else {
-        std::snprintf(buf, sizeof(buf), "(%d)", c);
-    }
-    return std::string(buf);
-}
-
-static inline bool in_range(long x, long lower, long upper) {
-    return (x >= lower && x <= upper);
-}
-
-struct JsonParser final {
-    const std::string &str;
-    size_t i;
-    std::string &err;
-    bool failed;
-    const JsonParse strategy;
-
-    Json fail(std::string &&msg) {
-        return fail(std::move(msg), Json());
-    }
-
-    template <typename T>
-    T fail(std::string &&msg, const T err_ret) {
-        if (!failed) err = std::move(msg);
-        failed = true;
-        return err_ret;
-    }
-
-    void consume_whitespace() {
-        while (i < str.size() && (str[i] == ' ' || str[i] == '\r' || str[i] == '\n' || str[i] == '\t')) {
-            ++i;
+static bool consumeWsAndComments(const std::string &in, size_t &pos, bool allowComments, std::string &err) {
+    const size_t n = in.size();
+    while (pos < n) {
+        const char ch = in[pos];
+        if (ch == ' ' || ch == '\r' || ch == '\n' || ch == '\t') {
+            ++pos;
+            continue;
         }
-    }
-
-    bool consume_comment() {
-        bool comment_found = false;
-        if (i < str.size() && str[i] == '/') {
-            ++i;
-            if (i == str.size()) {
-                return fail("unexpected end of input after start of comment", false);
+        if (allowComments && ch == '/') {
+            if (pos + 1 >= n) {
+                err = "unexpected end of input after start of comment";
+                return false;
             }
-            if (str[i] == '/') {
-                ++i;
-                while (i < str.size() && str[i] != '\n') ++i;
-                comment_found = true;
-            } else if (str[i] == '*') {
-                ++i;
-                if (i + 2 > str.size()) {
-                    return fail("unexpected end of input inside multi-line comment", false);
-                }
-                while (!(str[i] == '*' && str[i + 1] == '/')) {
-                    ++i;
-                    if (i + 2 > str.size()) {
-                        return fail("unexpected end of input inside multi-line comment", false);
+            if (in[pos + 1] == '/') {
+                pos += 2;
+                while (pos < n && in[pos] != '\n') ++pos;
+                continue;
+            }
+            if (in[pos + 1] == '*') {
+                pos += 2;
+                bool closed = false;
+                while (pos + 1 < n) {
+                    if (in[pos] == '*' && in[pos + 1] == '/') {
+                        pos += 2;
+                        closed = true;
+                        break;
                     }
+                    ++pos;
                 }
-                i += 2;
-                comment_found = true;
-            } else {
-                return fail("malformed comment", false);
-            }
-        }
-        return comment_found;
-    }
-
-    void consume_garbage() {
-        consume_whitespace();
-        if (strategy == COMMENTS) {
-            bool comment_found = false;
-            do {
-                comment_found = consume_comment();
-                if (failed) return;
-                consume_whitespace();
-            } while (comment_found);
-        }
-    }
-
-    char get_next_token() {
-        consume_garbage();
-        if (failed) return 0;
-        if (i == str.size()) return fail("unexpected end of input", static_cast<char>(0));
-        return str[i++];
-    }
-
-    void encode_utf8(long pt, std::string &out) {
-        if (pt < 0) return;
-        if (pt < 0x80) {
-            out += static_cast<char>(pt);
-        } else if (pt < 0x800) {
-            out += static_cast<char>((pt >> 6) | 0xC0);
-            out += static_cast<char>((pt & 0x3F) | 0x80);
-        } else if (pt < 0x10000) {
-            out += static_cast<char>((pt >> 12) | 0xE0);
-            out += static_cast<char>(((pt >> 6) & 0x3F) | 0x80);
-            out += static_cast<char>((pt & 0x3F) | 0x80);
-        } else {
-            out += static_cast<char>((pt >> 18) | 0xF0);
-            out += static_cast<char>(((pt >> 12) & 0x3F) | 0x80);
-            out += static_cast<char>(((pt >> 6) & 0x3F) | 0x80);
-            out += static_cast<char>((pt & 0x3F) | 0x80);
-        }
-    }
-
-    std::string parse_string() {
-        std::string out;
-        long last_escaped_codepoint = -1;
-        for (;;) {
-            if (i == str.size()) return fail("unexpected end of input in string", std::string());
-            char ch = str[i++];
-            if (ch == '"') {
-                encode_utf8(last_escaped_codepoint, out);
-                return out;
-            }
-            if (in_range(static_cast<unsigned char>(ch), 0, 0x1f)) {
-                return fail("unescaped " + esc_char(ch) + " in string", std::string());
-            }
-            if (ch != '\\') {
-                encode_utf8(last_escaped_codepoint, out);
-                last_escaped_codepoint = -1;
-                out += ch;
-                continue;
-            }
-            if (i == str.size()) return fail("unexpected end of input in string", std::string());
-            ch = str[i++];
-            if (ch == 'u') {
-                if (i + 4 > str.size()) {
-                    return fail("bad \\u escape", std::string());
-                }
-                long codepoint = 0;
-                for (int k = 0; k < 4; ++k) {
-                    char hc = str[i + k];
-                    codepoint <<= 4;
-                    if (hc >= '0' && hc <= '9') codepoint |= (hc - '0');
-                    else if (hc >= 'a' && hc <= 'f') codepoint |= (hc - 'a' + 10);
-                    else if (hc >= 'A' && hc <= 'F') codepoint |= (hc - 'A' + 10);
-                    else return fail("bad \\u escape", std::string());
-                }
-                i += 4;
-                if (in_range(last_escaped_codepoint, 0xD800, 0xDBFF) &&
-                    in_range(codepoint, 0xDC00, 0xDFFF)) {
-                    encode_utf8((((last_escaped_codepoint - 0xD800) << 10) |
-                                 (codepoint - 0xDC00)) + 0x10000, out);
-                    last_escaped_codepoint = -1;
-                } else {
-                    encode_utf8(last_escaped_codepoint, out);
-                    last_escaped_codepoint = codepoint;
+                if (!closed) {
+                    err = "unexpected end of input inside multi-line comment";
+                    return false;
                 }
                 continue;
             }
-            encode_utf8(last_escaped_codepoint, out);
-            last_escaped_codepoint = -1;
-            if (ch == 'b') out += '\b';
-            else if (ch == 'f') out += '\f';
-            else if (ch == 'n') out += '\n';
-            else if (ch == 'r') out += '\r';
-            else if (ch == 't') out += '\t';
-            else if (ch == '"' || ch == '\\' || ch == '/') out += ch;
-            else return fail("invalid escape character " + esc_char(ch), std::string());
+            err = "malformed comment";
+            return false;
         }
+        break;
     }
+    return true;
+}
 
-    Json parse_number() {
-        size_t start_pos = i;
-        if (str[i] == '-') ++i;
-        if (i == str.size()) return fail("unexpected end of input in number");
-        if (str[i] == '0') {
-            ++i;
-            if (i < str.size() && in_range(str[i], '0', '9')) {
-                return fail("leading 0s not permitted in numbers");
-            }
-        } else if (in_range(str[i], '1', '9')) {
-            ++i;
-            while (i < str.size() && in_range(str[i], '0', '9')) ++i;
+static bool yyjsonValToJQuick(yyjson_val *v, int depth, Json &out, std::string &err) {
+    if (depth > kMaxJsonDepth) {
+        err = "exceeded maximum nesting depth";
+        return false;
+    }
+    if (!v || yyjson_is_null(v)) {
+        out = Json();
+        return true;
+    }
+    if (yyjson_is_bool(v)) {
+        out = Json(yyjson_get_bool(v));
+        return true;
+    }
+    if (yyjson_is_sint(v)) {
+        const int64_t val = yyjson_get_sint(v);
+        if (val >= static_cast<int64_t>(std::numeric_limits<int>::min()) &&
+            val <= static_cast<int64_t>(std::numeric_limits<int>::max())) {
+            out = Json(static_cast<int>(val));
         } else {
-            return fail("invalid " + esc_char(str[i]) + " in number");
+            out = Json(static_cast<double>(val));
         }
-
-        if (i == str.size() || (str[i] != '.' && str[i] != 'e' && str[i] != 'E')) {
-            if (i - start_pos <= static_cast<size_t>(std::numeric_limits<int>::digits10)) {
-                return std::atoi(str.c_str() + start_pos);
-            }
-        }
-
-        if (i < str.size() && str[i] == '.') {
-            ++i;
-            if (i == str.size() || !in_range(str[i], '0', '9')) {
-                return fail("at least one digit required in fractional part");
-            }
-            while (i < str.size() && in_range(str[i], '0', '9')) ++i;
-        }
-
-        if (i < str.size() && (str[i] == 'e' || str[i] == 'E')) {
-            ++i;
-            if (i < str.size() && (str[i] == '+' || str[i] == '-')) ++i;
-            if (i == str.size() || !in_range(str[i], '0', '9')) {
-                return fail("at least one digit required in exponent");
-            }
-            while (i < str.size() && in_range(str[i], '0', '9')) ++i;
-        }
-
-        return std::strtod(str.c_str() + start_pos, nullptr);
+        return true;
     }
-
-    Json expect(const std::string &expected, Json res) {
-        if (i == 0) return fail("internal parser error");
-        --i;
-        if (str.compare(i, expected.length(), expected) == 0) {
-            i += expected.length();
-            return res;
+    if (yyjson_is_uint(v)) {
+        const uint64_t val = yyjson_get_uint(v);
+        if (val <= static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+            out = Json(static_cast<int>(val));
+        } else {
+            out = Json(static_cast<double>(val));
         }
-        return fail("parse error: expected " + expected + ", got " + str.substr(i, expected.length()));
+        return true;
     }
-
-    Json parse_json(int depth) {
-        if (depth > kMaxJsonDepth) return fail("exceeded maximum nesting depth");
-        char ch = get_next_token();
-        if (failed) return Json();
-
-        if (ch == '-' || (ch >= '0' && ch <= '9')) {
-            --i;
-            return parse_number();
-        }
-        if (ch == 't') return expect("true", true);
-        if (ch == 'f') return expect("false", false);
-        if (ch == 'n') return expect("null", Json());
-        if (ch == '"') return parse_string();
-
-        if (ch == '{') {
-            std::map<std::string, Json> data;
-            ch = get_next_token();
-            if (ch == '}') return data;
-            for (;;) {
-                if (ch != '"') return fail("expected '\"' in object, got " + esc_char(ch));
-                std::string key = parse_string();
-                if (failed) return Json();
-                ch = get_next_token();
-                if (ch != ':') return fail("expected ':' in object, got " + esc_char(ch));
-                data[std::move(key)] = parse_json(depth + 1);
-                if (failed) return Json();
-                ch = get_next_token();
-                if (ch == '}') break;
-                if (ch != ',') return fail("expected ',' in object, got " + esc_char(ch));
-                ch = get_next_token();
-            }
-            return data;
-        }
-
-        if (ch == '[') {
-            std::vector<Json> data;
-            ch = get_next_token();
-            if (ch == ']') return data;
-            for (;;) {
-                --i;
-                data.push_back(parse_json(depth + 1));
-                if (failed) return Json();
-                ch = get_next_token();
-                if (ch == ']') break;
-                if (ch != ',') return fail("expected ',' in list, got " + esc_char(ch));
-                ch = get_next_token();
-                (void)ch;
-            }
-            return data;
-        }
-
-        return fail("expected value, got " + esc_char(ch));
+    if (yyjson_is_real(v)) {
+        out = Json(yyjson_get_real(v));
+        return true;
     }
-};
+    if (yyjson_is_str(v)) {
+        const char *s = yyjson_get_str(v);
+        const size_t len = yyjson_get_len(v);
+        out = Json(std::string(s ? s : "", len));
+        return true;
+    }
+    if (yyjson_is_arr(v)) {
+        std::vector<Json> data;
+        data.reserve(yyjson_arr_size(v));
+        yyjson_arr_iter it = yyjson_arr_iter_with(v);
+        yyjson_val *elem = nullptr;
+        while ((elem = yyjson_arr_iter_next(&it)) != nullptr) {
+            Json child;
+            if (!yyjsonValToJQuick(elem, depth + 1, child, err)) return false;
+            data.push_back(std::move(child));
+        }
+        out = Json(std::move(data));
+        return true;
+    }
+    if (yyjson_is_obj(v)) {
+        std::map<std::string, Json> data;
+        yyjson_obj_iter it = yyjson_obj_iter_with(v);
+        yyjson_val *k = nullptr;
+        while ((k = yyjson_obj_iter_next(&it)) != nullptr) {
+            yyjson_val *val = yyjson_obj_iter_get_val(k);
+            Json child;
+            if (!yyjsonValToJQuick(val, depth + 1, child, err)) return false;
+            const char *ks = yyjson_get_str(k);
+            const size_t kl = yyjson_get_len(k);
+            data[std::string(ks ? ks : "", kl)] = std::move(child);
+        }
+        out = Json(std::move(data));
+        return true;
+    }
+    err = "unexpected yyjson value type";
+    return false;
+}
 
 } // namespace
 
@@ -545,27 +393,65 @@ std::vector<Json> Json::parse_multi(const std::string &in,
                                     std::string::size_type &parser_stop_pos,
                                     std::string &err,
                                     JsonParse strategy) {
-    JsonParser parser{in, 0, err, false, strategy};
+    const bool allowComments = (strategy == JsonParse::COMMENTS);
+    const yyjson_read_flag flg = static_cast<yyjson_read_flag>(
+        (allowComments ? YYJSON_READ_ALLOW_COMMENTS : YYJSON_READ_NOFLAG) |
+        YYJSON_READ_STOP_WHEN_DONE);
+
     parser_stop_pos = 0;
     std::vector<Json> json_vec;
-    while (parser.i != in.size() && !parser.failed) {
-        json_vec.push_back(parser.parse_json(0));
-        if (parser.failed) break;
-        parser.consume_garbage();
-        if (parser.failed) break;
-        parser_stop_pos = parser.i;
+    size_t pos = 0;
+    const size_t n = in.size();
+    while (pos < n) {
+        if (!consumeWsAndComments(in, pos, allowComments, err)) break;
+        if (pos >= n) {
+            parser_stop_pos = pos;
+            break;
+        }
+        yyjson_read_err yerr{};
+        yyjson_doc *doc = yyjson_read_opts(
+            const_cast<char *>(in.data() + pos), n - pos, flg, nullptr, &yerr);
+        if (!doc) {
+            err = (yerr.msg && yerr.msg[0]) ? yerr.msg : "JSON parse error";
+            break;
+        }
+        Json parsed;
+        std::string convErr;
+        const size_t consumed = yyjson_doc_get_read_size(doc);
+        const bool ok = yyjsonValToJQuick(yyjson_doc_get_root(doc), 0, parsed, convErr);
+        yyjson_doc_free(doc);
+        if (!ok || consumed == 0) {
+            err = ok ? "JSON parse error" : std::move(convErr);
+            break;
+        }
+        json_vec.push_back(std::move(parsed));
+        pos += consumed;
+        if (!consumeWsAndComments(in, pos, allowComments, err)) break;
+        parser_stop_pos = pos;
     }
     return json_vec;
 }
 
 Json Json::parse(const std::string &in, std::string &err, JsonParse strategy) {
-    JsonParser parser{in, 0, err, false, strategy};
-    Json result = parser.parse_json(0);
-    if (parser.failed) return Json();
-    parser.consume_garbage();
-    if (parser.failed) return Json();
-    if (parser.i != in.size()) {
-        return parser.fail("unexpected trailing " + esc_char(in[parser.i]));
+    if (in.empty()) {
+        err = "unexpected end of input";
+        return Json();
+    }
+    const bool allowComments = (strategy == JsonParse::COMMENTS);
+    const yyjson_read_flag flg = allowComments ? YYJSON_READ_ALLOW_COMMENTS : YYJSON_READ_NOFLAG;
+    yyjson_read_err yerr{};
+    yyjson_doc *doc = yyjson_read_opts(const_cast<char *>(in.data()), in.size(), flg, nullptr, &yerr);
+    if (!doc) {
+        err = (yerr.msg && yerr.msg[0]) ? yerr.msg : "JSON parse error";
+        return Json();
+    }
+    Json result;
+    std::string convErr;
+    const bool ok = yyjsonValToJQuick(yyjson_doc_get_root(doc), 0, result, convErr);
+    yyjson_doc_free(doc);
+    if (!ok) {
+        err = std::move(convErr);
+        return Json();
     }
     return result;
 }

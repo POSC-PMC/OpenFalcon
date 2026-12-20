@@ -3,6 +3,7 @@
 #include "openfalcon/aid_client.h"
 #include "openfalcon/audio_player.h"
 #include "openfalcon/media_session.h"
+#include "openfalcon/mini_json.h"
 #include "openfalcon/power_manager.h"
 #include "openfalcon/sfx_mixer.h"
 
@@ -14,42 +15,13 @@ namespace openfalcon {
 namespace {
 
 std::string jsonEscapeLocal(const std::string &s) {
-    std::string out;
-    for (unsigned char c : s) {
-        if (c == '"') out += "\\\"";
-        else if (c == '\\') out += "\\\\";
-        else if (c == '\n') out += "\\n";
-        else out.push_back(static_cast<char>(c));
-    }
-    return out;
+    return mini_json::escapeString(s);
 }
 
 std::string extractJsonErrorField(const std::string &json) {
-    const std::string needle = "\"error\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos) return {};
-    size_t col = json.find(':', pos + needle.size());
-    if (col == std::string::npos) return {};
-    size_t q = col + 1;
-    while (q < json.size() && (json[q] == ' ' || json[q] == '\t')) ++q;
-    if (q >= json.size() || json[q] != '"') return {};
-    ++q;
-    std::string out;
-    while (q < json.size()) {
-        char c = json[q++];
-        if (c == '\\' && q < json.size()) {
-            char n = json[q++];
-            if (n == 'n') out.push_back('\n');
-            else if (n == 'r') out.push_back('\r');
-            else if (n == 't') out.push_back('\t');
-            else out.push_back(n);
-        } else if (c == '"') {
-            break;
-        } else {
-            out.push_back(c);
-        }
-    }
-    return out;
+    mini_json::Value root;
+    if (!mini_json::parse(json, root) || !root.isObject()) return {};
+    return root.getString("error");
 }
 
 class OpenPenOsBackend final : public IPlatformBackend {

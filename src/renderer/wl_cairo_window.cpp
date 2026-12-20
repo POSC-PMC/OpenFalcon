@@ -9,6 +9,7 @@
 #include "openfalcon/platform_config.h"
 #include "openfalcon/qrcode_gen.h"
 #include "openfalcon/richtext.h"
+#include "openfalcon/text_breaker.h"
 #include "openfalcon/runtime_env.h"
 #include "openfalcon/vhal.h"
 
@@ -1987,81 +1988,20 @@ void WlCairoWindow::replayDisplayList(cairo_t *cr, const DisplayList &dl) {
                 cairo_font_extents(cr, &fext);
                 cairo_set_source_rgba(cr, cmd.color.r, cmd.color.g, cmd.color.b, cmd.color.a);
 
-                std::vector<std::string> drawLines;
-                std::vector<size_t> cpOffsets;
-                std::string subBuf;
-                size_t lineStart = 0;
-                while (lineStart <= txt.size()) {
-                    size_t nl = txt.find('\n', lineStart);
-                    std::string para = (nl == std::string::npos) ? txt.substr(lineStart)
-                                                                 : txt.substr(lineStart, nl - lineStart);
-                    if (para.empty()) {
-                        drawLines.emplace_back("");
-                    } else {
-                        double fullW = measureCairoTextWithFallback(
-                            cr, para.c_str(), st.fontSize, st.fontWeight, st.fontItalic);
-                        if (fullW <= availW + 1.5) {
-                            drawLines.push_back(std::move(para));
-                            if (st.maxLines > 0 && static_cast<int>(drawLines.size()) >= st.maxLines &&
-                                nl != std::string::npos && !drawLines.back().empty()) {
-                                window_internal::windowPopLastUtf8(drawLines.back());
-                                drawLines.back() += "…";
-                            }
-                        } else {
-                            cpOffsets.clear();
-                            cpOffsets.push_back(0);
-                            for (size_t p = 0; p < para.size();) {
-                                p = window_internal::windowNextUtf8(para, p);
-                                cpOffsets.push_back(p);
-                            }
-                            size_t idx = 0;
-                            const size_t nCp = cpOffsets.size() - 1;
-                            while (idx < nCp) {
-                                size_t lo = idx + 1;
-                                size_t hi = nCp;
-                                size_t bestIdx = idx + 1;
-                                while (lo <= hi) {
-                                    size_t mid = lo + (hi - lo) / 2;
-                                    subBuf.assign(para, cpOffsets[idx], cpOffsets[mid] - cpOffsets[idx]);
-                                    double w = measureCairoTextWithFallback(
-                                        cr, subBuf.c_str(), st.fontSize, st.fontWeight, st.fontItalic);
-                                    if (w <= availW + 1.5 || mid == idx + 1) {
-                                        bestIdx = mid;
-                                        lo = mid + 1;
-                                    } else {
-                                        hi = mid - 1;
-                                    }
-                                }
-                                drawLines.push_back(para.substr(cpOffsets[idx], cpOffsets[bestIdx] - cpOffsets[idx]));
-                                idx = bestIdx;
-                                if (st.maxLines > 0 && static_cast<int>(drawLines.size()) >= st.maxLines) {
-                                    if (idx < nCp || nl != std::string::npos) {
-                                        if (!drawLines.back().empty()) {
-                                            window_internal::windowPopLastUtf8(drawLines.back());
-                                            drawLines.back() += "…";
-                                        }
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if (st.maxLines > 0 && static_cast<int>(drawLines.size()) >= st.maxLines) break;
-                    if (nl == std::string::npos) break;
-                    lineStart = nl + 1;
-                }
+                WrappedTextResult wrapped = wrapPlainText(
+                    cr, txt, availW, st.fontSize, st.fontWeight, st.fontItalic,
+                    st.maxLines, /*addEllipsis=*/true);
 
-                float totalTextH = static_cast<float>(drawLines.size()) * lineH;
+                float totalTextH = static_cast<float>(wrapped.lines.size()) * lineH;
                 float baseTop = padT;
-                if (drawLines.size() == 1 && cmd.h > totalTextH + padT) {
+                if (wrapped.lines.size() == 1 && cmd.h > totalTextH + padT) {
                     baseTop = std::max(padT, (cmd.h - lineH) * 0.5f);
                 }
 
-                for (size_t i = 0; i < drawLines.size(); ++i) {
-                    const std::string &ln = drawLines[i];
+                for (size_t i = 0; i < wrapped.lines.size(); ++i) {
+                    const std::string &ln = wrapped.lines[i].text;
                     if (ln.empty()) continue;
-                    double tw = measureCairoTextWithFallback(
-                        cr, ln.c_str(), st.fontSize, st.fontWeight, st.fontItalic);
+                    double tw = static_cast<double>(wrapped.lines[i].width);
                     double tx = cmd.lx + padL;
                     if (st.textAlign == TextAlign::Center) {
                         tx = cmd.lx + padL + std::max(0.0, (availW - tw) * 0.5);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <algorithm>
 #include <cairo/cairo.h>
 #include <cmath>
 #include <cstdint>
@@ -271,9 +272,70 @@ struct DomNode {
     int inlineImgOrigW = 0;
     int inlineImgOrigH = 0;
 
-    // Optional canvas surface for <canvas>
+    // Optional canvas surface for <canvas> / <video> / SHM proxies
     cairo_surface_t *canvasSurface = nullptr;
     uint32_t canvasGen = 0;
+    uint32_t canvasDirtyBaseGen = 0;
+    uint32_t canvasDirtyTrackedGen = 0;
+    bool canvasDirtyValid = false;
+    bool canvasDirtyFull = true;
+    int canvasDirtyX0 = 0;
+    int canvasDirtyY0 = 0;
+    int canvasDirtyX1 = 0;
+    int canvasDirtyY1 = 0;
+
+    void markCanvasFullDirty() {
+        canvasDirtyFull = true;
+        canvasDirtyValid = false;
+        canvasDirtyX0 = canvasDirtyY0 = 0;
+        canvasDirtyX1 = canvasDirtyY1 = 0;
+    }
+
+    // Atomically records a <canvas> 2D sub-rect mutation and bumps canvasGen.
+    // Any raw `++canvasGen` elsewhere (e.g. <video>, SubEngine SHM, StockSidecar) leaves
+    // `canvasDirtyTrackedGen != canvasGen`, automatically forcing a full texture upload.
+    void bumpCanvasGenWithSubRect(int x0, int y0, int x1, int y1, int surfW, int surfH) {
+        const bool contiguous = (!canvasDirtyFull && canvasDirtyTrackedGen == canvasGen &&
+                                 surfW > 0 && surfH > 0);
+        ++canvasGen;
+        if (!contiguous) {
+            markCanvasFullDirty();
+            return;
+        }
+        canvasDirtyTrackedGen = canvasGen;
+        x0 = std::clamp(x0, 0, surfW);
+        y0 = std::clamp(y0, 0, surfH);
+        x1 = std::clamp(x1, 0, surfW);
+        y1 = std::clamp(y1, 0, surfH);
+        if (x1 <= x0 || y1 <= y0) return;
+        if (!canvasDirtyValid) {
+            canvasDirtyX0 = x0;
+            canvasDirtyY0 = y0;
+            canvasDirtyX1 = x1;
+            canvasDirtyY1 = y1;
+            canvasDirtyValid = true;
+        } else {
+            canvasDirtyX0 = std::min(canvasDirtyX0, x0);
+            canvasDirtyY0 = std::min(canvasDirtyY0, y0);
+            canvasDirtyX1 = std::max(canvasDirtyX1, x1);
+            canvasDirtyY1 = std::max(canvasDirtyY1, y1);
+        }
+    }
+
+    bool canUseCanvasSubRectUpload(uint32_t uploadedTexGen) const {
+        return !canvasDirtyFull &&
+               uploadedTexGen == canvasDirtyBaseGen &&
+               canvasDirtyTrackedGen == canvasGen;
+    }
+
+    void resetCanvasDirtyAfterUpload(uint32_t uploadedGen) {
+        canvasDirtyBaseGen = uploadedGen;
+        canvasDirtyTrackedGen = uploadedGen;
+        canvasDirtyValid = false;
+        canvasDirtyFull = false;
+        canvasDirtyX0 = canvasDirtyY0 = 0;
+        canvasDirtyX1 = canvasDirtyY1 = 0;
+    }
 
     // Optional zero-copy external GL/DMA-BUF frame reference (e.g. Flutter SubEngine)
     uint64_t externalGlRingId = 0;

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+#include <yyjson.h>
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -109,29 +111,21 @@ void printUsage() {
 }
 
 bool extractJsonStringValue(const std::string &json, const std::string &key, std::string &out) {
-    std::string needle = "\"" + key + "\":\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos) return false;
-    pos += needle.size();
-    out.clear();
-    while (pos < json.size()) {
-        char c = json[pos++];
-        if (c == '"') return true;
-        if (c == '\\' && pos < json.size()) {
-            char esc = json[pos++];
-            switch (esc) {
-                case 'n': out.push_back('\n'); break;
-                case 'r': out.push_back('\r'); break;
-                case 't': out.push_back('\t'); break;
-                case '"': out.push_back('"'); break;
-                case '\\': out.push_back('\\'); break;
-                default: out.push_back(esc); break;
-            }
-        } else {
-            out.push_back(c);
+    if (json.empty() || key.empty()) return false;
+    yyjson_doc *doc = yyjson_read(json.data(), json.size(), 0);
+    if (!doc) return false;
+    bool found = false;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (yyjson_is_obj(root)) {
+        if (yyjson_val *v = yyjson_obj_get(root, key.c_str()); v && yyjson_is_str(v)) {
+            const char *s = yyjson_get_str(v);
+            size_t len = yyjson_get_len(v);
+            out.assign(s ? s : "", len);
+            found = true;
         }
     }
-    return false;
+    yyjson_doc_free(doc);
+    return found;
 }
 
 } // namespace

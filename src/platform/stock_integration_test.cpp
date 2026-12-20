@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "jquick/jquick_json.h"
 #include "openfalcon/device_hal.h"
 #include "openfalcon/elf_got_patcher.h"
 #include "openfalcon/mini_json.h"
@@ -279,11 +280,68 @@ void testSettingsNormAndX7pQuirk() {
 #endif
 }
 
+void testYyjsonJQuickAndMiniJsonParity() {
+    using namespace openfalcon::mini_json;
+
+    // 1. JQuick::Json::parse STANDARD + COMMENTS + int/double + surrogate pair + depth guard
+    {
+        std::string err;
+        JQuick::Json j = JQuick::Json::parse(
+            "{\"i\":42,\"big\":3000000000,\"neg\":-7,\"s\":\"\\uD83D\\uDE80ok\",\"arr\":[true,null,1.5]}",
+            err, JQuick::STANDARD);
+        check(err.empty() && j.is_object(), "JQuick::Json::parse STANDARD succeeds");
+        check(j["i"].is_number() && j["i"].int_value() == 42, "JQuick int value == 42");
+        check(j["neg"].is_number() && j["neg"].int_value() == -7, "JQuick neg int == -7");
+        check(j["big"].number_value() == 3000000000.0, "JQuick >INT32_MAX stored as double");
+        check(j["s"].string_value() == "\xF0\x9F\x9A\x80ok", "JQuick decodes UTF-16 surrogate pair");
+        check(j["arr"].is_array() && j["arr"][0].bool_value() && j["arr"][1].is_null() &&
+                  j["arr"][2].number_value() == 1.5,
+              "JQuick decodes bool/null/real array");
+
+        std::string cerr;
+        JQuick::Json jc = JQuick::Json::parse(
+            "// line comment\n{\"a\": /* block */ 1}\n", cerr, JQuick::COMMENTS);
+        check(cerr.empty() && jc["a"].int_value() == 1, "JQuick::Json::parse COMMENTS succeeds");
+
+        std::string serr;
+        (void)JQuick::Json::parse("// disallowed\n{\"a\":1}", serr, JQuick::STANDARD);
+        check(!serr.empty(), "JQuick STANDARD rejects comments");
+
+        std::string deep(210, '[');
+        deep.append(210, ']');
+        std::string derr;
+        (void)JQuick::Json::parse(deep, derr, JQuick::STANDARD);
+        check(!derr.empty(), "JQuick rejects nesting depth > 200");
+
+        std::string multi = "/* head */ {\"x\":1} // mid\n {\"x\":2}  ";
+        std::string::size_type stopPos = 0;
+        std::string merr;
+        auto vec = JQuick::Json::parse_multi(multi, stopPos, merr, JQuick::COMMENTS);
+        check(merr.empty() && vec.size() == 2 && vec[0]["x"].int_value() == 1 &&
+                  vec[1]["x"].int_value() == 2 && stopPos == multi.size(),
+              "JQuick::Json::parse_multi parses 2 objects and advances stopPos accurately");
+    }
+
+    // 2. mini_json::parse allowComments=false vs true + coercions
+    {
+        Value v;
+        std::string err;
+        check(!parse("/* c */ {\"k\":1}", v, &err, false),
+              "mini_json strict mode rejects comments");
+        err.clear();
+        check(parse("/* c */ {\"k\":1,\"flag\":\"true\",\"n\":\"42\",}", v, &err, true) &&
+                  v.getInt("k") == 1 && v.getBool("flag") && v.getInt("n") == 42,
+              "mini_json allowComments parses comments/trailing comma with coercions");
+        check(!parse("", v, &err), "mini_json rejects empty input");
+    }
+}
+
 } // namespace
 
 int main() {
     testChunkedIpc();
     testMiniJsonAndOcrVoice();
+    testYyjsonJQuickAndMiniJsonParity();
     testWifiHelpers();
     testDalRegistryAndDiag();
     testSettingsNormAndX7pQuirk();

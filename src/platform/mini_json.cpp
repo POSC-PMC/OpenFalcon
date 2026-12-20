@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/mini_json.h"
 
-#include <cctype>
+#include <yyjson.h>
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -13,289 +14,67 @@ namespace {
 
 constexpr int kMaxDepth = 64;
 
-int hexNibble(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-    return -1;
-}
-
-int parseHex4(const char *p) {
-    int v = 0;
-    for (int i = 0; i < 4; ++i) {
-        int d = hexNibble(p[i]);
-        if (d < 0) return -1;
-        v = (v << 4) | d;
-    }
-    return v;
-}
-
-void appendUtf8Cp(std::string &out, uint32_t cp) {
-    if (cp <= 0x7Fu) {
-        out.push_back(static_cast<char>(cp));
-    } else if (cp <= 0x7FFu) {
-        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else if (cp <= 0xFFFFu) {
-        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else if (cp <= 0x10FFFFu) {
-        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    }
-}
-
-class Parser {
-public:
-    explicit Parser(std::string_view in) : mIn(in) {}
-
-    bool parseRoot(Value &out, std::string &err) {
-        skipWs();
-        if (!parseValue(out, 0, err)) return false;
-        skipWs();
-        if (mPos != mIn.size()) {
-            err = "unexpected trailing characters";
-            return false;
-        }
-        return true;
-    }
-
-private:
-    void skipWs() {
-        while (mPos < mIn.size()) {
-            char c = mIn[mPos];
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') ++mPos;
-            else break;
-        }
-    }
-
-    bool parseString(std::string &out, std::string &err) {
-        if (mPos >= mIn.size() || mIn[mPos] != '"') {
-            err = "expected '\"'";
-            return false;
-        }
-        ++mPos;
-        out.clear();
-        while (mPos < mIn.size()) {
-            char c = mIn[mPos++];
-            if (c == '"') return true;
-            if (static_cast<unsigned char>(c) < 0x20) {
-                err = "unescaped control character in string";
-                return false;
-            }
-            if (c == '\\') {
-                if (mPos >= mIn.size()) {
-                    err = "unterminated escape sequence";
-                    return false;
-                }
-                char esc = mIn[mPos++];
-                switch (esc) {
-                    case '"':  out.push_back('"'); break;
-                    case '\\': out.push_back('\\'); break;
-                    case '/':  out.push_back('/'); break;
-                    case 'b':  out.push_back('\b'); break;
-                    case 'f':  out.push_back('\f'); break;
-                    case 'n':  out.push_back('\n'); break;
-                    case 'r':  out.push_back('\r'); break;
-                    case 't':  out.push_back('\t'); break;
-                    case 'u': {
-                        if (mPos + 4 > mIn.size()) {
-                            err = "truncated \\u escape";
-                            return false;
-                        }
-                        int u1 = parseHex4(mIn.data() + mPos);
-                        if (u1 < 0) {
-                            err = "invalid \\u hex digits";
-                            return false;
-                        }
-                        mPos += 4;
-                        uint32_t cp = static_cast<uint32_t>(u1);
-                        if (cp >= 0xD800u && cp <= 0xDBFFu) {
-                            if (mPos + 6 <= mIn.size() && mIn[mPos] == '\\' && mIn[mPos + 1] == 'u') {
-                                int u2 = parseHex4(mIn.data() + mPos + 2);
-                                if (u2 >= 0xDC00 && u2 <= 0xDFFF) {
-                                    mPos += 6;
-                                    cp = 0x10000u + (((cp - 0xD800u) << 10) |
-                                                     (static_cast<uint32_t>(u2) - 0xDC00u));
-                                }
-                            }
-                        }
-                        appendUtf8Cp(out, cp);
-                        break;
-                    }
-                    default:
-                        err = "invalid escape character";
-                        return false;
-                }
-            } else {
-                out.push_back(c);
-            }
-        }
-        err = "unterminated string";
+bool yyjsonValToValue(yyjson_val *v, int depth, Value &out, std::string &err) {
+    if (depth > kMaxDepth) {
+        err = "exceeded maximum JSON nesting depth";
         return false;
     }
-
-    bool parseNumber(Value &out, std::string &err) {
-        const size_t start = mPos;
-        if (mPos < mIn.size() && mIn[mPos] == '-') ++mPos;
-        if (mPos >= mIn.size()) {
-            err = "invalid number";
-            return false;
-        }
-        if (mIn[mPos] == '0') {
-            ++mPos;
-        } else if (std::isdigit(static_cast<unsigned char>(mIn[mPos]))) {
-            while (mPos < mIn.size() && std::isdigit(static_cast<unsigned char>(mIn[mPos]))) ++mPos;
-        } else {
-            err = "invalid number";
-            return false;
-        }
-        if (mPos < mIn.size() && mIn[mPos] == '.') {
-            ++mPos;
-            if (mPos >= mIn.size() || !std::isdigit(static_cast<unsigned char>(mIn[mPos]))) {
-                err = "invalid fractional number";
-                return false;
-            }
-            while (mPos < mIn.size() && std::isdigit(static_cast<unsigned char>(mIn[mPos]))) ++mPos;
-        }
-        if (mPos < mIn.size() && (mIn[mPos] == 'e' || mIn[mPos] == 'E')) {
-            ++mPos;
-            if (mPos < mIn.size() && (mIn[mPos] == '+' || mIn[mPos] == '-')) ++mPos;
-            if (mPos >= mIn.size() || !std::isdigit(static_cast<unsigned char>(mIn[mPos]))) {
-                err = "invalid exponent";
-                return false;
-            }
-            while (mPos < mIn.size() && std::isdigit(static_cast<unsigned char>(mIn[mPos]))) ++mPos;
-        }
-        std::string tmp(mIn.substr(start, mPos - start));
-        char *ep = nullptr;
-        double val = std::strtod(tmp.c_str(), &ep);
-        if (!ep || ep != tmp.c_str() + tmp.size() || !std::isfinite(val)) {
-            err = "number out of range";
-            return false;
-        }
+    if (!v || yyjson_is_null(v)) {
+        out = Value{};
+        out.type = Type::Null;
+        return true;
+    }
+    if (yyjson_is_bool(v)) {
+        out = Value{};
+        out.type = Type::Bool;
+        out.boolVal = yyjson_get_bool(v);
+        return true;
+    }
+    if (yyjson_is_num(v)) {
+        out = Value{};
         out.type = Type::Number;
-        out.numVal = val;
+        out.numVal = yyjson_get_num(v);
         return true;
     }
-
-    bool parseArray(Value &out, int depth, std::string &err) {
-        ++mPos; // '['
+    if (yyjson_is_str(v)) {
+        out = Value{};
+        out.type = Type::String;
+        const char *s = yyjson_get_str(v);
+        size_t len = yyjson_get_len(v);
+        if (s && len > 0) out.strVal.assign(s, len);
+        return true;
+    }
+    if (yyjson_is_arr(v)) {
+        out = Value{};
         out.type = Type::Array;
-        out.arrVal.clear();
-        skipWs();
-        if (mPos < mIn.size() && mIn[mPos] == ']') {
-            ++mPos;
-            return true;
+        out.arrVal.reserve(yyjson_arr_size(v));
+        yyjson_arr_iter it = yyjson_arr_iter_with(v);
+        yyjson_val *elem = nullptr;
+        while ((elem = yyjson_arr_iter_next(&it)) != nullptr) {
+            Value child;
+            if (!yyjsonValToValue(elem, depth + 1, child, err)) return false;
+            out.arrVal.push_back(std::move(child));
         }
-        for (;;) {
-            skipWs();
-            Value item;
-            if (!parseValue(item, depth + 1, err)) return false;
-            out.arrVal.push_back(std::move(item));
-            skipWs();
-            if (mPos >= mIn.size()) {
-                err = "unterminated array";
-                return false;
-            }
-            if (mIn[mPos] == ']') {
-                ++mPos;
-                return true;
-            }
-            if (mIn[mPos] != ',') {
-                err = "expected ',' or ']'";
-                return false;
-            }
-            ++mPos;
-        }
+        return true;
     }
-
-    bool parseObject(Value &out, int depth, std::string &err) {
-        ++mPos; // '{'
+    if (yyjson_is_obj(v)) {
+        out = Value{};
         out.type = Type::Object;
-        out.objVal.clear();
-        skipWs();
-        if (mPos < mIn.size() && mIn[mPos] == '}') {
-            ++mPos;
-            return true;
+        yyjson_obj_iter it = yyjson_obj_iter_with(v);
+        yyjson_val *k = nullptr;
+        while ((k = yyjson_obj_iter_next(&it)) != nullptr) {
+            yyjson_val *val = yyjson_obj_iter_get_val(k);
+            Value child;
+            if (!yyjsonValToValue(val, depth + 1, child, err)) return false;
+            const char *ks = yyjson_get_str(k);
+            size_t kl = yyjson_get_len(k);
+            out.objVal.emplace(std::string(ks ? ks : "", kl), std::move(child));
         }
-        for (;;) {
-            skipWs();
-            std::string key;
-            if (!parseString(key, err)) return false;
-            skipWs();
-            if (mPos >= mIn.size() || mIn[mPos] != ':') {
-                err = "expected ':' after object key";
-                return false;
-            }
-            ++mPos;
-            skipWs();
-            Value val;
-            if (!parseValue(val, depth + 1, err)) return false;
-            out.objVal[std::move(key)] = std::move(val);
-            skipWs();
-            if (mPos >= mIn.size()) {
-                err = "unterminated object";
-                return false;
-            }
-            if (mIn[mPos] == '}') {
-                ++mPos;
-                return true;
-            }
-            if (mIn[mPos] != ',') {
-                err = "expected ',' or '}'";
-                return false;
-            }
-            ++mPos;
-        }
+        return true;
     }
-
-    bool parseValue(Value &out, int depth, std::string &err) {
-        if (depth > kMaxDepth) {
-            err = "maximum JSON depth exceeded";
-            return false;
-        }
-        if (mPos >= mIn.size()) {
-            err = "unexpected end of JSON";
-            return false;
-        }
-        char c = mIn[mPos];
-        if (c == '{') return parseObject(out, depth, err);
-        if (c == '[') return parseArray(out, depth, err);
-        if (c == '"') {
-            out.type = Type::String;
-            return parseString(out.strVal, err);
-        }
-        if (c == 't' && mIn.substr(mPos, 4) == "true") {
-            mPos += 4;
-            out.type = Type::Bool;
-            out.boolVal = true;
-            return true;
-        }
-        if (c == 'f' && mIn.substr(mPos, 5) == "false") {
-            mPos += 5;
-            out.type = Type::Bool;
-            out.boolVal = false;
-            return true;
-        }
-        if (c == 'n' && mIn.substr(mPos, 4) == "null") {
-            mPos += 4;
-            out.type = Type::Null;
-            return true;
-        }
-        if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) {
-            return parseNumber(out, err);
-        }
-        err = "unexpected token in JSON";
-        return false;
-    }
-
-    std::string_view mIn;
-    size_t mPos = 0;
-};
+    err = "unexpected yyjson value type";
+    return false;
+}
 
 } // namespace
 
@@ -353,12 +132,29 @@ double Value::getDouble(std::string_view key, double defVal) const {
     return defVal;
 }
 
-bool parse(std::string_view input, Value &out, std::string *outErr) {
+bool parse(std::string_view input, Value &out, std::string *outErr, bool allowComments) {
     out = Value{};
+    if (input.empty()) {
+        if (outErr) *outErr = "empty JSON input";
+        return false;
+    }
+    const yyjson_read_flag flg = allowComments
+        ? (YYJSON_READ_ALLOW_COMMENTS | YYJSON_READ_ALLOW_TRAILING_COMMAS)
+        : YYJSON_READ_NOFLAG;
+    yyjson_read_err yerr{};
+    // Never pass YYJSON_READ_INSITU; yyjson treats input strictly read-only.
+    yyjson_doc *doc = yyjson_read_opts(const_cast<char *>(input.data()), input.size(), flg, nullptr, &yerr);
+    if (!doc) {
+        if (outErr) *outErr = (yerr.msg && yerr.msg[0]) ? yerr.msg : "invalid JSON input";
+        return false;
+    }
     std::string err;
-    Parser p(input);
-    const bool ok = p.parseRoot(out, err);
-    if (!ok && outErr) *outErr = std::move(err);
+    const bool ok = yyjsonValToValue(yyjson_doc_get_root(doc), 0, out, err);
+    yyjson_doc_free(doc);
+    if (!ok) {
+        out = Value{};
+        if (outErr) *outErr = std::move(err);
+    }
     return ok;
 }
 

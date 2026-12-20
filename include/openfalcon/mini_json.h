@@ -42,9 +42,9 @@ struct Value {
     bool hasKey(std::string_view key) const;
 };
 
-// RFC 8259 recursive-descent parser (max depth 64, full \uXXXX + UTF-16 surrogate pair decoding).
+// RFC 8259 parser backed by yyjson (max depth 64, full \uXXXX + UTF-16 surrogate pair decoding).
 // Zero QuickJS / JQuick dependencies so it is safe inside libof_stock_sidecar.so.
-bool parse(std::string_view input, Value &out, std::string *outErr = nullptr);
+bool parse(std::string_view input, Value &out, std::string *outErr = nullptr, bool allowComments = false);
 
 // Tolerates leading/trailing non-JSON bytes emitted by stock ubus / IPC frames.
 std::string_view extractFirstJsonObjectSlice(std::string_view input);
