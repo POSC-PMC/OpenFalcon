@@ -79,6 +79,7 @@ struct PlatformQuirks {
     bool enableStockEdgeGestures = false;
     bool westonHandlesSpinRotation = false;
     bool useStockFalconSidecar = false;
+    bool migrateInvertedGripHandOnce = false;
 };
 
 struct HardwareHalConfig {
@@ -412,5 +413,6 @@ bool saveShellModePref(const std::string &mode, const RuntimePlatformProfile &pr
 void applyShellModeToProfile(RuntimePlatformProfile &prof, const std::string &mode);
 std::string loadTouchModePref(const RuntimePlatformProfile &prof = activeDeviceProfile());
 bool saveTouchModePref(const std::string &mode, const RuntimePlatformProfile &prof = activeDeviceProfile());
+std::string normalizeStockSettingsPage(const std::string &rawPage);
 
 } // namespace openfalcon

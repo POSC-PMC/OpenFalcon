@@ -102,6 +102,9 @@ struct SystemSessionHooks {
         queryIntentHandlersJson;
     std::function<bool(const std::string &calleeAppId, const std::string &resultJson)>
         finishIntentResult;
+    std::function<bool(uint32_t voiceAction, std::string &outJson)> controlStockVoice;
+    std::function<bool(std::string &outJson)> queryStockAiStatus;
+    std::function<std::string()> buildSystemSnapshotJson;
 };
 
 void notifyServiceReady(const std::string &serviceKey);

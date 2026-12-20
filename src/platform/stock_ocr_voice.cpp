@@ -5,6 +5,9 @@
 #define _FORTIFY_SOURCE 0
 
 #include "openfalcon/stock_ocr_voice.h"
+#include "openfalcon/elf_got_patcher.h"
+#include "openfalcon/mini_json.h"
+#include "openfalcon/stock_dal_symbols.h"
 
 #include <algorithm>
 #include <atomic>
@@ -15,11 +18,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
-#include <elf.h>
-#include <link.h>
 #include <mutex>
 #include <string>
-#include <sys/mman.h>
+#include <string_view>
 #include <time.h>
 #include <unistd.h>
 #include <unordered_set>
@@ -28,8 +29,19 @@
 namespace openfalcon {
 namespace {
 
-constexpr const char *kYdImAppKey = "417f20b7c2c211e9";
-constexpr const char *kYdImAppSecret = "wlY6ONzhNvNIOtPeVEDAORoLKqwaB6Pt";
+const char *stockAsrAppKey() {
+    if (const char *env = std::getenv("OPENFALCON_STOCK_ASR_APP_KEY"); env && env[0]) {
+        return env;
+    }
+    return "417f20b7c2c211e9";
+}
+
+const char *stockAsrAppSecret() {
+    if (const char *env = std::getenv("OPENFALCON_STOCK_ASR_APP_SECRET"); env && env[0]) {
+        return env;
+    }
+    return "wlY6ONzhNvNIOtPeVEDAORoLKqwaB6Pt";
+}
 
 enum class VoiceState : int {
     Idle = 0,
@@ -83,6 +95,8 @@ struct BridgeImpl {
     std::string shortCommitted;
 
     std::unordered_set<uintptr_t> patchedSlots;
+    size_t patchedGotSlots = 0;
+    size_t restoredRelroPages = 0;
 };
 
 BridgeImpl &impl() {
@@ -374,129 +388,14 @@ void *hookOnScanFinish3(void *self, const std::string *res, int scanType, const 
     return orig ? orig(self, res, scanType, extra) : nullptr;
 }
 
-// ---------- Minimal UTF-8 / \uXXXX JSON Extractor for SoundRecord Payloads ----------
+// ---------- RFC 8259 JSON Helpers (via shared mini_json) ----------
 
-int hexVal(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-int parseHex4(const char *p) {
-    int v = 0;
-    for (int i = 0; i < 4; ++i) {
-        int d = hexVal(p[i]);
-        if (d < 0) return -1;
-        v = (v << 4) | d;
-    }
-    return v;
-}
-
-void appendUtf8Cp(std::string &out, uint32_t cp) {
-    if (cp <= 0x7Fu) {
-        out.push_back(static_cast<char>(cp));
-    } else if (cp <= 0x7FFu) {
-        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else if (cp <= 0xFFFFu) {
-        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else if (cp <= 0x10FFFFu) {
-        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    }
-}
-
-const char *decodeJsonString(const char *q, const char *end, std::string &out) {
-    out.clear();
-    if (!q || q >= end || *q != '"') return nullptr;
-    const char *p = q + 1;
-    while (p < end && *p) {
-        char c = *p++;
-        if (c == '"') return p;
-        if (c == '\\' && p < end && *p) {
-            char esc = *p++;
-            switch (esc) {
-                case '"': case '\\': case '/': out.push_back(esc); break;
-                case 'n': out.push_back('\n'); break;
-                case 'r': break;
-                case 't': out.push_back(' '); break;
-                case 'u':
-                    if (p + 4 <= end) {
-                        int u1 = parseHex4(p);
-                        if (u1 >= 0) {
-                            p += 4;
-                            uint32_t cp = static_cast<uint32_t>(u1);
-                            if (cp >= 0xD800u && cp <= 0xDBFFu &&
-                                p + 6 <= end && p[0] == '\\' && p[1] == 'u') {
-                                int u2 = parseHex4(p + 2);
-                                if (u2 >= 0xDC00 && u2 <= 0xDFFF) {
-                                    p += 6;
-                                    cp = 0x10000u + (((cp - 0xD800u) << 10) | (static_cast<uint32_t>(u2) - 0xDC00u));
-                                }
-                            }
-                            appendUtf8Cp(out, cp);
-                        }
-                    }
-                    break;
-                default:
-                    out.push_back(esc);
-                    break;
-            }
-        } else {
-            out.push_back(c);
-        }
-    }
-    return nullptr;
-}
-
-const char *findJsonKeyVal(const char *start, const char *end, const char *key) {
-    std::string pat = std::string("\"") + key + "\"";
-    const char *p = start;
-    while (p < end && static_cast<size_t>(end - p) > pat.size()) {
-        const void *found = ::memmem(p, static_cast<size_t>(end - p), pat.data(), pat.size());
-        if (!found) return nullptr;
-        const char *hit = static_cast<const char *>(found);
-        const char *q = hit + pat.size();
-        while (q < end && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) ++q;
-        if (q < end && *q == ':') {
-            ++q;
-            while (q < end && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) ++q;
-            return q;
-        }
-        p = hit + pat.size();
-    }
-    return nullptr;
-}
-
-bool jsonGetStr(const char *start, const char *end, const char *key, std::string &out) {
-    const char *v = findJsonKeyVal(start, end, key);
-    if (!v || v >= end || *v != '"') return false;
-    return decodeJsonString(v, end, out) != nullptr;
-}
-
-bool jsonGetBool(const char *start, const char *end, const char *key, bool defVal) {
-    const char *v = findJsonKeyVal(start, end, key);
-    if (!v || v >= end) return defVal;
-    if ((end - v) >= 4 && std::strncmp(v, "true", 4) == 0) return true;
-    if ((end - v) >= 5 && std::strncmp(v, "false", 5) == 0) return false;
-    if (*v == '1') return true;
-    if (*v == '0') return false;
-    return defVal;
-}
-
-int jsonGetInt(const char *start, const char *end, const char *key, int defVal) {
-    const char *v = findJsonKeyVal(start, end, key);
-    if (!v || v >= end) return defVal;
-    if (*v == '"') ++v;
-    char *ep = nullptr;
-    long n = std::strtol(v, &ep, 10);
-    if (ep == v) return defVal;
-    return static_cast<int>(n);
+bool parsePayloadObject(const char *json, size_t len, mini_json::Value &out) {
+    if (!json || len == 0) return false;
+    std::string_view sv(json, len);
+    std::string_view slice = mini_json::extractFirstJsonObjectSlice(sv);
+    if (slice.empty()) return false;
+    return mini_json::parse(slice, out) && out.isObject();
 }
 
 // ---------- Multi-Gen SoundRecord / UBus Sender ----------
@@ -504,16 +403,16 @@ int jsonGetInt(const char *start, const char *end, const char *key, int defVal) 
 bool sendVoiceUbusRaw(const char *json) {
     if (!json || !json[0]) return false;
 
-    using InstFn = void *(*)();
     using SendFn = int (*)(void *, int, const char *);
 
     // Gen 3 (R3 / X7P): YDALBASEAPI::YUbusSender::Instance() + YDALBASEAPI::YUbusSender::sendMessage(int, const char*)
     auto sendBase = reinterpret_cast<SendFn>(
         resolveDalSymbol("_ZN11YDALBASEAPI11YUbusSender11sendMessageEiPKc"));
-    auto instBase = reinterpret_cast<InstFn>(
-        resolveDalSymbol("_ZN11YDALBASEAPI11YUbusSender8InstanceEv"));
-    if (sendBase && instBase) {
-        if (void *sender = instBase()) {
+    if (sendBase) {
+        StockDalSingletonSpec spec;
+        spec.label = "YDALBASEAPI::YUbusSender";
+        spec.instanceSym = "_ZN11YDALBASEAPI11YUbusSender8InstanceEv";
+        if (void *sender = acquireStockDalSingleton(spec)) {
             sendBase(sender, 80, json);
             return true;
         }
@@ -523,38 +422,14 @@ bool sendVoiceUbusRaw(const char *json) {
     auto sendAdapter = reinterpret_cast<SendFn>(
         resolveDalSymbol("_ZN11YADAPTERAPI11YUbusSender11sendMessageEiPKc"));
     if (sendAdapter) {
-        void *sender = nullptr;
-        if (auto instFn = reinterpret_cast<InstFn>(
-                resolveDalSymbol("_ZN11YDALBASEAPI10YSingletonIN11YADAPTERAPI11YUbusSenderEE8instanceEv"))) {
-            sender = instFn();
-        }
-        void **singletonPtr = reinterpret_cast<void **>(
-            resolveDalSymbol("_ZN11YDALBASEAPI10YSingletonIN11YADAPTERAPI11YUbusSenderEE1tE"));
-        if (!sender && singletonPtr && *singletonPtr) {
-            sender = *singletonPtr;
-        }
-        if (!sender) {
-            if (auto createFn = reinterpret_cast<InstFn>(
-                    resolveDalSymbol("_ZN11YADAPTERAPI11YUbusSender6createEv"))) {
-                sender = createFn();
-                if (sender && singletonPtr) *singletonPtr = sender;
-            }
-        }
-        if (!sender) {
-            using CtorFn = void (*)(void *);
-            if (auto ctorFn = reinterpret_cast<CtorFn>(
-                    resolveDalSymbol("_ZN11YADAPTERAPI11YUbusSenderC1Ev"))) {
-                static void *sFallbackSender = std::calloc(1, 64);
-                static bool sFallbackCtorDone = false;
-                if (sFallbackSender && !sFallbackCtorDone) {
-                    sFallbackCtorDone = true;
-                    ctorFn(sFallbackSender);
-                }
-                sender = sFallbackSender;
-                if (sender && singletonPtr && !*singletonPtr) *singletonPtr = sender;
-            }
-        }
-        if (sender) {
+        StockDalSingletonSpec spec;
+        spec.label = "YADAPTERAPI::YUbusSender";
+        spec.singletonFnSym = "_ZN11YDALBASEAPI10YSingletonIN11YADAPTERAPI11YUbusSenderEE8instanceEv";
+        spec.singletonPtrSym = "_ZN11YDALBASEAPI10YSingletonIN11YADAPTERAPI11YUbusSenderEE1tE";
+        spec.createSym = "_ZN11YADAPTERAPI11YUbusSender6createEv";
+        spec.ctorC1Sym = "_ZN11YADAPTERAPI11YUbusSenderC1Ev";
+        spec.guardedFallbackBytes = 16384u;
+        if (void *sender = acquireStockDalSingleton(spec)) {
             sendAdapter(sender, 80, json);
             return true;
         }
@@ -565,44 +440,15 @@ bool sendVoiceUbusRaw(const char *json) {
 bool ensureVoiceDalReady() {
     auto &st = impl();
     if (!st.recordCenterInited.load(std::memory_order_acquire)) {
-        using InstFn = void *(*)();
-        void *rc = nullptr;
-        if (auto instFn = reinterpret_cast<InstFn>(resolveDalSymbol("_ZN7YDALAPI13YRecordCenter8InstanceEv"))) {
-            rc = instFn();
-        }
-        if (!rc) {
-            if (auto instFn = reinterpret_cast<InstFn>(
-                    resolveDalSymbol("_ZN11YDALBASEAPI10YSingletonIN7YDALAPI13YRecordCenterEE8instanceEv"))) {
-                rc = instFn();
-            }
-        }
-        void **singletonPtr = reinterpret_cast<void **>(
-            resolveDalSymbol("_ZN11YDALBASEAPI10YSingletonIN7YDALAPI13YRecordCenterEE1tE"));
-        if (!rc && singletonPtr && *singletonPtr) {
-            rc = *singletonPtr;
-        }
-        if (!rc) {
-            if (auto createFn = reinterpret_cast<InstFn>(
-                    resolveDalSymbol("_ZN7YDALAPI13YRecordCenter6createEv"))) {
-                rc = createFn();
-                if (rc && singletonPtr) *singletonPtr = rc;
-            }
-        }
-        if (!rc) {
-            using CtorFn = void (*)(void *);
-            if (auto ctorFn = reinterpret_cast<CtorFn>(
-                    resolveDalSymbol("_ZN7YDALAPI13YRecordCenterC1Ev"))) {
-                static void *sFallbackRc = std::calloc(1, 256);
-                static bool sFallbackRcDone = false;
-                if (sFallbackRc && !sFallbackRcDone) {
-                    sFallbackRcDone = true;
-                    ctorFn(sFallbackRc);
-                }
-                rc = sFallbackRc;
-                if (rc && singletonPtr && !*singletonPtr) *singletonPtr = rc;
-            }
-        }
-        if (rc) {
+        StockDalSingletonSpec spec;
+        spec.label = "YRecordCenter";
+        spec.instanceSym = "_ZN7YDALAPI13YRecordCenter8InstanceEv";
+        spec.singletonFnSym = "_ZN11YDALBASEAPI10YSingletonIN7YDALAPI13YRecordCenterEE8instanceEv";
+        spec.singletonPtrSym = "_ZN11YDALBASEAPI10YSingletonIN7YDALAPI13YRecordCenterEE1tE";
+        spec.createSym = "_ZN7YDALAPI13YRecordCenter6createEv";
+        spec.ctorC1Sym = "_ZN7YDALAPI13YRecordCenterC1Ev";
+        spec.guardedFallbackBytes = 16384u;
+        if (void *rc = acquireStockDalSingleton(spec)) {
             st.recordCenterInited.store(true, std::memory_order_release);
             std::fprintf(stderr, "[StockOcrVoice] YRecordCenter initialized (%p)\n", rc);
         }
@@ -660,9 +506,9 @@ bool hasLocalAsrModel() {
 
 void sendSetOnlineAsr(bool enableOnline) {
     std::string json = "{\"action\":\"setUseYDOnlineASR\",\"langType\":\"enzh\",\"appKey\":\"";
-    if (enableOnline) json += kYdImAppKey;
+    if (enableOnline) json += stockAsrAppKey();
     json += "\",\"appSecret\":\"";
-    if (enableOnline) json += kYdImAppSecret;
+    if (enableOnline) json += stockAsrAppSecret();
     json += enableOnline ? "\",\"closeOnlineasr\":false}" : "\",\"closeOnlineasr\":true}";
     (void)sendVoiceUbusRaw(json.c_str());
 }
@@ -693,17 +539,16 @@ void finalizeVoiceSuccessLocked(BridgeImpl &st,
 }
 
 void handleAsrLocalPayload(const char *json, size_t len) {
-    const char *end = json + len;
-    int code = jsonGetInt(json, end, "code", 0);
-    std::string event;
-    (void)jsonGetStr(json, end, "event", event);
+    mini_json::Value root;
+    if (!parsePayloadObject(json, len, root)) return;
 
-    const char *dataVal = findJsonKeyVal(json, end, "data");
-    const char *scope = (dataVal && dataVal < end && *dataVal == '{') ? dataVal : json;
+    const int code = static_cast<int>(root.getInt("code", 0));
+    const std::string event = root.getString("event");
+    const mini_json::Value *dataObj = root.find("data");
+    const mini_json::Value &scope = (dataObj && dataObj->isObject()) ? *dataObj : root;
 
-    std::string binId;
-    if (jsonGetStr(scope, end, "binary_id", binId) && !binId.empty() &&
-        binId != "decode_thread_func_unknown") {
+    const std::string binId = scope.getString("binary_id");
+    if (!binId.empty() && binId != "decode_thread_func_unknown") {
         std::lock_guard<std::mutex> lk(impl().mutex);
         if (!impl().taskId.empty() && binId != impl().taskId) {
             return;
@@ -749,10 +594,9 @@ void handleAsrLocalPayload(const char *json, size_t len) {
         return;
     }
 
-    if (event == "asr.result" || findJsonKeyVal(scope, end, "asr_result") != nullptr) {
-        std::string asrTxt;
-        (void)jsonGetStr(scope, end, "asr_result", asrTxt);
-        bool isFinal = jsonGetBool(scope, end, "is_final", false);
+    if (event == "asr.result" || scope.hasKey("asr_result")) {
+        const std::string asrTxt = scope.getString("asr_result");
+        const bool isFinal = scope.getBool("is_final", false);
 
         std::string partialToEmit;
         std::string finalToEmit;
@@ -801,12 +645,18 @@ void handleAsrLocalPayload(const char *json, size_t len) {
 }
 
 void handleAsrShortPayload(const char *json, size_t len) {
-    const char *end = json + len;
-    std::string action;
-    (void)jsonGetStr(json, end, "action", action);
+    mini_json::Value root;
+    if (!parsePayloadObject(json, len, root)) return;
 
+    const std::string action = root.getString("action");
     std::string errCode;
-    if (jsonGetStr(json, end, "errorCode", errCode) && !errCode.empty() && errCode != "0") {
+    if (const mini_json::Value *ecv = root.find("errorCode")) {
+        if (ecv->isString()) errCode = ecv->strVal;
+        else if (ecv->isNumber() && static_cast<int64_t>(ecv->numVal) != 0) {
+            errCode = std::to_string(static_cast<int64_t>(ecv->numVal));
+        }
+    }
+    if (!errCode.empty() && errCode != "0") {
         int64_t now = monoNowMs();
         std::string finalTxt;
         bool stopShort = false;
@@ -830,51 +680,29 @@ void handleAsrShortPayload(const char *json, size_t len) {
 
     if (action == "started") return;
 
-    const char *resArr = findJsonKeyVal(json, end, "result");
-    if (!resArr || resArr >= end || *resArr != '[') return;
+    const mini_json::Value *resArr = root.find("result");
+    if (!resArr || !resArr->isArray()) return;
 
     std::string partialBuf;
     std::string newlyCommitted;
     bool sawAny = false;
     bool sawPartial = false;
 
-    const char *p = resArr + 1;
-    while (p < end && *p && *p != ']') {
-        while (p < end && *p && *p != '{' && *p != ']') ++p;
-        if (p >= end || *p != '{') break;
-        const char *objStart = p;
-        int depth = 0;
-        bool inStr = false;
-        while (p < end && *p) {
-            char c = *p++;
-            if (inStr) {
-                if (c == '\\' && p < end) ++p;
-                else if (c == '"') inStr = false;
-            } else {
-                if (c == '"') inStr = true;
-                else if (c == '{') ++depth;
-                else if (c == '}') {
-                    if (--depth == 0) break;
-                }
-            }
-        }
-        const char *objEnd = p;
-
-        std::string sent;
-        if (jsonGetStr(objStart, objEnd, "sentence", sent)) {
-            bool isPart = jsonGetBool(objStart, objEnd, "partial", false);
-            sawAny = true;
-            if (isPart) {
-                sawPartial = true;
-                partialBuf += sent;
-            } else if (!sent.empty()) {
-                newlyCommitted += sent;
-            }
+    for (const auto &item : resArr->arrVal) {
+        if (!item.isObject() || !item.hasKey("sentence")) continue;
+        const std::string sent = item.getString("sentence");
+        const bool isPart = item.getBool("partial", false);
+        sawAny = true;
+        if (isPart) {
+            sawPartial = true;
+            partialBuf += sent;
+        } else if (!sent.empty()) {
+            newlyCommitted += sent;
         }
     }
     if (!sawAny) return;
 
-    bool streamEnd = jsonGetBool(json, end, "end", false);
+    const bool streamEnd = root.getBool("end", false);
     int64_t now = monoNowMs();
     std::string partialToEmit;
     std::string finalToEmit;
@@ -951,16 +779,50 @@ void hookOnTextMsgReceived32(void *self, char *data, unsigned int len, void *ud)
     processTextMsgCommon(self, data, static_cast<size_t>(len), ud, false);
 }
 
-// ---------- ELF GOT/PLT Patching ----------
+// ---------- ELF GOT/PLT Patching (via shared elf_got_patcher with RELRO restore) ----------
 
-struct HookTarget {
-    const char *sym;
-    void *hook;
-    void **origOut;
-};
+bool shouldInspectModule(const char *name) {
+    if (!name || !name[0]) return false;
+    if (std::strstr(name, "libfalcon.so") ||
+        std::strstr(name, "libof_stock_sidecar.so") ||
+        std::strstr(name, "libc.so") ||
+        std::strstr(name, "libuClibc") ||
+        std::strstr(name, "libstdc++")) {
+        return false;
+    }
+    return std::strstr(name, "libyddal_business") != nullptr ||
+           std::strstr(name, "libjsapi_export") != nullptr ||
+           std::strstr(name, "libjsapi_lookup") != nullptr ||
+           std::strstr(name, "libjsapi_record") != nullptr ||
+           std::strstr(name, "libbusiness_record") != nullptr;
+}
 
-const HookTarget *lookupHookTarget(const char *sym) {
-    static const HookTarget kTargets[] = {
+} // namespace
+
+StockOcrVoiceBridge &StockOcrVoiceBridge::instance() {
+    static StockOcrVoiceBridge sInstance;
+    return sInstance;
+}
+
+void StockOcrVoiceBridge::init(const std::string &platformId,
+                               bool preloadMode,
+                               const StockOcrVoiceCallbacks &cbs) {
+    std::lock_guard<std::mutex> lk(impl().mutex);
+    impl().platformId = platformId;
+    impl().preloadMode = preloadMode;
+    impl().callbacks = cbs;
+    impl().inited = true;
+}
+
+void StockOcrVoiceBridge::shutdown() {
+    onImeClosed();
+    std::lock_guard<std::mutex> lk(impl().mutex);
+    impl().inited = false;
+    impl().callbacks = StockOcrVoiceCallbacks{};
+}
+
+size_t StockOcrVoiceBridge::installHooks() {
+    const ElfGotHookSpec kHooks[] = {
         {"_ZN7YDALAPI11YOCRManager17onHeadButtonPressEv",
          reinterpret_cast<void *>(&hookOnHeadButtonPress0),
          reinterpret_cast<void **>(&impl().origHeadPress0)},
@@ -1001,220 +863,33 @@ const HookTarget *lookupHookTarget(const char *sym) {
          reinterpret_cast<void *>(&hookOnTextMsgReceived32),
          reinterpret_cast<void **>(&impl().origOnTextMsg32)},
     };
-    if (!sym || !sym[0]) return nullptr;
-    for (const auto &t : kTargets) {
-        if (std::strcmp(sym, t.sym) == 0) return &t;
-    }
-    return nullptr;
-}
 
-bool shouldInspectModule(const char *name) {
-    if (!name || !name[0]) return false;
-    if (std::strstr(name, "libfalcon.so") ||
-        std::strstr(name, "libof_stock_sidecar.so") ||
-        std::strstr(name, "libc.so") ||
-        std::strstr(name, "libuClibc") ||
-        std::strstr(name, "libstdc++")) {
-        return false;
-    }
-    return std::strstr(name, "libyddal_business") != nullptr ||
-           std::strstr(name, "libjsapi_export") != nullptr ||
-           std::strstr(name, "libjsapi_lookup") != nullptr ||
-           std::strstr(name, "libjsapi_record") != nullptr ||
-           std::strstr(name, "libbusiness_record") != nullptr;
-}
-
-bool isJumpOrGlobRelocType(uintptr_t rType) {
-#if defined(__aarch64__)
-    return rType == R_AARCH64_JUMP_SLOT || rType == R_AARCH64_GLOB_DAT;
-#elif defined(__arm__)
-    return rType == R_ARM_JUMP_SLOT || rType == R_ARM_GLOB_DAT;
-#elif defined(__x86_64__)
-    return rType == R_X86_64_JUMP_SLOT || rType == R_X86_64_GLOB_DAT;
-#else
-    (void)rType;
-    return false;
-#endif
-}
-
-struct PhdrScanCtx {
-    size_t patchedCount = 0;
-};
-
-int onIteratePhdr(struct dl_phdr_info *info, size_t /*size*/, void *data) {
-    if (!info || !shouldInspectModule(info->dlpi_name)) return 0;
-
-    uintptr_t minV = UINTPTR_MAX;
-    uintptr_t maxV = 0;
-    const ElfW(Dyn) *dyn = nullptr;
-    for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
-        const ElfW(Phdr) &ph = info->dlpi_phdr[i];
-        if (ph.p_type == PT_LOAD) {
-            minV = std::min<uintptr_t>(minV, ph.p_vaddr);
-            maxV = std::max<uintptr_t>(maxV, ph.p_vaddr + ph.p_memsz);
-        } else if (ph.p_type == PT_DYNAMIC) {
-            dyn = reinterpret_cast<const ElfW(Dyn) *>(info->dlpi_addr + ph.p_vaddr);
-        }
-    }
-    if (!dyn || minV >= maxV) return 0;
-
-    const uintptr_t mapLo = info->dlpi_addr + minV;
-    const uintptr_t mapHi = info->dlpi_addr + maxV;
-    auto fixDynPtr = [&](uintptr_t raw) -> uintptr_t {
-        if (raw == 0) return 0;
-        if (raw >= mapLo && raw < mapHi) return raw;
-        uintptr_t rebased = info->dlpi_addr + raw;
-        if (rebased >= mapLo && rebased < mapHi) return rebased;
-        return 0;
+    ElfGotPatchOptions opts;
+    opts.hooks = kHooks;
+    opts.hookCount = sizeof(kHooks) / sizeof(kHooks[0]);
+    opts.shouldInspectModule = [](const struct dl_phdr_info *, const char *dlpiName, uintptr_t, uintptr_t) {
+        return shouldInspectModule(dlpiName);
+    };
+    opts.resolveOriginal = [](const char *sym, uintptr_t replacementAddr) -> void * {
+        return resolveDalSymbol(sym, replacementAddr);
     };
 
-    uintptr_t strtabRaw = 0, symtabRaw = 0;
-    uintptr_t jmprelRaw = 0, pltrelsz = 0, pltrel = 0;
-    uintptr_t relaRaw = 0, relasz = 0;
-    uintptr_t relRaw = 0, relsz = 0;
-
-    for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; ++d) {
-        switch (d->d_tag) {
-            case DT_STRTAB:   strtabRaw = d->d_un.d_ptr; break;
-            case DT_SYMTAB:   symtabRaw = d->d_un.d_ptr; break;
-            case DT_JMPREL:   jmprelRaw = d->d_un.d_ptr; break;
-            case DT_PLTRELSZ: pltrelsz = d->d_un.d_val; break;
-            case DT_PLTREL:   pltrel = d->d_un.d_val; break;
-            case DT_RELA:     relaRaw = d->d_un.d_ptr; break;
-            case DT_RELASZ:   relasz = d->d_un.d_val; break;
-            case DT_REL:      relRaw = d->d_un.d_ptr; break;
-            case DT_RELSZ:    relsz = d->d_un.d_val; break;
-            default: break;
-        }
-    }
-
-    const char *strtab = reinterpret_cast<const char *>(fixDynPtr(strtabRaw));
-    const ElfW(Sym) *symtab = reinterpret_cast<const ElfW(Sym) *>(fixDynPtr(symtabRaw));
-    if (!strtab || !symtab) return 0;
-
-    const uintptr_t pageSize = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
-    auto *scanCtx = static_cast<PhdrScanCtx *>(data);
-
-    auto processReloc = [&](uintptr_t rOffset, uintptr_t symIdx, uintptr_t rType) {
-        if (!isJumpOrGlobRelocType(rType)) return;
-        const char *symName = strtab + symtab[symIdx].st_name;
-        const HookTarget *target = lookupHookTarget(symName);
-        if (!target) return;
-
-        uintptr_t slotAddr = info->dlpi_addr + rOffset;
-        if (slotAddr < mapLo || slotAddr + sizeof(uintptr_t) > mapHi) return;
-
-        auto *slotPtr = reinterpret_cast<uintptr_t *>(slotAddr);
-        uintptr_t curVal = __atomic_load_n(slotPtr, __ATOMIC_ACQUIRE);
-        uintptr_t hookAddr = reinterpret_cast<uintptr_t>(target->hook);
-        if (curVal == hookAddr) return;
-
-        void *origPtr = resolveDalSymbol(target->sym, hookAddr);
-        if (!origPtr) return;
-        if (target->origOut && !__atomic_load_n(target->origOut, __ATOMIC_ACQUIRE)) {
-            __atomic_store_n(target->origOut, origPtr, __ATOMIC_RELEASE);
-        }
-
-        uintptr_t pageStart = slotAddr & ~(pageSize - 1);
-        uintptr_t pageLen = ((slotAddr + sizeof(uintptr_t) - pageStart + pageSize - 1) / pageSize) * pageSize;
-        if (::mprotect(reinterpret_cast<void *>(pageStart), pageLen, PROT_READ | PROT_WRITE) != 0) {
-            std::fprintf(stderr, "[StockOcrVoice] mprotect failed for %s in %s: %s\n",
-                         target->sym, info->dlpi_name, std::strerror(errno));
-            return;
-        }
-        __atomic_store_n(slotPtr, hookAddr, __ATOMIC_RELEASE);
-        impl().patchedSlots.insert(slotAddr);
-        ++scanCtx->patchedCount;
-    };
-
-    if (uintptr_t jmpBase = fixDynPtr(jmprelRaw); jmpBase && pltrelsz > 0) {
-        if (pltrel == DT_REL) {
-            const size_t cnt = pltrelsz / sizeof(ElfW(Rel));
-            const auto *rels = reinterpret_cast<const ElfW(Rel) *>(jmpBase);
-            for (size_t i = 0; i < cnt; ++i) {
-#if INTPTR_MAX == INT64_MAX
-                processReloc(rels[i].r_offset, ELF64_R_SYM(rels[i].r_info), ELF64_R_TYPE(rels[i].r_info));
-#else
-                processReloc(rels[i].r_offset, ELF32_R_SYM(rels[i].r_info), ELF32_R_TYPE(rels[i].r_info));
-#endif
-            }
-        } else {
-            const size_t cnt = pltrelsz / sizeof(ElfW(Rela));
-            const auto *relas = reinterpret_cast<const ElfW(Rela) *>(jmpBase);
-            for (size_t i = 0; i < cnt; ++i) {
-#if INTPTR_MAX == INT64_MAX
-                processReloc(relas[i].r_offset, ELF64_R_SYM(relas[i].r_info), ELF64_R_TYPE(relas[i].r_info));
-#else
-                processReloc(relas[i].r_offset, ELF32_R_SYM(relas[i].r_info), ELF32_R_TYPE(relas[i].r_info));
-#endif
-            }
-        }
-    }
-
-    if (uintptr_t rBase = fixDynPtr(relaRaw); rBase && relasz > 0) {
-        const size_t cnt = relasz / sizeof(ElfW(Rela));
-        const auto *relas = reinterpret_cast<const ElfW(Rela) *>(rBase);
-        for (size_t i = 0; i < cnt; ++i) {
-#if INTPTR_MAX == INT64_MAX
-            processReloc(relas[i].r_offset, ELF64_R_SYM(relas[i].r_info), ELF64_R_TYPE(relas[i].r_info));
-#else
-            processReloc(relas[i].r_offset, ELF32_R_SYM(relas[i].r_info), ELF32_R_TYPE(relas[i].r_info));
-#endif
-        }
-    }
-
-    if (uintptr_t rBase = fixDynPtr(relRaw); rBase && relsz > 0) {
-        const size_t cnt = relsz / sizeof(ElfW(Rel));
-        const auto *rels = reinterpret_cast<const ElfW(Rel) *>(rBase);
-        for (size_t i = 0; i < cnt; ++i) {
-#if INTPTR_MAX == INT64_MAX
-            processReloc(rels[i].r_offset, ELF64_R_SYM(rels[i].r_info), ELF64_R_TYPE(rels[i].r_info));
-#else
-            processReloc(rels[i].r_offset, ELF32_R_SYM(rels[i].r_info), ELF32_R_TYPE(rels[i].r_info));
-#endif
-        }
-    }
-
-    return 0;
-}
-
-} // namespace
-
-StockOcrVoiceBridge &StockOcrVoiceBridge::instance() {
-    static StockOcrVoiceBridge sInstance;
-    return sInstance;
-}
-
-void StockOcrVoiceBridge::init(const std::string &platformId,
-                               bool preloadMode,
-                               const StockOcrVoiceCallbacks &cbs) {
-    std::lock_guard<std::mutex> lk(impl().mutex);
-    impl().platformId = platformId;
-    impl().preloadMode = preloadMode;
-    impl().callbacks = cbs;
-    impl().inited = true;
-}
-
-void StockOcrVoiceBridge::shutdown() {
-    onImeClosed();
-    std::lock_guard<std::mutex> lk(impl().mutex);
-    impl().inited = false;
-    impl().callbacks = StockOcrVoiceCallbacks{};
-}
-
-size_t StockOcrVoiceBridge::installHooks() {
-    PhdrScanCtx ctx;
+    ElfGotPatchStats stats;
     {
         std::lock_guard<std::mutex> lk(impl().mutex);
-        ::dl_iterate_phdr(onIteratePhdr, &ctx);
+        stats = patchLoadedElfGotSlots(opts);
+        impl().patchedGotSlots += stats.patchedSlots;
+        impl().restoredRelroPages += stats.restoredRelroPages;
     }
-    if (ctx.patchedCount > 0) {
-        std::fprintf(stderr, "[StockOcrVoice] Installed %zu GOT/PLT hook slot(s) (platform=%s, preload=%d)\n",
-                     ctx.patchedCount,
+    if (stats.patchedSlots > 0) {
+        std::fprintf(stderr,
+                     "[StockOcrVoice] Installed %zu GOT/PLT hook slot(s) (relro_restored=%zu, platform=%s, preload=%d)\n",
+                     stats.patchedSlots,
+                     stats.restoredRelroPages,
                      impl().platformId.empty() ? "unknown" : impl().platformId.c_str(),
                      impl().preloadMode ? 1 : 0);
     }
-    return ctx.patchedCount;
+    return stats.patchedSlots;
 }
 
 void StockOcrVoiceBridge::onImeClosed() {
@@ -1223,6 +898,27 @@ void StockOcrVoiceBridge::onImeClosed() {
     impl().ocrReleaseDeadlineMs.store(0, std::memory_order_release);
     impl().ocrPostCompleteUntilMs.store(0, std::memory_order_release);
     controlVoice(StockVoiceAction::Cancel);
+}
+
+bool StockOcrVoiceBridge::hasOfflineAsrModel() const {
+    return hasLocalAsrModel();
+}
+
+StockOcrVoiceDiagSnapshot StockOcrVoiceBridge::getDiagSnapshot() const {
+    StockOcrVoiceDiagSnapshot snap;
+    auto &st = impl();
+    {
+        std::lock_guard<std::mutex> lk(st.mutex);
+        snap.inited = st.inited;
+        snap.preloadMode = st.preloadMode;
+        snap.patchedGotSlots = st.patchedGotSlots;
+        snap.restoredRelroPages = st.restoredRelroPages;
+        snap.is5ArgStartSpeech = st.is5ArgStartSpeech;
+    }
+    snap.voiceRecording = isVoiceRecording();
+    snap.ocrCaptureBusy = isOcrCaptureBusy();
+    snap.offlineAsrModel = hasLocalAsrModel();
+    return snap;
 }
 
 bool StockOcrVoiceBridge::isOcrCaptureBusy() const {
@@ -1386,8 +1082,8 @@ void StockOcrVoiceBridge::controlVoice(StockVoiceAction action) {
             sendSetOnlineAsr(enableOnlineAsr);
         }
         if (needShortParamCmd) {
-            std::string pJson = std::string("{\"action\":\"setSpeechParam\",\"appKey\":\"") + kYdImAppKey +
-                                "\",\"appSecret\":\"" + kYdImAppSecret +
+            std::string pJson = std::string("{\"action\":\"setSpeechParam\",\"appKey\":\"") + stockAsrAppKey() +
+                                "\",\"appSecret\":\"" + stockAsrAppSecret() +
                                 "\",\"langType\":\"enzh\",\"wavLength\":1920000,\"isSaveWavFile\":false,"
                                 "\"version\":\"v1\",\"signType\":\"v4\",\"fileMaxNum\":500}";
             (void)sendVoiceUbusRaw(pJson.c_str());

@@ -422,6 +422,8 @@ set(OF_PLATFORM_CORE_SRCS
     src/platform/runtime_capabilities.cpp
     src/platform/shell_prefs.cpp
     src/platform/edge_gesture.cpp
+    src/platform/mini_json.cpp
+    src/platform/elf_got_patcher.cpp
 )
 
 set(OF_RUNTIME_SRCS
@@ -550,6 +552,7 @@ endif()
 set(OF_PLATFORM_LIBS "")
 if(OF_PLATFORM STREQUAL "youdao_stock")
     list(APPEND OF_RUNTIME_SRCS
+        src/platform/stock_dal_symbols.cpp
         src/platform/stock_platform.cpp
         src/platform/stock_ocr_voice.cpp
     )
@@ -607,6 +610,9 @@ if(OF_BUILD_TARGET STREQUAL "libfalcon_so")
             src/stock_sidecar/stock_sidecar_preload.cpp
             src/stock_sidecar/sidecar_qjs_polyfills.cpp
             src/runtime/guardrail_rules.cpp
+            src/platform/mini_json.cpp
+            src/platform/elf_got_patcher.cpp
+            src/platform/stock_dal_symbols.cpp
             src/platform/stock_ocr_voice.cpp
             ${OF_COMPAT_SRCS}
         )
@@ -844,4 +850,27 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_compile_options(hal_input_audio_test PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(hal_input_audio_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
     target_link_libraries(hal_input_audio_test PRIVATE JQuickBase quickjs dl pthread m)
+
+    # 16. Stock integration: chunked SubEngine IPC, mini_json/OCR/Voice, Wi-Fi parsing, DAL registry & quirk isolation
+    add_executable(stock_integration_test
+        src/platform/stock_integration_test.cpp
+        src/platform/stock_dal_symbols.cpp
+        src/platform/stock_ocr_voice.cpp
+        src/hal/device_hal.cpp
+        src/hal/hal_display_power.cpp
+        src/hal/hal_audio_route.cpp
+        src/hal/hal_connectivity.cpp
+        src/hal/hal_input_keys.cpp
+        src/hal/host_audio_mixer.cpp
+        ${OF_PLATFORM_CORE_SRCS}
+        src/abi/jquick_json.cpp
+        src/runtime/intent_broker.cpp
+    )
+    target_compile_definitions(stock_integration_test PRIVATE
+        OF_PROFILES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/profiles"
+    )
+    target_include_directories(stock_integration_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/hal")
+    target_compile_options(stock_integration_test PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(stock_integration_test PRIVATE "-Wl,--gc-sections" "-Wl,-rpath,\$ORIGIN")
+    target_link_libraries(stock_integration_test PRIVATE JQuickBase quickjs dl pthread m)
 endif()

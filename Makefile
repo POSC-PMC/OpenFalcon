@@ -328,6 +328,7 @@ check:
 	@./build/host/display_power_test
 	@./build/host/guardrail_rules_test
 	@./build/host/hal_input_audio_test
+	@./build/host/stock_integration_test
 
 clean:
 	rm -rf build

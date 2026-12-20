@@ -2,13 +2,13 @@
 #include "openfalcon/platform_backend.h"
 #include "openfalcon/audio_player.h"
 #include "openfalcon/device_hal.h"
-#include "openfalcon/device_hal.h"
 #include "openfalcon/dom_node.h"
 #include "openfalcon/font_manager.h"
 #include "openfalcon/guardrail.h"
 #include "openfalcon/media_session.h"
 #include "openfalcon/renderer.h"
 #include "openfalcon/sfx_mixer.h"
+#include "openfalcon/stock_dal_symbols.h"
 #include "openfalcon/stock_ocr_voice.h"
 #include "jquick/jquick_pkg_bridge.h"
 
@@ -97,29 +97,17 @@ void ensureStockDbusSessionEnv() {
 
     void *openedHandle = dlopen("libyddal_base_ipc.so", RTLD_LAZY | RTLD_NOLOAD);
     void *lookupHandle = openedHandle ? openedHandle : RTLD_DEFAULT;
-    using InstanceFn = void *(*)();
     using YDbusEnvFn = void (*)(void *);
-    auto instanceFn = reinterpret_cast<InstanceFn>(
-        dlsym(lookupHandle, "_ZN11YDALBASEAPI10YSingletonINS_8YDbusEnvEE8instanceEv"));
-    auto ctor = reinterpret_cast<YDbusEnvFn>(
-        dlsym(lookupHandle, "_ZN11YDALBASEAPI8YDbusEnvC1Ev"));
     auto initFn = reinterpret_cast<YDbusEnvFn>(
-        dlsym(lookupHandle, "_ZN11YDALBASEAPI8YDbusEnv4initEv"));
-    if (instanceFn && initFn) {
-        void *inst = instanceFn();
-        if (inst) {
+        resolveStockDalSymbol("_ZN11YDALBASEAPI8YDbusEnv4initEv", 0, lookupHandle));
+    if (initFn) {
+        StockDalSingletonSpec spec;
+        spec.label = "YDbusEnv";
+        spec.singletonFnSym = "_ZN11YDALBASEAPI10YSingletonINS_8YDbusEnvEE8instanceEv";
+        spec.ctorC1Sym = "_ZN11YDALBASEAPI8YDbusEnvC1Ev";
+        spec.guardedFallbackBytes = 16384u;
+        if (void *inst = acquireStockDalSingleton(spec, lookupHandle)) {
             initFn(inst);
-        }
-        if (const char *addr = std::getenv("DBUS_SESSION_BUS_ADDRESS"); addr && addr[0]) {
-            fprintf(stderr, "[OpenFalcon/Stock] Seeded DBUS_SESSION_BUS_ADDRESS via YSingleton<YDbusEnv>::init()\n");
-        }
-    } else if (ctor && initFn) {
-        static void *sFallbackStorage = std::calloc(1, 1024);
-        static bool sFallbackInited = false;
-        if (sFallbackStorage && !sFallbackInited) {
-            sFallbackInited = true;
-            ctor(sFallbackStorage);
-            initFn(sFallbackStorage);
             if (const char *addr = std::getenv("DBUS_SESSION_BUS_ADDRESS"); addr && addr[0]) {
                 fprintf(stderr, "[OpenFalcon/Stock] Seeded DBUS_SESSION_BUS_ADDRESS via YDbusEnv::init()\n");
             }
@@ -168,11 +156,6 @@ public:
             const bool isRightHand = g_stockGripRightRotates180 ? flipped : !flipped;
             const PenGripHand hand = isRightHand ? PenGripHand::Right : PenGripHand::Left;
             DeviceHalHub::instance().setGripHand(hand);
-            if (g_stockWin) {
-                g_stockWin->setGripHand(hand);
-                g_stockWin->markDirty();
-            }
-            JQuick::setCustomEnvBool("IsRightHandMode", isRightHand);
         });
 
         JQuick::registerInjectKeyEventFunc([](JQuick::KeyAction action, KeyCode /*code*/, int /*flags*/) -> bool {
@@ -232,9 +215,7 @@ public:
             fprintf(stderr, "[OpenFalcon/Stock] Captured %zu stock hardware JSAPI modules (loaded=%d, secondaryReady=%d)\n",
                     mSystemLoaders.size(), loadedAny ? 1 : 0, secondaryReadyNow ? 1 : 0);
 
-            if (fileExists("/usr/bin/hal-screen")) {
-                (void)system("/usr/bin/hal-screen on >/dev/null 2>&1");
-            }
+            (void)DeviceHalHub::instance().setScreenOff(false);
             ensureStockScreenAwake(exportHandle);
             ensureButtonEventSingleton(exportHandle);
 
@@ -270,9 +251,7 @@ public:
         }
 
         if (mProfile.quirks.useStockFalconSidecar) {
-            if (fileExists("/usr/bin/hal-screen")) {
-                (void)system("/usr/bin/hal-screen on >/dev/null 2>&1");
-            }
+            (void)DeviceHalHub::instance().setScreenOff(false);
             if (mProfile.supportsLeftHandMode && mWindow) {
                 migrateInvertedX7pGripHandOnce();
                 if (hasSavedGripHandPref()) {
@@ -497,48 +476,24 @@ private:
     }
 
     static void ensureStockScreenAwake(void *exportHandle) {
-        using SingletonFn = void *(*)();
-        using GetScreenStateFn = int (*)(void *);
-        using ScreenOnOffFn = int (*)(void *, int);
         void *lookupHandle = (exportHandle && exportHandle != reinterpret_cast<void *>(1))
                                  ? exportHandle
-                                 : RTLD_DEFAULT;
-        auto resolveSym = [&](const char *sym) -> void * {
-            void *p = dlsym(lookupHandle, sym);
-            if (!p && lookupHandle != RTLD_DEFAULT) {
-                p = dlsym(RTLD_DEFAULT, sym);
-            }
-            return p;
-        };
-        auto getInst = reinterpret_cast<SingletonFn>(
-            resolveSym("_ZN11YDALBASEAPI10YSingletonIN7YDALAPI17YBrightnessModuleEE8instanceEv"));
-        auto getState = reinterpret_cast<GetScreenStateFn>(
-            resolveSym("_ZN7YDALAPI17YBrightnessModule14getScreenStateEv"));
-        auto setOnOff = reinterpret_cast<ScreenOnOffFn>(
-            resolveSym("_ZN7YDALAPI17YBrightnessModule11screenOnOffEi"));
-        if (!getInst || !getState || !setOnOff) return;
-        if (void *inst = getInst()) {
-            if (getState(inst) == 0) {
-                setOnOff(inst, 1);
-                fprintf(stderr, "[OpenFalcon/Stock] Woke sleeping screen via YBrightnessModule::screenOnOff(1)\n");
-            }
+                                 : nullptr;
+        if (stockDalGetScreenState(lookupHandle) == 0 &&
+            stockDalSetScreenOnOff(true, lookupHandle)) {
+            fprintf(stderr, "[OpenFalcon/Stock] Woke sleeping screen via YBrightnessModule::screenOnOff(1)\n");
         }
     }
 
     static void ensureButtonEventSingleton(void *exportHandle) {
-        using SingletonFn = void *(*)();
         void *lookupHandle = (exportHandle && exportHandle != reinterpret_cast<void *>(1))
                                  ? exportHandle
-                                 : RTLD_DEFAULT;
-        auto getBtnInst = reinterpret_cast<SingletonFn>(
-            dlsym(lookupHandle, "_ZN11YDALBASEAPI10YSingletonIN7YDALAPI18YButtonEventModuleEE8instanceEv"));
-        if (!getBtnInst && lookupHandle != RTLD_DEFAULT) {
-            getBtnInst = reinterpret_cast<SingletonFn>(
-                dlsym(RTLD_DEFAULT, "_ZN11YDALBASEAPI10YSingletonIN7YDALAPI18YButtonEventModuleEE8instanceEv"));
-        }
-        if (getBtnInst) {
-            (void)getBtnInst();
-        }
+                                 : nullptr;
+        StockDalSingletonSpec spec;
+        spec.label = "YButtonEventModule";
+        spec.singletonFnSym = "_ZN11YDALBASEAPI10YSingletonIN7YDALAPI18YButtonEventModuleEE8instanceEv";
+        spec.singletonPtrSym = "_ZN11YDALBASEAPI10YSingletonIN7YDALAPI18YButtonEventModuleEE1tE";
+        (void)acquireStockDalSingleton(spec, lookupHandle);
     }
 
     void completeSecondaryStartup() {
@@ -585,7 +540,7 @@ private:
     }
 
     void migrateInvertedX7pGripHandOnce() {
-        if (mProfile.boardId != "youdao-x7pro" || !mProfile.supportsLeftHandMode || !mWindow) {
+        if (!mProfile.quirks.migrateInvertedGripHandOnce || !mProfile.supportsLeftHandMode || !mWindow) {
             return;
         }
         if (detail::readSysConfigValue("x7p_grip_v2") == "1") {
@@ -596,10 +551,7 @@ private:
             return;
         }
         if (hasSavedGripHandPref() && queryGripHand() == PenGripHand::Left) {
-            saveGripHand(PenGripHand::Right);
-            mWindow->setGripHand(PenGripHand::Right);
-            setActiveWindowRotated180(mWindow->isRotated180());
-            JQuick::setCustomEnvBool("IsRightHandMode", true);
+            DeviceHalHub::instance().setGripHand(PenGripHand::Right);
         }
         detail::writeSysConfigValue("x7p_grip_v2", "1");
     }
@@ -637,11 +589,8 @@ private:
         if (has180 || has0) {
             const bool isRightHand = mProfile.gripRightRotates180 ? has180 : !has180;
             const PenGripHand newHand = isRightHand ? PenGripHand::Right : PenGripHand::Left;
-            saveGripHand(newHand);
-            mWindow->setGripHand(newHand);
-            setActiveWindowRotated180(mWindow->isRotated180());
-            JQuick::setCustomEnvBool("IsRightHandMode", isRightHand);
-            mWindow->markDirty();
+            // Avoid rewriting .weston_spin_drm.conf and echoing our own mtime watcher.
+            DeviceHalHub::instance().setGripHand(newHand, /*writeWestonSpinConf=*/false);
             return true;
         }
         return false;
@@ -660,49 +609,16 @@ private:
             return;
         }
 
-        // Query persisted handedness from YSystemInfoModule::Instance()->getScreenFliped() when available (e.g. X7P)
+        // Query persisted handedness via unified StockDalSymbolRegistry (YSystemInfoModule / YSettingManagerModule).
         void *lookupHandle = (exportHandle && exportHandle != reinterpret_cast<void *>(1))
                                  ? exportHandle
-                                 : RTLD_DEFAULT;
-        using SysInfoInstFn = void *(*)();
-        using GetScreenFlipedFn = bool (*)(void *);
-        auto instFn = reinterpret_cast<SysInfoInstFn>(
-            dlsym(lookupHandle, "_ZN7YDALAPI17YSystemInfoModule8InstanceEv"));
-        auto flipFn = reinterpret_cast<GetScreenFlipedFn>(
-            dlsym(lookupHandle, "_ZN7YDALAPI17YSystemInfoModule15getScreenFlipedEv"));
-        if (!instFn || !flipFn) {
-            instFn = reinterpret_cast<SysInfoInstFn>(
-                dlsym(RTLD_DEFAULT, "_ZN7YDALAPI17YSystemInfoModule8InstanceEv"));
-            flipFn = reinterpret_cast<GetScreenFlipedFn>(
-                dlsym(RTLD_DEFAULT, "_ZN7YDALAPI17YSystemInfoModule15getScreenFlipedEv"));
-        }
-        if (instFn && flipFn) {
-            if (void *inst = instFn()) {
-                bool flipped = flipFn(inst);
-                const bool isRightHand = mProfile.gripRightRotates180 ? flipped : !flipped;
-                mWindow->setGripHand(isRightHand ? PenGripHand::Right : PenGripHand::Left);
-                JQuick::setCustomEnvBool("IsRightHandMode", isRightHand);
-                return;
-            }
-        }
-
-        // Fallback for coco_platform (e.g. X5): YSettingManagerModule::instance()->isRightHandMode()
-        auto setMgrInstFn = reinterpret_cast<SysInfoInstFn>(
-            dlsym(lookupHandle, "_ZN11YDALBASEAPI10YSingletonIN7YDALAPI21YSettingManagerModuleEE8instanceEv"));
-        auto isRightFn = reinterpret_cast<GetScreenFlipedFn>(
-            dlsym(lookupHandle, "_ZNK7YDALAPI21YSettingManagerModule15isRightHandModeEv"));
-        if (!setMgrInstFn || !isRightFn) {
-            setMgrInstFn = reinterpret_cast<SysInfoInstFn>(
-                dlsym(RTLD_DEFAULT, "_ZN11YDALBASEAPI10YSingletonIN7YDALAPI21YSettingManagerModuleEE8instanceEv"));
-            isRightFn = reinterpret_cast<GetScreenFlipedFn>(
-                dlsym(RTLD_DEFAULT, "_ZNK7YDALAPI21YSettingManagerModule15isRightHandModeEv"));
-        }
-        if (setMgrInstFn && isRightFn) {
-            if (void *inst = setMgrInstFn()) {
-                bool isRightHand = isRightFn(inst);
-                mWindow->setGripHand(isRightHand ? PenGripHand::Right : PenGripHand::Left);
-                JQuick::setCustomEnvBool("IsRightHandMode", isRightHand);
-            }
+                                 : nullptr;
+        const int persistedRight = stockDalQueryPersistedRightHand(mProfile.gripRightRotates180, lookupHandle);
+        if (persistedRight >= 0) {
+            const bool isRightHand = (persistedRight != 0);
+            DeviceHalHub::instance().setGripHand(
+                isRightHand ? PenGripHand::Right : PenGripHand::Left,
+                /*writeWestonSpinConf=*/false);
         }
     }
 

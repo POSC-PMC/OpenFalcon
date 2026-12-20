@@ -263,6 +263,16 @@
 
 > Host C++ 单测已由 7 套扩充至 **9 套**（新增 `guardrail_rules_test` 与 `hal_input_audio_test`），均由 `make check` 统一门禁驱动。
 
+### Phase 5（原厂系统 Hook、OCR/语音、连接控制与 SubEngine 分片 IPC 重构）—— 已落地完成
+
+| 主题 | 核心交付 | 新增/重构模块与单测 |
+| :--- | :--- | :--- |
+| **256KB 分片 SubEngine IPC** | 在保持 `OfSubEngineShmHeader` (64B) 与 `OfSubEngineMsg` (2048B) 固定布局的前提下，新增 `PayloadChunk` (200) 分片重组器（8 槽位有界）、能力位协商与专用 `InjectTestOcr` (117) / `SyncStockToggle` (118) 操作码（移除 `VoiceControl` `param0 == 99u` 魔数） | `include/openfalcon/subengine_ipc.h` (302)、`src/runtime/subengine_host.h`、`src/flutter_subengine/main.cpp`、`src/stock_sidecar/stock_sidecar_preload.cpp` (5,457) |
+| **零 QuickJS 共享基础设施与 `/stock-diag`** | 抽取统一 GOT/PLT 补丁器（含 `PT_GNU_RELRO` 按页恢复）、RFC 8259 轻量 JSON 解析器（深度上限 64、`\uXXXX` 与代理对）与原厂 DAL 符号层（尾部 `PROT_NONE` 守卫页替代裸 `calloc(64/256)`、`screenOnOff` 返回类型修正、`OPENFALCON_STOCK_ASR_APP_KEY`/`SECRET` 环境变量覆盖）；新增 `miniapp_cli stock-diag` / `/stock-diag` | `include/openfalcon/elf_got_patcher.h` (41)、`src/platform/elf_got_patcher.cpp` (261)、`include/openfalcon/mini_json.h` (55)、`src/platform/mini_json.cpp` (423)、`include/openfalcon/stock_dal_symbols.h` (55)、`src/platform/stock_dal_symbols.cpp` (329)、`src/runtime/vhal_elf_patcher.cpp` (189)、`src/runtime/aid_client.cpp` (202)、`src/platform/stock_ocr_voice.cpp` (1,267) |
+| **HAL 连接控制、真实 BT/耳机 JSAPI 与原厂 AI 桥接** | `wifi` JSAPI 迁移至 `DeviceHalHub`（消除 `system("wpa_cli")`、1600ms 阻塞休眠与 detached 线程，增加 Buildroot DHCP 回退）；`bluetooth`/`headSetInfo` 替换为真实 HAL 模块；无 `ai.sock` 时 `asr`/`ocr`/`ai` 自动桥接原厂 Hook（返回 `"backend":"stock"`）；将 X7P 握持反转一次性迁移收敛为 `PlatformQuirks::migrateInvertedGripHandOnce` 并消除 `.weston_spin_drm.conf` mtime 回声；新增 `normalizeStockSettingsPage` 与统一 `getSystemSnapshot` | `src/hal/device_hal.cpp` (467)、`src/hal/hal_connectivity.cpp` (869)、`src/platform/stock_platform.cpp` (669)、`src/jsapi/system_jsapis.cpp` (7,398)、`src/runtime/main.cpp` (10,416)、`profiles/youdao-x7pro-stock.json`、`src/platform/stock_integration_test.cpp` (297) |
+
+> Host C++ 单测已进一步扩充至 **10 套**（新增 `stock_integration_test`），均由 `scripts/check-all.sh` / `make check` 统一门禁驱动；全部 4 个原厂目标的 `libof_stock_sidecar.so` 均已通过 `readelf -Ws` 验证零 `JS_`/`JQuick` 未定义符号。
+
 ### 后续演进建议（按需渐进）
 当后续业务需要改动对应子系统时，再顺势继续拆分：
 - `main.cpp` 中的 `RuntimeHost`（`debug_http_server`、`panel_slide_controller`、`stock_sidecar_manager`、`session_manager`）；

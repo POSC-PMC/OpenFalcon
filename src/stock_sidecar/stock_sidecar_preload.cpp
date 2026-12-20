@@ -15,6 +15,7 @@ using openfalcon::kGuardProtectCoreDaemons;
 using openfalcon::kGuardProtectDisplayHijack;
 using openfalcon::kGuardProtectInputGrab;
 using openfalcon::kGuardProtectSystemFs;
+#include "openfalcon/stock_dal_symbols.h"
 #include "openfalcon/stock_ocr_voice.h"
 #include "openfalcon/posix_path_utils.h"
 
@@ -934,17 +935,10 @@ void sendHostMsg(openfalcon::OfSubMsgType type,
                  const std::string &appId = {},
                  const std::string &text = {}) {
     if (g_ipcFd < 0) return;
-    openfalcon::OfSubEngineMsg msg{};
-    msg.type = static_cast<uint32_t>(type);
-    msg.param0 = p0;
-    msg.param1 = p1;
-    if (!appId.empty()) {
-        std::snprintf(msg.appId, sizeof(msg.appId), "%s", appId.c_str());
-    }
-    if (!text.empty()) {
-        std::snprintf(msg.text, sizeof(msg.text), "%s", text.c_str());
-    }
-    (void)::send(g_ipcFd, &msg, sizeof(msg), MSG_DONTWAIT | MSG_NOSIGNAL);
+    static std::mutex sHostSendMtx;
+    std::lock_guard<std::mutex> lk(sHostSendMtx);
+    (void)openfalcon::sendOfSubEngineTextMsg(
+        g_ipcFd, type, p0, p1, appId, text, /*peerSupportsChunking=*/true);
 }
 
 void presentVirtualDrmFbToHostShm(uint32_t fbId);
@@ -1112,7 +1106,7 @@ void compositeAndPresentLocked(SidecarCompositorState &comp, bool notifyHost) {
     g_curSlot = nextSlot;
     __atomic_store_n(&g_hdr->uiReadySlot, static_cast<uint32_t>(nextSlot), __ATOMIC_RELEASE);
     const uint32_t seq = __atomic_add_fetch(&g_hdr->uiFrameSeq, 1u, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&g_hdr->bootDone, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_hdr->bootDone, 1u | openfalcon::kOfSubBootCapChunkedIpc, __ATOMIC_RELEASE);
     if (notifyHost) {
         sendHostMsg(openfalcon::OfSubMsgType::FramePresented, seq, static_cast<uint32_t>(nextSlot));
     }
@@ -2654,6 +2648,7 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
             return 0;
         }
     }
+    static openfalcon::OfSubIpcChunkAssembler sAssembler;
     for (;;) {
         openfalcon::OfSubEngineMsg msg{};
         ssize_t n = ::recv(fd, &msg, sizeof(msg), MSG_DONTWAIT);
@@ -2664,6 +2659,10 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
             break;
         }
         if (static_cast<size_t>(n) < sizeof(msg)) continue;
+        std::string fullText;
+        if (!sAssembler.consume(msg, fullText)) {
+            continue;
+        }
 
         const auto mtype = static_cast<openfalcon::OfSubMsgType>(msg.type);
         switch (mtype) {
@@ -2673,7 +2672,7 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
 
             case openfalcon::OfSubMsgType::LaunchStockApp: {
                 std::string targetApp(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
-                std::string targetPage(msg.text, strnlen(msg.text, sizeof(msg.text)));
+                std::string targetPage = fullText;
                 if (targetPage.empty()) targetPage = "index";
                 {
                     auto &gs = guardState();
@@ -2726,7 +2725,7 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
             }
 
             case openfalcon::OfSubMsgType::SetGuardrailPolicy: {
-                std::string jsonTxt(msg.text, strnlen(msg.text, sizeof(msg.text)));
+                std::string jsonTxt = std::move(fullText);
                 std::unordered_set<std::string> presets;
                 std::unordered_set<std::string> ofApps;
                 std::unordered_map<std::string, int> overrides;
@@ -2762,18 +2761,21 @@ int onHostIpcReadable(int fd, uint32_t mask, void * /*data*/) {
             }
 
             case openfalcon::OfSubMsgType::VoiceControl:
-                if (msg.param0 == 99u) {
-                    std::string synText(msg.text, strnlen(msg.text, sizeof(msg.text)));
-                    openfalcon::StockOcrVoiceBridge::instance().injectSyntheticOcrForTest(synText);
-                } else {
-                    openfalcon::StockOcrVoiceBridge::instance().controlVoice(
-                        static_cast<openfalcon::StockVoiceAction>(msg.param0));
-                }
+                openfalcon::StockOcrVoiceBridge::instance().controlVoice(
+                    static_cast<openfalcon::StockVoiceAction>(msg.param0));
+                break;
+
+            case openfalcon::OfSubMsgType::InjectTestOcr:
+                openfalcon::StockOcrVoiceBridge::instance().injectSyntheticOcrForTest(fullText);
+                break;
+
+            case openfalcon::OfSubMsgType::SyncStockToggle:
+                (void)openfalcon::stockDalNotifyConnectivityToggle(msg.param0 != 0u, msg.param1 != 0u);
                 break;
 
             case openfalcon::OfSubMsgType::SetAudioRoute: {
                 std::string btMac(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
-                std::string devName(msg.text, strnlen(msg.text, sizeof(msg.text)));
+                std::string devName = std::move(fullText);
                 (void)openfalcon::StockOcrVoiceBridge::instance().selectStockAudioOutput(
                     static_cast<int>(msg.param0), btMac, devName);
                 break;

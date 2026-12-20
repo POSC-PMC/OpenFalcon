@@ -111,6 +111,7 @@ public:
         }
 
         mKind = cand.kind;
+        mPeerSupportsChunkedIpc = false;
         mDom = domBridge;
         mAppId = appId;
         mLogicalW = logicalW;
@@ -659,6 +660,7 @@ public:
         }
 
         mKind = SubEngineKind::StockFalcon;
+        mPeerSupportsChunkedIpc = true;
         mDom = nullptr;
         mAppId = "stock-falcon";
         mLogicalW = logicalW;
@@ -981,25 +983,32 @@ public:
                             bool allowStockHome,
                             uint32_t policyBits = 0) {
         if (mIpcFd < 0 || mExited || appId.empty()) return false;
-        openfalcon::OfSubEngineMsg msg{};
-        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::LaunchStockApp);
-        msg.param0 = allowStockHome ? 1u : 0u;
-        msg.param1 = policyBits;
-        std::snprintf(msg.appId, sizeof(msg.appId), "%s", appId.c_str());
-        std::snprintf(msg.text, sizeof(msg.text), "%s", page.empty() ? "index" : page.c_str());
-        return ::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(msg));
+        const bool canChunk = mPeerSupportsChunkedIpc ||
+                              (mHdr && (__atomic_load_n(&mHdr->bootDone, __ATOMIC_ACQUIRE) &
+                                        openfalcon::kOfSubBootCapChunkedIpc) != 0);
+        return openfalcon::sendOfSubEngineTextMsg(
+            mIpcFd,
+            openfalcon::OfSubMsgType::LaunchStockApp,
+            allowStockHome ? 1u : 0u,
+            policyBits,
+            appId,
+            page.empty() ? std::string("index") : page,
+            canChunk);
     }
 
     bool sendSetGuardrailPolicy(uint32_t globalMode, uint32_t categoryFlags, const std::string &jsonTable) {
         if (mIpcFd < 0 || mExited) return false;
-        openfalcon::OfSubEngineMsg msg{};
-        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::SetGuardrailPolicy);
-        msg.param0 = globalMode;
-        msg.param1 = categoryFlags;
-        if (!jsonTable.empty()) {
-            std::snprintf(msg.text, sizeof(msg.text), "%s", jsonTable.c_str());
-        }
-        return ::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(msg));
+        const bool canChunk = mPeerSupportsChunkedIpc ||
+                              (mHdr && (__atomic_load_n(&mHdr->bootDone, __ATOMIC_ACQUIRE) &
+                                        openfalcon::kOfSubBootCapChunkedIpc) != 0);
+        return openfalcon::sendOfSubEngineTextMsg(
+            mIpcFd,
+            openfalcon::OfSubMsgType::SetGuardrailPolicy,
+            globalMode,
+            categoryFlags,
+            {},
+            jsonTable,
+            canChunk);
     }
 
     bool sendCloseStockApp(const std::string &appId, bool force) {
@@ -1182,31 +1191,47 @@ public:
 
     void sendImeResult(const std::string &uuid, const std::string &text, bool confirmed) {
         if (mIpcFd < 0 || mExited) return;
-        openfalcon::OfSubEngineMsg msg{};
-        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::ImeResult);
-        msg.param0 = confirmed ? 1u : 0u;
-        std::snprintf(msg.appId, sizeof(msg.appId), "%s", uuid.c_str());
-        std::snprintf(msg.text, sizeof(msg.text), "%s", text.c_str());
-        (void)::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL);
+        const bool canChunk = mPeerSupportsChunkedIpc ||
+                              (mHdr && (__atomic_load_n(&mHdr->bootDone, __ATOMIC_ACQUIRE) &
+                                        openfalcon::kOfSubBootCapChunkedIpc) != 0);
+        (void)openfalcon::sendOfSubEngineTextMsg(
+            mIpcFd,
+            openfalcon::OfSubMsgType::ImeResult,
+            confirmed ? 1u : 0u,
+            0u,
+            uuid,
+            text,
+            canChunk);
     }
 
     void sendChannelRpcResp(uint32_t reqId, bool ok, const std::string &payloadJson) {
         if (mIpcFd < 0 || mExited) return;
-        openfalcon::OfSubEngineMsg msg{};
-        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::ChannelRpcResp);
-        msg.param0 = reqId;
-        msg.param1 = ok ? 1u : 0u;
-        std::snprintf(msg.text, sizeof(msg.text), "%s", payloadJson.c_str());
-        (void)::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL);
+        const bool canChunk = mPeerSupportsChunkedIpc ||
+                              (mHdr && (__atomic_load_n(&mHdr->bootDone, __ATOMIC_ACQUIRE) &
+                                        openfalcon::kOfSubBootCapChunkedIpc) != 0);
+        (void)openfalcon::sendOfSubEngineTextMsg(
+            mIpcFd,
+            openfalcon::OfSubMsgType::ChannelRpcResp,
+            reqId,
+            ok ? 1u : 0u,
+            {},
+            payloadJson,
+            canChunk);
     }
 
     void sendAidEvent(const std::string &evType, const std::string &rawJson) {
         if (mIpcFd < 0 || mExited) return;
-        openfalcon::OfSubEngineMsg msg{};
-        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::AidEvent);
-        std::snprintf(msg.appId, sizeof(msg.appId), "%s", evType.c_str());
-        std::snprintf(msg.text, sizeof(msg.text), "%s", rawJson.c_str());
-        (void)::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL);
+        const bool canChunk = mPeerSupportsChunkedIpc ||
+                              (mHdr && (__atomic_load_n(&mHdr->bootDone, __ATOMIC_ACQUIRE) &
+                                        openfalcon::kOfSubBootCapChunkedIpc) != 0);
+        (void)openfalcon::sendOfSubEngineTextMsg(
+            mIpcFd,
+            openfalcon::OfSubMsgType::AidEvent,
+            0u,
+            0u,
+            evType,
+            rawJson,
+            canChunk);
     }
 
     void sendSetImeCapture(bool active) {
@@ -1219,12 +1244,40 @@ public:
 
     void sendVoiceControl(uint32_t action, const std::string &text = "") {
         if (mIpcFd < 0 || mExited) return;
+        const bool canChunk = mPeerSupportsChunkedIpc ||
+                              (mHdr && (__atomic_load_n(&mHdr->bootDone, __ATOMIC_ACQUIRE) &
+                                        openfalcon::kOfSubBootCapChunkedIpc) != 0);
+        (void)openfalcon::sendOfSubEngineTextMsg(
+            mIpcFd,
+            openfalcon::OfSubMsgType::VoiceControl,
+            action,
+            0u,
+            {},
+            text,
+            canChunk);
+    }
+
+    void sendInjectTestOcr(const std::string &text) {
+        if (mIpcFd < 0 || mExited) return;
+        const bool canChunk = mPeerSupportsChunkedIpc ||
+                              (mHdr && (__atomic_load_n(&mHdr->bootDone, __ATOMIC_ACQUIRE) &
+                                        openfalcon::kOfSubBootCapChunkedIpc) != 0);
+        (void)openfalcon::sendOfSubEngineTextMsg(
+            mIpcFd,
+            openfalcon::OfSubMsgType::InjectTestOcr,
+            0u,
+            0u,
+            {},
+            text,
+            canChunk);
+    }
+
+    void sendSyncStockToggle(bool isBluetooth, bool enabled) {
+        if (mIpcFd < 0 || mExited) return;
         openfalcon::OfSubEngineMsg msg{};
-        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::VoiceControl);
-        msg.param0 = action;
-        if (!text.empty()) {
-            std::snprintf(msg.text, sizeof(msg.text), "%s", text.c_str());
-        }
+        msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::SyncStockToggle);
+        msg.param0 = isBluetooth ? 1u : 0u;
+        msg.param1 = enabled ? 1u : 0u;
         (void)::send(mIpcFd, &msg, sizeof(msg), MSG_NOSIGNAL);
     }
 
@@ -1285,6 +1338,10 @@ public:
                 break;
             }
             if (static_cast<size_t>(n) < sizeof(openfalcon::OfSubEngineMsg)) continue;
+            std::string fullText;
+            if (!mIpcAssembler.consume(msg, fullText)) {
+                continue;
+            }
             switch (static_cast<openfalcon::OfSubMsgType>(msg.type)) {
                 case openfalcon::OfSubMsgType::FramePresented:
                     mLastFrameSeq = msg.param0;
@@ -1293,21 +1350,20 @@ public:
                     outDirty = true;
                     break;
                 case openfalcon::OfSubMsgType::ToastRequest:
-                    outToast = std::string(msg.text, strnlen(msg.text, sizeof(msg.text)));
+                    outToast = std::move(fullText);
                     break;
                 case openfalcon::OfSubMsgType::NavRequest:
                     outNavRequested = true;
                     outNavForceClose = (msg.param0 != 0);
                     outNavAppId = std::string(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
-                    outNavPage = std::string(msg.text, strnlen(msg.text, sizeof(msg.text)));
+                    outNavPage = std::move(fullText);
                     mRequestedNavExit = (outNavForceClose || outNavAppId.empty());
                     break;
                 case openfalcon::OfSubMsgType::ImeOpenRequest: {
-                    std::string payload(msg.text, strnlen(msg.text, sizeof(msg.text)));
                     ImeOpenReq req;
                     req.uuid = std::string(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
-                    req.text = jsonExtractFieldStr(payload, "text");
-                    req.placeholder = jsonExtractFieldStr(payload, "placeholder");
+                    req.text = jsonExtractFieldStr(fullText, "text");
+                    req.placeholder = jsonExtractFieldStr(fullText, "placeholder");
                     req.maxLen = std::max(1, static_cast<int>(msg.param0));
                     req.initialPage = static_cast<int>(msg.param1);
                     mHasActiveTextClient = true;
@@ -1325,22 +1381,24 @@ public:
                     break;
                 }
                 case openfalcon::OfSubMsgType::ChannelRpcReq: {
+                    if ((msg.param1 & openfalcon::kOfSubReqCapChunkedIpc) != 0) {
+                        mPeerSupportsChunkedIpc = true;
+                    }
                     ChannelRpcReqItem item;
                     item.reqId = msg.param0;
                     item.method = std::string(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
-                    item.argsJson = std::string(msg.text, strnlen(msg.text, sizeof(msg.text)));
+                    item.argsJson = std::move(fullText);
                     mPendingRpcs.push_back(std::move(item));
                     break;
                 }
                 case openfalcon::OfSubMsgType::AidEvent: {
                     std::string evType(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
-                    std::string rawJson(msg.text, strnlen(msg.text, sizeof(msg.text)));
-                    mPendingAidEvents.emplace_back(std::move(evType), std::move(rawJson));
+                    mPendingAidEvents.emplace_back(std::move(evType), std::move(fullText));
                     break;
                 }
                 case openfalcon::OfSubMsgType::GuardrailEvent: {
                     std::string evApp(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
-                    std::string raw(msg.text, strnlen(msg.text, sizeof(msg.text)));
+                    const std::string &raw = fullText;
                     size_t p1 = raw.find('|');
                     size_t p2 = (p1 != std::string::npos) ? raw.find('|', p1 + 1) : std::string::npos;
                     size_t p3 = (p2 != std::string::npos) ? raw.find('|', p2 + 1) : std::string::npos;
@@ -1459,6 +1517,8 @@ private:
     std::vector<ImeCloseReq> mPendingImeCloses;
     std::vector<ChannelRpcReqItem> mPendingRpcs;
     std::vector<std::pair<std::string, std::string>> mPendingAidEvents;
+    openfalcon::OfSubIpcChunkAssembler mIpcAssembler;
+    bool mPeerSupportsChunkedIpc = false;
 };
 
 } // namespace openfalcon::runtime_internal

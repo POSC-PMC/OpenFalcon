@@ -929,7 +929,7 @@ private:
     void markBootFailed() {
         if (mHdr) {
             __atomic_store_n(&mHdr->bootFailed, 1u, __ATOMIC_RELEASE);
-            __atomic_store_n(&mHdr->bootDone, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&mHdr->bootDone, 1u | openfalcon::kOfSubBootCapChunkedIpc, __ATOMIC_RELEASE);
         }
     }
 
@@ -1456,7 +1456,7 @@ private:
         mCurSlot = nextSlot;
         __atomic_store_n(&mHdr->uiReadySlot, static_cast<uint32_t>(nextSlot), __ATOMIC_RELEASE);
         uint32_t seq = __atomic_add_fetch(&mHdr->uiFrameSeq, 1u, __ATOMIC_RELEASE);
-        __atomic_store_n(&mHdr->bootDone, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&mHdr->bootDone, 1u | openfalcon::kOfSubBootCapChunkedIpc, __ATOMIC_RELEASE);
 
         openfalcon::OfSubEngineMsg msg{};
         msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::FramePresented);
@@ -1488,7 +1488,7 @@ private:
         mCurSlot = nextSlot;
         __atomic_store_n(&mHdr->uiReadySlot, static_cast<uint32_t>(nextSlot), __ATOMIC_RELEASE);
         uint32_t seq = __atomic_add_fetch(&mHdr->uiFrameSeq, 1u, __ATOMIC_RELEASE);
-        __atomic_store_n(&mHdr->bootDone, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&mHdr->bootDone, 1u | openfalcon::kOfSubBootCapChunkedIpc, __ATOMIC_RELEASE);
 
         openfalcon::OfSubEngineMsg msg{};
         msg.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::FramePresented);
@@ -1638,12 +1638,19 @@ private:
                 // remains valid until SendPlatformMessageResponse is called on it.
                 mPendingRpcs[reqId] = msg->response_handle;
             }
-            openfalcon::OfSubEngineMsg req{};
-            req.type = static_cast<uint32_t>(openfalcon::OfSubMsgType::ChannelRpcReq);
-            req.param0 = reqId;
-            std::snprintf(req.appId, sizeof(req.appId), "%s", method.c_str());
-            std::snprintf(req.text, sizeof(req.text), "%s", argsRaw.c_str());
-            if (!sendIpcMsg(req)) {
+            bool sent = false;
+            {
+                std::lock_guard<std::mutex> lk(mIpcSendMutex);
+                sent = openfalcon::sendOfSubEngineTextMsg(
+                    mIpcFd,
+                    openfalcon::OfSubMsgType::ChannelRpcReq,
+                    reqId,
+                    openfalcon::kOfSubReqCapChunkedIpc,
+                    method,
+                    argsRaw,
+                    /*peerSupportsChunking=*/true);
+            }
+            if (!sent) {
                 auto it = mPendingRpcs.find(reqId);
                 if (it != mPendingRpcs.end()) {
                     mProcs.SendPlatformMessageResponse(
@@ -1804,6 +1811,10 @@ private:
                 break;
             }
             if (static_cast<size_t>(n) < sizeof(openfalcon::OfSubEngineMsg)) continue;
+            std::string fullText;
+            if (!mIpcAssembler.consume(msg, fullText)) {
+                continue;
+            }
             switch (static_cast<openfalcon::OfSubMsgType>(msg.type)) {
                 case openfalcon::OfSubMsgType::TouchEvent:
                     handleTouch(msg.param0, msg.param1, msg.x, msg.y);
@@ -1834,7 +1845,7 @@ private:
                 case openfalcon::OfSubMsgType::ImeResult: {
                     bool confirmed = (msg.param0 != 0);
                     if (confirmed && mTextClientId > 0) {
-                        std::string committed(msg.text, strnlen(msg.text, sizeof(msg.text)));
+                        std::string committed = std::move(fullText);
                         mEditingText = committed;
                         int u16Len = utf16LengthOfUtf8(committed);
                         std::string updatePayload =
@@ -1857,7 +1868,7 @@ private:
                     auto it = mPendingRpcs.find(msg.param0);
                     if (it != mPendingRpcs.end()) {
                         bool ok = (msg.param1 != 0);
-                        std::string payload(msg.text, strnlen(msg.text, sizeof(msg.text)));
+                        std::string payload = std::move(fullText);
                         if (payload.empty()) payload = ok ? "null" : "\"error\"";
                         std::string env = ok ? ("[" + payload + "]")
                                              : ("[\"rpc_error\"," + payload + ",null]");
@@ -1870,7 +1881,7 @@ private:
                 }
                 case openfalcon::OfSubMsgType::AidEvent: {
                     std::string evType(msg.appId, strnlen(msg.appId, sizeof(msg.appId)));
-                    std::string rawJson(msg.text, strnlen(msg.text, sizeof(msg.text)));
+                    std::string rawJson = std::move(fullText);
                     if (rawJson.empty()) rawJson = "{}";
                     if ((evType == "scan_result" || evType == "asr_result") && mTextClientId > 0) {
                         const bool ok = (rawJson.find("\"ok\":true") != std::string::npos ||
@@ -2028,6 +2039,7 @@ private:
     uint8_t *mUiShmMap = nullptr;
     size_t mUiShmSize = 0;
     openfalcon::OfSubEngineShmHeader *mHdr = nullptr;
+    openfalcon::OfSubIpcChunkAssembler mIpcAssembler;
     int mWidth = 0;
     int mHeight = 0;
     int mStride = 0;

@@ -362,29 +362,41 @@ PenGripHand DeviceHalHub::getGripHand() const {
     return queryGripHand();
 }
 
-bool DeviceHalHub::setGripHand(PenGripHand hand) {
+bool DeviceHalHub::setGripHand(PenGripHand hand, bool writeWestonSpinConf) {
     HalWindowBridge winBridge;
     RuntimePlatformProfile profCopy;
+    GripHandChangedCallback gripCb;
     bool supportsLeft = true;
     {
         std::lock_guard<std::mutex> lk(mMutex);
         winBridge = mWindowBridge;
         profCopy = mProfile;
+        gripCb = mGripHandChangedCb;
         supportsLeft = mProfile.supportsLeftHandMode;
     }
     if (!supportsLeft) hand = PenGripHand::Right;
     saveGripHand(hand);
-    syncWestonSpinConf(hand, profCopy, /*forceCreate=*/profCopy.quirks.westonHandlesSpinRotation);
+    if (writeWestonSpinConf) {
+        syncWestonSpinConf(hand, profCopy, /*forceCreate=*/profCopy.quirks.westonHandlesSpinRotation);
+    }
     if (winBridge.setGripHand) {
         winBridge.setGripHand(hand);
     }
+    bool rotated180 = false;
     if (winBridge.isRotated180) {
-        setActiveWindowRotated180(winBridge.isRotated180());
+        rotated180 = winBridge.isRotated180();
+        setActiveWindowRotated180(rotated180);
+    } else {
+        rotated180 = (gripHandScreenRotationDeg(hand, profCopy.gripRightRotates180, supportsLeft) != 0);
     }
     if (winBridge.markDirty) {
         winBridge.markDirty();
     }
     JQuick::setCustomEnvBool("IsRightHandMode", hand == PenGripHand::Right);
+    if (gripCb) {
+        const int rotDeg = gripHandScreenRotationDeg(hand, profCopy.gripRightRotates180, supportsLeft);
+        gripCb(hand, rotDeg, rotated180);
+    }
     return true;
 }
 
@@ -396,6 +408,11 @@ void DeviceHalHub::setRouteChangedCallback(RouteChangedCallback cb) {
 void DeviceHalHub::setStockRouteSyncCallback(StockRouteSyncCallback cb) {
     std::lock_guard<std::mutex> lk(mMutex);
     mStockRouteSyncCb = std::move(cb);
+}
+
+void DeviceHalHub::setGripHandChangedCallback(GripHandChangedCallback cb) {
+    std::lock_guard<std::mutex> lk(mMutex);
+    mGripHandChangedCb = std::move(cb);
 }
 
 void DeviceHalHub::setWifiToggleHook(ConnectivityToggleHook hook) {

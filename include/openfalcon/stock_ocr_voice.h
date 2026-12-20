@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "openfalcon/stock_dal_symbols.h"
+
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -39,6 +41,8 @@ public:
     void controlVoice(StockVoiceAction action);
     bool isVoiceRecording() const;
     bool isOcrCaptureBusy() const;
+    bool hasOfflineAsrModel() const;
+    StockOcrVoiceDiagSnapshot getDiagSnapshot() const;
 
     // Periodic timer tick. Returns ms until next required wakeup, or -1 when idle.
     int64_t tick(int64_t nowMs);

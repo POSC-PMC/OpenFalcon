@@ -491,6 +491,7 @@ bool applyDeviceProfileJsonText(const std::string &txt,
         qBool("enableStockEdgeGestures", prof.quirks.enableStockEdgeGestures);
         qBool("westonHandlesSpinRotation", prof.quirks.westonHandlesSpinRotation);
         qBool("useStockFalconSidecar", prof.quirks.useStockFalconSidecar);
+        qBool("migrateInvertedGripHandOnce", prof.quirks.migrateInvertedGripHandOnce);
     }
 
     const JQuick::Json &hal = j["hal"];
@@ -816,7 +817,8 @@ std::string exportEffectiveProfileDiagJson(const RuntimePlatformProfile &prof) {
     out += ",\"quirks\":{\"readOnlyStockFs\":" + std::string(prof.quirks.readOnlyStockFs ? "true" : "false") +
            ",\"useStockFalconSidecar\":" + std::string(prof.quirks.useStockFalconSidecar ? "true" : "false") +
            ",\"westonHandlesSpinRotation\":" + std::string(prof.quirks.westonHandlesSpinRotation ? "true" : "false") +
-           ",\"filterSyntheticKeepAwakeTap\":" + std::string(prof.quirks.filterSyntheticKeepAwakeTap ? "true" : "false") + "}";
+           ",\"filterSyntheticKeepAwakeTap\":" + std::string(prof.quirks.filterSyntheticKeepAwakeTap ? "true" : "false") +
+           ",\"migrateInvertedGripHandOnce\":" + std::string(prof.quirks.migrateInvertedGripHandOnce ? "true" : "false") + "}";
     out += ",\"resolutionTrace\":[";
     for (size_t i = 0; i < prof.resolutionTrace.size(); ++i) {
         if (i > 0) out += ",";

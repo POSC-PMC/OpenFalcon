@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/aid_client.h"
+#include "openfalcon/mini_json.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -13,47 +14,6 @@
 namespace openfalcon {
 
 namespace {
-
-std::string extractQuickJsonStr(const std::string &json, const std::string &key) {
-    std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos) return {};
-    size_t col = json.find(':', pos + needle.size());
-    if (col == std::string::npos) return {};
-    size_t q = col + 1;
-    while (q < json.size() && (json[q] == ' ' || json[q] == '\t')) ++q;
-    if (q >= json.size() || json[q] != '"') return {};
-    ++q;
-    std::string out;
-    while (q < json.size()) {
-        char c = json[q++];
-        if (c == '\\' && q < json.size()) {
-            char n = json[q++];
-            if (n == 'n') out.push_back('\n');
-            else if (n == 'r') out.push_back('\r');
-            else if (n == 't') out.push_back('\t');
-            else out.push_back(n);
-        } else if (c == '"') {
-            break;
-        } else {
-            out.push_back(c);
-        }
-    }
-    return out;
-}
-
-bool extractQuickJsonBool(const std::string &json, const std::string &key, bool defVal) {
-    std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos) return defVal;
-    size_t col = json.find(':', pos + needle.size());
-    if (col == std::string::npos) return defVal;
-    size_t v = col + 1;
-    while (v < json.size() && (json[v] == ' ' || json[v] == '\t')) ++v;
-    if (json.compare(v, 4, "true") == 0) return true;
-    if (json.compare(v, 5, "false") == 0) return false;
-    return defVal;
-}
 
 int openUnixSock(const std::string &path, int timeoutMs) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -213,9 +173,13 @@ void AidClient::watchLoop() {
                 while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
                 if (line.empty()) continue;
 
-                std::string ev = extractQuickJsonStr(line, "event");
+                mini_json::Value parsed;
+                if (!mini_json::parse(line, parsed) || !parsed.isObject()) {
+                    continue;
+                }
+                std::string ev = parsed.getString("event");
                 if (ev == "hello") {
-                    mVoiceRecording.store(extractQuickJsonBool(line, "recording", false));
+                    mVoiceRecording.store(parsed.getBool("recording", false));
                 } else if (ev == "asr_start") {
                     mVoiceRecording.store(true);
                 } else if (ev == "asr_stop" || ev == "asr_cancel" || ev == "asr_result") {

@@ -12,6 +12,7 @@
 #include "openfalcon/intent_broker.h"
 #include "openfalcon/media_session.h"
 #include "openfalcon/notification_center.h"
+#include "openfalcon/aid_client.h"
 #include "openfalcon/pkg_manager.h"
 #include "openfalcon/platform_backend.h"
 #include "openfalcon/platform_config.h"
@@ -20,6 +21,7 @@
 #include "openfalcon/shm_proxy_display.h"
 #endif
 #if defined(OF_PLATFORM_YOUDAO_STOCK)
+#include "openfalcon/stock_dal_symbols.h"
 #include "openfalcon/stock_ocr_voice.h"
 #endif
 #include "openfalcon/subengine_ipc.h"
@@ -749,6 +751,42 @@ public:
                 });
             });
 #endif
+            hal.setGripHandChangedCallback([this](openfalcon::PenGripHand, int, bool rotated180) {
+#if !defined(OF_DISPLAY_SHM_PROXY)
+                postMainCallback([this, rotated180]() {
+                    if (mSession && mSession->subEngine) {
+                        mSession->subEngine->syncRotate180(rotated180);
+                    }
+                    if (mStockSidecar && mStockSidecar->checkAlive()) {
+                        mStockSidecar->syncRotate180(rotated180);
+                    }
+                    mWindow.markDirty();
+                });
+#else
+                (void)rotated180;
+                postMainCallback([this]() { mWindow.markDirty(); });
+#endif
+            });
+            hal.setWifiToggleHook([this](bool enable) -> bool {
+#if !defined(OF_DISPLAY_SHM_PROXY) && defined(OF_PLATFORM_YOUDAO_STOCK)
+                if (mProfile.quirks.useStockFalconSidecar && mStockSidecar && mStockSidecar->checkAlive()) {
+                    mStockSidecar->sendSyncStockToggle(/*isBluetooth=*/false, enable);
+                }
+#else
+                (void)enable;
+#endif
+                return false; // Always proceed with DeviceHalHub hardware toggle
+            });
+            hal.setBluetoothToggleHook([this](bool enable) -> bool {
+#if !defined(OF_DISPLAY_SHM_PROXY) && defined(OF_PLATFORM_YOUDAO_STOCK)
+                if (mProfile.quirks.useStockFalconSidecar && mStockSidecar && mStockSidecar->checkAlive()) {
+                    mStockSidecar->sendSyncStockToggle(/*isBluetooth=*/true, enable);
+                }
+#else
+                (void)enable;
+#endif
+                return false; // Always proceed with DeviceHalHub hardware toggle
+            });
             hal.setRouteChangedCallback([this](const openfalcon::AudioRouteState &prev,
                                                const openfalcon::AudioRouteState &curr,
                                                bool hardwareDisconnect) {
@@ -3807,7 +3845,7 @@ private:
             return checkCallerShellPermission(callerAppId, perm, apiName);
         };
         hooks.openStockSettings = [this](const std::string &page) {
-            std::string normPage = (page.empty() || page == "index") ? std::string("index?explicit=1") : page;
+            std::string normPage = openfalcon::normalizeStockSettingsPage(page);
             postMainCallback([this, normPage]() {
                 std::string sid = resolveStockSettingsAppId();
                 if (!sid.empty()) {
@@ -3815,6 +3853,15 @@ private:
                 }
             });
             return true;
+        };
+        hooks.controlStockVoice = [this](uint32_t action, std::string &outJson) {
+            return controlStockVoiceFromHost(action, outJson);
+        };
+        hooks.queryStockAiStatus = [this](std::string &outJson) {
+            return queryStockAiStatusFromHost(outJson);
+        };
+        hooks.buildSystemSnapshotJson = [this]() {
+            return buildUnifiedSystemSnapshotJson();
         };
         hooks.isStockSidecarAvailable = [this]() {
             return !mIsSubEngine && mProfile.quirks.useStockFalconSidecar;
@@ -5077,6 +5124,133 @@ private:
         }
     }
 
+    bool controlStockVoiceFromHost(uint32_t action, std::string &outJson) {
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+        if (action > 3u) {
+            outJson = "{\"ok\":false,\"error\":\"invalid voice action\"}";
+            return false;
+        }
+        if (mProfile.quirks.useStockFalconSidecar) {
+            postMainCallback([this, action]() {
+                if (ensureStockSidecarAlive(/*waitFirstFrame=*/false) && mStockSidecar) {
+                    mStockSidecar->sendVoiceControl(action);
+                }
+                mWindow.setImeVoiceState(action == 1u, action == 2u);
+            });
+        } else {
+            postMainCallback([this, action]() {
+                openfalcon::StockOcrVoiceBridge::instance().controlVoice(
+                    static_cast<openfalcon::StockVoiceAction>(action));
+                mWindow.setImeVoiceState(
+                    openfalcon::StockOcrVoiceBridge::instance().isVoiceRecording(), false);
+            });
+        }
+        outJson = "{\"ok\":true,\"backend\":\"stock\"}";
+        return true;
+#else
+        (void)action;
+        (void)outJson;
+        return false;
+#endif
+    }
+
+    bool queryStockAiStatusFromHost(std::string &outJson) {
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+        const bool sidecarMode = mProfile.quirks.useStockFalconSidecar;
+        const bool offlineModel = openfalcon::StockOcrVoiceBridge::instance().hasOfflineAsrModel();
+        outJson = std::string("{\"ok\":true,\"backend\":\"stock\",\"asrAvailable\":true,"
+                              "\"ocrHardwareScan\":true,\"sidecarMode\":") +
+                  (sidecarMode ? "true" : "false") +
+                  ",\"offlineAsrModel\":" + (offlineModel ? "true" : "false") + "}";
+        return true;
+#else
+        (void)outJson;
+        return false;
+#endif
+    }
+
+    std::string buildUnifiedSystemSnapshotJson() {
+        auto &hal = openfalcon::DeviceHalHub::instance();
+        const auto bat = hal.getBatteryStatus();
+        const auto wifi = hal.getWifiSummary(false);
+        const auto bt = hal.getBluetoothSummary(false);
+        const auto route = hal.currentAudioRoute();
+        const auto ms = openfalcon::MediaSessionManager::instance().currentSession();
+        const auto sc = buildShellConfigSnapshot();
+        const auto gPol = openfalcon::getRuntimeGuardrailPolicy();
+        const auto gStats = openfalcon::getGuardrailStats();
+        const openfalcon::PenGripHand grip = hal.getGripHand();
+        const int curRot = openfalcon::gripHandScreenRotationDeg(
+            grip, mProfile.gripRightRotates180, mProfile.supportsLeftHandMode);
+        const bool sidecarAvail = !mIsSubEngine && mProfile.quirks.useStockFalconSidecar;
+        std::time_t now = std::time(nullptr);
+        struct tm tmBuf{};
+        localtime_r(&now, &tmBuf);
+        char timeBuf[16];
+        char dateBuf[16];
+        std::snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", tmBuf.tm_hour, tmBuf.tm_min);
+        std::snprintf(dateBuf, sizeof(dateBuf), "%02d-%02d", tmBuf.tm_mon + 1, tmBuf.tm_mday);
+
+        std::string json = "{";
+        json += "\"timeStr\":\"" + jsonEscapeStr(timeBuf) + "\"";
+        json += ",\"dateStr\":\"" + jsonEscapeStr(dateBuf) + "\"";
+        json += ",\"battery\":{\"level\":" + std::to_string(bat.level) +
+                ",\"charging\":" + (bat.charging ? "true" : "false") + "}";
+        json += ",\"wifi\":{\"enabled\":" + std::string(wifi.enabled ? "true" : "false") +
+                ",\"connected\":" + (wifi.connected ? "true" : "false") +
+                ",\"ssid\":\"" + jsonEscapeStr(wifi.ssid) + "\"" +
+                ",\"ip\":\"" + jsonEscapeStr(wifi.ip) + "\"}";
+        json += ",\"bluetooth\":{\"supported\":" + std::string(bt.supported ? "true" : "false") +
+                ",\"enabled\":" + (bt.enabled ? "true" : "false") +
+                ",\"connected\":" + (bt.connected ? "true" : "false") +
+                ",\"deviceName\":\"" + jsonEscapeStr(bt.deviceName) + "\"" +
+                ",\"deviceMac\":\"" + jsonEscapeStr(bt.deviceMac) + "\"}";
+        json += ",\"audioRoute\":{\"kind\":\"" + jsonEscapeStr(openfalcon::audioOutputKindToString(route.kind)) +
+                "\",\"deviceName\":\"" + jsonEscapeStr(route.deviceName) + "\"" +
+                ",\"btMac\":\"" + jsonEscapeStr(route.btMac) + "\"" +
+                ",\"btConnected\":" + (route.btConnected ? "true" : "false") +
+                ",\"manualSpeakerOverride\":" + (route.manualSpeakerOverride ? "true" : "false") + "}";
+        json += ",\"volume\":" + std::to_string(hal.getVolumePercent());
+        json += ",\"brightness\":" + std::to_string(hal.getBrightnessPercent());
+        json += ",\"gripHand\":\"" + jsonEscapeStr(openfalcon::gripHandToString(grip)) + "\"";
+        json += ",\"supportsLeftHandMode\":" + std::string(mProfile.supportsLeftHandMode ? "true" : "false");
+        json += ",\"gripRightRotates180\":" + std::string(mProfile.gripRightRotates180 ? "true" : "false");
+        json += ",\"screenRotation\":" + std::to_string(curRot);
+        json += ",\"homeAppId\":\"" + jsonEscapeStr(sc.activeHomeAppId) + "\"";
+        json += ",\"topPanelAppId\":\"" + jsonEscapeStr(sc.activeSysUiAppId) + "\"";
+        json += ",\"selectedHomeAppId\":\"" + jsonEscapeStr(sc.selectedHomeAppId) + "\"";
+        json += ",\"selectedHomeAppName\":\"" + jsonEscapeStr(sc.selectedHomeAppName) + "\"";
+        json += ",\"selectedSysUiAppId\":\"" + jsonEscapeStr(sc.selectedSysUiAppId) + "\"";
+        json += ",\"selectedSysUiAppName\":\"" + jsonEscapeStr(sc.selectedSysUiAppName) + "\"";
+        json += ",\"stockHomeAppId\":\"" + jsonEscapeStr(sc.stockHomeAppId) + "\"";
+        json += ",\"stockSettingsAppId\":\"" + jsonEscapeStr(resolveStockSettingsAppId()) + "\"";
+        json += ",\"shellMode\":\"" + jsonEscapeStr(sc.shellMode) + "\"";
+        json += ",\"stockShellAvailable\":" + std::string(sc.stockShellAvailable ? "true" : "false");
+        json += ",\"stockSidecarAvailable\":" + std::string(sidecarAvail ? "true" : "false");
+        json += ",\"touchMode\":\"" + jsonEscapeStr(openfalcon::touchModePrefToString(mTouchModePref)) + "\"";
+        json += ",\"effectiveTouchProfile\":\"" + jsonEscapeStr(openfalcon::touchProfileKindToString(resolveEffectiveTouchProfile())) + "\"";
+        json += ",\"guardrailMode\":\"" + jsonEscapeStr(openfalcon::guardrailModeName(gPol.globalMode)) + "\"";
+        json += ",\"guardrailInterceptCount\":" + std::to_string(static_cast<int64_t>(gStats.blockedCount + gStats.sanitizedCount));
+        json += ",\"guardrailWarnCount\":" + std::to_string(static_cast<int64_t>(gStats.warnedCount));
+        json += ",\"unreadNotifications\":" +
+                std::to_string(openfalcon::NotificationCenter::instance().unreadCount());
+        json += ",\"mediaSession\":{\"active\":" + std::string(ms.active ? "true" : "false") +
+                ",\"playing\":" + (ms.playing ? "true" : "false") +
+                ",\"paused\":" + (ms.paused ? "true" : "false") +
+                ",\"appId\":\"" + jsonEscapeStr(ms.appId) + "\"" +
+                ",\"appName\":\"" + jsonEscapeStr(ms.appName) + "\"" +
+                ",\"title\":\"" + jsonEscapeStr(ms.title) + "\"" +
+                ",\"artist\":\"" + jsonEscapeStr(ms.artist) + "\"" +
+                ",\"coverUri\":\"" + jsonEscapeStr(ms.coverUri) + "\"" +
+                ",\"positionMs\":" + std::to_string(ms.estimatedPositionMs()) +
+                ",\"durationMs\":" + std::to_string(ms.durationMs) +
+                ",\"rate\":" + std::to_string(ms.rate) +
+                ",\"explicitSdk\":" + (ms.explicitSdk ? "true" : "false") +
+                ",\"capabilitiesMask\":" + std::to_string(ms.capabilitiesMask) + "}";
+        json += "}";
+        return json;
+    }
+
 #if !defined(OF_DISPLAY_SHM_PROXY)
     void handleSubEngineRpc(SubEngineHostController *sub,
                             const SubEngineHostController::ChannelRpcReqItem &rpc) {
@@ -5144,9 +5318,6 @@ private:
                            ? openfalcon::parseGripHand(handStr, grip)
                            : openfalcon::PenGripHand::Right;
                 openfalcon::DeviceHalHub::instance().setGripHand(grip);
-                openfalcon::setActiveWindowRotated180(mWindow.isRotated180());
-                sub->syncRotate180(mWindow.isRotated180());
-                mWindow.markDirty();
             }
             sub->sendChannelRpcResp(
                 rpc.reqId, true,
@@ -5311,77 +5482,7 @@ private:
             return;
         }
         if (m == "system.getSnapshot") {
-            auto &hal = openfalcon::DeviceHalHub::instance();
-            const auto bat = hal.getBatteryStatus();
-            const auto wifi = hal.getWifiSummary(false);
-            const auto bt = hal.getBluetoothSummary(false);
-            const auto route = hal.currentAudioRoute();
-            const auto ms = openfalcon::MediaSessionManager::instance().currentSession();
-            const auto sc = buildShellConfigSnapshot();
-            const openfalcon::PenGripHand grip = hal.getGripHand();
-            const int curRot = openfalcon::gripHandScreenRotationDeg(
-                grip, mProfile.gripRightRotates180, mProfile.supportsLeftHandMode);
-            std::time_t now = std::time(nullptr);
-            struct tm tmBuf{};
-            localtime_r(&now, &tmBuf);
-            char timeBuf[16];
-            char dateBuf[16];
-            std::snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", tmBuf.tm_hour, tmBuf.tm_min);
-            std::snprintf(dateBuf, sizeof(dateBuf), "%02d-%02d", tmBuf.tm_mon + 1, tmBuf.tm_mday);
-
-            std::string json = "{";
-            json += "\"timeStr\":\"" + jsonEscapeStr(timeBuf) + "\"";
-            json += ",\"dateStr\":\"" + jsonEscapeStr(dateBuf) + "\"";
-            json += ",\"battery\":{\"level\":" + std::to_string(bat.level) +
-                    ",\"charging\":" + (bat.charging ? "true" : "false") + "}";
-            json += ",\"wifi\":{\"enabled\":" + std::string(wifi.enabled ? "true" : "false") +
-                    ",\"connected\":" + (wifi.connected ? "true" : "false") +
-                    ",\"ssid\":\"" + jsonEscapeStr(wifi.ssid) + "\"" +
-                    ",\"ip\":\"" + jsonEscapeStr(wifi.ip) + "\"}";
-            json += ",\"bluetooth\":{\"supported\":" + std::string(bt.supported ? "true" : "false") +
-                    ",\"enabled\":" + (bt.enabled ? "true" : "false") +
-                    ",\"connected\":" + (bt.connected ? "true" : "false") +
-                    ",\"deviceName\":\"" + jsonEscapeStr(bt.deviceName) + "\"" +
-                    ",\"deviceMac\":\"" + jsonEscapeStr(bt.deviceMac) + "\"}";
-            json += ",\"audioRoute\":{\"kind\":\"" + jsonEscapeStr(openfalcon::audioOutputKindToString(route.kind)) +
-                    "\",\"deviceName\":\"" + jsonEscapeStr(route.deviceName) + "\"" +
-                    ",\"btMac\":\"" + jsonEscapeStr(route.btMac) + "\"" +
-                    ",\"btConnected\":" + (route.btConnected ? "true" : "false") +
-                    ",\"manualSpeakerOverride\":" + (route.manualSpeakerOverride ? "true" : "false") + "}";
-            json += ",\"volume\":" + std::to_string(hal.getVolumePercent());
-            json += ",\"brightness\":" + std::to_string(hal.getBrightnessPercent());
-            json += ",\"gripHand\":\"" + jsonEscapeStr(openfalcon::gripHandToString(grip)) + "\"";
-            json += ",\"supportsLeftHandMode\":" + std::string(mProfile.supportsLeftHandMode ? "true" : "false");
-            json += ",\"gripRightRotates180\":" + std::string(mProfile.gripRightRotates180 ? "true" : "false");
-            json += ",\"screenRotation\":" + std::to_string(curRot);
-            json += ",\"homeAppId\":\"" + jsonEscapeStr(sc.activeHomeAppId) + "\"";
-            json += ",\"topPanelAppId\":\"" + jsonEscapeStr(sc.activeSysUiAppId) + "\"";
-            json += ",\"selectedHomeAppId\":\"" + jsonEscapeStr(sc.selectedHomeAppId) + "\"";
-            json += ",\"selectedHomeAppName\":\"" + jsonEscapeStr(sc.selectedHomeAppName) + "\"";
-            json += ",\"selectedSysUiAppId\":\"" + jsonEscapeStr(sc.selectedSysUiAppId) + "\"";
-            json += ",\"selectedSysUiAppName\":\"" + jsonEscapeStr(sc.selectedSysUiAppName) + "\"";
-            json += ",\"stockHomeAppId\":\"" + jsonEscapeStr(sc.stockHomeAppId) + "\"";
-            json += ",\"shellMode\":\"" + jsonEscapeStr(sc.shellMode) + "\"";
-            json += ",\"stockShellAvailable\":" + std::string(sc.stockShellAvailable ? "true" : "false");
-            json += ",\"stockSidecarAvailable\":" +
-                    std::string((!mIsSubEngine && mProfile.quirks.useStockFalconSidecar) ? "true" : "false");
-            json += ",\"unreadNotifications\":" +
-                    std::to_string(openfalcon::NotificationCenter::instance().unreadCount());
-            json += ",\"mediaSession\":{\"active\":" + std::string(ms.active ? "true" : "false") +
-                    ",\"playing\":" + (ms.playing ? "true" : "false") +
-                    ",\"paused\":" + (ms.paused ? "true" : "false") +
-                    ",\"appId\":\"" + jsonEscapeStr(ms.appId) + "\"" +
-                    ",\"appName\":\"" + jsonEscapeStr(ms.appName) + "\"" +
-                    ",\"title\":\"" + jsonEscapeStr(ms.title) + "\"" +
-                    ",\"artist\":\"" + jsonEscapeStr(ms.artist) + "\"" +
-                    ",\"coverUri\":\"" + jsonEscapeStr(ms.coverUri) + "\"" +
-                    ",\"positionMs\":" + std::to_string(ms.estimatedPositionMs()) +
-                    ",\"durationMs\":" + std::to_string(ms.durationMs) +
-                    ",\"rate\":" + std::to_string(ms.rate) +
-                    ",\"explicitSdk\":" + (ms.explicitSdk ? "true" : "false") +
-                    ",\"capabilitiesMask\":" + std::to_string(ms.capabilitiesMask) + "}";
-            json += "}";
-            sub->sendChannelRpcResp(rpc.reqId, true, json);
+            sub->sendChannelRpcResp(rpc.reqId, true, buildUnifiedSystemSnapshotJson());
             return;
         }
         if (m == "shell.getConfig") {
@@ -5514,14 +5615,38 @@ private:
             return;
         }
         if (m == "shell.openStockSettings") {
-            std::string page = jsonExtractFieldStr(rpc.argsJson, "page");
-            if (page.empty() || page == "main") page = "index?explicit=1";
-            else if (page == "index") page = "index?explicit=1";
-            else if (page == "bluetooth") page = "bt";
+            std::string page = openfalcon::normalizeStockSettingsPage(jsonExtractFieldStr(rpc.argsJson, "page"));
             std::string sid = resolveStockSettingsAppId();
             bool ok = !sid.empty();
             sub->sendChannelRpcResp(rpc.reqId, true, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
             if (ok) postMainCallback([this, sid, page]() { launchApp(sid, page, false, true); });
+            return;
+        }
+        if (m == "asr.start" || m == "asr.stop" || m == "asr.toggle" || m == "asr.cancel") {
+            uint32_t act = (m == "asr.start") ? 1u : (m == "asr.stop") ? 2u : (m == "asr.cancel") ? 3u : 0u;
+            const char *path = (m == "asr.start") ? "/asr/start"
+                             : (m == "asr.stop") ? "/asr/stop"
+                             : (m == "asr.cancel") ? "/asr/cancel"
+                                                   : "/asr/toggle";
+            std::string resp;
+            bool ok = false;
+            if (::access(openfalcon::AidClient::socketPath().c_str(), F_OK) == 0) {
+                ok = openfalcon::AidClient::request("POST", path, "{}", resp, 8000);
+            } else {
+                ok = controlStockVoiceFromHost(act, resp);
+            }
+            sub->sendChannelRpcResp(rpc.reqId, ok, resp.empty() ? std::string("{\"ok\":false}") : resp);
+            return;
+        }
+        if (m == "ai.getStatus") {
+            std::string resp;
+            bool ok = false;
+            if (::access(openfalcon::AidClient::socketPath().c_str(), F_OK) == 0) {
+                ok = openfalcon::AidClient::request("GET", "/status", "", resp, 4000);
+            } else {
+                ok = queryStockAiStatusFromHost(resp);
+            }
+            sub->sendChannelRpcResp(rpc.reqId, ok, resp.empty() ? std::string("{\"ok\":false}") : resp);
             return;
         }
         if (m == "shell.switchToStockRuntime") {
@@ -7176,6 +7301,20 @@ private:
             return openfalcon::exportEffectiveProfileDiagJson(mProfile);
         }
 
+        if (uri == "/stock-diag" || uri == "/stockDiag") {
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+            const auto snap = openfalcon::StockOcrVoiceBridge::instance().getDiagSnapshot();
+            return openfalcon::exportStockDiagJson(mProfile.quirks.useStockFalconSidecar,
+                                                   mProfile.platformId,
+                                                   &snap);
+#else
+            return "{\"ok\":true,\"stockDalCompiled\":false,\"platformId\":\"" +
+                   jsonEscapeStr(mProfile.platformId) + "\",\"aidSocketPresent\":" +
+                   std::string(::access(openfalcon::AidClient::socketPath().c_str(), F_OK) == 0 ? "true" : "false") +
+                   "}";
+#endif
+        }
+
         if (uri == "/touch") {
             std::string act = parseField("action");
             if (act == "down" || act == "move" || act == "up" || act == "cancel") {
@@ -8528,7 +8667,7 @@ private:
 #if !defined(OF_DISPLAY_SHM_PROXY)
                     if (mProfile.quirks.useStockFalconSidecar) {
                         if (ensureStockSidecarAlive(/*waitFirstFrame=*/false) && mStockSidecar) {
-                            mStockSidecar->sendVoiceControl(99u, txt);
+                            mStockSidecar->sendInjectTestOcr(txt);
                         }
                     } else
 #endif

@@ -69,6 +69,26 @@ struct HalWifiSummary {
     std::string ip;
 };
 
+struct HalWifiScanEntry {
+    std::string ssid;
+    std::string bssid;
+    int rssi = -100;
+    int freq = 0;
+    std::string flags;
+    std::string security; // "OPEN", "PSK", "EAP"
+    bool secure = false;
+};
+
+struct HalWifiConnectParams {
+    std::string ssid;
+    std::string password;
+    std::string security; // "" / "OPEN" / "PSK" / "EAP"
+    std::string identity;
+};
+
+std::string unescapeWpaSsidString(const std::string &in);
+std::vector<HalWifiScanEntry> parseWpaScanResultsText(const std::string &raw);
+
 struct HalBluetoothSummary {
     bool supported = false;
     bool enabled = false;
@@ -85,6 +105,7 @@ public:
     using StockRouteSyncCallback = std::function<void(int stockType,
                                                       const std::string &btMac,
                                                       const std::string &deviceName)>;
+    using GripHandChangedCallback = std::function<void(PenGripHand hand, int rotationDeg, bool rotated180)>;
     using ConnectivityToggleHook = std::function<bool(bool enable)>;
     using PowerActionCallback = std::function<void(int actionCode)>;
     using RawKeyCallback = std::function<void(const std::string &keyName, bool down, uint32_t rawCode)>;
@@ -118,17 +139,22 @@ public:
 
     // Left/Right-hand grip
     PenGripHand getGripHand() const;
-    bool setGripHand(PenGripHand hand);
+    bool setGripHand(PenGripHand hand, bool writeWestonSpinConf = true);
 
     // Battery / Wi-Fi / Bluetooth status & toggles
     HalBatteryStatus getBatteryStatus() const;
     HalWifiSummary getWifiSummary(bool forceRefresh = false) const;
+    std::vector<HalWifiScanEntry> getCachedWifiScanResults(bool allowQuickSocketRead = true) const;
+    void requestWifiScanAsync(std::function<void(std::vector<HalWifiScanEntry>)> cb);
+    bool connectWifi(const HalWifiConnectParams &params);
+    bool disconnectWifi();
     bool setWifiEnabled(bool enable);
     HalBluetoothSummary getBluetoothSummary(bool forceRefresh = false) const;
     bool setBluetoothEnabled(bool enable);
 
     void setRouteChangedCallback(RouteChangedCallback cb);
     void setStockRouteSyncCallback(StockRouteSyncCallback cb);
+    void setGripHandChangedCallback(GripHandChangedCallback cb);
     void setWifiToggleHook(ConnectivityToggleHook hook);
     void setBluetoothToggleHook(ConnectivityToggleHook hook);
     void setPowerMenuHandler(std::function<void()> cb);
@@ -227,15 +253,25 @@ private:
     mutable int mConnWifiToggleTarget = -1; // -1=none, 0=off, 1=on
     mutable std::string mConnWifiToggleIface;
     mutable int mConnBtToggleTarget = -1;   // -1=none, 0=off, 1=on
+    mutable bool mConnWifiScanPending = false;
+    mutable std::string mConnWifiScanIface;
+    mutable std::vector<std::function<void(std::vector<HalWifiScanEntry>)>> mConnWifiScanCbs;
+    mutable bool mConnWifiConnectPending = false;
+    mutable std::string mConnWifiConnectIface;
+    mutable HalWifiConnectParams mConnWifiConnectParams;
+    mutable bool mConnWifiDisconnectPending = false;
+    mutable std::string mConnWifiDisconnectIface;
     mutable std::thread mConnThread;
 
     mutable int64_t mLastWifiProbeMs = 0;
     mutable HalWifiSummary mCachedWifi;
+    mutable std::vector<HalWifiScanEntry> mCachedWifiScan;
     mutable int64_t mLastBtProbeMs = 0;
     mutable HalBluetoothSummary mCachedBt;
 
     RouteChangedCallback mRouteChangedCb;
     StockRouteSyncCallback mStockRouteSyncCb;
+    GripHandChangedCallback mGripHandChangedCb;
     ConnectivityToggleHook mWifiToggleHook;
     ConnectivityToggleHook mBtToggleHook;
     std::function<void()> mPowerMenuHandler;

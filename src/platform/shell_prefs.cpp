@@ -191,4 +191,17 @@ bool saveTouchModePref(const std::string &mode, const RuntimePlatformProfile &pr
     return saveShellPrefs(prefs, prof);
 }
 
+std::string normalizeStockSettingsPage(const std::string &rawPage) {
+    if (rawPage.empty() || rawPage == "main" || rawPage == "index") {
+        return "index?explicit=1";
+    }
+    if (rawPage == "bluetooth" || rawPage == "bt") {
+        return "bt";
+    }
+    if (rawPage == "wifi" || rawPage == "wlan") {
+        return "wifi";
+    }
+    return rawPage;
+}
+
 } // namespace openfalcon

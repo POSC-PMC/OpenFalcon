@@ -720,9 +720,6 @@ JSValue js_global_setGripHand(JSContext *ctx, JSValueConst, int argc, JSValueCon
         hand = PenGripHand::Right;
     }
     DeviceHalHub::instance().setGripHand(hand);
-    if (g_win) {
-        g_win->setGripHand(hand);
-    }
 
     JSValue payload = buildGripConfigJsObject(ctx, hand);
     JSValue global = JS_GetGlobalObject(ctx);
@@ -998,10 +995,6 @@ JSValue js_sysinfo_setHandedness(JSContext *ctx, JSValueConst thisVal, int argc,
     JSValue r = js_global_setIsRightHandMode(ctx, thisVal, 1, &bval);
     JS_FreeValue(ctx, r);
     JS_FreeValue(ctx, bval);
-    if (g_win) {
-        setActiveWindowRotated180(g_win->isRotated180());
-        g_win->markDirty();
-    }
     return JS_UNDEFINED;
 }
 
@@ -1097,64 +1090,21 @@ JSValue js_sysinfo_getAvailableSpace(JSContext *ctx, JSValueConst, int argc, JSV
 
 // ======================= "batteryInfo" module =======================
 JSValue js_battery_get(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    const auto &hal = activeDeviceProfile().hal;
-    std::string capStr;
-    std::string status;
-    for (const auto &bp : hal.batteryPaths) {
-        if (bp.empty()) continue;
-        if (capStr.empty()) capStr = readSysLine((bp + "/capacity").c_str(), "");
-        if (status.empty()) status = readSysLine((bp + "/status").c_str(), "");
-        if (!capStr.empty() && !status.empty()) break;
-    }
-    if (capStr.empty()) capStr = "100";
-    if (status.empty()) status = "Discharging";
-    int cap = std::atoi(capStr.c_str());
-    bool charging = (status == "Charging" || status == "Full");
+    const HalBatteryStatus bat = openfalcon::DeviceHalHub::instance().getBatteryStatus();
+    const int cap = std::clamp(bat.level, 0, 100);
+    const char *status = bat.charging ? "Charging" : "Discharging";
 
     JSValue obj = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, obj, "level", JS_NewInt32(ctx, std::clamp(cap, 0, 100)));
-    JS_SetPropertyStr(ctx, obj, "capacity", JS_NewInt32(ctx, std::clamp(cap, 0, 100)));
-    JS_SetPropertyStr(ctx, obj, "charging", JS_NewBool(ctx, charging));
-    JS_SetPropertyStr(ctx, obj, "isCharging", JS_NewBool(ctx, charging));
-    JS_SetPropertyStr(ctx, obj, "status", JS_NewString(ctx, status.c_str()));
+    JS_SetPropertyStr(ctx, obj, "level", JS_NewInt32(ctx, cap));
+    JS_SetPropertyStr(ctx, obj, "capacity", JS_NewInt32(ctx, cap));
+    JS_SetPropertyStr(ctx, obj, "charging", JS_NewBool(ctx, bat.charging));
+    JS_SetPropertyStr(ctx, obj, "isCharging", JS_NewBool(ctx, bat.charging));
+    JS_SetPropertyStr(ctx, obj, "status", JS_NewString(ctx, status));
     invokeSuccessIfPresent(ctx, argc, argv, obj);
     return obj;
 }
 
 // ======================= "volume" & "soundPlayer" modules =======================
-// Codec volume mapping driven by HardwareHalConfig (supports RK817 dB register curve & linear ALSA %)
-int codecRawToPercent(int raw, const HardwareHalConfig &hal) {
-    if (raw <= 0) return 0;
-    if (hal.volumeCurve == VolumeCurveKind::LinearPercent) {
-        int hi = std::max(1, hal.volumeRawMax);
-        return std::clamp((raw * 100 + hi / 2) / hi, 1, 100);
-    }
-    int rMin = std::max(1, hal.volumeRawMin);
-    int rMax = std::max(rMin + 1, hal.volumeRawMax);
-    int span = rMax - rMin;
-    if (raw < rMin) return std::clamp((raw * 10 + rMin / 2) / rMin, 1, 10);
-    int clamped = std::min(raw, rMax);
-    return std::clamp(1 + ((clamped - rMin) * 99 + span / 2) / span, 1, 100);
-}
-
-int percentToCodecRaw(int pct, const HardwareHalConfig &hal) {
-    pct = std::clamp(pct, 0, 100);
-    if (pct == 0) return 0;
-    if (hal.volumeCurve == VolumeCurveKind::LinearPercent) {
-        return (pct * std::max(1, hal.volumeRawMax) + 50) / 100;
-    }
-    int rMin = std::max(1, hal.volumeRawMin);
-    int span = std::max(1, hal.volumeRawMax - rMin);
-    return rMin + ((pct - 1) * span + 49) / 99;
-}
-
-std::string sanitizeAlsaToken(const std::string &in) {
-    std::string out;
-    for (char c : in) {
-        if (c != '\'' && c != '"' && c != '`' && c != '$') out.push_back(c);
-    }
-    return out;
-}
 
 JSValue js_volume_get(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     int pct = openfalcon::DeviceHalHub::instance().getVolumePercent();
@@ -1636,162 +1586,8 @@ JSValue js_sound_off(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv)
     return JS_UNDEFINED;
 }
 
-// ======================= "wifi" module =======================
-struct WifiScanEntry {
-    std::string ssid;
-    std::string bssid;
-    int rssi = -100;
-    int freq = 0;
-    std::string flags;
-    std::string security; // "OPEN", "PSK", "EAP"
-    bool secure = false;
-};
-
-int hexNibble(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-    return -1;
-}
-
-std::string unescapeWpaString(const std::string &in) {
-    std::string out;
-    out.reserve(in.size());
-    for (size_t i = 0; i < in.size(); ++i) {
-        if (in[i] == '\\' && i + 1 < in.size()) {
-            char n = in[i + 1];
-            if (n == 'x' && i + 3 < in.size()) {
-                int hi = hexNibble(in[i + 2]);
-                int lo = hexNibble(in[i + 3]);
-                if (hi >= 0 && lo >= 0) {
-                    char byte = static_cast<char>((hi << 4) | lo);
-                    if (byte != '\0') out.push_back(byte);
-                    i += 3;
-                    continue;
-                }
-            } else if (n == '\\' || n == '"' || n == '\'') {
-                out.push_back(n);
-                ++i;
-                continue;
-            } else if (n == 't') {
-                out.push_back('\t');
-                ++i;
-                continue;
-            } else if (n == 'n') {
-                out.push_back('\n');
-                ++i;
-                continue;
-            }
-        }
-        if (in[i] != '\r' && in[i] != '\n' && in[i] != '\0') {
-            out.push_back(in[i]);
-        }
-    }
-    return out;
-}
-
-std::string toHexAscii(const std::string &in) {
-    static const char kHex[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(in.size() * 2);
-    for (unsigned char c : in) {
-        out.push_back(kHex[(c >> 4) & 0xF]);
-        out.push_back(kHex[c & 0xF]);
-    }
-    return out;
-}
-
-std::string shellQuoteWpaDoubleQuoted(const std::string &val) {
-    // Produces single-quoted shell arg wrapping a wpa_cli double-quoted string: '"..."'
-    std::string inner = "\"";
-    for (char c : val) {
-        if (c == '\\' || c == '"') inner.push_back('\\');
-        inner.push_back(c);
-    }
-    inner.push_back('"');
-    std::string sh = "'";
-    for (char c : inner) {
-        if (c == '\'') sh += "'\\''";
-        else sh.push_back(c);
-    }
-    sh.push_back('\'');
-    return sh;
-}
-
-std::string configuredWifiIface() {
-    std::string raw = activeDeviceProfile().hal.wifiIface;
-    std::string out;
-    for (char c : raw) {
-        if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.') {
-            out.push_back(c);
-        }
-    }
-    return out.empty() ? "wlan0" : out;
-}
-
-std::vector<WifiScanEntry> collectWifiScanEntries() {
-    const std::string iface = configuredWifiIface();
-    std::string raw = runCmdCapture("wpa_cli -i " + iface + " scan_results 2>/dev/null");
-    std::istringstream iss(raw);
-    std::string ln;
-    bool first = true;
-    std::unordered_map<std::string, size_t> bySsid;
-    std::vector<WifiScanEntry> list;
-
-    while (std::getline(iss, ln)) {
-        if (first) { first = false; continue; } // header row
-        // bssid \t freq \t signal \t flags \t ssid
-        std::vector<std::string> cols;
-        size_t pos = 0;
-        for (int c = 0; c < 4; ++c) {
-            size_t tab = ln.find('\t', pos);
-            if (tab == std::string::npos) break;
-            cols.push_back(ln.substr(pos, tab - pos));
-            pos = tab + 1;
-        }
-        if (cols.size() != 4 || pos > ln.size()) continue;
-        std::string ssid = unescapeWpaString(ln.substr(pos));
-        bool nonSpace = false;
-        for (unsigned char ch : ssid) {
-            if (ch > 0x20) { nonSpace = true; break; }
-        }
-        if (!nonSpace) continue;
-
-        WifiScanEntry e;
-        e.bssid = cols[0];
-        e.freq = std::atoi(cols[1].c_str());
-        e.rssi = std::atoi(cols[2].c_str());
-        e.flags = cols[3];
-        e.ssid = ssid;
-        if (e.flags.find("EAP") != std::string::npos) {
-            e.security = "EAP";
-            e.secure = true;
-        } else if (e.flags.find("WPA") != std::string::npos ||
-                   e.flags.find("SAE") != std::string::npos ||
-                   e.flags.find("WEP") != std::string::npos) {
-            e.security = "PSK";
-            e.secure = true;
-        } else {
-            e.security = "OPEN";
-            e.secure = false;
-        }
-
-        auto it = bySsid.find(e.ssid);
-        if (it == bySsid.end()) {
-            bySsid[e.ssid] = list.size();
-            list.push_back(std::move(e));
-        } else if (e.rssi > list[it->second].rssi) {
-            list[it->second] = std::move(e);
-        }
-    }
-
-    std::sort(list.begin(), list.end(), [](const WifiScanEntry &a, const WifiScanEntry &b) {
-        return a.rssi > b.rssi;
-    });
-    return list;
-}
-
-JSValue buildWifiScanJsArray(JSContext *ctx, const std::vector<WifiScanEntry> &entries) {
+// ======================= "wifi", "bluetooth" & "headSetInfo" modules =======================
+JSValue buildWifiScanJsArray(JSContext *ctx, const std::vector<HalWifiScanEntry> &entries) {
     JSValue arr = JS_NewArray(ctx);
     for (uint32_t i = 0; i < entries.size(); ++i) {
         const auto &e = entries[i];
@@ -1808,39 +1604,15 @@ JSValue buildWifiScanJsArray(JSContext *ctx, const std::vector<WifiScanEntry> &e
     return arr;
 }
 
-std::string queryWlanIpv4() {
-    const std::string iface = configuredWifiIface();
-    std::string out = runCmdCapture("ip -4 -o addr show dev " + iface + " 2>/dev/null");
-    size_t pos = out.find("inet ");
-    if (pos == std::string::npos) return {};
-    pos += 5;
-    size_t slash = out.find('/', pos);
-    size_t sp = out.find(' ', pos);
-    size_t end = std::min(slash, sp);
-    return (end == std::string::npos) ? out.substr(pos) : out.substr(pos, end - pos);
-}
-
 JSValue js_wifi_status(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    const std::string iface = configuredWifiIface();
-    std::string st = runCmdCapture("wpa_cli -i " + iface + " status 2>/dev/null");
-    std::string ssid, state = "DISCONNECTED", ip;
-    std::istringstream iss(st);
-    std::string ln;
-    while (std::getline(iss, ln)) {
-        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
-        if (ln.rfind("ssid=", 0) == 0) ssid = unescapeWpaString(ln.substr(5));
-        else if (ln.rfind("wpa_state=", 0) == 0) state = ln.substr(10);
-        else if (ln.rfind("ip_address=", 0) == 0) ip = ln.substr(11);
-    }
-    if (ip.empty()) {
-        ip = queryWlanIpv4();
-    }
-    bool connected = (state == "COMPLETED");
+    const HalWifiSummary sum = DeviceHalHub::instance().getWifiSummary(false);
+    const char *state = sum.connected ? "COMPLETED" : (sum.enabled ? "DISCONNECTED" : "INTERFACE_DISABLED");
     JSValue obj = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, obj, "connected", JS_NewBool(ctx, connected));
-    JS_SetPropertyStr(ctx, obj, "state", JS_NewString(ctx, state.c_str()));
-    JS_SetPropertyStr(ctx, obj, "ssid", JS_NewString(ctx, ssid.c_str()));
-    JS_SetPropertyStr(ctx, obj, "ip", JS_NewString(ctx, ip.c_str()));
+    JS_SetPropertyStr(ctx, obj, "enabled", JS_NewBool(ctx, sum.enabled));
+    JS_SetPropertyStr(ctx, obj, "connected", JS_NewBool(ctx, sum.connected));
+    JS_SetPropertyStr(ctx, obj, "state", JS_NewString(ctx, state));
+    JS_SetPropertyStr(ctx, obj, "ssid", JS_NewString(ctx, sum.ssid.c_str()));
+    JS_SetPropertyStr(ctx, obj, "ip", JS_NewString(ctx, sum.ip.c_str()));
     invokeSuccessIfPresent(ctx, argc, argv, obj);
     return obj;
 }
@@ -1857,7 +1629,8 @@ JSValue js_wifi_scan(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv)
         hasAsyncCb = true;
     }
 
-    JQuick::sp<JQuick::Looper> looper = JQuick::getJSLooper(JS_GetRuntime(ctx));
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    JQuick::sp<JQuick::Looper> looper = JQuick::getJSLooper(rt);
     if (hasAsyncCb && looper.get()) {
         uint64_t reqId = g_wifiScanSeq++;
         std::string key = std::to_string(reqId);
@@ -1873,176 +1646,227 @@ JSValue js_wifi_scan(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv)
         JS_FreeValue(ctx, map);
         JS_FreeValue(ctx, global);
 
-        std::string iface = configuredWifiIface();
-        std::thread([looper, ctx, key, iface]() {
-            (void)system(("ip link set " + iface + " up >/dev/null 2>&1").c_str());
-            (void)system(("wpa_cli -i " + iface + " scan >/dev/null 2>&1").c_str());
-            // RTL8723DS 2.4GHz full-channel scan takes ~1.5s-2.2s
-            std::this_thread::sleep_for(std::chrono::milliseconds(1700));
-            auto results = collectWifiScanEntries();
-            if (results.empty()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(900));
-                results = collectWifiScanEntries();
-            }
+        DeviceHalHub::instance().requestWifiScanAsync(
+            [looper, rt, ctx, key](std::vector<HalWifiScanEntry> results) {
+                class WifiScanDoneTask : public JQuick::Task {
+                public:
+                    JSRuntime *mRt;
+                    JSContext *mCtx;
+                    std::string mKey;
+                    std::vector<HalWifiScanEntry> mEntries;
+                    WifiScanDoneTask(JSRuntime *r, JSContext *c, std::string k,
+                                     std::vector<HalWifiScanEntry> &&ents)
+                        : mRt(r), mCtx(c), mKey(std::move(k)), mEntries(std::move(ents)) {}
+                    void run() override {
+                        if (!QJS_IsLiveRuntime(mRt)) return;
+                        DomBridge *dom = DomBridge::fromContext(mCtx);
+                        if (!dom) return;
 
-            class WifiScanDoneTask : public JQuick::Task {
-            public:
-                JSContext *mCtx;
-                std::string mKey;
-                std::vector<WifiScanEntry> mEntries;
-                WifiScanDoneTask(JSContext *c, std::string k, std::vector<WifiScanEntry> &&ents)
-                    : mCtx(c), mKey(std::move(k)), mEntries(std::move(ents)) {}
-                void run() override {
-                    DomBridge *dom = DomBridge::fromContext(mCtx);
-                    if (!dom) return;
+                        JSValue global = JS_GetGlobalObject(mCtx);
+                        JSValue map = JS_GetPropertyStr(mCtx, global, "__of_wifi_scan_cbs");
+                        if (JS_IsObject(map)) {
+                            JSValue cbTarget = JS_GetPropertyStr(mCtx, map, mKey.c_str());
+                            JSAtom prop = JS_NewAtom(mCtx, mKey.c_str());
+                            JS_DeleteProperty(mCtx, map, prop, 0);
+                            JS_FreeAtom(mCtx, prop);
 
-                    JSValue global = JS_GetGlobalObject(mCtx);
-                    JSValue map = JS_GetPropertyStr(mCtx, global, "__of_wifi_scan_cbs");
-                    if (JS_IsObject(map)) {
-                        JSValue cbTarget = JS_GetPropertyStr(mCtx, map, mKey.c_str());
-                        JSAtom prop = JS_NewAtom(mCtx, mKey.c_str());
-                        JS_DeleteProperty(mCtx, map, prop, 0);
-                        JS_FreeAtom(mCtx, prop);
-
-                        if (!JS_IsUndefined(cbTarget)) {
-                            JSValue arr = buildWifiScanJsArray(mCtx, mEntries);
-                            JSValueConst arg = cbTarget;
-                            invokeSuccessIfPresent(mCtx, 1, &arg, arr);
-                            JS_FreeValue(mCtx, arr);
+                            if (!JS_IsUndefined(cbTarget)) {
+                                JSValue arr = buildWifiScanJsArray(mCtx, mEntries);
+                                JSValueConst arg = cbTarget;
+                                invokeSuccessIfPresent(mCtx, 1, &arg, arr);
+                                JS_FreeValue(mCtx, arr);
+                            }
+                            JS_FreeValue(mCtx, cbTarget);
                         }
-                        JS_FreeValue(mCtx, cbTarget);
+                        JS_FreeValue(mCtx, map);
+                        JS_FreeValue(mCtx, global);
+
+                        JSContext *c1 = nullptr;
+                        while (JS_ExecutePendingJob(mRt, &c1) > 0) {}
+                        dom->markWindowDirty();
                     }
-                    JS_FreeValue(mCtx, map);
-                    JS_FreeValue(mCtx, global);
-
-                    JSContext *c1 = nullptr;
-                    while (JS_ExecutePendingJob(JS_GetRuntime(mCtx), &c1) > 0) {}
-                    dom->markWindowDirty();
-                }
-            };
-            looper->enqueueAt(new WifiScanDoneTask(ctx, key, std::move(results)),
-                              jquick_get_current_time(), 0);
-        }).detach();
-
+                };
+                looper->enqueueAt(new WifiScanDoneTask(rt, ctx, key, std::move(results)),
+                                  jquick_get_current_time(), 0);
+            });
         return JS_TRUE;
     }
 
-    // Synchronous fallback when called as `const list = wifi.scan()`
-    const std::string iface = configuredWifiIface();
-    (void)system(("ip link set " + iface + " up >/dev/null 2>&1").c_str());
-    (void)system(("wpa_cli -i " + iface + " scan >/dev/null 2>&1").c_str());
-    auto entries = collectWifiScanEntries();
-    if (entries.empty()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1600));
-        entries = collectWifiScanEntries();
-    }
+    // Non-blocking synchronous path: schedule background scan and return latest cached results immediately.
+    DeviceHalHub::instance().requestWifiScanAsync({});
+    auto entries = DeviceHalHub::instance().getCachedWifiScanResults(/*allowQuickSocketRead=*/true);
     JSValue arr = buildWifiScanJsArray(ctx, entries);
     invokeSuccessIfPresent(ctx, argc, argv, arr);
     return arr;
 }
 
-int findOrCreateWpaNetworkId(const std::string &targetSsid) {
-    const std::string iface = configuredWifiIface();
-    std::string raw = runCmdCapture("wpa_cli -i " + iface + " list_networks 2>/dev/null");
-    std::istringstream iss(raw);
-    std::string ln;
-    bool first = true;
-    while (std::getline(iss, ln)) {
-        if (first) { first = false; continue; }
-        size_t t1 = ln.find('\t');
-        if (t1 == std::string::npos) continue;
-        size_t t2 = ln.find('\t', t1 + 1);
-        std::string idStr = ln.substr(0, t1);
-        std::string ssid = unescapeWpaString(
-            t2 == std::string::npos ? ln.substr(t1 + 1) : ln.substr(t1 + 1, t2 - t1 - 1));
-        if (ssid == targetSsid && !idStr.empty()) {
-            return std::atoi(idStr.c_str());
-        }
-    }
-    std::string netId = runCmdCapture("wpa_cli -i " + iface + " add_network 2>/dev/null");
-    return netId.empty() ? -1 : std::atoi(netId.c_str());
-}
-
 JSValue js_wifi_connect(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    std::string ssid, psk, security, identity;
+    HalWifiConnectParams params;
     if (argc >= 1 && JS_IsString(argv[0])) {
         const char *s = JS_ToCString(ctx, argv[0]);
-        if (s) { ssid = s; JS_FreeCString(ctx, s); }
+        if (s) { params.ssid = s; JS_FreeCString(ctx, s); }
         if (argc >= 2 && JS_IsString(argv[1])) {
             const char *p = JS_ToCString(ctx, argv[1]);
-            if (p) { psk = p; JS_FreeCString(ctx, p); }
+            if (p) { params.password = p; JS_FreeCString(ctx, p); }
         }
         if (argc >= 3 && JS_IsString(argv[2])) {
             const char *sec = JS_ToCString(ctx, argv[2]);
-            if (sec) { security = sec; JS_FreeCString(ctx, sec); }
+            if (sec) { params.security = sec; JS_FreeCString(ctx, sec); }
         }
     } else if (argc >= 1 && JS_IsObject(argv[0])) {
-        auto getStrProp = [&](const char *k) -> std::string {
-            JSValue v = JS_GetPropertyStr(ctx, argv[0], k);
-            std::string res;
-            if (JS_IsString(v)) {
-                const char *cs = JS_ToCString(ctx, v);
-                if (cs) { res = cs; JS_FreeCString(ctx, cs); }
-            }
-            JS_FreeValue(ctx, v);
-            return res;
-        };
-        ssid = getStrProp("ssid");
-        psk = getStrProp("password");
-        security = getStrProp("security");
-        identity = getStrProp("identity");
+        params.ssid = extractOptStrProp(ctx, argv[0], "ssid", "");
+        params.password = extractOptStrProp(ctx, argv[0], "password", "");
+        params.security = extractOptStrProp(ctx, argv[0], "security", "");
+        params.identity = extractOptStrProp(ctx, argv[0], "identity", "");
     }
-    if (ssid.empty()) return JS_FALSE;
-
-    int nid = findOrCreateWpaNetworkId(ssid);
-    if (nid < 0) return JS_FALSE;
-
-    const std::string iface = configuredWifiIface();
-    const std::string wpaSet = "wpa_cli -i " + iface + " set_network " + std::to_string(nid) + " ";
-    std::string hexSsid = toHexAscii(ssid);
-    (void)system((wpaSet + "ssid " + hexSsid + " >/dev/null 2>&1").c_str());
-    (void)system((wpaSet + "scan_ssid 1 >/dev/null 2>&1").c_str());
-
-    if (security == "EAP") {
-        // Support "username:password" shorthand if identity was not passed separately
-        if (identity.empty()) {
-            size_t col = psk.find(':');
-            if (col != std::string::npos) {
-                identity = psk.substr(0, col);
-                psk = psk.substr(col + 1);
-            }
-        }
-        (void)system((wpaSet + "key_mgmt WPA-EAP >/dev/null 2>&1").c_str());
-        (void)system((wpaSet + "eap PEAP >/dev/null 2>&1").c_str());
-        (void)system((wpaSet + "phase2 '\"auth=MSCHAPV2\"' >/dev/null 2>&1").c_str());
-        if (!identity.empty()) {
-            (void)system((wpaSet + "identity " + shellQuoteWpaDoubleQuoted(identity) + " >/dev/null 2>&1").c_str());
-        }
-        if (!psk.empty()) {
-            (void)system((wpaSet + "password " + shellQuoteWpaDoubleQuoted(psk) + " >/dev/null 2>&1").c_str());
-        }
-    } else if (security == "OPEN" || psk.empty()) {
-        (void)system((wpaSet + "key_mgmt NONE >/dev/null 2>&1").c_str());
-    } else {
-        (void)system((wpaSet + "key_mgmt WPA-PSK >/dev/null 2>&1").c_str());
-        (void)system((wpaSet + "psk " + shellQuoteWpaDoubleQuoted(psk) + " >/dev/null 2>&1").c_str());
-    }
-
-    std::string applyCmd =
-        "(wpa_cli -i " + iface + " enable_network " + std::to_string(nid) +
-        " && wpa_cli -i " + iface + " select_network " + std::to_string(nid) +
-        " && wpa_cli -i " + iface + " save_config" +
-        " && networkctl reconfigure " + iface + ") >/dev/null 2>&1 &";
-    (void)system(applyCmd.c_str());
-    invokeSuccessIfPresent(ctx, argc, argv, JS_TRUE);
-    return JS_TRUE;
+    if (params.ssid.empty()) return JS_FALSE;
+    bool ok = DeviceHalHub::instance().connectWifi(params);
+    invokeSuccessIfPresent(ctx, argc, argv, JS_NewBool(ctx, ok));
+    return JS_NewBool(ctx, ok);
 }
 
 JSValue js_wifi_disconnect(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    const std::string iface = configuredWifiIface();
-    (void)system(("wpa_cli -i " + iface + " disconnect >/dev/null 2>&1 &").c_str());
-    invokeSuccessIfPresent(ctx, argc, argv, JS_TRUE);
-    return JS_TRUE;
+    bool ok = DeviceHalHub::instance().disconnectWifi();
+    invokeSuccessIfPresent(ctx, argc, argv, JS_NewBool(ctx, ok));
+    return JS_NewBool(ctx, ok);
+}
+
+JSValue js_bt_getStatus(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    const HalBluetoothSummary bt = DeviceHalHub::instance().getBluetoothSummary(false);
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "supported", JS_NewBool(ctx, bt.supported));
+    JS_SetPropertyStr(ctx, obj, "enabled", JS_NewBool(ctx, bt.enabled));
+    JS_SetPropertyStr(ctx, obj, "connected", JS_NewBool(ctx, bt.connected));
+    JS_SetPropertyStr(ctx, obj, "state", JS_NewInt32(ctx, bt.connected ? 2 : (bt.enabled ? 1 : 0)));
+    JS_SetPropertyStr(ctx, obj, "deviceName", JS_NewString(ctx, bt.deviceName.c_str()));
+    JS_SetPropertyStr(ctx, obj, "name", JS_NewString(ctx, bt.deviceName.c_str()));
+    JS_SetPropertyStr(ctx, obj, "deviceMac", JS_NewString(ctx, bt.deviceMac.c_str()));
+    JS_SetPropertyStr(ctx, obj, "address", JS_NewString(ctx, bt.deviceMac.c_str()));
+    JS_SetPropertyStr(ctx, obj, "mac", JS_NewString(ctx, bt.deviceMac.c_str()));
+    invokeSuccessIfPresent(ctx, argc, argv, obj);
+    return obj;
+}
+
+JSValue js_bt_isEnabled(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue v = JS_NewBool(ctx, DeviceHalHub::instance().getBluetoothSummary(false).enabled);
+    invokeSuccessIfPresent(ctx, argc, argv, v);
+    return v;
+}
+
+JSValue js_bt_isConnected(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue v = JS_NewBool(ctx, DeviceHalHub::instance().getBluetoothSummary(false).connected);
+    invokeSuccessIfPresent(ctx, argc, argv, v);
+    return v;
+}
+
+JSValue js_bt_getConnectedDevices(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    const HalBluetoothSummary bt = DeviceHalHub::instance().getBluetoothSummary(false);
+    JSValue arr = JS_NewArray(ctx);
+    if (bt.connected) {
+        JSValue dev = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, dev, "name", JS_NewString(ctx, bt.deviceName.c_str()));
+        JS_SetPropertyStr(ctx, dev, "deviceName", JS_NewString(ctx, bt.deviceName.c_str()));
+        JS_SetPropertyStr(ctx, dev, "address", JS_NewString(ctx, bt.deviceMac.c_str()));
+        JS_SetPropertyStr(ctx, dev, "mac", JS_NewString(ctx, bt.deviceMac.c_str()));
+        JS_SetPropertyStr(ctx, dev, "connected", JS_TRUE);
+        JS_SetPropertyUint32(ctx, arr, 0, dev);
+    }
+    invokeSuccessIfPresent(ctx, argc, argv, arr);
+    return arr;
+}
+
+JSValue js_bt_setEnable(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!checkCallerShellPermission(ctx, "shell.sysui|shell.settings", "bluetooth.setEnable")) {
+        return JS_FALSE;
+    }
+    bool en = true;
+    if (argc >= 1) en = (JS_ToBool(ctx, argv[0]) > 0);
+    bool ok = DeviceHalHub::instance().setBluetoothEnabled(en);
+    JSValue v = JS_NewBool(ctx, ok);
+    invokeSuccessIfPresent(ctx, argc, argv, v);
+    return v;
+}
+
+JSValue js_bt_enable(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!checkCallerShellPermission(ctx, "shell.sysui|shell.settings", "bluetooth.enable")) {
+        return JS_FALSE;
+    }
+    JSValue v = JS_NewBool(ctx, DeviceHalHub::instance().setBluetoothEnabled(true));
+    invokeSuccessIfPresent(ctx, argc, argv, v);
+    return v;
+}
+
+JSValue js_bt_disable(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!checkCallerShellPermission(ctx, "shell.sysui|shell.settings", "bluetooth.disable")) {
+        return JS_FALSE;
+    }
+    JSValue v = JS_NewBool(ctx, DeviceHalHub::instance().setBluetoothEnabled(false));
+    invokeSuccessIfPresent(ctx, argc, argv, v);
+    return v;
+}
+
+JSValue js_bt_on(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    registerAidEventListener(ctx, "__of_bt_evmap", argc, argv);
+    return JS_UNDEFINED;
+}
+
+JSValue js_bt_off(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    unregisterAidEventListener(ctx, "__of_bt_evmap", argc, argv);
+    return JS_UNDEFINED;
+}
+
+int stockHeadsetTypeFromAudioKind(AudioOutputKind kind) {
+    switch (kind) {
+        case AudioOutputKind::UsbDigitalHeadset: return 2;
+        case AudioOutputKind::AnalogHeadset:     return 3;
+        case AudioOutputKind::BluetoothA2dp:     return 4;
+        case AudioOutputKind::Speaker:
+        default:                                 return 0;
+    }
+}
+
+JSValue js_headset_getStatus(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    const AudioRouteState rt = DeviceHalHub::instance().currentAudioRoute();
+    const bool connected = (rt.kind != AudioOutputKind::Speaker);
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "connected", JS_NewBool(ctx, connected));
+    JS_SetPropertyStr(ctx, obj, "type", JS_NewInt32(ctx, stockHeadsetTypeFromAudioKind(rt.kind)));
+    JS_SetPropertyStr(ctx, obj, "kind", JS_NewString(ctx, audioOutputKindToString(rt.kind)));
+    JS_SetPropertyStr(ctx, obj, "deviceName", JS_NewString(ctx, rt.deviceName.c_str()));
+    JS_SetPropertyStr(ctx, obj, "name", JS_NewString(ctx, rt.deviceName.c_str()));
+    JS_SetPropertyStr(ctx, obj, "btMac", JS_NewString(ctx, rt.btMac.c_str()));
+    JS_SetPropertyStr(ctx, obj, "address", JS_NewString(ctx, rt.btMac.c_str()));
+    JS_SetPropertyStr(ctx, obj, "manualSpeakerOverride", JS_NewBool(ctx, rt.manualSpeakerOverride));
+    invokeSuccessIfPresent(ctx, argc, argv, obj);
+    return obj;
+}
+
+JSValue js_headset_isConnected(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    const AudioRouteState rt = DeviceHalHub::instance().currentAudioRoute();
+    JSValue v = JS_NewBool(ctx, rt.kind != AudioOutputKind::Speaker);
+    invokeSuccessIfPresent(ctx, argc, argv, v);
+    return v;
+}
+
+JSValue js_headset_selectSpeaker(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!checkCallerShellPermission(ctx, "shell.sysui|shell.settings", "headSetInfo.selectSpeaker")) {
+        return JS_FALSE;
+    }
+    bool force = true;
+    if (argc >= 1) force = (JS_ToBool(ctx, argv[0]) > 0);
+    JSValue v = JS_NewBool(ctx, DeviceHalHub::instance().setManualSpeakerOverride(force));
+    invokeSuccessIfPresent(ctx, argc, argv, v);
+    return v;
+}
+
+JSValue js_headset_on(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    registerAidEventListener(ctx, "__of_headset_evmap", argc, argv);
+    return JS_UNDEFINED;
+}
+
+JSValue js_headset_off(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    unregisterAidEventListener(ctx, "__of_headset_evmap", argc, argv);
+    return JS_UNDEFINED;
 }
 #endif // OF_WITH_BUILTIN_HW_JSAPIS
 
@@ -3020,6 +2844,36 @@ JSModuleDef *loadWifiModule(JSContext *ctx, const char *name) {
     };
     return buildSimpleCModule(ctx, name, kEntries, "Wifi");
 }
+
+JSModuleDef *loadBluetoothModule(JSContext *ctx, const char *name) {
+    static const ExportEntry kEntries[] = {
+        {"getStatus", js_bt_getStatus, 1},
+        {"getBluetoothStatus", js_bt_getStatus, 1},
+        {"isEnabled", js_bt_isEnabled, 0},
+        {"getEnable", js_bt_isEnabled, 0},
+        {"isConnected", js_bt_isConnected, 0},
+        {"getConnectedDevices", js_bt_getConnectedDevices, 0},
+        {"getPairedDevices", js_bt_getConnectedDevices, 0},
+        {"enable", js_bt_enable, 0},
+        {"disable", js_bt_disable, 0},
+        {"setEnable", js_bt_setEnable, 1},
+        {"on", js_bt_on, 2},
+        {"off", js_bt_off, 2},
+    };
+    return buildSimpleCModule(ctx, name, kEntries, "Bluetooth");
+}
+
+JSModuleDef *loadHeadSetInfoModule(JSContext *ctx, const char *name) {
+    static const ExportEntry kEntries[] = {
+        {"getStatus", js_headset_getStatus, 1},
+        {"getHeadSetStatus", js_headset_getStatus, 1},
+        {"isConnected", js_headset_isConnected, 0},
+        {"selectSpeaker", js_headset_selectSpeaker, 1},
+        {"on", js_headset_on, 2},
+        {"off", js_headset_off, 2},
+    };
+    return buildSimpleCModule(ctx, name, kEntries, "HeadSetInfo");
+}
 #endif // OF_WITH_BUILTIN_HW_JSAPIS
 
 JSModuleDef *loadPmModule(JSContext *ctx, const char *name) {
@@ -3198,7 +3052,8 @@ JSValue callAidAsync(JSContext *ctx, const std::string &method, const std::strin
     if (argc >= 1 && JS_IsFunction(ctx, argv[0])) cbVal = argv[0];
     else if (argc >= 2 && JS_IsFunction(ctx, argv[1])) cbVal = argv[1];
 
-    auto looper = JQuick::getJSLooper(JS_GetRuntime(ctx));
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    auto looper = JQuick::getJSLooper(rt);
     std::string reqKey = "a" + std::to_string(g_aidReqSeq++);
 
     JSValue global = JS_GetGlobalObject(ctx);
@@ -3217,105 +3072,137 @@ JSValue callAidAsync(JSContext *ctx, const std::string &method, const std::strin
     JS_FreeValue(ctx, map);
     JS_FreeValue(ctx, global);
 
-    AidClient::requestAsync(method, path, jsonBody, timeoutMs,
-        [looper, ctx, reqKey](bool ok, const std::string &respJson) {
-            if (!looper.get()) return;
-            class AidDoneTask : public JQuick::Task {
-            public:
-                JSContext *mCtx;
-                std::string mKey;
-                bool mOk;
-                std::string mResp;
-                AidDoneTask(JSContext *c, std::string k, bool o, std::string r)
-                    : mCtx(c), mKey(std::move(k)), mOk(o), mResp(std::move(r)) {}
-                void run() override {
-                    DomBridge *dom = DomBridge::fromContext(mCtx);
-                    if (!dom) return;
+    auto completeAid = [looper, rt, ctx, reqKey](bool ok, const std::string &respJson) {
+        if (!looper.get()) return;
+        class AidDoneTask : public JQuick::Task {
+        public:
+            JSRuntime *mRt;
+            JSContext *mCtx;
+            std::string mKey;
+            bool mOk;
+            std::string mResp;
+            AidDoneTask(JSRuntime *r, JSContext *c, std::string k, bool o, std::string resp)
+                : mRt(r), mCtx(c), mKey(std::move(k)), mOk(o), mResp(std::move(resp)) {}
+            void run() override {
+                if (!QJS_IsLiveRuntime(mRt)) return;
+                DomBridge *dom = DomBridge::fromContext(mCtx);
+                if (!dom) return;
 
-                    JSValue global = JS_GetGlobalObject(mCtx);
-                    JSValue map = JS_GetPropertyStr(mCtx, global, "__of_aid_cbs");
-                    if (JS_IsObject(map)) {
-                        JSValue slot = JS_GetPropertyStr(mCtx, map, mKey.c_str());
-                        JSAtom prop = JS_NewAtom(mCtx, mKey.c_str());
-                        JS_DeleteProperty(mCtx, map, prop, 0);
-                        JS_FreeAtom(mCtx, prop);
+                JSValue global = JS_GetGlobalObject(mCtx);
+                JSValue map = JS_GetPropertyStr(mCtx, global, "__of_aid_cbs");
+                if (JS_IsObject(map)) {
+                    JSValue slot = JS_GetPropertyStr(mCtx, map, mKey.c_str());
+                    JSAtom prop = JS_NewAtom(mCtx, mKey.c_str());
+                    JS_DeleteProperty(mCtx, map, prop, 0);
+                    JS_FreeAtom(mCtx, prop);
 
-                        if (JS_IsObject(slot)) {
-                            JSValue opts = JS_GetPropertyStr(mCtx, slot, "opts");
-                            JSValue cb = JS_GetPropertyStr(mCtx, slot, "cb");
-                            JSValue resolveFn = JS_GetPropertyStr(mCtx, slot, "resolve");
-                            JSValue rejectFn = JS_GetPropertyStr(mCtx, slot, "reject");
+                    if (JS_IsObject(slot)) {
+                        JSValue opts = JS_GetPropertyStr(mCtx, slot, "opts");
+                        JSValue cb = JS_GetPropertyStr(mCtx, slot, "cb");
+                        JSValue resolveFn = JS_GetPropertyStr(mCtx, slot, "resolve");
+                        JSValue rejectFn = JS_GetPropertyStr(mCtx, slot, "reject");
 
-                            JSValue resObj = JS_ParseJSON(mCtx, mResp.c_str(), mResp.size(), "<aid>");
-                            if (JS_IsException(resObj)) {
-                                JS_FreeValue(mCtx, JS_GetException(mCtx));
-                                resObj = JS_NewObject(mCtx);
-                                JS_SetPropertyStr(mCtx, resObj, "ok", JS_NewBool(mCtx, mOk));
-                                JS_SetPropertyStr(mCtx, resObj, "raw", JS_NewString(mCtx, mResp.c_str()));
-                            }
+                        JSValue resObj = JS_ParseJSON(mCtx, mResp.c_str(), mResp.size(), "<aid>");
+                        if (JS_IsException(resObj)) {
+                            JS_FreeValue(mCtx, JS_GetException(mCtx));
+                            resObj = JS_NewObject(mCtx);
+                            JS_SetPropertyStr(mCtx, resObj, "ok", JS_NewBool(mCtx, mOk));
+                            JS_SetPropertyStr(mCtx, resObj, "raw", JS_NewString(mCtx, mResp.c_str()));
+                        }
 
-                            if (mOk) {
-                                if (JS_IsObject(opts)) {
-                                    JSValue fn = JS_GetPropertyStr(mCtx, opts, "success");
-                                    if (JS_IsFunction(mCtx, fn)) {
-                                        JSValue r = JS_Call(mCtx, fn, opts, 1, &resObj);
-                                        JS_FreeValue(mCtx, r);
-                                    }
-                                    JS_FreeValue(mCtx, fn);
-                                }
-                                if (JS_IsFunction(mCtx, resolveFn)) {
-                                    JSValue r = JS_Call(mCtx, resolveFn, JS_UNDEFINED, 1, &resObj);
-                                    JS_FreeValue(mCtx, r);
-                                }
-                            } else {
-                                if (JS_IsObject(opts)) {
-                                    JSValue fn = JS_GetPropertyStr(mCtx, opts, "fail");
-                                    if (!JS_IsFunction(mCtx, fn)) {
-                                        JS_FreeValue(mCtx, fn);
-                                        fn = JS_GetPropertyStr(mCtx, opts, "error");
-                                    }
-                                    if (JS_IsFunction(mCtx, fn)) {
-                                        JSValue r = JS_Call(mCtx, fn, opts, 1, &resObj);
-                                        JS_FreeValue(mCtx, r);
-                                    }
-                                    JS_FreeValue(mCtx, fn);
-                                }
-                                if (JS_IsFunction(mCtx, rejectFn)) {
-                                    JSValue r = JS_Call(mCtx, rejectFn, JS_UNDEFINED, 1, &resObj);
-                                    JS_FreeValue(mCtx, r);
-                                }
-                            }
+                        if (mOk) {
                             if (JS_IsObject(opts)) {
-                                JSValue fn = JS_GetPropertyStr(mCtx, opts, "complete");
+                                JSValue fn = JS_GetPropertyStr(mCtx, opts, "success");
                                 if (JS_IsFunction(mCtx, fn)) {
                                     JSValue r = JS_Call(mCtx, fn, opts, 1, &resObj);
                                     JS_FreeValue(mCtx, r);
                                 }
                                 JS_FreeValue(mCtx, fn);
                             }
-                            if (JS_IsFunction(mCtx, cb)) {
-                                JSValue r = JS_Call(mCtx, cb, JS_UNDEFINED, 1, &resObj);
+                            if (JS_IsFunction(mCtx, resolveFn)) {
+                                JSValue r = JS_Call(mCtx, resolveFn, JS_UNDEFINED, 1, &resObj);
                                 JS_FreeValue(mCtx, r);
                             }
-
-                            JS_FreeValue(mCtx, resObj);
-                            JS_FreeValue(mCtx, opts);
-                            JS_FreeValue(mCtx, cb);
-                            JS_FreeValue(mCtx, resolveFn);
-                            JS_FreeValue(mCtx, rejectFn);
+                        } else {
+                            if (JS_IsObject(opts)) {
+                                JSValue fn = JS_GetPropertyStr(mCtx, opts, "fail");
+                                if (!JS_IsFunction(mCtx, fn)) {
+                                    JS_FreeValue(mCtx, fn);
+                                    fn = JS_GetPropertyStr(mCtx, opts, "error");
+                                }
+                                if (JS_IsFunction(mCtx, fn)) {
+                                    JSValue r = JS_Call(mCtx, fn, opts, 1, &resObj);
+                                    JS_FreeValue(mCtx, r);
+                                }
+                                JS_FreeValue(mCtx, fn);
+                            }
+                            if (JS_IsFunction(mCtx, rejectFn)) {
+                                JSValue r = JS_Call(mCtx, rejectFn, JS_UNDEFINED, 1, &resObj);
+                                JS_FreeValue(mCtx, r);
+                            }
                         }
-                        JS_FreeValue(mCtx, slot);
+                        if (JS_IsObject(opts)) {
+                            JSValue fn = JS_GetPropertyStr(mCtx, opts, "complete");
+                            if (JS_IsFunction(mCtx, fn)) {
+                                JSValue r = JS_Call(mCtx, fn, opts, 1, &resObj);
+                                JS_FreeValue(mCtx, r);
+                            }
+                            JS_FreeValue(mCtx, fn);
+                        }
+                        if (JS_IsFunction(mCtx, cb)) {
+                            JSValue r = JS_Call(mCtx, cb, JS_UNDEFINED, 1, &resObj);
+                            JS_FreeValue(mCtx, r);
+                        }
+
+                        JS_FreeValue(mCtx, resObj);
+                        JS_FreeValue(mCtx, opts);
+                        JS_FreeValue(mCtx, cb);
+                        JS_FreeValue(mCtx, resolveFn);
+                        JS_FreeValue(mCtx, rejectFn);
                     }
-                    JS_FreeValue(mCtx, map);
-                    JS_FreeValue(mCtx, global);
-                    JSContext *c1 = nullptr;
-                    while (JS_ExecutePendingJob(JS_GetRuntime(mCtx), &c1) > 0) {}
-                    dom->markWindowDirty();
+                    JS_FreeValue(mCtx, slot);
                 }
-            };
-            looper->enqueueAt(new AidDoneTask(ctx, reqKey, ok, respJson),
-                              jquick_get_current_time(), 0);
-        });
+                JS_FreeValue(mCtx, map);
+                JS_FreeValue(mCtx, global);
+                JSContext *c1 = nullptr;
+                while (JS_ExecutePendingJob(mRt, &c1) > 0) {}
+                dom->markWindowDirty();
+            }
+        };
+        looper->enqueueAt(new AidDoneTask(rt, ctx, reqKey, ok, respJson),
+                          jquick_get_current_time(), 0);
+    };
+
+    if (::access(AidClient::socketPath().c_str(), F_OK) != 0) {
+        std::string stockResp;
+        bool handled = false;
+        if (path == "/asr/start" && g_hooks.controlStockVoice) {
+            handled = g_hooks.controlStockVoice(1u, stockResp);
+        } else if (path == "/asr/stop" && g_hooks.controlStockVoice) {
+            handled = g_hooks.controlStockVoice(2u, stockResp);
+        } else if (path == "/asr/toggle" && g_hooks.controlStockVoice) {
+            handled = g_hooks.controlStockVoice(0u, stockResp);
+        } else if (path == "/asr/cancel" && g_hooks.controlStockVoice) {
+            handled = g_hooks.controlStockVoice(3u, stockResp);
+        } else if (path == "/status" && g_hooks.queryStockAiStatus) {
+            handled = g_hooks.queryStockAiStatus(stockResp);
+        } else if (path == "/models" && g_hooks.queryStockAiStatus) {
+            stockResp = "{\"ok\":true,\"backend\":\"stock\",\"models\":["
+                        "{\"id\":\"stock-default\",\"task\":\"asr\",\"active\":true},"
+                        "{\"id\":\"stock-scan\",\"task\":\"ocr\",\"active\":true}]}";
+            handled = true;
+        } else if ((path == "/scan/start" || path == "/scan/stop") && g_hooks.queryStockAiStatus) {
+            stockResp = "{\"ok\":true,\"backend\":\"stock\",\"hardwareTriggerOnly\":true,"
+                        "\"message\":\"press pen tip to scan\"}";
+            handled = true;
+        }
+        if (handled) {
+            completeAid(true, stockResp);
+            return promise;
+        }
+    }
+
+    AidClient::requestAsync(method, path, jsonBody, timeoutMs, completeAid);
     return promise;
 }
 #endif // OF_WITH_BUILTIN_HW_JSAPIS
@@ -4188,6 +4075,17 @@ JSValue buildNotificationJsObj(JSContext *ctx, const NotificationItem &n) {
 }
 
 JSValue js_openfalcon_getSystemSnapshot(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (g_hooks.buildSystemSnapshotJson) {
+        const std::string json = g_hooks.buildSystemSnapshotJson();
+        if (!json.empty()) {
+            JSValue parsed = JS_ParseJSON(ctx, json.c_str(), json.size(), "<snapshot>");
+            if (!JS_IsException(parsed)) {
+                invokeSuccessIfPresent(ctx, argc, argv, parsed);
+                return parsed;
+            }
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+    }
     auto &hal = DeviceHalHub::instance();
     const auto &prof = activeDeviceProfile();
     const HalBatteryStatus bat = hal.getBatteryStatus();
@@ -4314,10 +4212,6 @@ JSValue js_openfalcon_setGripHand(JSContext *ctx, JSValueConst, int argc, JSValu
             grip = parseGripHand(cs, grip);
             JS_FreeCString(ctx, cs);
             DeviceHalHub::instance().setGripHand(grip);
-            if (g_win) {
-                setActiveWindowRotated180(g_win->isRotated180());
-                g_win->markDirty();
-            }
         }
     }
     return JS_NewString(ctx, gripHandToString(DeviceHalHub::instance().getGripHand()));
@@ -4614,9 +4508,8 @@ JSValue js_openfalcon_openStockSettings(JSContext *ctx, JSValueConst, int argc, 
             JS_FreeCString(ctx, cs);
         }
     }
-    if (page.empty() || page == "main") page = "index";
-    else if (page == "bluetooth") page = "bt";
-    return JS_NewBool(ctx, g_hooks.openStockSettings && g_hooks.openStockSettings(page));
+    const std::string normPage = normalizeStockSettingsPage(page);
+    return JS_NewBool(ctx, g_hooks.openStockSettings && g_hooks.openStockSettings(normPage));
 }
 
 JSValue buildShellProviderJsObj(JSContext *ctx, const ShellProviderInfo &sp) {
@@ -6712,6 +6605,8 @@ void registerAllSystemJsapis(WlCairoWindow *window,
     registerCModuleLoader("audioPlayer", loadSoundModule);
     registerCModuleLoader("mediaPlayer", loadSoundModule);
     registerCModuleLoader("wifi", loadWifiModule);
+    registerCModuleLoader("bluetooth", loadBluetoothModule);
+    registerCModuleLoader("headSetInfo", loadHeadSetInfoModule);
     registerCModuleLoader("brightness", loadBrightnessModule);
     registerCModuleLoader("screen", loadBrightnessModule);
     registerCModuleLoader("ocr", loadOcrModule);
@@ -6723,7 +6618,7 @@ void registerAllSystemJsapis(WlCairoWindow *window,
     registerCModuleLoader("ai", loadAiModule);
     registerCModuleLoader("aiModel", loadAiModule);
 
-    for (const char *stub : {"bluetooth", "headSetInfo", "buttonEvent", "gsensor",
+    for (const char *stub : {"buttonEvent", "gsensor",
                              "logmanager", "ota", "uploadapplog", "dictpenHome",
                              "resource", "lte", "pin", "tel", "settings",
                              "textbook", "lookup_word", "streamTTS",
@@ -6745,6 +6640,7 @@ bool isBuiltinSystemCModuleLoader(JQuickCModuleLoaderFn fn) {
 #if defined(OF_WITH_BUILTIN_HW_JSAPIS)
     if (fn == loadGlobalModule || fn == loadSystemInfoModule || fn == loadBatteryModule ||
         fn == loadVolumeModule || fn == loadSoundModule || fn == loadWifiModule ||
+        fn == loadBluetoothModule || fn == loadHeadSetInfoModule ||
         fn == loadBrightnessModule || fn == loadOcrModule || fn == loadAsrModule ||
         fn == loadAiModule) {
         return true;
